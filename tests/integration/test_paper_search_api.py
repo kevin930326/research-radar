@@ -749,6 +749,37 @@ def test_query_response_that_ends_after_the_deadline_is_unavailable_and_recorded
     assert execute(db, "SELECT count(*) FROM embedding_quota_hold") == [(0,)]
 
 
+@pytest.mark.usefixtures("_no_retry_wait")
+def test_query_read_error_after_200_headers_is_unavailable_and_recorded_without_status(
+    db: TestDatabase, database: Database, published: uuid.UUID
+) -> None:
+    # 2026-11-28 修正（Gemini PR163-sec 1）：200 標頭到了、讀內容時 ReadTimeout（沒超過總時限）：
+    # 503 `search_embedding_unavailable`，兩次嘗試都記 unreachable（沒有狀態碼，不是
+    # succeeded／200），占用清乾淨。
+    trust_papers(database, db, published, 1)
+    clock = _FakeClock()
+    sent: list[int] = []
+
+    def stream() -> Iterator[bytes]:
+        yield b'{"success": true, '
+        raise httpx2.ReadTimeout("stalled")
+
+    def broken_after_headers(request: httpx2.Request) -> httpx2.Response:
+        sent.append(1)
+        return httpx2.Response(200, content=stream())
+
+    api = Api(
+        database, search_setup(_workers_ai(broken_after_headers, clock, SHORT_QUERY), SHORT_QUERY)
+    )
+
+    problem(api.get([("q", "trust")]), UNAVAILABLE_503)
+
+    assert len(sent) == 2
+    assert clock.now == 0
+    assert api_calls(db) == [("embed_query", "unreachable", None)] * 2
+    assert execute(db, "SELECT count(*) FROM embedding_quota_hold") == [(0,)]
+
+
 def test_without_cloudflare_keys_search_is_unavailable_and_similar_still_works(
     db: TestDatabase, database: Database, published: uuid.UUID
 ) -> None:

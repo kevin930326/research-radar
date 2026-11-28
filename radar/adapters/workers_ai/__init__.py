@@ -31,9 +31,11 @@ Story 2.8）。
   不在服務的區塊裡呼叫時照常送。
 - 查詢（`embed_query`）可以用自己的 `query_api`（較短的逾時、總時限與嘗試次數；建構時給，沒給時
   沿用 `api`）：背景向量化的總時限是為整批文件設的，搜尋的人在等（Story 4.1 PR B）。兩者只差這三個
-  數字，送出、重試、記帳的做法完全一樣，只差一處（PR B 審查 M1）：查詢讀完回應的最後一塊、回應結束
-  時再看一次總時限，過了一樣當成逾時（對方在時限內送完 JSON、卻拖到時限後才結束回應，不算成功）；
-  查詢讀回應時超過總時限的錯誤不帶狀態碼（記帳是 `unreachable`，回應沒有在時限內讀完＝逾時）。
+  數字，送出、重試、記帳的做法完全一樣，讀回應的做法有兩處不同（PR B 審查 M1、epic-4b PR A）：
+  查詢讀完回應的最後一塊、回應結束時再看一次總時限，過了一樣當成逾時（對方在時限內送完 JSON、
+  卻拖到時限後才結束回應，不算成功）；
+  查詢讀回應時超過總時限的錯誤不帶狀態碼（記帳是 `unreachable`，回應沒有在時限內讀完＝逾時）；
+  收到 200 標頭後讀內容時連線出錯（逾時、中斷）也不帶狀態碼（ADR-0050 第 5 節的 2026-11-28 修正）。
   背景向量化讀回應的做法與帶的狀態碼都不變。
 - token 與 account id 以 `SecretStr` 存在這個物件的私有欄位，送出前才取值：`repr`、錯誤訊息
   都不含它們，也不含完整網址
@@ -351,7 +353,12 @@ class WorkersAiEmbeddingProvider:
                     raise EmbeddingTransientError("讀完回應時已超過總時限", http_status=None)
         except httpx2.TransportError as exc:
             # 連線錯誤、逾時、連線中斷：可以再試。訊息只帶類別名稱（httpx 的訊息可能帶網址）。
-            raise _RetryableWorkersAiError(type(exc).__name__, http_status=status) from None
+            # 查詢收到 200 標頭後讀內容出錯＝讀回應出錯，不帶狀態碼（記帳是 unreachable，
+            # ADR-0050 第 5 節的 2026-11-28 修正）；背景向量化照舊帶 200。
+            late = query and status == 200
+            raise _RetryableWorkersAiError(
+                type(exc).__name__, http_status=None if late else status
+            ) from None
         except httpx2.HTTPError as exc:
             # 例如回應的壓縮格式解不開：對方已經回應，不重試。
             raise EmbeddingResponseError(type(exc).__name__, http_status=status) from None

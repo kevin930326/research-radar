@@ -246,6 +246,52 @@ def test_documents_response_that_ends_late_is_unchanged() -> None:
     assert vectors == _vectors(1)
 
 
+def _broken_after_headers(attempts: list[int]) -> Any:
+    """回 200 標頭、送出第一塊之後讀內容時 `ReadTimeout`（假時鐘不動，沒有超過總時限）。"""
+
+    def stream() -> Iterator[bytes]:
+        yield b'{"success": true, '
+        raise httpx2.ReadTimeout("stalled")
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        attempts.append(1)
+        return httpx2.Response(200, content=stream())
+
+    return handler
+
+
+def test_query_read_error_after_200_headers_has_no_status() -> None:
+    # 2026-11-28 修正（Gemini PR163-sec 1）：查詢收到 200 標頭後讀內容時斷線＝讀回應出錯，
+    # 不帶狀態碼（記帳是 unreachable）；兩次嘗試都一樣，最後丟出的錯誤也不帶狀態碼（警告日誌用）。
+    # 這裡只斷言 adapter 這一層的兩件：每次嘗試的狀態碼、丟出錯誤的狀態碼；API 回 503、`api_call`
+    # 列、`embedding_quota_hold` 清空在 tests/integration/test_paper_search_api.py 的同名情境。
+    clock = _FakeClock()
+    sent: list[int] = []
+    hooks = _Hooks()
+
+    with report_attempts_to(hooks.hooks()), pytest.raises(EmbeddingTransientError) as caught:
+        _provider(_broken_after_headers(sent), clock).embed_query(_query("trust in platforms"))
+
+    assert len(sent) == 2
+    assert clock.now == 0
+    assert hooks.attempts == [EmbeddingAttempt(sent=True, http_status=None, billable=True)] * 2
+    assert caught.value.http_status is None
+
+
+def test_documents_read_error_after_200_headers_keeps_the_status() -> None:
+    # 背景向量化不受 2026-11-28 修正影響：讀內容時斷線照舊帶 200（5 次都是）。
+    clock = _FakeClock()
+    sent: list[int] = []
+    hooks = _Hooks()
+
+    with report_attempts_to(hooks.hooks()), pytest.raises(EmbeddingTransientError) as caught:
+        _provider(_broken_after_headers(sent), clock).embed_documents([_document("an abstract")])
+
+    assert len(sent) == 5
+    assert hooks.attempts == [EmbeddingAttempt(sent=True, http_status=200, billable=True)] * 5
+    assert caught.value.http_status == 200
+
+
 def test_query_api_must_use_the_same_base_url() -> None:
     other = QUERY_API.model_copy(update={"base_url": "https://elsewhere.example/client/v4"})
     with pytest.raises(ValueError, match="base_url"):

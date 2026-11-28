@@ -203,6 +203,8 @@ Story 4.1 PR B（epic-4a）：搜尋與找相似論文走同一個 `GET /api/v1/
 
 背景向量化的 adapter 總時限是 480 秒、最多 5 次（為整批文件設的），搜尋這樣等太久（NFR-19 的 2 秒）。`config/embeddings.yaml` 新增 `query_request`（逾時 2 秒、總時限 3 秒、最多 2 次；對方正常回標頭時一次查詢最久 7 秒），讀檔時核對：總時限一定要比 `api` 的**短**（一樣就等於沒設，審查 M5），單次逾時與次數不能比 `api` 的長或多；api 行程啟動時沒有這一段就不啟動。adapter 的 `embed_query` 用它（建構時多一個參數 `query_api`，沒給時沿用 `api`），`embed_documents` 照舊；背景向量化的數字一個都沒改。逾時一樣是 `search_embedding_unavailable`，照常記帳（送出後逾時記 `unreachable`，送出前就到時限記 `not_sent`）。查詢讀回應多看一次時限（審查 M1）：最後一塊在時限內到、回應卻拖到時限後才結束，也當成逾時；查詢讀回應時超過時限一律不帶狀態碼（記 `unreachable`）。背景向量化讀回應的做法不變。
 
+2026-11-28 修正：查詢收到 200 標頭後讀內容時連線出錯（`ReadTimeout`、`ReadError`、`RemoteProtocolError` 等），原本會帶著 200 記成 `succeeded`；改成和上一句一樣不帶狀態碼（記 `unreachable`），最後丟出的錯誤也不帶狀態碼，背景向量化照舊帶 200（Gemini 審查 PR163-sec 1，`docs/runs/epic-4b/reviews/A-decisions.md`）。
+
 **6. api 啟動**
 
 api 行程啟動時讀 `retrieval.yaml`（`load_retrieval_config`）與 `embeddings.yaml`，錯了就不啟動（AD-18）。Cloudflare 金鑰（`RADAR_CLOUDFLARE_ACCOUNT_ID`、`RADAR_CLOUDFLARE_API_TOKEN`）**兩個都沒有也照常啟動**：本機開發、CI、關機測試都沒有金鑰，正式環境預設也沒有；這時啟動時寫一筆警告，搜尋回 `search_embedding_unavailable`（先照常驗 `q`，不送、不記帳），找相似論文照常（不需要 Workers AI）。**只有其中一個**是設定寫錯，不啟動（訊息只列缺的變數名稱、不含值；審查 M6）。要搜尋的主機要在 api 的 `.env.radar` 放這兩個金鑰（和 worker 同一組）。
