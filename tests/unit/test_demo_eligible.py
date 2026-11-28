@@ -122,7 +122,7 @@ def test_omitting_the_journal_issn_l_raises_type_error() -> None:
 
 def test_omitting_the_journal_issn_l_in_matches_raises_type_error() -> None:
     # `PublisherExclusions.matches` 的期刊 ISSN-L 也是必填（epic-4b K2，Kevin 2026-11-28 決定）：
-    # 匯出與重判直接呼叫它，忘了帶就丟錯，不會讓期刊這一道靜默不生效。
+    # 匯出直接呼叫它、重判經 `is_demo_eligible` 轉傳；忘了帶就丟錯，不會讓期刊這一道靜默不生效。
     with pytest.raises(TypeError, match="journal_issn_l"):
         TEST_EXCLUSIONS.matches(("P1",), ("Open",))  # type: ignore[call-arg]
 
