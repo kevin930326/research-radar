@@ -947,7 +947,8 @@ def test_a_hit_that_can_no_longer_be_read_is_skipped_with_a_warning(
     # 審查 PR163-test 5：排名（`retrieve`）之後、讀論文列（`list_ranked_papers`）之前，第一名變成讀
     # 不到：那一篇跳過、記一筆只有 `paper_id` 的警告，其他照常；`next_cursor` 照命中的篇數往前推，
     # 下一頁不漏不重複。讀不到的做法：A 的私人論文（只因為在 A 的文獻庫才看得到）在兩個交易之間被
-    # 移出文獻庫（只設 `excluded_reason` 時論文列照樣讀得到，見決定紀錄）；讀完這一頁的論文列之後
+    # 移出文獻庫。不用「設 `excluded_reason`」：目前 `find_paper_rows` 沒擋被排除的論文，和 ADR-0050
+    # 第 3 點不一致，已列給 Kevin 決定，這支測試不把那個行為當成預期。讀完這一頁的論文列之後
     # 再放回去，第二頁的排名才和第一頁一樣（名次位移的分頁本來就不保證資料變了之後不漏）。
     api = Api(database, search_setup(QueryVectors()))
     owner, _token = api.owner
