@@ -281,6 +281,34 @@ def test_reason_allows_the_zero_width_joiner(reason: str) -> None:
     assert _check(reason=reason).reason == reason
 
 
+@pytest.mark.parametrize(
+    "reason",
+    ["\u200d", "\u200d\u200d", " \u200d ", "\u200d　", "　\u200d \u200d"],
+    ids=["joiner", "two-joiners", "spaces-around", "ideographic-space", "mixed"],
+)
+def test_reason_with_only_zero_width_joiners_and_spaces_counts_as_none(reason: str) -> None:
+    # 只剩零寬連接與空白，畫面上看起來是空的：當成沒寫，和回報中文重點的說明一樣（epic-4b K5）。
+    assert _check(reason=reason).reason is None
+
+
+def test_reason_of_many_zero_width_joiners_counts_as_none_before_the_length_limit() -> None:
+    # 看起來空白的判斷在字數上限之前：101 個 U+200D 也當成沒寫，不是「太長」（epic-4b K5）。
+    assert _check(reason="\u200d" * 101).reason is None
+
+
+def test_reason_of_zero_width_joiners_with_a_tab_is_still_rejected() -> None:
+    # 拒收字元的檢查在空白判斷之前：U+200D 夾著 Tab 照樣擋，不會被當成沒寫。
+    assert (
+        _problem(reason="\u200d\t\u200d").problem
+        is ClassificationFixProblem.REASON_INVALID_CHARACTER
+    )
+
+
+def test_reason_with_a_zero_width_joiner_between_text_is_kept() -> None:
+    # 零寬連接夾在字中間（頭尾還有空白）：字照樣保留，只去掉前後空白。
+    assert _check(reason=" 跨\u200d平台 ").reason == "跨\u200d平台"
+
+
 # --- 目前的值 ---------------------------------------------------------------------------------
 
 PROVENANCE = Provenance(

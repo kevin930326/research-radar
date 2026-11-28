@@ -31,7 +31,7 @@ from typing import Final
 from radar.domain.ai_blocks import AiBlock, AiBlockState, AiProduct, ZhSummaryValue
 from radar.domain.fingerprints import named_lock_key
 from radar.domain.judgments import SummaryField
-from radar.domain.member_text_characters import ZERO_WIDTH_JOINER, is_rejected_character
+from radar.domain.member_text_characters import is_rejected_character, looks_blank
 from radar.domain.papers import check_storable_text
 
 # 說明的上限（EXPERIENCE.md 決定第 98 項：理由與說明上限 100 字）。
@@ -80,7 +80,7 @@ def _clean_note(note: object) -> str:
         raise SummaryReportInvalidError(SummaryReportProblem.NOTE_INVALID_CHARACTER) from None
     text = note.strip()
     # 只有空白與零寬連接（U+200D 本身看不見）也算沒寫。
-    if not text.replace(ZERO_WIDTH_JOINER, "").strip():
+    if looks_blank(text):
         raise SummaryReportInvalidError(SummaryReportProblem.NOTE_MISSING)
     if len(text) > NOTE_MAX_LENGTH:
         raise SummaryReportInvalidError(SummaryReportProblem.NOTE_TOO_LONG)

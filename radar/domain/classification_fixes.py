@@ -3,8 +3,9 @@
 - **一次送兩欄**（決定第 98 項）：主題與方法各至少一個、每個都是**現在分類表**
   （`config/taxonomy.yaml`）的 `key`、不重複；整組和目前的有效值一樣（兩欄都沒變）就不收。
   所以不能改成 `unclassified`（它不是分類表的 `key`），送出後兩欄一定都是人工值（「已核對」）。
-- **理由選填**：前後空白去掉；去掉後是空字串當作沒寫；上限 `REASON_MAX_LENGTH` 個字（Unicode
-  code point，不是位元組也不是 UTF-16 單位；前端同一種算法）；不能含控制字元（一行的輸入框打不出來；
+- **理由選填**：前後空白去掉；去掉後是空字串、或只剩零寬連接 U+200D 與空白（看起來空白，
+  `looks_blank`）當作沒寫；上限 `REASON_MAX_LENGTH` 個字（Unicode code point，不是位元組也不是
+  UTF-16 單位；前端同一種算法）；不能含控制字元（一行的輸入框打不出來；
   NUL、換行、Tab 都算）、行分隔符 U+2028、段落分隔符 U+2029、格式字元（零寬空白、BOM、雙向覆寫
   這類看不見的字；零寬連接 U+200D 放行）與存不進資料庫的字。擋哪些、放行哪些和回報中文重點的說明
   共用 `member_text_characters` 同一份（epic-3m，Kevin 2026-11-26 決定 D14；NFC 正規化不做）。
@@ -27,7 +28,7 @@ from typing import Final, Self
 
 from radar.domain.ai_blocks import AiBlock, AiBlockState, AiProduct, ClassificationValue
 from radar.domain.fingerprints import named_lock_key
-from radar.domain.member_text_characters import is_rejected_character
+from radar.domain.member_text_characters import is_rejected_character, looks_blank
 from radar.domain.papers import check_storable_text
 from radar.domain.taxonomy import Taxonomy, TaxonomyField
 
@@ -142,7 +143,8 @@ def _check_reason(value: object) -> str | None:
             ClassificationFixProblem.REASON_INVALID_CHARACTER, "reason"
         ) from None
     reason = value.strip()
-    if not reason:
+    # 只有空白與零寬連接（U+200D 本身看不見）也算沒寫，和回報中文重點的說明一樣（epic-4b K5）。
+    if looks_blank(reason):
         return None
     if len(reason) > REASON_MAX_LENGTH:
         raise ClassificationFixInvalidError(ClassificationFixProblem.REASON_TOO_LONG, "reason")

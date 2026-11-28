@@ -6,7 +6,10 @@
   U+2066～U+2069 等，看不見卻會改變顯示或比對）。
 - 放行：零寬連接 U+200D（組合 emoji 要用它，它本身不改變文字方向）。
 
-存不進資料庫的字（`check_storable_text`）、字數上限與「去掉空白後是空的」由各自的模組判斷。
+「看起來空白」（`looks_blank`：去掉零寬連接與空白後是空的）也在這裡，理由與說明共用同一份
+（epic-4b K5，Kevin 2026-11-28 決定理由也照說明的做法）。檢索的查詢字串（`radar/domain/retrieval.py`
+的 `clean_search_query`）判斷式相同但自己寫一份：epic-4b 不動檢索，留給之後的檢索那一輪再換。
+存不進資料庫的字（`check_storable_text`）與字數上限由各自的模組判斷。
 LLM 輸出的檢查（`radar/domain/validators/text_checks.py` 的 `BIDI_OR_TAG` 等）是另一套規則，管的是
 模型寫的字，不在這裡。
 """
@@ -24,3 +27,8 @@ def is_rejected_character(char: str) -> bool:
     if char in ALLOWED_FORMAT_CHARACTERS:
         return False
     return unicodedata.category(char) in REJECTED_CATEGORIES
+
+
+def looks_blank(text: str) -> bool:
+    """`text` 只有空白與零寬連接（U+200D 本身看不見）時是 True：畫面上看起來是空的，當成沒寫。"""
+    return not text.replace(ZERO_WIDTH_JOINER, "").strip()
