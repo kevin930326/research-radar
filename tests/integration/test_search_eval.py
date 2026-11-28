@@ -734,7 +734,10 @@ def test_two_imports_at_once_leave_exactly_one_file(
     deadline = time.monotonic() + 4
     try:
         while not _waiting_for(db, EVAL_QUERIES_LOCK_KEY):
+            if not b.is_alive():
+                pytest.fail(f"B 沒有等匯入的鎖就結束了：{results.get('b')!r}")
             assert time.monotonic() < deadline, "B 沒有在等匯入的鎖"
+            b.join(timeout=0.01)  # 讓出時間給 B，不是固定等幾秒
         assert b.is_alive()
         assert "b" not in results
     finally:
@@ -744,6 +747,9 @@ def test_two_imports_at_once_leave_exactly_one_file(
 
     assert not a.is_alive()
     assert not b.is_alive()
+    for name in ("a", "b"):
+        if isinstance(results.get(name), Exception):
+            raise results[name]  # 背景執行緒的例外照實丟出
     assert results["a"].replaced == 0
     assert results["b"].replaced == 1
     assert _questions(db) == [("search", "b1", "數位推力", "10.9999/fake.0003", None)]
@@ -840,3 +846,204 @@ def test_nothing_to_run_saves_no_run(
         "-   similar s01 10.9999/fake.0001：起點論文被排除或看不到，整題跳過",
     ]
     assert execute(db, "SELECT count(*) FROM eval_run") == [(0,)]
+
+
+# --- 合併後補的測試（epic-4b PR D：Gemini PR165-test 1、3） ------------------------------------
+
+
+def _spy_retrieve(monkeypatch: pytest.MonkeyPatch, after_call: Any = None) -> list[dict[str, Any]]:
+    """包住評估服務用的 `retrieve`（照樣呼叫原函式），記下每次呼叫的參數；`after_call(次數)` 在每次
+    呼叫回來後執行（例如在第一次之後另開連線寫入）。"""
+    real_retrieve = retrieve
+    calls: list[dict[str, Any]] = []
+
+    def spy(actor: Any, database: Any, setup: RetrievalSetup, **kwargs: Any) -> Any:
+        page = real_retrieve(actor, database, setup, **kwargs)
+        calls.append({"setup": setup, **kwargs})
+        if after_call is not None:
+            after_call(len(calls))
+        return page
+
+    monkeypatch.setattr("radar.services.evaluation.retrieve", spy)
+    return calls
+
+
+def test_every_retrieve_call_asks_for_all_fused_results(
+    db: TestDatabase,
+    database: Database,
+    papers: dict[int, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # PR165-test 1：評估要拿融合後的全部結果（`k` 是 `max_results`），單腿第 10、融合第 11 名才
+    # 算得到。這裡只有幾篇論文，看結果分不出 `k` 給錯，所以直接看每次呼叫給的 `k`。
+    import_eval_queries(SystemViewer(), database, _parsed(SAMPLE.read_text(encoding="utf-8")))
+    calls = _spy_retrieve(monkeypatch)
+    floors = (Decimal("0.2"), Decimal("0.9"))
+
+    run_search_eval(SystemViewer(), database, _setup(FakeQueries()), min_similarities=floors)
+
+    assert RETRIEVAL.max_results > 10
+    # search 4 題、similar 1 題，各跑兩個下限。
+    assert sorted("paper_id" in call for call in calls) == [False] * 8 + [True] * 2
+    for call in calls:
+        assert call["k"] == call["setup"].retrieval.max_results == RETRIEVAL.max_results
+
+
+def test_every_floor_of_a_similar_question_reads_the_same_data(
+    db: TestDatabase,
+    database: Database,
+    papers: dict[int, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # PR165-test 3(a)（審查 H2 的 similar 題）：第一個下限跑完、第二個下限還沒跑之前，另一條連線把
+    # 正解排除（commit）；同一題的兩個下限仍讀同一份資料，所以兩個下限的名次一樣。
+    import_eval_queries(
+        SystemViewer(),
+        database,
+        _parsed(
+            "set,query_id,query,relevant_doi\nsimilar,s01,10.9999/fake.0001,10.9999/fake.0002\n"
+        ),
+    )
+
+    def exclude_after_first(count: int) -> None:
+        if count == 1:
+            execute(db, "UPDATE paper SET excluded_reason = 'erratum' WHERE id = %s", papers[2])
+
+    calls = _spy_retrieve(monkeypatch, exclude_after_first)
+    setup = _setup(FakeQueries())
+    floors = (Decimal("0.2"), Decimal("0.3"))
+
+    report = run_search_eval(SystemViewer(), database, setup, min_similarities=floors)
+
+    assert len(calls) == 2
+    assert all(call["paper_id"] == papers[1] for call in calls)
+    ranks = [floor.sets[0].outcomes[0].legs[EvalLeg.VECTOR].rank for floor in report.floors]
+    assert [floor.sets[0].query_set for floor in report.floors] == [EvalQuerySet.SIMILAR] * 2
+    assert ranks == [2, 2]
+    # 寫入真的生效了：之後再跑一次，正解已經不在結果裡。
+    monkeypatch.setattr("radar.services.evaluation.retrieve", retrieve)
+    again = run_search_eval(SystemViewer(), database, setup, min_similarities=floors)
+    assert [f.sets[0].outcomes[0].legs[EvalLeg.VECTOR].rank for f in again.floors] == [None, None]
+
+
+def test_quota_running_out_halfway_saves_no_run(
+    db: TestDatabase, env: Path, papers: dict[int, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # PR165-test 3(b)：第一題的查詢向量算好之後，今天的額度被別的工作用光：第二題放不下，丟
+    # `SearchQuotaExhaustedError`；CLI 印額度用完、退出碼 1、不存 eval_run（不存半套）。
+    assert _invoke("import-queries", input=SAMPLE.read_bytes()).exit_code == 0
+    provider = FakeQueries()
+    real_embed = provider.embed_query
+
+    def embed_then_use_up_the_day(text: CloudSafeText) -> list[float]:
+        vector = real_embed(text)
+        execute(
+            db,
+            "INSERT INTO api_call (source, operation, http_status, cost_usd,"
+            " estimated_input_tokens, called_at)"
+            " VALUES ('workers_ai', 'embed_documents', 200, 0, %s, %s)",
+            10**9,
+            NOW,
+        )
+        return vector
+
+    monkeypatch.setattr(provider, "embed_query", embed_then_use_up_the_day)
+    _provider(monkeypatch, provider)
+
+    result = _invoke("search")
+
+    assert result.exit_code == 1
+    assert _lines(result.output) == ["Workers AI 今天的額度用完了，沒有存這次的評估（明天再跑）"]
+    assert provider.queries == ["平台採用"]
+    assert execute(db, "SELECT count(*) FROM eval_run") == [(0,)]
+    assert execute(
+        db, "SELECT outcome FROM api_call WHERE operation = 'embed_query' ORDER BY called_at, id"
+    ) == [("succeeded",), ("quota_exhausted",)]
+
+
+def test_snapshot_published_between_questions_is_marked_as_changed(
+    db: TestDatabase,
+    database: Database,
+    papers: dict[int, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # PR165-test 3(c)：第一題跑完、第二題還沒跑之前發佈了新的快照：報告與 eval_run 標
+    # `snapshot_changed`，快照記第一題讀到的那一個。之後再跑一次（只有一個最新快照）就沒有標。
+    import_eval_queries(
+        SystemViewer(),
+        database,
+        _parsed(
+            "set,query_id,query,relevant_doi\n"
+            "search,q01,平台採用,10.9999/fake.0001\n"
+            "search,q02,online reviews trust,10.9999/fake.0002\n"
+        ),
+    )
+    [(first_id,)] = execute(db, "SELECT id FROM snapshot")
+    published: list[uuid.UUID] = []
+
+    def publish_after_first(count: int) -> None:
+        if count == 1:
+            published.append(make_snapshot(db, 2))
+
+    calls = _spy_retrieve(monkeypatch, publish_after_first)
+    setup = _setup(FakeQueries())
+
+    report = run_search_eval(SystemViewer(), database, setup, min_similarities=[Decimal("0.2")])
+
+    assert len(calls) == 2
+    assert len(published) == 1
+    assert report.snapshot_changed is True
+    assert (report.snapshot_id, report.snapshot_number) == (first_id, 1)
+    [(snapshot_id, results)] = execute(db, "SELECT snapshot_id, results FROM eval_run")
+    assert snapshot_id == first_id
+    assert results["snapshot_changed"] is True
+
+    monkeypatch.setattr("radar.services.evaluation.retrieve", retrieve)
+    again = run_search_eval(SystemViewer(), database, setup, min_similarities=[Decimal("0.2")])
+
+    assert again.snapshot_changed is False
+    assert (again.snapshot_id, again.snapshot_number) == (published[0], 2)
+
+
+def test_dois_that_stop_matching_are_skipped_when_running(
+    db: TestDatabase, env: Path, papers: dict[int, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # PR165-test 3(d)：匯入之後 fake.0001、fake.0003 的 DOI 換掉了（對不到論文）：跑題時才跳過——
+    # q01 只跳過 fake.0001 那一篇（還有 fake.0002，照跑）；q03、q04 的正解都對不到，整題跳過；s01 的
+    # 起點對不到，整題跳過。跳過的列印出來、存進 eval_run，只跑剩下的題。
+    assert _invoke("import-queries", input=SAMPLE.read_bytes()).exit_code == 0
+    for number in (1, 3):
+        execute(
+            db,
+            "UPDATE external_id SET value_norm = %s WHERE scheme = 'doi' AND paper_id = %s",
+            f"10.9999/gone.{number:04d}",
+            papers[number],
+        )
+    provider = FakeQueries()
+    _provider(monkeypatch, provider)
+
+    result = _invoke("search")
+
+    assert result.exit_code == 0, result.output
+    lines = _lines(result.output)
+    assert "題數：2（範圍 tracked；看前 10 名）" in lines
+    assert lines[lines.index("跳過的：") :] == [
+        "跳過的：",
+        "  search q01 10.9999/fake.0001：正解的 DOI 對不到論文，這一篇跳過",
+        "  search q03 10.9999/fake.0003：正解的 DOI 對不到論文，這一篇跳過",
+        "  search q03：正解都對不到論文，整題跳過",
+        "  search q04 10.9999/fake.0001：正解的 DOI 對不到論文，這一篇跳過",
+        "  search q04：正解都對不到論文，整題跳過",
+        "  similar s01 10.9999/fake.0001：起點論文的 DOI 對不到論文，整題跳過",
+    ]
+    assert sorted(provider.queries) == ["online reviews trust", "平台採用"]
+    [(sets, count, results)] = execute(db, "SELECT query_sets, query_count, results FROM eval_run")
+    assert (sets, count) == (["search", "similar"], 2)
+    assert [(skip["query_id"], skip["doi"], skip["reason"]) for skip in results["skips"]] == [
+        ("q01", "10.9999/fake.0001", EvalSkipReason.RELEVANT_NOT_FOUND.value),
+        ("q03", "10.9999/fake.0003", EvalSkipReason.RELEVANT_NOT_FOUND.value),
+        ("q03", None, EvalSkipReason.NO_RELEVANT_LEFT.value),
+        ("q04", "10.9999/fake.0001", EvalSkipReason.RELEVANT_NOT_FOUND.value),
+        ("q04", None, EvalSkipReason.NO_RELEVANT_LEFT.value),
+        ("s01", "10.9999/fake.0001", EvalSkipReason.ANCHOR_NOT_FOUND.value),
+    ]

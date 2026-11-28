@@ -169,6 +169,15 @@ def test_file_with_only_a_header_has_no_questions() -> None:
     assert problems(HEADER + "\n") == ("題目檔沒有任何題目",)
 
 
+def test_rows_over_the_limit_are_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    # PR165-test 4：上限調成 2 列（不用真的造 5,001 列）：剛好 2 列可以，第 3 列就停下；空列不算。
+    monkeypatch.setattr("radar.domain.evaluation.MAX_DATA_ROWS", 2)
+    rows = [f"search,q{number},平台,10.9999/fake.000{number},\n" for number in (1, 2, 3)]
+
+    assert len(parse("\n".join(rows[:2]))) == 2
+    assert problems(HEADER + "".join(rows)) == ("題目檔超過 2 列，後面的沒有看",)
+
+
 @pytest.mark.parametrize(
     ("row", "expected"),
     [
