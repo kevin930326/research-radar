@@ -885,14 +885,12 @@ test.describe("demo paper list: filter menu layout", () => {
       // 擺好了：目標完整露在底部那一列上面 4px、焦點在前一個上，這條才有測到。
       expect({ gap: placed.gap, fromFocused: placed.fromFocused }).toEqual({ gap: 4, fromFocused: true });
       const target = sheet.locator("[data-probe-target]");
-      let scrollTop: number;
+      const scrollTop = await sheet.evaluate((element) => element.scrollTop);
       if (how === "keyboard") {
         await page.keyboard.press(forward);
         await expect(target).toBeFocused();
-        scrollTop = await sheet.evaluate((element) => element.scrollTop);
         await page.keyboard.press("Space");
       } else {
-        scrollTop = await sheet.evaluate((element) => element.scrollTop);
         await target.click();
       }
       await expect(target).toBeChecked();
@@ -903,11 +901,12 @@ test.describe("demo paper list: filter menu layout", () => {
         });
       // 底部那一列真的長高了，而且長的比 4px 多（不捲就一定蓋到），這條才有測到。
       await expect.poll(footHeight).toBeGreaterThan(placed.foot + 4);
+      /** 焦點那一格被底部（或捲過頭被頂部）那一列蓋住多少；0 以下是完整看得到。 */
       const hiddenBy = () =>
         sheet.evaluate((popup) => {
           const bars = [...popup.querySelectorAll<HTMLElement>("*")].filter((element) => getComputedStyle(element).position === "sticky");
           const box = popup.querySelector("[data-probe-target]")!.getBoundingClientRect();
-          return Math.round(box.bottom - bars[bars.length - 1]!.getBoundingClientRect().top);
+          return Math.round(Math.max(box.bottom - bars[bars.length - 1]!.getBoundingClientRect().top, bars[0]!.getBoundingClientRect().bottom - box.top));
         });
       if (how === "keyboard") {
         await expect(target).toBeFocused();

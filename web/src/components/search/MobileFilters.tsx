@@ -98,9 +98,11 @@ interface FilterSheetProps {
 
 /**
  * 焦點所在的元件被固定的頂部（`head`）或底部（`foot`）那一列蓋住多少，捲動區（`popup`）就往回（或往下）捲多少。
- * 焦點移過來時（FilterSheet 的 onFocus）與上下那一列變高時（ResizeObserver）共用。
+ * 焦點移過來時（FilterSheet 的 onFocus）與底部那一列變高時（ResizeObserver）共用。
+ * `footGrewBy`：底部那一列剛長高了多少。給了就只管「因為這次長高才被底部蓋住」的焦點（被蓋住的量不超過長高的量）：
+ * 使用者自己把焦點捲出畫面、或焦點本來就在別處時不拉回來。
  */
-function revealFocused(popup: HTMLElement, head: HTMLElement, foot: HTMLElement, target: Element | null) {
+function revealFocused(popup: HTMLElement, head: HTMLElement, foot: HTMLElement, target: Element | null, footGrewBy?: number) {
   // 捲動區自己拿到焦點（例如焦點所在的元件被拆掉時）不算：它的上緣永遠在頂部列底下，量了會白白往上捲。
   // 焦點不在捲動區裡、或在上下那一列裡也不算。
   if (target === null || target === popup || !popup.contains(target) || head.contains(target) || foot.contains(target)) return;
@@ -110,6 +112,11 @@ function revealFocused(popup: HTMLElement, head: HTMLElement, foot: HTMLElement,
   const box = target.getBoundingClientRect();
   const top = head.getBoundingClientRect().bottom;
   const bottom = foot.getBoundingClientRect().top;
+  if (footGrewBy !== undefined) {
+    const covered = box.bottom - bottom;
+    if (covered > 0 && covered <= footGrewBy + 0.5) popup.scrollTop += covered;
+    return;
+  }
   if (box.top < top) popup.scrollTop -= top - box.top;
   else if (box.bottom > bottom) popup.scrollTop += box.bottom - bottom;
 }
@@ -136,12 +143,16 @@ export function FilterSheet({ count, total, sections, extra, clear, children, ro
     const foot = footRef.current;
     // 單元測試的環境（jsdom）沒有 ResizeObserver。
     if (popup === null || head === null || foot === null || typeof ResizeObserver === "undefined") return;
+    let footHeight = foot.offsetHeight;
     const observer = new ResizeObserver(() => {
       popup.style.scrollPaddingTop = `${head.offsetHeight}px`;
       popup.style.scrollPaddingBottom = `${foot.offsetHeight}px`;
-      // 焦點沒有移動、上下那一列自己變高時（用鍵盤勾到第二個主題，底部多出「任一個／同時符合」那一行），焦點所在的
-      // 那一格可能被蓋住：用同一套量法再看一次（epic-3n SUMMARY 第 6 節第 2 項）。變矮時不會蓋住，量了也不捲。
-      revealFocused(popup, head, foot, document.activeElement);
+      // 焦點沒有移動、底部那一列自己變高時（用鍵盤勾到第二個主題，底部多出「任一個／同時符合」那一行），焦點所在的
+      // 那一格可能被蓋住：用同一套量法再看一次，只捲「這次長高蓋住的」那一截（epic-3n SUMMARY 第 6 節第 2 項）。
+      // 變矮或高度沒變時不量、不捲。
+      const grewBy = foot.offsetHeight - footHeight;
+      footHeight = foot.offsetHeight;
+      if (grewBy > 0) revealFocused(popup, head, foot, document.activeElement, grewBy);
     });
     observer.observe(head);
     observer.observe(foot);
