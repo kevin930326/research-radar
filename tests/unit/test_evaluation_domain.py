@@ -6,7 +6,8 @@
 - 匯入計畫：對不到的正解跳過、起點對不到或正解不剩的整題跳過。
 - 相似度下限的參數。
 - 三組排名從同一份結果拆開、命中名次、MRR、「找不到相關的論文」的題數；三組分開算。
-- 存進 `eval_run` 的 JSON 與印出來的報告。
+- 存進 `eval_run` 的 JSON 與印出來的報告（含不在 `tracked` 範圍的正解警告，K9）。
+- 匯入題目的服務只收系統的 viewer（不碰資料庫就擋；Gemini PR165-sec 1）。
 
 題目、DOI、論文 ID 都是測試自己編的。
 """
@@ -17,6 +18,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -33,6 +35,7 @@ from radar.domain.evaluation import (
     EvalSetResult,
     EvalSkip,
     EvalSkipReason,
+    EvalUntrackedRelevant,
     SearchEvalReport,
     eval_doi_targets,
     eval_results_json,
@@ -48,6 +51,9 @@ from radar.domain.evaluation import (
     summarize_leg,
 )
 from radar.domain.retrieval import RetrievalHit
+from radar.domain.viewer import MemberViewer, PublicViewer
+from radar.repo.db import Database
+from radar.services.evaluation import import_eval_queries
 
 ROOT = Path(__file__).resolve().parents[2]
 SAMPLE = ROOT / "tests" / "fixtures" / "eval" / "search_queries_sample.csv"
@@ -638,6 +644,27 @@ def test_skips_are_rendered_one_per_line() -> None:
     ]
 
 
+def test_report_warns_about_each_untracked_relevant_paper_without_query_text() -> None:
+    report = replace(
+        _report(),
+        untracked_relevant=(
+            EvalUntrackedRelevant(EvalQuerySet.SEARCH, "q2", "10.9999/fake.0002"),
+            EvalUntrackedRelevant(EvalQuerySet.SIMILAR, "s1", "10.9999/fake.0002"),
+        ),
+    )
+
+    lines = render_search_eval(report, label=lambda value: f"<{value}>")
+
+    tail = "不在追蹤範圍（tracked），搜不到；這一題照樣算進題數"
+    assert [line for line in lines if "不在追蹤範圍" in line] == [
+        f"注意：search <q2> 的正解 <10.9999/fake.0002> {tail}",
+        f"注意：similar <s1> 的正解 <10.9999/fake.0002> {tail}",
+    ]
+    # 加了警告，摘要那一行照樣印（分母的算法由整合測試守，這裡沒驗）。
+    assert "  融合：命中 1/2（50.0%），MRR 0.500，找不到相關的論文 1 題" in lines
+    assert not any("不在追蹤範圍" in line for line in render_search_eval(_report()))
+
+
 def test_report_marks_a_changed_snapshot_and_escapes_data_text() -> None:
     report = replace(_report(), snapshot_changed=True, snapshot_number=None)
 
@@ -671,3 +698,19 @@ def test_import_result_lines() -> None:
         "跳過的（1 筆）：",
         "  第 10 列 similar s02 10.9999/fake.0098：起點論文的 DOI 對不到論文，整題跳過",
     ]
+
+
+# --- 匯入題目的身分檢查 -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "actor",
+    [MemberViewer(member_id=uuid.UUID(int=1), is_admin=True), PublicViewer()],
+)
+def test_import_queries_only_accepts_the_system_viewer(actor: object) -> None:
+    parsed = parse_eval_queries_csv(SAMPLE.read_bytes(), query_max_length=MAX_LENGTH)
+    # 碰到資料庫會丟 AttributeError，不是 TypeError：身分檢查要在任何資料庫動作之前。
+    database = cast(Database, object())
+
+    with pytest.raises(TypeError, match="匯入評估題目只用系統的 viewer"):
+        import_eval_queries(actor, database, parsed)  # type: ignore[arg-type]

@@ -21,6 +21,9 @@
   - 為什麼用系統的 viewer（不是管理者）：`radar eval` 是主機上的維運指令、不登入，沒有管理者的
     session。`tracked` 的候選對任何成員都一樣（`counted_paper`），差別只在找相似論文的起點，所以
     起點也要在 `tracked` 範圍裡（`repo/papers.find_counted_paper_ids`），不在就整題跳過（審查 M1）。
+  - 正解也用同一個 `find_counted_paper_ids`、在同一個交易裡查在不在 `tracked` 範圍：不在的每篇
+    在報告印一行警告（`SearchEvalReport.untracked_relevant`，只有題號與 DOI），那一題**照樣算進
+    分母**，命中率的算法不變（Kevin 2026-11-28 選甲，K9）。
   - 可以跑的題目是 0 題（全部跳過）時丟 `EvalNothingToRunError`（帶跳過的原因），不存 `eval_run`
     （審查 M3）；中文搜尋題少於 `MIN_CJK_SEARCH_QUESTIONS` 題時照跑、報告印警告。
   - `search` 題：每題的查詢向量只算一次（`embed_retrieval_query`，記帳、額度和搜尋一樣），多個下限
@@ -51,6 +54,7 @@ from radar.domain.evaluation import (
     EvalSetResult,
     EvalSkip,
     EvalSkipReason,
+    EvalUntrackedRelevant,
     ParsedEvalQueries,
     SearchEvalReport,
     eval_doi_targets,
@@ -115,8 +119,11 @@ def import_eval_queries(
     """把驗好的題目整份取代資料庫裡的題目（見模組說明），回匯入的結果（含跳過的）。
 
     Raises:
+        TypeError: `actor` 不是 `SystemViewer`。
         EvalImportNothingKeptError: 一題都匯不進去（原本的題目沒有動）。
     """
+    if not isinstance(actor, SystemViewer):
+        raise TypeError("匯入評估題目只用系統的 viewer")
     with database.transaction() as connection:
         Database.transaction_lock(connection, EVAL_QUERIES_LOCK_KEY)
         found = find_paper_ids_by_dois(actor, connection, eval_doi_targets(parsed.questions))
@@ -149,6 +156,7 @@ def import_eval_queries(
 class _Prepared:
     question: EvalQuestion
     relevant_ids: frozenset[uuid.UUID]
+    relevant_dois: dict[uuid.UUID, str]  # 正解的論文 ID → DOI（印不在 tracked 範圍的警告用）
     anchor_id: uuid.UUID | None
 
 
@@ -174,7 +182,7 @@ def _prepare(actor: SystemViewer, database: Database) -> tuple[list[_Prepared], 
                     )
                 )
                 continue
-        relevant_ids = set()
+        relevant_dois: dict[uuid.UUID, str] = {}
         for item in question.relevant:
             paper_id = found.get(item.doi)
             if paper_id is None:
@@ -187,15 +195,15 @@ def _prepare(actor: SystemViewer, database: Database) -> tuple[list[_Prepared], 
                     )
                 )
             else:
-                relevant_ids.add(paper_id)
-        if not relevant_ids:
+                relevant_dois.setdefault(paper_id, item.doi)
+        if not relevant_dois:
             skips.append(
                 EvalSkip(
                     question.query_set, question.query_id, None, EvalSkipReason.NO_RELEVANT_LEFT
                 )
             )
             continue
-        prepared.append(_Prepared(question, frozenset(relevant_ids), anchor_id))
+        prepared.append(_Prepared(question, frozenset(relevant_dois), relevant_dois, anchor_id))
     return prepared, skips
 
 
@@ -239,6 +247,7 @@ def run_search_eval(
     }
     snapshots: list[Snapshot | None] = []
     filters = PaperListFilters()  # 預設的範圍就是 tracked，其他條件不限
+    untracked: list[EvalUntrackedRelevant] = []
     ran = 0
     cjk_search = 0
     for item in prepared:
@@ -249,12 +258,20 @@ def run_search_eval(
             # 查詢向量只算一次（交易外），每個下限共用（不重複用 Workers AI 的額度）。
             vector = embed_retrieval_query(actor, database, setup, question.query)
         try:
-            pages = _run_floors(actor, database, setups, floors, item, vector, filters)
+            ran_floors = _run_floors(actor, database, setups, floors, item, vector, filters)
         except RetrievalAnchorNotFoundError:
-            pages = EvalSkipReason.ANCHOR_UNAVAILABLE
-        if isinstance(pages, EvalSkipReason):
-            skips.append(EvalSkip(question.query_set, question.query_id, question.query, pages))
+            ran_floors = EvalSkipReason.ANCHOR_UNAVAILABLE
+        if isinstance(ran_floors, EvalSkipReason):
+            skips.append(
+                EvalSkip(question.query_set, question.query_id, question.query, ran_floors)
+            )
             continue
+        pages, untracked_ids = ran_floors
+        # 不在 tracked 範圍的正解只印警告，照樣算進分母（K9，見模組說明）。
+        untracked += [
+            EvalUntrackedRelevant(question.query_set, question.query_id, item.relevant_dois[pid])
+            for pid in sorted(untracked_ids, key=lambda pid: item.relevant_dois[pid])
+        ]
         ran += 1
         if (
             question.query_set is EvalQuerySet.SEARCH
@@ -299,6 +316,7 @@ def run_search_eval(
         skips=tuple(skips),
         started_at=started_at,
         finished_at=finished_at,
+        untracked_relevant=tuple(untracked),
     )
     with database.transaction() as connection:
         run_id = create_eval_run(
@@ -313,7 +331,13 @@ def run_search_eval(
             started_at=started_at,
             finished_at=finished_at,
         )
-    log.info("評估：結束", eval_run_id=str(run_id), questions=ran, skipped=len(skips))
+    log.info(
+        "評估：結束",
+        eval_run_id=str(run_id),
+        questions=ran,
+        skipped=len(skips),
+        untracked_relevant=len(untracked),
+    )
     return replace(draft, eval_run_id=run_id)
 
 
@@ -325,16 +349,16 @@ def _run_floors(
     item: _Prepared,
     vector: SearchQueryVector | None,
     filters: PaperListFilters,
-) -> list[RetrievalPage] | EvalSkipReason:
-    """一題的全部下限在同一個唯讀、REPEATABLE READ 交易裡跑（見模組說明）；起點不在 `tracked` 範圍
-    時回跳過的原因。
+) -> tuple[list[RetrievalPage], frozenset[uuid.UUID]] | EvalSkipReason:
+    """一題的全部下限在同一個唯讀、REPEATABLE READ 交易裡跑（見模組說明）；回（每個下限的結果, 不在
+    `tracked` 範圍的正解 ID）。起點不在 `tracked` 範圍時回跳過的原因。
 
     Raises:
         RetrievalAnchorNotFoundError: 找相似論文的起點被排除或看不到。
     """
     with database.read_only_snapshot_transaction() as connection:
         if vector is not None:
-            return [
+            pages = [
                 retrieve(
                     actor,
                     database,
@@ -348,21 +372,24 @@ def _run_floors(
                 )
                 for floor in floors
             ]
-        assert item.anchor_id is not None
-        pages = [
-            retrieve(
-                actor,
-                database,
-                setups[floor],
-                paper_id=item.anchor_id,
-                scope=RetrievalScope.TRACKED,
-                filters=filters,
-                k=setups[floor].retrieval.max_results,
-                connection=connection,
-            )
-            for floor in floors
-        ]
-        # 起點也要在 tracked 範圍（候選本來就只有 tracked 的論文；審查 M1）。
-        if item.anchor_id not in find_counted_paper_ids(actor, connection, [item.anchor_id]):
-            return EvalSkipReason.ANCHOR_NOT_TRACKED
-        return pages
+        else:
+            assert item.anchor_id is not None
+            pages = [
+                retrieve(
+                    actor,
+                    database,
+                    setups[floor],
+                    paper_id=item.anchor_id,
+                    scope=RetrievalScope.TRACKED,
+                    filters=filters,
+                    k=setups[floor].retrieval.max_results,
+                    connection=connection,
+                )
+                for floor in floors
+            ]
+            # 起點也要在 tracked 範圍（候選本來就只有 tracked 的論文；審查 M1）。
+            if item.anchor_id not in find_counted_paper_ids(actor, connection, [item.anchor_id]):
+                return EvalSkipReason.ANCHOR_NOT_TRACKED
+        # 正解不在 tracked 範圍：只回來印警告，不跳過（K9）。
+        counted = find_counted_paper_ids(actor, connection, item.relevant_ids)
+        return pages, item.relevant_ids - counted
