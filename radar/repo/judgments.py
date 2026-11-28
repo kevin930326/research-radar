@@ -73,8 +73,8 @@ judgment_event_table = Table(
     Base.metadata,
     Column("id", Uuid, primary_key=True, server_default=text("uuidv7()")),
     Column("kind", Text, nullable=False),
-    # `member` 在 3.3，暫不設外鍵。
-    Column("member_id", Uuid, nullable=False),
+    # 外鍵在遷移 0025 補上；刪除規則是預設的 NO ACTION（歷史紀錄不跟著成員消失）。
+    Column("member_id", Uuid, ForeignKey("member.id"), nullable=False),
     Column("actor_role", Text, nullable=False),
     # 對象不設外鍵：論文刪除、AI 產出依摘要來源移除時，事件刪不掉會卡住刪除（ADR-0035）。
     Column("target_type", Text, nullable=False),
@@ -91,6 +91,8 @@ judgment_event_table = Table(
     UniqueConstraint("report_event_id"),
     # 有效值的 view 依對象與欄位找事件。
     Index("ix_judgment_event_target", "target_type", "target_id", "field"),
+    # 成員外鍵的索引（遷移 0025；schema 體檢要求每個外鍵有索引）。
+    Index("ix_judgment_event_member_id", "member_id"),
     CheckConstraint(
         "kind IN ('classification_fix', 'merge_decision', 'summary_report',"
         " 'summary_report_resolution')",
@@ -204,9 +206,13 @@ def create_judgment_event(
     是別種事件、對象或欄位不同），或那筆回報已經有處理結果時，什麼都不寫、回 None；其他種類
     一定寫入。
 
+    前提：`event.member_id` 指到的成員要已經在 `member`（新成員就在同一個交易裡先建好再寫事件）。
+    不在的話資料庫用外鍵 `fk_judgment_event_member_id_member` 擋下（遷移 0025）。
+
     Raises:
         TypeError: `event` 不是 `NewJudgmentEvent`（形狀在它建構時已經驗過）。
         ValueError: `created_at` 沒有時區。
+        sqlalchemy.exc.IntegrityError: 成員不在 `member`（外鍵擋下；交易要由呼叫端退回）。
     """
     if not isinstance(event, NewJudgmentEvent):
         raise TypeError("event 要是 NewJudgmentEvent")

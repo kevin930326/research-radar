@@ -15,6 +15,7 @@ from sqlalchemy import (
     Column,
     Connection,
     DateTime,
+    ForeignKey,
     Index,
     Table,
     Text,
@@ -32,8 +33,8 @@ audit_event_table = Table(
     "audit_event",
     Base.metadata,
     Column("id", Uuid, primary_key=True, server_default=text("uuidv7()")),
-    # `member` 在 3.3，暫不設外鍵；空的＝系統。
-    Column("actor_member_id", Uuid),
+    # 空的＝系統。外鍵在遷移 0025 補上；刪除規則是預設的 NO ACTION（歷史紀錄不跟著成員消失）。
+    Column("actor_member_id", Uuid, ForeignKey("member.id")),
     Column("actor_role", Text, nullable=False),
     Column("action", Text, nullable=False),
     Column("target_type", Text, nullable=False),
@@ -42,6 +43,7 @@ audit_event_table = Table(
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
     Index("ix_audit_event_created_at", "created_at"),
     Index("ix_audit_event_target", "target_type", "target_id"),
+    Index("ix_audit_event_actor_member_id", "actor_member_id"),
     CheckConstraint("actor_role IN ('member', 'admin', 'system')", name="actor_role"),
     CheckConstraint(
         "(actor_role = 'system') = (actor_member_id IS NULL)", name="system_iff_no_member"
@@ -62,9 +64,14 @@ def create_audit_event(
     交易：那件事退回，稽核也不留）。`created_at` 沒給是資料庫的 `now()`（交易開始的時間）；修正
     分類給它和兩筆人工判斷同一個時間。
 
+    前提：`event.actor_member_id` 有值時，那個成員要已經在 `member`（新成員就在同一個交易裡先
+    建好再寫稽核）。不在的話資料庫用外鍵 `fk_audit_event_actor_member_id_member` 擋下（遷移
+    0025）。`actor_member_id` 是 None（系統做的）不受影響。
+
     Raises:
         TypeError: `event` 不是 `NewAuditEvent`（形狀在它建構時已經驗過）。
         ValueError: `created_at` 沒有時區。
+        sqlalchemy.exc.IntegrityError: 成員不在 `member`（外鍵擋下；交易要由呼叫端退回）。
     """
     if not isinstance(event, NewAuditEvent):
         raise TypeError("event 要是 NewAuditEvent")

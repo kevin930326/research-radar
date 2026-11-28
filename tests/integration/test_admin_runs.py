@@ -43,6 +43,7 @@ from radar.services.llm_batches import llm_job
 from radar.services.llm_gateway import GatewayOutcome, GatewayResult, run_llm_job
 from tests.batch_support import NOW
 from tests.database import TestDatabase, migrate
+from tests.integration.test_effective_views import ensure_member
 from tests.llm_support import create_paper, execute, set_abstract
 from tests.trial_support import (
     BANKING_ABSTRACT,
@@ -108,6 +109,7 @@ def _all_tasks(database: Database, paper_id: uuid.UUID) -> None:
 
 def _fix_topic(database: Database, paper_id: uuid.UUID, keys: list[str]) -> None:
     with database.transaction() as connection:
+        ensure_member(connection, MEMBER)
         create_judgment_event(
             connection,
             classification_fix(

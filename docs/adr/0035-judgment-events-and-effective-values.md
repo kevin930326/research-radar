@@ -99,6 +99,10 @@ repo 不能讀 prompt 登記（`services/prompt_loader.py`）、也不該自己�
 - **預算狀態用系統身分讀**：預算是全站的事實（不分讀者）；`get_ai_blocks` 每次呼叫多一個短交易讀本月帳本。
 - **沒有寫入稽核、沒有權限檢查**：`services/judgments.py`（權限＋同一個交易寫稽核）是 3.11、3.12、Epic 10 的事；這個 Story 只有 repo 的寫入函式，正式程式還沒有人呼叫。
 
+## 2026-11-28 更新：兩張事件表的成員補外鍵
+
+Kevin 決定 3m-K1=A、3m-K4=A：遷移 0025 給 `judgment_event.member_id` 與 `audit_event.actor_member_id` 補外鍵到 `member`（稽核那欄照舊可空，空的＝系統），兩欄各加一個索引；上面決定第 1 點的「`member_id` 不設外鍵」改成有外鍵。刪除規則和其他指到 `member` 的外鍵一樣是預設的 `NO ACTION`（還有事件指到的成員刪不掉），**不用 CASCADE**：判斷與稽核是歷史紀錄，成員刪掉時不能跟著消失。既有的列有一列對不到成員時升版失敗、不改資料。對象（`target_id`）照舊不設外鍵。
+
 ## 名詞
 
 新名詞見 `docs/glossary.md`：人工判斷事件（`judgment_event`）、稽核事件（`audit_event`）、有效值、有效值 view（`effective_*`）、已核對、成員意見不同、回報與處理結果、AI 區塊、`AiBlockSettings`（現在的設定）、目前這組鍵、LATERAL、`"C"` 定序、jsonb、`INSERT … SELECT`。

@@ -46,6 +46,12 @@ def _alembic(database: TestDatabase, *args: str) -> subprocess.CompletedProcess[
 @pytest.fixture
 def db(fresh_database: TestDatabase) -> TestDatabase:
     migrate(fresh_database)
+    # 準備資料：事件指到的成員要先在 `member`（遷移 0025 的外鍵）。
+    with connect_admin(fresh_database.name) as admin:
+        admin.execute(
+            "INSERT INTO member (id, display_name, is_admin) VALUES (%s, '測試成員', false)",
+            (MEMBER,),
+        )
     return fresh_database
 
 
