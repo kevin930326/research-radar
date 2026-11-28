@@ -315,7 +315,7 @@ components:
     cursorColor: '{colors.accent-gold}'
     labelTypography: '{typography.micro-mono}'
   popover:
-    background: '{colors.popover-surface}'
+    background: '{colors.background}'
     border: '1px solid {colors.border}'
     color: '{colors.text-primary}'
     typography: '{typography.caption}'
@@ -416,7 +416,7 @@ v1 的 Must 畫面裡只有示範站首頁是探索類。之後的 2D 鄰居圖�
 | `on-button` | `#0A0B0E` | 暖白按鈕與選取中篩選標籤上的字 | — | 16.4 : 1（對暖白） |
 | `hairline` | `#EFEAE0` 不透明度 16% | 分隔線、表格列線、圖表座標軸 | 外框 | — |
 | `border` | `#EFEAE0` 不透明度 26% | 次要按鈕、輸入框、說明框、狀態標記的框 | — | — |
-| `popover-surface` | `#050609` 不透明度 92% | 說明框、選單的底 | — | — |
+| `popover-surface` | `#050609` 不透明度 92% | 原本是說明框、選單的底；2026-11-27 起說明框、帳號選單、篩選選單都改用不透明的 `background`（半透明時下面的字會透上來），目前沒有畫面在用，新的彈出層不要用它 | — | — |
 | `menu-item-hover` | `#EFEAE0` 不透明度 6% | 選單項目滑過時的底色（Kevin 2026-11-16 決定） | 大面積底色 | — |
 | `scrim` | `#050609` 不透明度 72% | 彈出視窗後面壓暗頁面 | — | — |
 | `data-warm`、`data-white`、`data-cool` | `#FFECD0`、`#F4F5FA`、`#C4D6FF` | 資料。星系裡由內圈到外圈；圖表的主要線條用 `data-white` | 按鈕、文字 | 17.5、18.6、13.9 : 1 |
@@ -523,7 +523,7 @@ v1 的 Must 畫面裡只有示範站首頁是探索類。之後的 2D 鄰居圖�
 ## Elevation & Depth
 
 - 不用陰影、不用毛玻璃、不用漸層按鈕。
-- 只有兩層：頁面，以及浮在上面的說明框與彈出視窗。浮起來的東西靠 `{colors.popover-surface}` 的底加 1px `{colors.border}` 的框區分，不靠陰影。
+- 只有兩層：頁面，以及浮在上面的說明框與彈出視窗。浮起來的東西靠不透明的 `{colors.background}` 的底加 1px `{colors.border}` 的框區分，不靠陰影（2026-11-27 Kevin 決定：原本用半透明的 `{colors.popover-surface}`，下面的字會透上來）。
 - 彈出視窗後面用 `{colors.scrim}` 壓暗頁面。
 - 探索類畫面的深度來自資料本身（星星的疏密與明暗），不來自介面元件。
 
@@ -557,7 +557,7 @@ v1 的 Must 畫面裡只有示範站首頁是探索類。之後的 2D 鄰居圖�
 | **文字輸入**（`text-input`） | 透明底，只有下緣一條 1px `{colors.border}` 的線；聚焦時這條線變金色。搜尋框的字級用 `{typography.section-title-zh}` 的大小（24px）但用內文字體。多行輸入（問答）是 1px 框的直角方框 |
 | **資料表**（`data-table`） | 沒有外框與直線，只有列與列之間的髮線。表頭是 `{typography.label-mono-reading}`、`{colors.text-secondary}`（和閱讀類畫面的其他欄位名稱一致）。數字靠右、用 `{typography.table-number}`。列高至少 `{spacing.12}`。滑過的列底色是 `{colors.text-primary}` 不透明度 4%。展開的列左邊有一條 1px 金線 |
 | **趨勢圖**（`trend-chart`） | 小倍數圖（把同一種小圖排成一排來比較，一個主題一張，座標軸相同）。完整年度：`{colors.data-white}` 1.5px 實線＋實心點。未滿一年的當年度：虛線＋空心點；長條模式只畫外框。比較用的背景線：`{colors.data-dim}` 1px。座標軸與格線：髮線。滑鼠所在的年份：一條 1px 金色直線加金色刻度字。不用填色漸層、不用圖例色塊（線的旁邊直接標名稱） |
-| **說明框**（`popover`） | `{colors.popover-surface}` 的底、1px 框、直角、`{typography.caption}`、內距 7px 11px，淡入 0.2 秒。最寬 320px |
+| **說明框**（`popover`） | 不透明的 `{colors.background}` 的底（2026-11-27 起，原本是 `{colors.popover-surface}`）、1px 框、直角、`{typography.caption}`、內距 7px 11px，淡入 0.2 秒。最寬 320px |
 | **彈出視窗**（`overlay`） | 後面是 `{colors.scrim}`；視窗本身是 `{colors.background}` 的底加 1px 框、直角，右上角一個關閉按鈕（可點範圍 `{spacing.tap-target}`）。桌機最寬 960px，手機滿版 |
 | **訊息條**（`notice`） | 沒有底色與外框。左邊一個圖示（空心圓圈 i、金色空心三角、或 `{colors.danger}` 的空心圓圈 !），右邊一句標題（`{colors.text-primary}`）加一句說明（`{colors.text-secondary}`），需要時再加一個文字連結。用在空的、錯誤、找不到依據這些狀態 |
 | **上傳區**（`drop-zone`） | 1px 虛線框、直角、內距 `{spacing.12}`。檔案拖到上方時框變成金色實線 |
