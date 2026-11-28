@@ -678,6 +678,7 @@ function useSummaryReport(page: PaperPageData, readAs: ReadAs): { zhSummary: Pap
         if (seen === undefined) return false;
         const zhSummary = await sendReport(page.paper.id, { ...body, zh_summary_id: seen });
         if (zhSummary === null) return false;
+        if (zhSummary === "summaryChanged") return "summaryChanged";
         setChanged({ page, zhSummary });
         return true;
       },

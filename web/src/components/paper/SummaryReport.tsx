@@ -13,7 +13,7 @@ import type { ZhSummaryParts } from "./ZhSummarySection";
 //   和後端一樣）、「送出回報」「取消」。選了欄位也寫了說明（去掉前後空白後有字）才能按「送出回報」。
 //   「剩 N 字」的門檻與樣子沒有設計稿（README 要求先問 Kevin），先不做，只擋 100 字。
 // - 送出中：按鈕寫「送出中…」、標籤與說明不能改、「取消」不顯示。沒有成功：按鈕上方一行「沒有送出成功，再試一次」，
-//   選的與寫的都留著。成功：表單收起來，外層換上 API 回的中文重點區塊（那一欄內容下面多一行「有成員回報可能有誤」）。
+//   選的與寫的都留著；只有送出前中文重點換了新版（409 `summary_changed`）時清掉選的與寫的（epic-3i D5）。成功：表單收起來，外層換上 API 回的中文重點區塊（那一欄內容下面多一行「有成員回報可能有誤」）。
 // 鍵盤：打開表單時焦點移到第一個標籤；表單收起（取消或送出成功）時焦點回到「回報錯誤」。
 
 /** 表單送出的內容（欄位、說明）；畫面上那一筆中文重點的 `zh_summary_id` 由外層補上。 */
@@ -21,8 +21,11 @@ export type SummaryReportDraft = Omit<SummaryReportBody, "zh_summary_id">;
 
 /** 回報錯誤要的動作：由成員版的路由（routes/summary-report.ts）給。 */
 export interface SummaryReportControl {
-  /** 送出：成功回 true（外層已經換上新的中文重點區塊），沒有成功回 false。不丟例外。 */
-  send: (body: SummaryReportDraft) => Promise<boolean>;
+  /**
+   * 送出：成功回 true（外層已經換上新的中文重點區塊），沒有成功回 false；送出前中文重點換了新版（409 `summary_changed`，
+   * 外層已經重讀）回 `"summaryChanged"`。不丟例外。
+   */
+  send: (body: SummaryReportDraft) => Promise<boolean | "summaryChanged">;
 }
 
 type FormState = { field: string | null; note: string; status: "idle" | "sending" | "failed" };
@@ -65,6 +68,12 @@ export function SummaryReportArea({ parts, control }: { parts: ZhSummaryParts; c
       sending.current = false;
       // 等回應時使用者可能已經按 Tab 走到別處：焦點還在表單裡（或掉到 body）才移回「回報錯誤」。
       const focusInForm = formRef.current?.contains(document.activeElement) === true || document.activeElement === document.body;
+      if (done === "summaryChanged") {
+        // 草稿是對舊的那一筆寫的：清掉選的與寫的，免得再按一次就把舊說明貼到新版上（epic-3i D5，Kevin 選清掉）。
+        // 訊息照一般的沒有成功，不加字。
+        setForm({ field: null, note: "", status: "failed" });
+        return;
+      }
       setForm(done ? null : { ...draft, status: "failed" });
       if (done && focusInForm) moveFocus("open");
     });
