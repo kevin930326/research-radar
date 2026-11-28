@@ -45,18 +45,21 @@ from radar.domain.paper_list import (
     parse_paper_list_filters,
 )
 from radar.domain.paper_page import journal_key_for
+from radar.domain.paper_rows import PaperRowFacts
+from radar.domain.papers import PaperOrigin
 from radar.domain.policy import CloudPolicy
 from radar.domain.retrieval import (
     RetrievalCursor,
     RetrievalMode,
     RetrievalScope,
+    decode_retrieval_cursor,
     encode_retrieval_cursor,
 )
 from radar.domain.viewer import MemberViewer, SystemViewer
 from radar.entrypoints.api.app import create_app
 from radar.entrypoints.api.auth import SESSION_COOKIE, build_auth_routes
 from radar.entrypoints.api.main import install_api_routes
-from radar.entrypoints.api.paper_list import PaperSearchSetup, paper_list_response
+from radar.entrypoints.api.paper_list import PaperSearchSetup
 from radar.entrypoints.logging_config import configure_logging
 from radar.repo.db import Database
 from radar.services import embeddings as embeddings_service
@@ -68,6 +71,7 @@ from tests.database import TestDatabase, migrate
 from tests.integration.test_embeddings import CONFIG, MODEL, NOW, _config
 from tests.integration.test_paper_list_api import (
     ISR,
+    OUTSIDE,
     make_paper,
     make_snapshot,
     put_in_library,
@@ -808,6 +812,17 @@ def test_without_q_or_similar_to_the_response_is_the_list_field_by_field(
             database, db, number, snapshot_id=published, year=2016 + number % 9, title="Trust"
         )
         put_vector(db, paper_id, near(number % 10))
+    # 審查 PR163-test 3：一篇全實驗室看得到、但不在快照裡的論文（不在追蹤範圍）：`lab` 有它、
+    # `tracked` 沒有，兩個範圍的回應才分得出來。
+    lab_only = make_paper(
+        database,
+        db,
+        99,
+        snapshot_id=None,
+        issn_l=OUTSIDE,
+        origin=PaperOrigin.EXPANSION,
+        title="Lab only",
+    )
     api = Api(database, search_setup(NeverCalled()))
     owner, _token = api.owner
     put_in_library(database, owner.member_id, paper_id)
@@ -830,18 +845,68 @@ def test_without_q_or_similar_to_the_response_is_the_list_field_by_field(
             PaperListQuery(journals=("misq",), years=(2020, 2021)),
         ),
     ]
+
+    def expected_item(row: PaperRowFacts) -> dict[str, Any]:
+        # 不經回應的轉換函式（`paper_list_response`）：逐欄直接寫出預期的 JSON
+        # （審查 PR163-test 3）。
+        return {
+            "id": str(row.paper_id),
+            "title": row.title,
+            "authors": list(row.authors),
+            "author_count": row.author_count,
+            "publication_year": row.publication_year,
+            "journal": journal_key(row.journal_issn_l),
+            "journal_issn_l": row.journal_issn_l,
+            "doi": row.doi,
+            "doi_url": None if row.doi is None else f"https://doi.org/{row.doi}",
+            "has_abstract": row.has_abstract,
+            "in_scope": row.in_scope,
+            "is_retracted": row.is_retracted,
+            "in_my_library": row.in_my_library,
+        }
+
+    walked: dict[str, list[uuid.UUID]] = {}
     for params, query in cases:
         filters = parse_paper_list_filters(query, setup.journals, setup.taxonomy)
         pages = api.walk(params)
         after = None
         for page in pages:
             direct = paper_list_service.list_papers(owner, database, filters, after=after)
-            assert page == paper_list_response(direct, journal_key).model_dump(mode="json")
+            assert set(page) == {"items", "next_cursor", "total", "snapshot"}
+            assert all(set(item) == ITEM_KEYS for item in page["items"])
+            assert page == {
+                "items": [expected_item(row) for row in direct.rows],
+                "next_cursor": direct.next_cursor,
+                "total": direct.total,
+                "snapshot": {"number": 1, "as_of": "2026-11-16T02:30:00Z"},
+            }
             if direct.next_cursor is not None:
                 after = decode_paper_list_cursor(direct.next_cursor)
         assert sum(len(page["items"]) for page in pages) == pages[0]["total"]
+        walked.setdefault(query.scope.value, [item for page in pages for item in ids(page)])
+    assert lab_only in walked["lab"]
+    assert lab_only not in walked["tracked"]
+    assert lab_only not in walked["personal"]
     assert len(api.walk()) == 2  # 25 篇翻兩頁：真的比到了 next_cursor
     assert api_calls(db) == []
+
+
+# 論文列的欄位（直接寫出來，不從回應的模型讀；多一個或少一個欄位都會被抓到）。
+ITEM_KEYS = {
+    "id",
+    "title",
+    "authors",
+    "author_count",
+    "publication_year",
+    "journal",
+    "journal_issn_l",
+    "doi",
+    "doi_url",
+    "has_abstract",
+    "in_scope",
+    "is_retracted",
+    "in_my_library",
+}
 
 
 # --- 日誌 -------------------------------------------------------------------------------------
@@ -905,6 +970,71 @@ def test_this_week_and_the_snapshot_in_the_response_are_the_same_snapshot(
     assert len(published_next) == 1
     assert fresh in ids(body)
     assert body["snapshot"] == {"number": 1, "as_of": "2026-11-16T02:30:00Z"}
+
+
+def test_a_hit_that_can_no_longer_be_read_is_skipped_with_a_warning(
+    db: TestDatabase, database: Database, published: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 審查 PR163-test 5：排名（`retrieve`）之後、讀論文列（`list_ranked_papers`）之前，第一名變成讀
+    # 不到：那一篇跳過、記一筆只有 `paper_id` 的警告，其他照常；`next_cursor` 照命中的篇數往前推，
+    # 下一頁不漏不重複。讀不到的做法：A 的私人論文（只因為在 A 的文獻庫才看得到）在兩個交易之間被
+    # 移出文獻庫。不用「設 `excluded_reason`」：目前 `find_paper_rows` 沒擋被排除的論文，和 ADR-0050
+    # 第 3 點不一致，已列給 Kevin 決定，這支測試不把那個行為當成預期。讀完這一頁的論文列之後
+    # 再放回去，第二頁的排名才和第一頁一樣（名次位移的分頁本來就不保證資料變了之後不漏）。
+    api = Api(database, search_setup(QueryVectors()))
+    owner, _token = api.owner
+    hidden = make_paper(
+        database,
+        db,
+        99,
+        snapshot_id=None,
+        issn_l=OUTSIDE,
+        origin=PaperOrigin.IMPORT,
+        title="Trust study hidden-7c1e",
+    )
+    put_vector(db, hidden, near(0))
+    put_in_library(database, owner.member_id, hidden)
+    papers = trust_papers(database, db, published, 21)
+    for paper_id in papers:
+        put_in_library(database, owner.member_id, paper_id)
+    real_rows = paper_list_service.list_ranked_papers
+    asked: list[list[uuid.UUID]] = []
+
+    def rows_after_a_removal(*args: Any) -> Any:
+        ranked = list(args[2])
+        asked.append(ranked)
+        if len(asked) > 1:
+            return real_rows(*args)
+        execute(db, "DELETE FROM library_item WHERE paper_id = %s", hidden)
+        rows = real_rows(*args)
+        put_in_library(database, owner.member_id, hidden)
+        return rows
+
+    monkeypatch.setattr(paper_list_service, "list_ranked_papers", rows_after_a_removal)
+    params = [("q", "trust"), ("scope", "personal")]
+
+    with capture_logs() as logs:
+        first = api.ok(params)
+
+    assert asked[0][0] == hidden  # 排名時讀得到、排第一
+    assert len(asked[0]) == 20
+    assert ids(first) == asked[0][1:]
+    assert first["total"] == 22  # 排名時算得上結果的篇數
+    assert decode_retrieval_cursor(first["next_cursor"], mode=RetrievalMode.SEARCH).offset == 20
+    skipped = [entry for entry in logs if entry["log_level"] == "warning"]
+    assert skipped == [
+        {
+            "event": "搜尋結果的一篇讀不到論文列，跳過",
+            "log_level": "warning",
+            "paper_id": str(hidden),
+        }
+    ]
+    assert "hidden-7c1e" not in repr(logs)
+    second = api.ok([*params, ("cursor", first["next_cursor"])])
+    assert ids(second) == asked[1]
+    assert asked[1][0] not in asked[0]
+    assert sorted(ids(first) + ids(second)) == sorted(papers)
+    assert second["next_cursor"] is None
 
 
 def test_anchor_without_a_vector_still_reports_the_snapshot(

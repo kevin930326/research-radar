@@ -2193,3 +2193,84 @@ def test_cube_that_does_not_match_the_index_keeps_the_old_manifest(
     assert "2-2/cube.json：" in problems
     assert "和 papers-index.json 重算的不同" in problems
     _assert_unchanged(db, tmp_path, before)
+
+
+# --- 合併後補的測試（epic-4b PR D：Gemini PR154-963235a-test 1、2，epic-3m K6） ---------
+
+
+def test_interrupt_inside_the_directory_rename_logs_that_nothing_was_left(
+    db: TestDatabase, database: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # K6 第 1 條：暫存目錄已經寫好（記了身分），改名那一下收到 Ctrl-C、改名沒成功：清理時找不到
+    # 2-2，日誌寫「沒有留下這次的匯出目錄」，不寫「不在原位」；暫存目錄刪掉，2-1 與 manifest 不動，
+    # 記成 interrupted。
+    before = _first_export(db, database, tmp_path)
+    renames: list[str] = []
+
+    def interrupted_rename(directory_fd: int, source: str, target: str) -> None:
+        renames.append(target)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(service, "_rename_dir", interrupted_rename)
+    run = queue_demo_export(SYSTEM, database)
+
+    with capture_logs() as logs, pytest.raises(KeyboardInterrupt):
+        run_demo_export(SYSTEM, database, demo_setup(), run.id, tmp_path, clock=_clock)
+
+    assert renames == ["2-2"]
+    events = [entry["event"] for entry in logs]
+    assert "換 manifest 之前停下，沒有留下這次的匯出目錄" in events
+    assert not any("不在原位" in event for event in events)
+    _assert_unchanged(db, tmp_path, before, DemoExportFailure.INTERRUPTED)
+
+
+def test_unreadable_manifest_over_an_older_export_when_the_rename_did_not_happen(
+    db: TestDatabase, database: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # K6 第 2 條：和「改名沒成功、讀不出 manifest、補排落定」那支一樣，但已經有發佈好的 2-1：
+    # 2-2 開始換 manifest 的名之後停下、其實沒換成，清理時又讀不出 manifest，照樣當成已發佈、
+    # 留在 running、2-2 目錄留著。補排時讀得到 manifest（指向 2-1，不是這一次），不補記成功、
+    # 照一般流程重做，碰到留著的 2-2 記成 output_exists。兩次執行下來 2-1 與 manifest 的位元組
+    # 都沒變。
+    before = _first_export(db, database, tmp_path)
+    attempted: list[bool] = []
+    real_read = service._read_manifest
+
+    def replace_fails(*args: Any) -> None:
+        attempted.append(True)
+        raise OSError(errno.EIO, "disk")
+
+    def read(out: Any) -> Any:
+        if attempted:
+            raise OSError(errno.EIO, "unreadable")
+        return real_read(out)
+
+    monkeypatch.setattr(service, "_replace_file", replace_fails)
+    monkeypatch.setattr(service, "_read_manifest", read)
+    run = queue_demo_export(SYSTEM, database)
+
+    with pytest.raises(DemoExportPublishedUnrecordedError):
+        run_demo_export(SYSTEM, database, demo_setup(), run.id, tmp_path, clock=_clock)
+
+    assert attempted == [True]
+    preview = tmp_path / PREVIEW_DIR
+    assert sorted(path.name for path in preview.iterdir()) == ["2-1", "2-2", MANIFEST_FILE]
+    left = _tree(preview / "2-2")
+    assert left
+    after_first = _files(tmp_path)
+    assert {path: content for path, content in after_first.items() if path.startswith("2-1/")} == {
+        path: content for path, content in before.items() if path.startswith("2-1/")
+    }
+    assert after_first[MANIFEST_FILE] == before[MANIFEST_FILE]
+    assert _rows(db) == [(1, "succeeded", None), (2, "running", None)]
+    monkeypatch.undo()
+    _make_stale(db)
+
+    with pytest.raises(DemoExportError) as caught:
+        run_demo_export(SYSTEM, database, demo_setup(), run.id, tmp_path, clock=_clock)
+
+    assert caught.value.failure is DemoExportFailure.OUTPUT_EXISTS
+    assert _files(tmp_path) == after_first
+    assert json.loads(after_first[MANIFEST_FILE])["export_id"] == "2-1"
+    assert _tree(preview / "2-2") == left
+    assert _rows(db) == [(1, "succeeded", None), (2, "failed", "output_exists")]

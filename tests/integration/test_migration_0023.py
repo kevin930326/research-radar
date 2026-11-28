@@ -217,6 +217,82 @@ def test_outcome_rejects_other_values(db: TestDatabase) -> None:
         )
 
 
+# --- 審查 T8：摘要換到另一篇、刪論文、GIN 索引、多筆摘要的回填 ----------------------------------
+
+GIN_INDEX = "ix_paper_search_document_document"
+
+
+def _gin_index(db: TestDatabase) -> list[tuple[Any, ...]]:
+    return execute(
+        db,
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public'"
+        " AND tablename = 'paper_search_document' AND indexname = %s",
+        GIN_INDEX,
+    )
+
+
+def test_moving_an_abstract_to_another_paper_refreshes_both_papers(
+    db: TestDatabase, database: Database
+) -> None:
+    # 觸發器的 UPDATE 分支：摘要的 `paper_id` 換了，舊的那篇（拿掉摘要）和新的那篇（拿到摘要）
+    # 都重算。
+    source = create_paper(database, title="Trust in ledgers", abstract="Escrow contracts.")
+    target = create_paper(
+        database, doi="10.1/def", openalex_id="W2", title="Platform signals", abstract=None
+    )
+    assert _document(db, target) == "'platform':1A 'signal':2A"
+
+    execute(db, "UPDATE paper_abstract SET paper_id = %s WHERE paper_id = %s", target, source)
+
+    assert _document(db, source) == "'ledger':3A 'trust':1A"
+    assert _document(db, target) == "'contract':4B 'escrow':3B 'platform':1A 'signal':2A"
+
+
+def test_deleting_a_paper_removes_its_document(db: TestDatabase, database: Database) -> None:
+    # 先刪摘要與外部識別碼（這兩張表的外鍵沒有級聯），再刪論文：全文檢索資料跟著級聯刪掉，觸發器
+    # 不會因為論文已經不在而出錯；另一篇不受影響。
+    gone = create_paper(database, title="Trust in ledgers", abstract="Escrow contracts.")
+    kept = create_paper(
+        database, doi="10.1/def", openalex_id="W2", title="Platform signals", abstract=None
+    )
+
+    execute(db, "DELETE FROM paper_abstract WHERE paper_id = %s", gone)
+    execute(db, "DELETE FROM external_id WHERE paper_id = %s", gone)
+    execute(db, "DELETE FROM paper WHERE id = %s", gone)
+
+    assert _document(db, gone) is None
+    assert execute(db, "SELECT count(*) FROM paper_search_document") == [(1,)]
+    assert _document(db, kept) == "'platform':1A 'signal':2A"
+
+
+def test_upgrade_backfills_only_the_current_abstract_and_rebuilds_the_gin_index(
+    db: TestDatabase, database: Database
+) -> None:
+    # 一篇同時有目前的摘要與一筆不是目前的舊摘要：升版回填一篇一列、只取目前那一筆。GIN 索引在升版後
+    # 存在（降版時跟著表一起不見）。
+    paper = create_paper(database, title="Trust in ledgers", abstract="Escrow contracts.")
+    execute(
+        db,
+        "INSERT INTO paper_abstract (paper_id, source, content, is_current)"
+        " VALUES (%s, 'semantic_scholar', 'Matching markets.', false)",
+        paper,
+    )
+    assert len(_gin_index(db)) == 1
+
+    down = _alembic(db, "downgrade", "0022")
+    assert down.returncode == 0, down.stdout + down.stderr
+    assert _gin_index(db) == []
+    up = _alembic(db, "upgrade", "0023")
+    assert up.returncode == 0, up.stdout + up.stderr
+
+    assert execute(db, "SELECT count(*) FROM paper_search_document WHERE paper_id = %s", paper) == [
+        (1,)
+    ]
+    assert _document(db, paper) == "'contract':5B 'escrow':4B 'ledger':3A 'trust':1A"
+    ((definition,),) = _gin_index(db)
+    assert "USING gin (document)" in str(definition)
+
+
 # --- 同一篇同時改標題與摘要（審查 H5） ---------------------------------------------------------
 
 WAIT_POLLS = 5_000  # 輪詢「後到的交易在等鎖」的上限次數（每次一句查詢，不 sleep）

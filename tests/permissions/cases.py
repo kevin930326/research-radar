@@ -20,8 +20,10 @@ import uuid
 from collections.abc import Mapping
 from typing import Final
 
+from radar.adapters.fake import FakeEmbeddingProvider
 from radar.domain.judgments import ActorRole, classification_fix
 from radar.domain.library import AddedVia
+from radar.domain.policy import CloudPolicy, ContentSource, clear_for_cloud
 from radar.domain.taxonomy import TaxonomyField
 from radar.domain.viewer import MemberViewer, SystemViewer
 from radar.repo.judgments import create_judgment_event
@@ -305,12 +307,25 @@ def _unit_vector(step: int) -> list[float]:
     return [1.0, 0.05 * step] + [0.0] * (_DIMENSIONS - 2)
 
 
+_SEARCH_QUERY = "hidden paper"
+
+
+def _search_query_vector() -> list[float]:
+    """測試 app 的假 provider（`tests/llm_support.paper_search_setup`）對 `_SEARCH_QUERY` 算出的
+    查詢向量。"""
+    safe = clear_for_cloud(_SEARCH_QUERY, ContentSource.USER_QUERY, None, CloudPolicy())
+    return FakeEmbeddingProvider(dimensions=_DIMENSIONS, model_id=_MODEL).embed_query(safe)
+
+
 def _paper_search(ctx: PermissionContext) -> EndpointRequest:
     # 一句話搜尋 A 的文獻庫（`personal`）：A 的私人論文標題有 hidden 與金絲雀，全文檢索腿找得到；
     # B 的 `personal` 是空清單（total 0），也不會在日誌或回應裡看到金絲雀。查詢向量用假的 provider。
     # B 自己的文獻庫也放一篇和查詢無關的論文（沒有向量、字也對不上；審查 M8）：真的走了搜尋，B 才是
     # 空清單；`q` 被忽略、退回舊清單時，B 會拿到自己那一篇，換人測試就失敗。
-    _private_paper_in_owner_library(ctx)
+    # A 的私人論文也有一個向量，和假 provider 對這句查詢算出來的向量一樣（審查 PR163-test 2）：
+    # 向量腿也找得到它，向量腿漏套可見或範圍條件時換人與金絲雀測試才抓得到。
+    owner_paper = _private_paper_in_owner_library(ctx)
+    put_vector(ctx.extras["test_database"], owner_paper, _search_query_vector(), model=_MODEL)
     database = ctx.extras["database"]
     unrelated = create_hidden_paper(
         database,
@@ -329,7 +344,7 @@ def _paper_search(ctx: PermissionContext) -> EndpointRequest:
         )
     assert item is not None
     _publish_a_snapshot(ctx)
-    return EndpointRequest(query={"q": "hidden paper", "scope": "personal"})
+    return EndpointRequest(query={"q": _SEARCH_QUERY, "scope": "personal"})
 
 
 def _paper_similar(ctx: PermissionContext) -> EndpointRequest:

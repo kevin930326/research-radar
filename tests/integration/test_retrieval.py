@@ -230,6 +230,14 @@ def ids(page: RetrievalPage) -> list[uuid.UUID]:
     return [hit.paper_id for hit in page.hits]
 
 
+def titles(db: TestDatabase, page: RetrievalPage) -> set[str]:
+    """這一頁命中的論文的標題（用超級使用者查回來）。"""
+    if not page.hits:
+        return set()
+    rows = execute(db, "SELECT title FROM paper WHERE id = ANY(%s)", ids(page))
+    return {str(row[0]) for row in rows}
+
+
 def api_calls(db: TestDatabase) -> list[tuple[Any, ...]]:
     return execute(db, "SELECT operation, outcome FROM api_call ORDER BY called_at, id")
 
@@ -273,6 +281,52 @@ def test_rrf_puts_papers_found_by_both_legs_first_and_drops_vectors_below_the_fl
 
     scores = [score(hit) for hit in page.hits]
     assert scores == sorted(scores, reverse=True)
+
+
+def similar_by(similarity: float) -> tuple[float, ...]:
+    """和 `QUERY` 的餘弦相似度剛好是 `similarity` 的向量（長度 1）。"""
+    return (similarity, math.sqrt(1 - similarity * similarity), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("floor", "expected"),
+    [("0.2", (0, 1)), ("0.3", (0,)), ("0.1", (0, 1, 2))],
+    ids=["default-0.2", "raised-0.3", "lowered-0.1"],
+)
+def test_similarity_floor_follows_the_setting_on_both_sides_of_it(
+    db: TestDatabase,
+    database: Database,
+    published: uuid.UUID,
+    owner: MemberViewer,
+    floor: str,
+    expected: tuple[int, ...],
+) -> None:
+    # 審查 T5：三篇的相似度是 0.31、0.21、0.19，夾著 0.2 與 0.3 兩個下限；下限照設定值（測試自己的
+    # 設定物件，不改 config/retrieval.yaml）。搜尋與找相似論文都看同一個下限。
+    papers = [
+        make_paper(database, db, number, snapshot_id=published, title="Ledger adoption")
+        for number in range(3)
+    ]
+    for paper, similarity in zip(papers, (0.31, 0.21, 0.19), strict=True):
+        put_vector(db, paper, similar_by(similarity))
+    anchor = make_paper(database, db, 9, snapshot_id=published, title="Anchor")
+    put_vector(db, anchor, QUERY)
+    retrieval = RETRIEVAL.model_copy(update={"vector_min_similarity": Decimal(floor)})
+    wanted = [papers[index] for index in expected]
+
+    # 中文查詢：全文檢索腿找不到，結果全部來自向量腿（起點 `anchor` 和查詢一模一樣，排第一）。
+    found = search(owner, database, "信任", setup=setup_with(retrieval=retrieval))
+    assert ids(found) == [anchor, *wanted]
+    similar = retrieve(
+        owner,
+        database,
+        setup_with(NeverCalled(), retrieval=retrieval),
+        paper_id=anchor,
+        scope=RetrievalScope.TRACKED,
+        filters=PaperListFilters(),
+        k=20,
+    )
+    assert ids(similar) == wanted
 
 
 @pytest.mark.parametrize(
@@ -413,17 +467,31 @@ def test_total_is_capped_by_the_leg_limit(
     db: TestDatabase, database: Database, published: uuid.UUID, owner: MemberViewer
 ) -> None:
     small = RETRIEVAL.model_copy(update={"leg_limit": 3})
-    for number in range(10):
-        paper = make_paper(database, db, number, snapshot_id=published, title=f"Trust {number}")
+    # 審查 T4：兩條腿的候選互不重疊。5 篇只有向量腿找得到（標題沒有 trust），5 篇只有全文檢索腿
+    # 找得到（向量低於下限）：各取前 3，融合後剛好 6 篇。
+    by_vector = []
+    for number in range(5):
+        paper = make_paper(database, db, number, snapshot_id=published, title=f"Ledger {number}")
         put_vector(db, paper, near(number))
+        by_vector.append(paper)
+    by_text = []
+    for number in range(5, 10):
+        paper = make_paper(database, db, number, snapshot_id=published, title=f"Trust {number}")
+        put_vector(db, paper, FAR)
+        by_text.append(paper)
 
     page = search(owner, database, "trust", k=6, setup=setup_with(retrieval=small))
 
-    # 兩條腿各取前 3：最多 6 篇；這裡兩條腿各自的前 3 不一定一樣，所以 3 到 6 篇。
-    assert 3 <= page.total <= 6
+    assert page.total == 6
     assert page.total == len(page.hits)
     assert all(hit.vector_rank is None or hit.vector_rank <= 3 for hit in page.hits)
     assert all(hit.text_rank is None or hit.text_rank <= 3 for hit in page.hits)
+    vector_hits = {hit.paper_id: hit.vector_rank for hit in page.hits if hit.vector_rank}
+    text_hits = {hit.paper_id: hit.text_rank for hit in page.hits if hit.text_rank}
+    # 向量腿照距離取前 3；全文檢索腿五篇同分，照論文 id 取前 3。
+    assert vector_hits == {by_vector[0]: 1, by_vector[1]: 2, by_vector[2]: 3}
+    assert set(text_hits) == set(sorted(by_text)[:3])
+    assert sorted(text_hits.values()) == [1, 2, 3]
 
 
 @pytest.mark.parametrize(("k", "offset"), [(0, 0), (201, 0), (10, -1)])
@@ -492,10 +560,15 @@ def test_personal_scope_is_private_and_lab_hides_others_private_papers(
         counted,
     ]
     with capture_logs() as logs:
+        # A 自己用金絲雀標題當查詢（找得到那一篇）：查詢字與命中的標題都不能進日誌（審查 T7：
+        # 原本只擷取 B 的查詢，查詢字不含金絲雀代碼，這條斷言不會失敗）。
+        assert private in ids(search(owner, database, CANARY_TITLE, scope=RetrievalScope.PERSONAL))
         for scope in RetrievalScope.PERSONAL, RetrievalScope.LAB, RetrievalScope.TRACKED:
             found = search(other, database, "canary private", scope=scope)
             assert private not in ids(found)
-            assert CANARY_TITLE not in repr(found)
+            # 結果只有 ID：查回標題再比（審查 T7：`repr(found)` 不含標題，原本的斷言不會失敗）。
+            expected_titles = set() if scope is RetrievalScope.PERSONAL else {"Ledger adoption"}
+            assert titles(db, found) == expected_titles
         b_personal = search(other, database, "canary", scope=RetrievalScope.PERSONAL)
     assert b_personal.hits == ()
     assert b_personal.total == 0
@@ -515,6 +588,55 @@ def test_personal_scope_is_private_and_lab_hides_others_private_papers(
     put_vector(db, outside, near(2))
     assert outside in ids(search(other, database, "x", scope=RetrievalScope.LAB))
     assert outside not in ids(search(other, database, "x", scope=RetrievalScope.TRACKED))
+
+
+def test_personal_scope_hides_the_owner_library_on_the_text_leg_and_in_similar_papers(
+    db: TestDatabase,
+    database: Database,
+    published: uuid.UUID,
+    owner: MemberViewer,
+    other: MemberViewer,
+) -> None:
+    # 審查 T7：換人測試補全文檢索腿（只有全文腿命中）與找相似論文。A 的文獻庫有兩篇 B 也看得到的
+    # 論文（全實驗室看得到）；B 的 `personal` 只能看到 B 自己文獻庫的那一篇。
+    shared = make_paper(database, db, 1, snapshot_id=published, title="Ledger adoption")
+    shared_too = make_paper(database, db, 2, snapshot_id=published, title="Escrow contracts")
+    theirs = make_paper(database, db, 3, snapshot_id=published, title="Auction design")
+    put_in_library(database, owner.member_id, shared)
+    put_in_library(database, owner.member_id, shared_too)
+    put_in_library(database, other.member_id, theirs)
+    for number, paper in enumerate((shared, shared_too, theirs)):
+        put_vector(db, paper, near(number))
+    # 查詢 ledger 的向量和每一篇都不像：結果只能來自全文檢索腿。
+    text_only = setup_with(QueryVectors({"ledger": FAR}))
+
+    found = search(owner, database, "ledger", scope=RetrievalScope.PERSONAL, setup=text_only)
+    assert [(hit.paper_id, hit.vector_rank, hit.text_rank) for hit in found.hits] == [
+        (shared, None, 1)
+    ]
+    hidden = search(other, database, "ledger", scope=RetrievalScope.PERSONAL, setup=text_only)
+    assert hidden.hits == ()
+    assert hidden.total == 0
+    # 對照：B 在 lab 用同一句查詢找得到那一篇（它本來就看得到，只是不在 B 的文獻庫）。
+    assert ids(search(other, database, "ledger", scope=RetrievalScope.LAB, setup=text_only)) == [
+        shared
+    ]
+
+    def similar(viewer: MemberViewer, anchor: uuid.UUID) -> list[uuid.UUID]:
+        page = retrieve(
+            viewer,
+            database,
+            setup_with(NeverCalled()),
+            paper_id=anchor,
+            scope=RetrievalScope.PERSONAL,
+            filters=PaperListFilters(scope=PaperListScope.PERSONAL),
+            k=20,
+        )
+        return ids(page)
+
+    # 找相似論文：起點是 B 看得到的 `shared`；A 的 `personal` 找到 `shared_too`，B 的只有自己那篇。
+    assert similar(owner, shared) == [shared_too]
+    assert similar(other, shared) == [theirs]
 
 
 def test_similar_papers_cannot_start_from_a_paper_the_viewer_cannot_see(

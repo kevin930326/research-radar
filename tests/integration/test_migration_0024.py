@@ -2,10 +2,11 @@
 PostgreSQL：降版、升版、CHECK 約束、唯一約束、刪題目時正解跟著刪、應用程式角色的權限。
 
 - 降到 0023：三張表都不見；快照還在。升回 0024：三張表回來、是空的。
-- CHECK 擋下：不認得的題組、空的或太長的題目編號、空的查詢、空的備註、不認得的 `kind`、空的或
-  不認得的 `query_sets`、空的或超出 0～1 的相似度下限、負的題數、結束早於開始。
+- CHECK 擋下：不認得的題組、空的或太長的題目編號、空的查詢、空的或太長的正解 DOI、空的或太長的
+  備註、不認得的 `kind`、空的或不認得的 `query_sets`、空的或超出 0～1 的相似度下限、負的題數、
+  結束早於開始。
 - 同一組同一個編號只能一題；同一題同一篇正解只能一列；題目刪掉時正解跟著刪。
-- 應用程式角色：題目兩張表可以新增、刪除；`eval_run` 只能新增與讀，不能改、不能刪。
+- 應用程式角色：題目兩張表可以新增、刪除（正解表也讀）；`eval_run` 只能新增與讀，不能改、不能刪。
 
 資料全是測試自己編的。
 """
@@ -27,6 +28,11 @@ RUN_COLUMNS = (
     " started_at, finished_at"
 )
 GOOD_RUN = "'search', '{search}', '{0.2}', 'fake-embedding', 1, '{}', now(), now()"
+# 先建一題（同一句 SQL 裡），再寫它的正解。
+NEW_QUESTION = (
+    "WITH q AS (INSERT INTO eval_query (query_set, query_key, query_text)"
+    " VALUES ('search', 'q', 'x') RETURNING id)"
+)
 
 
 @pytest.fixture
@@ -115,6 +121,21 @@ def test_downgrade_to_0023_drops_the_tables_and_upgrade_restores_them(db: TestDa
             "ck_eval_query_query_text_length",
         ),
         (
+            f"{NEW_QUESTION} INSERT INTO eval_query_relevant (eval_query_id, relevant_doi)"
+            " SELECT id, '' FROM q",
+            "ck_eval_query_relevant_relevant_doi_length",
+        ),
+        (
+            f"{NEW_QUESTION} INSERT INTO eval_query_relevant (eval_query_id, relevant_doi)"
+            " SELECT id, repeat('d', 2001) FROM q",
+            "ck_eval_query_relevant_relevant_doi_length",
+        ),
+        (
+            f"{NEW_QUESTION} INSERT INTO eval_query_relevant (eval_query_id, relevant_doi, note)"
+            " SELECT id, '10.9999/a', repeat('n', 501) FROM q",
+            "ck_eval_query_relevant_note_length",
+        ),
+        (
             f"INSERT INTO eval_run ({RUN_COLUMNS})"
             " VALUES ('classify', '{search}', '{0.2}', 'm', 1, '{}', now(), now())",
             "ck_eval_run_kind",
@@ -171,6 +192,9 @@ def test_downgrade_to_0023_drops_the_tables_and_upgrade_restores_them(db: TestDa
         "empty-key",
         "long-key",
         "empty-query",
+        "empty-relevant-doi",
+        "long-relevant-doi",
+        "long-note",
         "unknown-kind",
         "no-sets",
         "unknown-set-in-run",
@@ -253,3 +277,21 @@ def test_app_role_writes_questions_but_only_appends_runs(db: TestDatabase) -> No
             pytest.raises(psycopg.errors.InsufficientPrivilege),
         ):
             connection.execute(sql)
+
+
+def test_app_role_adds_reads_and_deletes_relevant_papers(db: TestDatabase) -> None:
+    # PR165-test 5：正解表用預設權限（0001 給應用程式角色的四種），沒有像 eval_run 那樣收回。
+    query_id = _question(db)
+    with db.connect(APP_ROLE) as connection:
+        connection.execute(
+            "INSERT INTO eval_query_relevant (eval_query_id, relevant_doi, note)"
+            " VALUES (%s, '10.9999/a', '測試')",
+            (query_id,),
+        )
+        assert connection.execute(
+            "SELECT relevant_doi, note FROM eval_query_relevant"
+        ).fetchall() == [("10.9999/a", "測試")]
+        connection.execute("DELETE FROM eval_query_relevant WHERE eval_query_id = %s", (query_id,))
+        connection.commit()
+
+    assert execute(db, "SELECT count(*) FROM eval_query_relevant") == [(0,)]
