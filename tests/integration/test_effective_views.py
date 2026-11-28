@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
+from sqlalchemy import Connection, text
 
 from radar.domain.judgments import (
     ActorRole,
@@ -171,8 +172,20 @@ def insert_classification(
     return header_id
 
 
+def ensure_member(connection: Connection, member_id: uuid.UUID) -> None:
+    """準備資料：事件指到的成員要先在 `member`（遷移 0025 的外鍵）；已經有的成員不動。"""
+    connection.execute(
+        text(
+            "INSERT INTO member (id, display_name, is_admin) VALUES (:id, '測試成員', false)"
+            " ON CONFLICT (id) DO NOTHING"
+        ),
+        {"id": member_id},
+    )
+
+
 def create_event(database: Database, event: NewJudgmentEvent) -> uuid.UUID | None:
     with database.transaction() as connection:
+        ensure_member(connection, event.member_id)
         return create_judgment_event(connection, event)
 
 
@@ -319,6 +332,12 @@ def test_members_disagree_uses_each_members_latest_fix(
 
 def _raw_fix(db: TestDatabase, paper_id: uuid.UUID, member_id: uuid.UUID, keys: str) -> None:
     """繞過 domain 直接用超級使用者寫一筆分類修正（CHECK 不擋排序、重複）。"""
+    execute(
+        db,
+        "INSERT INTO member (id, display_name, is_admin) VALUES (%s, '測試成員', false)"
+        " ON CONFLICT (id) DO NOTHING",
+        member_id,
+    )
     execute(
         db,
         "INSERT INTO judgment_event (kind, member_id, actor_role, target_type, target_id, field,"

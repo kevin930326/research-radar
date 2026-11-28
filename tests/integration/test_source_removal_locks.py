@@ -62,6 +62,7 @@ from tests.batch_import_support import (
 )
 from tests.batch_support import batch_setup, insert_pending_run, insert_run
 from tests.database import TestDatabase, migrate
+from tests.integration.test_effective_views import ensure_member
 from tests.llm_support import execute
 from tests.trial_support import (
     WAIT,
@@ -359,6 +360,7 @@ def test_removal_deletes_only_constructs_no_one_else_uses(
     judged = _extra_mention(db, header, "judged construct")
     # 人工合併判斷用到 judged：留著。
     with database.transaction() as connection:
+        ensure_member(connection, MEMBER)
         create_judgment_event(
             connection,
             merge_decision(
