@@ -545,6 +545,75 @@ def test_untracked_relevant_paper_is_warned_and_still_counted(
     assert results["floors"][0]["sets"]["search"]["summary"]["fused"]["questions"] == 4
 
 
+def test_untracked_relevant_of_a_similar_question_is_warned_and_still_counted(
+    db: TestDatabase, env: Path, papers: dict[int, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """只排除正解 fake.0002（s01 的起點 fake.0001 留在範圍）：`similar` 題也每篇印一行警告，照樣算
+    進那一組的分母（Story 4.4 PR B 審查 Opus 中 1）。"""
+    assert _invoke("import-queries", input=SAMPLE.read_bytes()).exit_code == 0
+    execute(db, "UPDATE paper SET excluded_reason = 'erratum' WHERE id = %s", papers[2])
+    _provider(monkeypatch, FakeQueries())
+
+    result = _invoke("search", "--min-similarity", "0.2")
+
+    assert result.exit_code == 0, result.output
+    sections = _sections(_lines(result.output))
+    warnings = [line for line in sections["head"] if "不在追蹤範圍" in line]
+    tail = "不在追蹤範圍（tracked），搜不到；這一題照樣算進題數"
+    assert warnings == [
+        f"注意：search q01 的正解 10.9999/fake.0002 {tail}",
+        f"注意：search q02 的正解 10.9999/fake.0002 {tail}",
+        f"注意：similar s01 的正解 10.9999/fake.0002 {tail}",
+    ]
+    for query in QUERY_VECTORS:
+        assert query not in result.output
+    # 手算（下限 0.2，範圍內剩 1、3、4）：q01 向量 1、4、3 → 1 第 1 名；q02 只剩 3（0.87）→ 沒命中、
+    # 全文檢索腿只有 2 的標題對得上 → 沒有結果；q03 → 3 第 1 名；q04 只剩 3 → 沒命中。
+    # 向量與融合都是命中 2/4、MRR (1+0+1+0)/4=0.500；s01 唯一的正解被排除 → 沒命中，分母照樣 1 題。
+    assert "題數：5（範圍 tracked；看前 10 名）" in sections["head"]
+    low = sections["0.2"]
+    assert low == [
+        "[搜尋（search）] 4 題",
+        "  只用全文檢索腿：命中 0/4（0.0%），MRR 0.000，找不到相關的論文 4 題",
+        "  只用向量腿：命中 2/4（50.0%），MRR 0.500，找不到相關的論文 0 題",
+        "  融合：命中 2/4（50.0%），MRR 0.500，找不到相關的論文 0 題",
+        "  每題：",
+        f"    q01：只用全文檢索腿 {NONE}；只用向量腿 {FIRST}；融合 {FIRST}",
+        f"    q02：只用全文檢索腿 {NONE}；只用向量腿 {MISS}；融合 {MISS}",
+        f"    q03：只用全文檢索腿 {NONE}；只用向量腿 {FIRST}；融合 {FIRST}",
+        f"    q04：只用全文檢索腿 {NONE}；只用向量腿 {MISS}；融合 {MISS}",
+        "[找相似論文（similar，只有向量腿）] 1 題",
+        "  只用向量腿：命中 0/1（0.0%），MRR 0.000，找不到相關的論文 0 題",
+        "  每題：",
+        f"    s01：只用向量腿 {MISS}",
+    ]
+    [(count, results)] = execute(db, "SELECT query_count, results FROM eval_run")
+    assert count == 5
+    assert results["floors"][0]["sets"]["similar"]["summary"]["vector"]["questions"] == 1
+
+
+def test_relevant_paper_outside_the_published_snapshot_is_warned(
+    db: TestDatabase, env: Path, papers: dict[int, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """正解 fake.0003 論文還在、但沒進已發佈的快照（`first_snapshot_id` 是 NULL）：也算不在
+    `tracked` 範圍，印警告、照樣算進題數（Story 4.4 PR B 審查 Opus 低 3）。"""
+    assert _invoke("import-queries", input=SAMPLE.read_bytes()).exit_code == 0
+    execute(db, "UPDATE paper SET first_snapshot_id = NULL WHERE id = %s", papers[3])
+    _provider(monkeypatch, FakeQueries())
+
+    result = _invoke("search", "--min-similarity", "0.2")
+
+    assert result.exit_code == 0, result.output
+    sections = _sections(_lines(result.output))
+    tail = "不在追蹤範圍（tracked），搜不到；這一題照樣算進題數"
+    assert [line for line in sections["head"] if "不在追蹤範圍" in line] == [
+        f"注意：search q03 的正解 10.9999/fake.0003 {tail}"
+    ]
+    assert "題數：5（範圍 tracked；看前 10 名）" in sections["head"]
+    # q03 的向量排名剩 2、4、1，正解不在裡面 → 沒命中，題目照樣列出。
+    assert f"    q03：只用全文檢索腿 {NONE}；只用向量腿 {MISS}；融合 {MISS}" in sections["0.2"]
+
+
 # --- retrieve 重用查詢向量 -------------------------------------------------------------------
 
 

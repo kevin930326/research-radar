@@ -660,7 +660,7 @@ def test_report_warns_about_each_untracked_relevant_paper_without_query_text() -
         f"注意：search <q2> 的正解 <10.9999/fake.0002> {tail}",
         f"注意：similar <s1> 的正解 <10.9999/fake.0002> {tail}",
     ]
-    # 命中率不受影響（照樣算進分母）。
+    # 加了警告，摘要那一行照樣印（分母的算法由整合測試守，這裡沒驗）。
     assert "  融合：命中 1/2（50.0%），MRR 0.500，找不到相關的論文 1 題" in lines
     assert not any("不在追蹤範圍" in line for line in render_search_eval(_report()))
 
