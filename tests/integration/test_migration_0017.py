@@ -8,7 +8,7 @@ from typing import Any
 import psycopg
 import pytest
 
-from tests.database import APP_ROLE, TestDatabase, migrate
+from tests.database import APP_ROLE, TestDatabase, head_revision, migrate
 from tests.integration.test_migration_0016 import BATCH_ID, _alembic, _run
 from tests.llm_support import execute
 
@@ -84,7 +84,7 @@ def test_downgrade_to_0016_and_upgrade_again(db: TestDatabase) -> None:
 
     migrate(db)
 
-    assert db.revisions() == {"0024"}
+    assert db.revisions() == {head_revision()}
     assert {"ended_at", "imported_at"} <= _columns(db)
     [(definition,)] = _index(db)
     assert "UNIQUE" in definition
@@ -153,7 +153,7 @@ def test_upgrade_again_after_batches_were_imported(db: TestDatabase) -> None:
 
     migrate(db)
 
-    assert db.revisions() == {"0024"}
+    assert db.revisions() == {head_revision()}
     rows = {
         uuid.UUID(str(row[0])): row[1:]
         for row in execute(

@@ -19,7 +19,7 @@ from typing import Any
 import psycopg
 import pytest
 
-from tests.database import APP_ROLE, ROOT, TestDatabase, connect_admin, migrate
+from tests.database import APP_ROLE, ROOT, TestDatabase, connect_admin, head_revision, migrate
 
 BIN = Path(sys.executable).parent
 TABLES = ("member", "allowed_email", "session")
@@ -105,7 +105,7 @@ def test_downgrade_to_0018_drops_tables_and_upgrade_restores_them(db: TestDataba
 
     migrate(db)
 
-    assert db.revisions() == {"0024"}
+    assert db.revisions() == {head_revision()}
     assert _relations(db) >= set(TABLES)
     for table in TABLES:
         assert _app(db, f"SELECT count(*) FROM {table}") == [(0,)]

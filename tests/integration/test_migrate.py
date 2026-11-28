@@ -14,10 +14,10 @@ import pytest
 from radar.domain.schema import SchemaState
 from radar.repo.db import Database
 from radar.repo.migrations import MigrationScripts, read_schema_state, upgrade_to_head
-from tests.database import MIGRATIONS_DIR, ROOT, TestDatabase, migrate
+from tests.database import MIGRATIONS_DIR, ROOT, TestDatabase, head_revision, migrate
 
 BIN = Path(sys.executable).parent
-HEAD = "0024"
+HEAD = head_revision()
 
 
 def _run(

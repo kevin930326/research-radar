@@ -17,7 +17,7 @@ from typing import Any
 import psycopg
 import pytest
 
-from tests.database import TestDatabase, connect_admin, migrate
+from tests.database import TestDatabase, connect_admin, head_revision, migrate
 from tests.integration.test_migration_0016 import _alembic
 from tests.llm_support import execute
 
@@ -123,7 +123,7 @@ def test_upgrade_on_existing_rows_starts_them_not_eligible(db: TestDatabase) -> 
 
     migrate(db)
 
-    assert db.revisions() == {"0024"}
+    assert db.revisions() == {head_revision()}
     [new_values] = execute(
         db,
         "SELECT primary_license, publisher_ids, publisher_names, demo_eligible"
@@ -161,7 +161,7 @@ def test_downgrade_to_0020_and_upgrade_again_keeps_the_paper(db: TestDatabase) -
 
     migrate(db)
 
-    assert db.revisions() == {"0024"}
+    assert db.revisions() == {head_revision()}
     assert set(NEW_COLUMNS) <= _paper_columns(db)
     [new_values] = execute(
         db,

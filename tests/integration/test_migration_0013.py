@@ -20,7 +20,7 @@ import psycopg
 import pytest
 
 from radar.repo.db import Database
-from tests.database import APP_ROLE, ROOT, TestDatabase, migrate
+from tests.database import APP_ROLE, ROOT, TestDatabase, head_revision, migrate
 from tests.llm_support import create_paper, execute
 
 BIN = Path(sys.executable).parent
@@ -230,7 +230,7 @@ def test_downgrade_to_0012_drops_content_and_upgrade_restores_it(
 
     migrate(db)
 
-    assert db.revisions() == {"0024"}
+    assert db.revisions() == {head_revision()}
     assert _tables(db) >= NEW_TABLES
     # 降版丟掉的內容不會回來；舊列的內容與計數是 NULL，CHECK 都成立。
     assert execute(

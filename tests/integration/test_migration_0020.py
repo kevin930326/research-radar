@@ -18,7 +18,7 @@ import psycopg
 import pytest
 
 from radar.repo.db import Database
-from tests.database import APP_ROLE, ROOT, TestDatabase, connect_admin, migrate
+from tests.database import APP_ROLE, ROOT, TestDatabase, connect_admin, head_revision, migrate
 from tests.llm_support import create_paper
 
 BIN = Path(sys.executable).parent
@@ -109,7 +109,7 @@ def test_downgrade_to_0019_drops_tables_and_upgrade_restores_them(db: TestDataba
 
     migrate(db)
 
-    assert db.revisions() == {"0024"}
+    assert db.revisions() == {head_revision()}
     assert _relations(db) >= set(TABLES)
     for table in TABLES:
         assert _app(db, f"SELECT count(*) FROM {table}") == [(0,)]

@@ -32,7 +32,7 @@ from radar.domain.sweep import SweepEntry
 from radar.entrypoints.worker.main import worker_options
 from radar.repo.db import Database
 from radar.services.sweep import SweepResult, sweep
-from tests.database import APP_ROLE, ROOT, TestDatabase, migrate
+from tests.database import APP_ROLE, ROOT, TestDatabase, head_revision, migrate
 
 BIN = Path(sys.executable).parent
 FROZEN_SQL = ROOT / "migrations" / "procrastinate" / "schema-3.11.0.sql"
@@ -168,7 +168,7 @@ def test_migration_creates_queue_objects_without_extensions(fresh_database: Test
     assert _admin_rows(fresh_database, "SELECT extname FROM pg_extension ORDER BY 1") == (
         extensions_before
     )
-    assert fresh_database.revisions() == {"0024"}
+    assert fresh_database.revisions() == {head_revision()}
 
 
 def test_downgrade_to_0001_removes_every_queue_object(fresh_database: TestDatabase) -> None:

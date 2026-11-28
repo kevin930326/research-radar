@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 import psycopg
 import pytest
 
-from tests.database import TestDatabase, connect_admin, migrate
+from tests.database import TestDatabase, connect_admin, head_revision, migrate
 from tests.integration.test_migration_0016 import _alembic
 from tests.llm_support import execute
 
@@ -69,7 +69,7 @@ def test_downgrade_to_0021_drops_the_table_and_upgrade_restores_it(db: TestDatab
 
     migrate(db)
 
-    assert db.revisions() == {"0024"}
+    assert db.revisions() == {head_revision()}
     tables, indexes = _tables_and_indexes(db)
     assert "demo_export" in tables
     assert IN_PROGRESS_INDEX in indexes

@@ -13,7 +13,7 @@ import psycopg
 import pytest
 
 from radar.repo.db import Database
-from tests.database import APP_ROLE, ROOT, TestDatabase, migrate
+from tests.database import APP_ROLE, ROOT, TestDatabase, head_revision, migrate
 from tests.llm_support import create_paper, execute
 
 BIN = Path(sys.executable).parent
@@ -95,7 +95,7 @@ def test_downgrade_to_0010_drops_the_columns_and_upgrade_restores_them(db: TestD
 
     migrate(db)
 
-    assert db.revisions() == {"0024"}
+    assert db.revisions() == {head_revision()}
     assert set(CONTENT_COLUMNS) <= _columns(db)
     # 降版丟掉的內容不會回來；舊列四欄都是 NULL，兩個 CHECK 都成立。
     assert execute(db, "SELECT research_question, method, theory, findings FROM zh_summary") == [
