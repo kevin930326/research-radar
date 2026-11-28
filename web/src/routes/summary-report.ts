@@ -60,15 +60,27 @@ export function sendSummaryReport(
 }
 
 /**
- * 回一個函式：對 `paperId` 送出回報，成功回新的中文重點區塊，否則回 null。沒有 `readAs` 就不送、回 null
+ * 回一個函式：對 `paperId` 送出回報，成功回新的中文重點區塊；409 `summary_changed` 回 `"summaryChanged"`（畫面清掉草稿）；
+ * 其他回 null。沒有 `readAs` 就不送、回 null
  * （同 useSendClassificationFix）。
  */
-export function useSendSummaryReport(readAs: ReadAs): (paperId: string, body: SummaryReportBody) => Promise<ZhSummaryBlock | null> {
+export function useSendSummaryReport(
+  readAs: ReadAs,
+): (paperId: string, body: SummaryReportBody) => Promise<ZhSummaryBlock | "summaryChanged" | null> {
   const queryClient = useQueryClient();
   const router = useRouter();
   const write = usePaperWrite(readAs);
   return useCallback(
-    (paperId, body) => write(summaryReportWrite(queryClient, paperSource(), paperId, body, () => router.invalidate())),
+    async (paperId, body) => {
+      // `reload` 只在 409 `summary_changed` 時被呼叫（paper-write.ts 的 stale）：記下來，畫面才知道要清掉草稿。
+      let changed = false;
+      const reload = () => {
+        changed = true;
+        return router.invalidate();
+      };
+      const result = await write(summaryReportWrite(queryClient, paperSource(), paperId, body, reload));
+      return result ?? (changed ? "summaryChanged" : null);
+    },
     [queryClient, router, write],
   );
 }

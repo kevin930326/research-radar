@@ -4,8 +4,8 @@
 // - R3-3：論文頁不套用「舊 409 不重跑」（D3 選項 A）：同樣的情況，論文頁按下去（加入、修正分類、回報錯誤）照樣跑換人流程。
 // - X5（epic-3l C 審查）：論文頁送出之後別的流程換過人（世代號變了），回來的 409 member_changed 也照樣跑換人流程。
 // - X6（epic-3l C 審查）：論文頁的兩種 409 從 API 的回應一路到頁面拿到的送出函式：回報錯誤的 summary_changed 只重讀這一篇、
-//   不跑換人流程；member_changed 跑換人流程；請求帶的預期成員是畫面資料的 readAs。表單留著選的與寫的（送出回 null，
-//   SummaryReport.tsx 照「沒有成功」留著）由 e2e summary-report.spec.ts 的 summary_changed 那一條守。
+//   不跑換人流程；member_changed 跑換人流程；請求帶的預期成員是畫面資料的 readAs。表單清掉選的與寫的（送出回 "summaryChanged"，
+//   SummaryReport.tsx 收到才清，epic-3i D5）由 e2e summary-report.spec.ts 的 summary_changed 那一條守。
 // 用真的成員版路由表（createAppRouter）載入頁面，再用 react-dom/server 靜態渲染（ADR-0036 第 7 點，沒有 DOM）：
 // 渲染時記下頁面拿到的寫入函式，渲染完再呼叫它。
 import "../i18n";
@@ -227,7 +227,7 @@ describe("an old 409 after the member change was followed, on the pages (#114 fo
     const read = paper.mock.calls.length;
     const generation = memberGeneration(queryClient);
     const fetchMock = answerWrites(409, "summary_changed");
-    expect(await reports.at(-1)!(PAPER.paper.id, REPORT)).toBeNull();
+    expect(await reports.at(-1)!(PAPER.paper.id, REPORT)).toBe("summaryChanged");
     expect(expectedHeader(fetchMock)).toBe(B.member_id);
     // 這一篇重讀（路由的 loader 再讀一次論文頁）。
     await vi.waitFor(() => expect(paper.mock.calls.length).toBeGreaterThan(read));
