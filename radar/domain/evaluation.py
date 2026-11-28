@@ -620,6 +620,17 @@ class EvalFloorResult:
 
 
 @dataclass(frozen=True, slots=True)
+class EvalUntrackedRelevant:
+    """跑題時一篇正解不在 `tracked` 範圍（被排除、不在追蹤範圍或還沒進已發佈的快照）：搜不到它，
+    但那一題照樣算進題數與命中率的分母（Kevin 2026-11-28 選甲，ADR-0005「2026-11 實作更新」
+    第 8 點）。只有題號與 DOI，不放查詢內容。"""
+
+    query_set: EvalQuerySet
+    query_id: str
+    doi: str
+
+
+@dataclass(frozen=True, slots=True)
 class SearchEvalReport:
     """`radar eval search` 一次的結果。
 
@@ -628,6 +639,8 @@ class SearchEvalReport:
     - `query_count`：實際跑的題數（兩組加起來，不含整題跳過的）。
     - `cjk_search_questions`：實際跑的 `search` 題裡有中文字的題數（少於
       `MIN_CJK_SEARCH_QUESTIONS` 時報告印警告）。
+    - `untracked_relevant`：實際跑的題目裡不在 `tracked` 範圍的正解（報告每篇印一行警告；不影響
+      命中率的算法）。
     """
 
     eval_run_id: uuid.UUID
@@ -641,6 +654,7 @@ class SearchEvalReport:
     skips: tuple[EvalSkip, ...]
     started_at: datetime
     finished_at: datetime
+    untracked_relevant: tuple[EvalUntrackedRelevant, ...] = ()
 
 
 def _ratio_text(value: Fraction) -> str:
@@ -734,6 +748,11 @@ def render_search_eval(report: SearchEvalReport, *, label: Callable[[str], str] 
         lines.append(
             f"注意：中文搜尋題只有 {report.cjk_search_questions} 題（規格要至少"
             f" {MIN_CJK_SEARCH_QUESTIONS} 題），這次的數字只能參考"
+        )
+    for item in report.untracked_relevant:
+        lines.append(
+            f"注意：{item.query_set.value} {label(item.query_id)} 的正解 {label(item.doi)}"
+            " 不在追蹤範圍（tracked），搜不到；這一題照樣算進題數"
         )
     for floor in report.floors:
         lines += ["", f"== 相似度下限 {floor.min_similarity} =="]

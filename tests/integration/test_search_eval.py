@@ -505,6 +505,46 @@ def test_excluded_anchor_is_skipped_when_running(
     ]
 
 
+def test_untracked_relevant_paper_is_warned_and_still_counted(
+    db: TestDatabase, env: Path, papers: dict[int, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """正解被排除（K9，Kevin 2026-11-28 選甲）：每篇印一行警告（題號與 DOI，不印查詢），那一題照樣
+    算進題數與命中率的分母。"""
+    assert _invoke("import-queries", input=SAMPLE.read_bytes()).exit_code == 0
+    execute(db, "UPDATE paper SET excluded_reason = 'erratum' WHERE id = %s", papers[1])
+    _provider(monkeypatch, FakeQueries())
+
+    result = _invoke("search", "--min-similarity", "0.2")
+
+    assert result.exit_code == 0, result.output
+    sections = _sections(_lines(result.output))
+    # q01 與 q04 的正解有 fake.0001；s01 的起點是 fake.0001，整題跳過，不另外警告。
+    warnings = [line for line in sections["head"] if "不在追蹤範圍" in line]
+    tail = "不在追蹤範圍（tracked），搜不到；這一題照樣算進題數"
+    assert warnings == [
+        f"注意：search q01 的正解 10.9999/fake.0001 {tail}",
+        f"注意：search q04 的正解 10.9999/fake.0001 {tail}",
+    ]
+    for query in QUERY_VECTORS:
+        assert query not in result.output
+    # 命中率的算法不變：q04 照樣在分母裡（4 題），算沒命中。
+    assert "題數：4（範圍 tracked；看前 10 名）" in sections["head"]
+    assert sections["0.2"][:9] == [
+        "[搜尋（search）] 4 題",
+        "  只用全文檢索腿：命中 1/4（25.0%），MRR 0.250，找不到相關的論文 3 題",
+        "  只用向量腿：命中 3/4（75.0%），MRR 0.500，找不到相關的論文 0 題",
+        "  融合：命中 3/4（75.0%），MRR 0.625，找不到相關的論文 0 題",
+        "  每題：",
+        f"    q01：只用全文檢索腿 {NONE}；只用向量腿 {SECOND}；融合 {SECOND}",
+        f"    q02：只用全文檢索腿 {FIRST}；只用向量腿 {SECOND}；融合 {FIRST}",
+        f"    q03：只用全文檢索腿 {NONE}；只用向量腿 {FIRST}；融合 {FIRST}",
+        f"    q04：只用全文檢索腿 {NONE}；只用向量腿 {MISS}；融合 {MISS}",
+    ]
+    [(count, results)] = execute(db, "SELECT query_count, results FROM eval_run")
+    assert count == 4
+    assert results["floors"][0]["sets"]["search"]["summary"]["fused"]["questions"] == 4
+
+
 # --- retrieve 重用查詢向量 -------------------------------------------------------------------
 
 
