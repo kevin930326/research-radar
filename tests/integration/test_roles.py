@@ -3,7 +3,7 @@
 import psycopg
 import pytest
 
-from tests.database import APP_ROLE, OWNER_ROLE, TestDatabase, connect_admin, migrate
+from tests.database import APP_ROLE, OWNER_ROLE, TestDatabase, connect_admin, head_revision, migrate
 
 
 @pytest.mark.parametrize("role", [OWNER_ROLE, APP_ROLE])
@@ -31,7 +31,9 @@ def test_app_role_reads_but_cannot_change_alembic_version(
     migrated_database: TestDatabase,
 ) -> None:
     with migrated_database.connect(APP_ROLE) as app:
-        assert app.execute("SELECT version_num FROM alembic_version").fetchall() == [("0024",)]
+        assert app.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            (head_revision(),)
+        ]
         for statement in (
             "UPDATE alembic_version SET version_num = 'x'",
             "INSERT INTO alembic_version VALUES ('x')",

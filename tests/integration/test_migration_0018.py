@@ -26,7 +26,7 @@ from radar.repo.embeddings import (
     delete_embeddings_by_abstract_source,
 )
 from radar.repo.papers import find_paper_llm_source
-from tests.database import TestDatabase, migrate
+from tests.database import TestDatabase, head_revision, migrate
 from tests.integration.test_migration_0016 import _alembic, _submission
 from tests.llm_support import FETCHED_AT, execute
 
@@ -175,7 +175,7 @@ def test_downgrade_to_0017_and_upgrade_again(db: TestDatabase) -> None:
 
     migrate(db)
 
-    assert db.revisions() == {"0024"}
+    assert db.revisions() == {head_revision()}
     assert "abstract_source" in _columns(db)
     check = _alembic(db, "check")
     assert check.returncode == 0, check.stdout + check.stderr

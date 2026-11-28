@@ -6,10 +6,11 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+import pytest
 from alembic.script import Script, ScriptDirectory
 
 from radar.repo.migrations import MigrationScripts
-from tests.database import MIGRATIONS_DIR, ROOT
+from tests.database import MIGRATIONS_DIR, ROOT, head_revision
 
 VERSIONS_DIR = MIGRATIONS_DIR / "versions"
 FILE_NAME = re.compile(r"(?P<rev>\d{4})_[a-z0-9_]+\.py")
@@ -72,3 +73,32 @@ def test_alembic_only_in_repo_contract() -> None:
     owners = {rule.split(" -> ")[0].removesuffix(".**") for rule in contract["ignore_imports"]}
     assert owners == {"radar.repo"}
     assert "alembic" in contracts["domain-pure"]["forbidden_modules"]
+
+
+def test_head_revision_is_the_highest_numbered_file_and_alembic_agrees() -> None:
+    """測試共用的「最新遷移」：檔名編號最大的那一支，也是 Alembic 認的唯一 head。"""
+    numbers = [
+        match["rev"]
+        for path in VERSIONS_DIR.glob("*.py")
+        if (match := FILE_NAME.fullmatch(path.name)) is not None
+    ]
+    config = MigrationScripts.load(MIGRATIONS_DIR).alembic_config()
+
+    assert head_revision() == max(numbers)
+    assert ScriptDirectory.from_config(config).get_heads() == [head_revision()]
+
+
+def test_head_revision_refuses_two_heads(tmp_path: Path) -> None:
+    """分岔（兩支遷移都從同一版往下接）時丟錯，不挑一個猜。"""
+    (tmp_path / "env.py").write_text("")
+    versions = tmp_path / "versions"
+    versions.mkdir()
+    for revision in ("0001", "0002", "0003"):
+        down = "None" if revision == "0001" else '"0001"'
+        (versions / f"{revision}_x.py").write_text(
+            f'revision = "{revision}"\ndown_revision = {down}\n'
+            "branch_labels = None\ndepends_on = None\n"
+        )
+
+    with pytest.raises(RuntimeError, match="只有一個 head"):
+        head_revision(tmp_path)

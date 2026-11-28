@@ -18,7 +18,7 @@ from sqlalchemy import text
 from radar.domain.viewer import SystemViewer
 from radar.repo.db import Database
 from radar.repo.retrieval import search_paper_vectors
-from tests.database import APP_ROLE, ROOT, TestDatabase, connect_admin, migrate
+from tests.database import APP_ROLE, ROOT, TestDatabase, connect_admin, head_revision, migrate
 from tests.llm_support import create_paper, execute
 
 BIN = Path(sys.executable).parent
@@ -155,7 +155,7 @@ def test_downgrade_to_0014_and_upgrade_again(db: TestDatabase, paper_id: uuid.UU
 
     migrate(db)
 
-    assert db.revisions() == {"0024"}
+    assert db.revisions() == {head_revision()}
     assert "embedding_quota_hold" in _relations(db)
     assert execute(db, "SELECT model_id, provider, dimensions FROM embedding_model") == [
         (QWEN, "workers_ai", 1024)

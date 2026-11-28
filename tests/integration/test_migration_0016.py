@@ -11,7 +11,7 @@ import psycopg
 import pytest
 
 from radar.repo.db import Database
-from tests.database import APP_ROLE, ROOT, TestDatabase, migrate
+from tests.database import APP_ROLE, ROOT, TestDatabase, head_revision, migrate
 from tests.llm_support import create_paper, execute
 
 BIN = Path(sys.executable).parent
@@ -89,7 +89,7 @@ def test_downgrade_to_0015_and_upgrade_again(db: TestDatabase) -> None:
 
     migrate(db)
 
-    assert db.revisions() == {"0024"}
+    assert db.revisions() == {head_revision()}
     assert db.has_table("batch_submission")
     assert db.has_table("batch_item")
     check = _alembic(db, "check")

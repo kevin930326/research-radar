@@ -20,7 +20,7 @@ from typing import Any
 import psycopg
 import pytest
 
-from tests.database import APP_ROLE, ROOT, TestDatabase, connect_admin, migrate
+from tests.database import APP_ROLE, ROOT, TestDatabase, connect_admin, head_revision, migrate
 
 BIN = Path(sys.executable).parent
 EVENT_TABLES = ("judgment_event", "audit_event")
@@ -135,7 +135,7 @@ def test_downgrade_to_0013_drops_tables_and_views_and_upgrade_restores_them(
 
     migrate(db)
 
-    assert db.revisions() == {"0024"}
+    assert db.revisions() == {head_revision()}
     assert _relations(db) >= {*EVENT_TABLES, *VIEWS}
     for table in EVENT_TABLES:
         assert _app(db, f"SELECT count(*) FROM {table}") == [(0,)]

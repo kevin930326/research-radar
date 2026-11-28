@@ -88,6 +88,19 @@ class TestDatabase:
         return {str(row[0]) for row in rows}
 
 
+def head_revision(directory: Path = MIGRATIONS_DIR) -> str:
+    """遷移資料夾裡唯一的最新版本（Alembic 的 head），給測試比「升到最新」用。
+
+    不在測試裡寫死編號：每加一支遷移就要改一輪測試（epic-4a2 的 K1）。
+    資料夾裡有兩個以上的 head（分岔）時直接丟錯，不挑一個猜。
+    """
+    heads = MigrationScripts.load(directory).heads
+    if len(heads) != 1:
+        raise RuntimeError(f"遷移檔應該只有一個 head，現在是 {sorted(heads)}")
+    (head,) = heads
+    return head
+
+
 def create_database(*, with_extensions: bool) -> TestDatabase:
     """建一個擁有者是 `radar_owner` 的全新資料庫。
 
