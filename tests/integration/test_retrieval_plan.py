@@ -5,8 +5,9 @@
   （`hnsw.iterative_scan = relaxed_order`）、`hnsw.ef_search` 是每條腿的名額。
 - `personal` 先過濾再精確比距離：不走 HNSW 索引。
 - 過濾掉大部分候選時（範圍只剩少數幾篇、散在很遠的位置），iterative scan 仍把它們找回來。
-- 帶查詢文字的混合檢索（`lab`、`tracked`、`demo`）：向量腿照樣走 HNSW，全文檢索腿走遷移 0023 的
-  GIN 索引（審查 T6）。
+- 帶查詢文字的混合檢索（`lab`、`tracked`、`demo`）：向量腿照樣走 HNSW；全文檢索的條件「用得到」遷移
+  0023 的 GIN 索引（測試關掉巢狀迴圈才看得到：表只有幾列時規劃器改用唯一索引逐篇接。
+  這不代表正式資料量下的計畫一定走 GIN；審查 T6）。
 
 向量是測試自己產生的 1,024 維數字（用真的模型 `@cf/qwen/qwen3-embedding-0.6b` 的索引，遷移 0015
 建的）。
