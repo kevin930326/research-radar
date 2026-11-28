@@ -206,9 +206,13 @@ def create_judgment_event(
     是別種事件、對象或欄位不同），或那筆回報已經有處理結果時，什麼都不寫、回 None；其他種類
     一定寫入。
 
+    前提：`event.member_id` 指到的成員要已經在 `member`（新成員就在同一個交易裡先建好再寫事件）。
+    不在的話資料庫用外鍵 `fk_judgment_event_member_id_member` 擋下（遷移 0025）。
+
     Raises:
         TypeError: `event` 不是 `NewJudgmentEvent`（形狀在它建構時已經驗過）。
         ValueError: `created_at` 沒有時區。
+        sqlalchemy.exc.IntegrityError: 成員不在 `member`（外鍵擋下；交易要由呼叫端退回）。
     """
     if not isinstance(event, NewJudgmentEvent):
         raise TypeError("event 要是 NewJudgmentEvent")

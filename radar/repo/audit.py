@@ -64,9 +64,14 @@ def create_audit_event(
     交易：那件事退回，稽核也不留）。`created_at` 沒給是資料庫的 `now()`（交易開始的時間）；修正
     分類給它和兩筆人工判斷同一個時間。
 
+    前提：`event.actor_member_id` 有值時，那個成員要已經在 `member`（新成員就在同一個交易裡先
+    建好再寫稽核）。不在的話資料庫用外鍵 `fk_audit_event_actor_member_id_member` 擋下（遷移
+    0025）。`actor_member_id` 是 None（系統做的）不受影響。
+
     Raises:
         TypeError: `event` 不是 `NewAuditEvent`（形狀在它建構時已經驗過）。
         ValueError: `created_at` 沒有時區。
+        sqlalchemy.exc.IntegrityError: 成員不在 `member`（外鍵擋下；交易要由呼叫端退回）。
     """
     if not isinstance(event, NewAuditEvent):
         raise TypeError("event 要是 NewAuditEvent")
