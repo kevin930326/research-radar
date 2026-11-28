@@ -97,6 +97,24 @@ interface FilterSheetProps {
 }
 
 /**
+ * 焦點所在的元件被固定的頂部（`head`）或底部（`foot`）那一列蓋住多少，捲動區（`popup`）就往回（或往下）捲多少。
+ * 焦點移過來時（FilterSheet 的 onFocus）與上下那一列變高時（ResizeObserver）共用。
+ */
+function revealFocused(popup: HTMLElement, head: HTMLElement, foot: HTMLElement, target: Element | null) {
+  // 捲動區自己拿到焦點（例如焦點所在的元件被拆掉時）不算：它的上緣永遠在頂部列底下，量了會白白往上捲。
+  // 焦點不在捲動區裡、或在上下那一列裡也不算。
+  if (target === null || target === popup || !popup.contains(target) || head.contains(target) || foot.contains(target)) return;
+  // 只管鍵盤移過來的焦點：用滑鼠或手指點的時候，瀏覽器（Mac 的 Safari、webkit）在按下那一刻就給焦點，這時一捲，
+  // 放開時元件已經不在指頭底下，點擊就落空（epic-3n PR A 在本機 webkit 量到）。點的那一個本來就在看得到的地方。
+  if (!target.matches(":focus-visible")) return;
+  const box = target.getBoundingClientRect();
+  const top = head.getBoundingClientRect().bottom;
+  const bottom = foot.getBoundingClientRect().top;
+  if (box.top < top) popup.scrollTop -= top - box.top;
+  else if (box.bottom > bottom) popup.scrollTop += box.bottom - bottom;
+}
+
+/**
  * 手機滿版篩選的外殼（找論文與示範站論文清單共用）：「篩選」按鈕、滿版的標題與關閉、一段一段的選項（一次展開一段）、
  * 底部固定的「清除篩選」與「看 N 篇」。每一段的選項與「清除篩選」連到哪裡由使用的頁面給。
  */
@@ -121,6 +139,9 @@ export function FilterSheet({ count, total, sections, extra, clear, children, ro
     const observer = new ResizeObserver(() => {
       popup.style.scrollPaddingTop = `${head.offsetHeight}px`;
       popup.style.scrollPaddingBottom = `${foot.offsetHeight}px`;
+      // 焦點沒有移動、上下那一列自己變高時（用鍵盤勾到第二個主題，底部多出「任一個／同時符合」那一行），焦點所在的
+      // 那一格可能被蓋住：用同一套量法再看一次（epic-3n SUMMARY 第 6 節第 2 項）。變矮時不會蓋住，量了也不捲。
+      revealFocused(popup, head, foot, document.activeElement);
     });
     observer.observe(head);
     observer.observe(foot);
@@ -132,22 +153,12 @@ export function FilterSheet({ count, total, sections, extra, clear, children, ro
   // firefox 只在焦點完全看不到時才照捲動留白捲動：焦點落在上半部（或下半部）一部分被固定那一列蓋住的元件上時，它不捲
   //（epic-3l PR E 的 CI、epic-3n PR A 在 firefox 重現）。所以焦點一進來就自己量：被蓋住多少，捲動區就往回（或往下）捲多少。
   // focus 事件比瀏覽器自己把焦點捲進來還早，所以三種引擎都是這段先捲；瀏覽器接著照捲動留白檢查，已經看得到就不再捲。
-  // 只看鍵盤的焦點（見下面）。
+  // 只看鍵盤的焦點（見 revealFocused）。
   const keepFocusInView = (event: FocusEvent<HTMLDivElement>) => {
-    const popup = event.currentTarget;
     const head = headRef.current;
     const foot = footRef.current;
-    const target = event.target;
-    // 捲動區自己拿到焦點（例如焦點所在的元件被拆掉時）不算：它的上緣永遠在頂部列底下，量了會白白往上捲。
-    if (head === null || foot === null || target === popup || head.contains(target) || foot.contains(target)) return;
-    // 只管鍵盤移過來的焦點：用滑鼠或手指點的時候，瀏覽器（Mac 的 Safari、webkit）在按下那一刻就給焦點，這時一捲，
-    // 放開時元件已經不在指頭底下，點擊就落空（epic-3n PR A 在本機 webkit 量到）。點的那一個本來就在看得到的地方。
-    if (!target.matches(":focus-visible")) return;
-    const box = target.getBoundingClientRect();
-    const top = head.getBoundingClientRect().bottom;
-    const bottom = foot.getBoundingClientRect().top;
-    if (box.top < top) popup.scrollTop -= top - box.top;
-    else if (box.bottom > bottom) popup.scrollTop += box.bottom - bottom;
+    if (head === null || foot === null) return;
+    revealFocused(event.currentTarget, head, foot, event.target);
   };
   const bodyId = useId();
   const firstSectionRef = useRef<HTMLButtonElement>(null);
