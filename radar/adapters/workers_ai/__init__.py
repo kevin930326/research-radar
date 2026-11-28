@@ -351,7 +351,12 @@ class WorkersAiEmbeddingProvider:
                     raise EmbeddingTransientError("讀完回應時已超過總時限", http_status=None)
         except httpx2.TransportError as exc:
             # 連線錯誤、逾時、連線中斷：可以再試。訊息只帶類別名稱（httpx 的訊息可能帶網址）。
-            raise _RetryableWorkersAiError(type(exc).__name__, http_status=status) from None
+            # 查詢收到 200 標頭後讀內容出錯＝讀回應出錯，不帶狀態碼（記帳是 unreachable，
+            # ADR-0050 第 5 節的 2026-11-28 修正）；背景向量化照舊帶 200。
+            late = query and status == 200
+            raise _RetryableWorkersAiError(
+                type(exc).__name__, http_status=None if late else status
+            ) from None
         except httpx2.HTTPError as exc:
             # 例如回應的壓縮格式解不開：對方已經回應，不重試。
             raise EmbeddingResponseError(type(exc).__name__, http_status=status) from None
