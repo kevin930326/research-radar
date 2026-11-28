@@ -845,6 +845,79 @@ test.describe("demo paper list: filter menu layout", () => {
       expect(hiddenBy).toBeLessThanOrEqual(0);
     });
   }
+
+  for (const how of ["keyboard", "mouse"] as const) {
+    test(`phone: checking a second topic with the ${how} makes the bottom bar taller; ${how === "keyboard" ? "the focused topic is scrolled back into view above it" : "nothing extra is scrolled"}`, async ({ page, browserName }) => {
+      // epic-3o PR B（epic-3n SUMMARY 第 6 節第 2 項）：勾到第二個主題時，底部那一列多出「任一個／同時符合」一行、往上長一截，
+      // 剛勾的那一格被蓋住一部分。焦點沒有移動，所以「焦點移過來時量一次」（上面兩條）碰不到；底部那一列的高度變了要再量一次。
+      // 滑鼠點的不捲（同焦點移動時的規則：點的那一個本來就在看得到的地方，一捲點擊會落空）。
+      const forward = browserName === "webkit" ? "Alt+Tab" : "Tab";
+      await open(page, "?topic=erp", PHONE);
+      await page.getByRole("button", { name: fill(text("search:search.mobile.filterCount"), { count: 1 }), exact: true }).click();
+      const sheet = page.getByRole("dialog");
+      await sheet.getByRole("button", { name: text("search:search.filter.topic") }).click();
+      const unclassified = sheet.getByRole("checkbox", { name: text("paper:paper.classification.unclassified"), exact: true });
+      await expect(unclassified).toBeAttached();
+      await unclassified.evaluate((element) => element.setAttribute("data-probe-skip", ""));
+      await page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined))));
+      // 目標：「未分類」上面、還沒勾的最後一個主題（「未分類」與下面的「有摘要」等不算，它們不會帶出「任一個／同時符合」），
+      // 擺成下緣剛好在底部那一列上面 4px（完整看得到）；焦點先放在它前一個可以按的元件上。
+      const placed = await sheet.evaluate((popup) => {
+        const bars = [...popup.querySelectorAll<HTMLElement>("*")].filter((element) => getComputedStyle(element).position === "sticky");
+        const head = bars[0]!;
+        const foot = bars[bars.length - 1]!;
+        const controls = [...popup.querySelectorAll<HTMLElement>("button, input, a[href]")].filter(
+          (element) => !head.contains(element) && !foot.contains(element),
+        );
+        const checkboxes = controls.filter((element) => element.matches("input[type=checkbox]"));
+        const topics = checkboxes.slice(0, checkboxes.findIndex((element) => element.hasAttribute("data-probe-skip")));
+        const boxes = topics.filter((element) => !(element as HTMLInputElement).checked);
+        const target = boxes[boxes.length - 1]!;
+        const from = controls[controls.indexOf(target) - 1]!;
+        popup.scrollTop = 0;
+        const box = target.getBoundingClientRect();
+        popup.scrollTop = box.bottom - foot.getBoundingClientRect().top + 4;
+        const after = target.getBoundingClientRect();
+        target.setAttribute("data-probe-target", "");
+        from.focus({ preventScroll: true });
+        return { gap: Math.round(foot.getBoundingClientRect().top - after.bottom), fromFocused: document.activeElement === from, foot: foot.offsetHeight };
+      });
+      // 擺好了：目標完整露在底部那一列上面 4px、焦點在前一個上，這條才有測到。
+      expect({ gap: placed.gap, fromFocused: placed.fromFocused }).toEqual({ gap: 4, fromFocused: true });
+      const target = sheet.locator("[data-probe-target]");
+      const scrollTop = await sheet.evaluate((element) => element.scrollTop);
+      if (how === "keyboard") {
+        await page.keyboard.press(forward);
+        await expect(target).toBeFocused();
+        await page.keyboard.press("Space");
+      } else {
+        await target.click();
+      }
+      await expect(target).toBeChecked();
+      const footHeight = () =>
+        sheet.evaluate((popup) => {
+          const bars = [...popup.querySelectorAll<HTMLElement>("*")].filter((element) => getComputedStyle(element).position === "sticky");
+          return bars[bars.length - 1]!.offsetHeight;
+        });
+      // 底部那一列真的長高了，而且長的比 4px 多（不捲就一定蓋到），這條才有測到。
+      await expect.poll(footHeight).toBeGreaterThan(placed.foot + 4);
+      /** 焦點那一格被底部（或捲過頭被頂部）那一列蓋住多少；0 以下是完整看得到。 */
+      const hiddenBy = () =>
+        sheet.evaluate((popup) => {
+          const bars = [...popup.querySelectorAll<HTMLElement>("*")].filter((element) => getComputedStyle(element).position === "sticky");
+          const box = popup.querySelector("[data-probe-target]")!.getBoundingClientRect();
+          return Math.round(Math.max(box.bottom - bars[bars.length - 1]!.getBoundingClientRect().top, bars[0]!.getBoundingClientRect().bottom - box.top));
+        });
+      if (how === "keyboard") {
+        await expect(target).toBeFocused();
+        await expect.poll(hiddenBy).toBeLessThanOrEqual(0);
+      } else {
+        // 等這一輪畫完（底部那一列的高度量過）再看捲動位置沒有變。
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        expect(await sheet.evaluate((element) => element.scrollTop)).toBe(scrollTop);
+      }
+    });
+  }
 });
 
 for (const width of [1440, 1000, 500]) {
