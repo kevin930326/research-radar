@@ -52,7 +52,7 @@ Story 3.3 之後 api 有六個端點，但錯誤格式各寫各的：路由回 `
    - **例外**：`/readyz` 的 503（`{"status": "not_ready"}`）是健康狀態，給 compose 與冒煙測試讀，不是錯誤回應，維持原樣（`openapi.json` 裡另外寫明 503）。
    - `openapi.json` 每個端點都有一個 `default` 回應，內容型別是 `application/problem+json`（FastAPI 預設格式的 422 不再出現）。`code` 的列舉只有 api 會回的代碼（`ProblemCode`，和 `PROBLEM_STATUS` 的鍵逐一核對），不是整個 `ErrorCode`：LLM、驗證器的代碼不在裡面，另一條線加代碼時 `openapi.json` 不會變。
 
-2. **前端只用 i18n 顯示錯誤**：`web/src/i18n/error-message.ts` 的 `errorMessageKey(本文)` 回 `errors:<code>`；`errors` 命名空間只放 `EXPERIENCE.md` 逐字有的句子（目前 `not_authenticated` →「登入已經過期，請再登入一次」、`not_found` →「找不到這一頁」）。沒有專屬句子的代碼、看不懂的回應一律落到「沒有載入成功。重新整理後再試」（`common:states.loadFailed.message`）。`title` 與任何其他欄位都不拿來顯示。`errors.json` 的鍵在型別上必須是產生的 `ProblemDetailsCode`，Vitest 另外對 `openapi.json` 核對一次。
+2. **前端只用 i18n 顯示錯誤**：`web/src/i18n/error-message.ts` 的 `errorMessageKey(本文)` 回 `errors:<code>`；`errors` 命名空間只放 `EXPERIENCE.md` 逐字有的句子（目前 `not_authenticated` →「登入已經過期，請再登入一次」、`not_found` →「找不到這一頁」）。沒有專屬句子的代碼、看不懂的回應一律落到「沒有載入成功。重新整理後再試」（`common:states.loadFailed.message`；2026-11-27 Kevin 決定這句改成「沒有載入成功」，「重新整理」按鈕不變，以 `EXPERIENCE.md` 為準）。`title` 與任何其他欄位都不拿來顯示。`errors.json` 的鍵在型別上必須是產生的 `ProblemDetailsCode`，Vitest 另外對 `openapi.json` 核對一次。
    - i18n 的鍵原本規定三段（`頁面.區塊.項目`）；錯誤鍵照 Conventions 是 `errors.<code>`，所以 `errors` 命名空間例外（鍵是一段小寫加底線的代碼）。
 
 3. **`openapi.json` 進版控，放 repo 根目錄**（架構文件的專案結構）。`radar export-schema` 用子行程執行 `python -m radar.entrypoints.api.openapi` 再寫檔（選項 A），不改 ADR-0001 的規則；`test_no_paywalled_download.py` 的子行程允許清單加這一個模組並寫用途。
