@@ -366,6 +366,20 @@ def test_reason_of_exactly_100_characters_is_kept(
     assert {e[8] for e in _events(db)} == {reason.strip()}
 
 
+@pytest.mark.parametrize("reason", ["\u200d", " \u200d　"], ids=["joiner", "joiner-and-spaces"])
+def test_a_reason_of_only_zero_width_joiners_is_stored_as_none(
+    api: Api, db: TestDatabase, paper_id: uuid.UUID, reason: str
+) -> None:
+    # 只剩零寬連接與空白（看起來空白）：存成沒寫，和回報中文重點的說明一樣（epic-4b K5）。
+    response = api.fix(paper_id, api.owner_token, {**NEW, "reason": reason})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["history"][0]["reason"] is None
+    events = _events(db)
+    assert len(events) == 2
+    assert {e[8] for e in events} == {None}
+
+
 def test_a_paper_without_an_ai_classification_is_rejected_until_kevin_decides(
     api: Api, db: TestDatabase, database: Database
 ) -> None:

@@ -212,13 +212,15 @@ class PublisherExclusions:
         publisher_ids: Iterable[str],
         publisher_names: Iterable[str],
         *,
-        journal_issn_l: str | None = None,
+        journal_issn_l: str | None,
     ) -> bool:
         """任一個 ID、名稱或期刊 ISSN-L 對上就算（排除方向，多對上只會更保守）。
 
         `publisher_ids` 經 `normalize_openalex_id` 比；看不懂的 ID 照原字串（轉大寫）比。
         `journal_issn_l` 經 `normalize_issn_l` 比（看不懂的照原字串去頭尾空白、轉大寫）；None＝
         論文沒有期刊 ISSN-L，期刊這一道不算對上（ADR-0052 更新 2026-11-22 的取捨）。
+        必填（沒有預設值）：呼叫的人一定要想過期刊這一道，沒有就明寫 None（ADR-0052 更新
+        2026-11-28，Kevin 決定 K2=A）。
         """
         if journal_issn_l is not None and (
             _journal_issn_l_key(journal_issn_l) in self.journal_issn_ls

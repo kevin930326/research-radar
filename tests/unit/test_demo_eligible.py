@@ -120,6 +120,13 @@ def test_omitting_the_journal_issn_l_raises_type_error() -> None:
         is_demo_eligible("cc-by", ("P1",), ("Open",), TEST_EXCLUSIONS)  # type: ignore[call-arg]
 
 
+def test_omitting_the_journal_issn_l_in_matches_raises_type_error() -> None:
+    # `PublisherExclusions.matches` 的期刊 ISSN-L 也是必填（epic-4b K2，Kevin 2026-11-28 決定）：
+    # 匯出與重判直接呼叫它，忘了帶就丟錯，不會讓期刊這一道靜默不生效。
+    with pytest.raises(TypeError, match="journal_issn_l"):
+        TEST_EXCLUSIONS.matches(("P1",), ("Open",))  # type: ignore[call-arg]
+
+
 @pytest.mark.parametrize(
     ("ids", "names"),
     [
@@ -428,7 +435,7 @@ def test_property_true_needs_allowed_license_and_publisher_not_excluded(
         assert ids or names
         assert any(name.strip() for name in names)
         assert any(normalize_publisher_name(name) for name in names)
-        assert not TEST_EXCLUSIONS.matches(ids, names)
+        assert not TEST_EXCLUSIONS.matches(ids, names, journal_issn_l=None)
     assert is_demo_eligible(license, ids, names, None, journal_issn_l=None) is False
 
 
@@ -716,9 +723,9 @@ def test_exclusions_normalize_names_and_ids_when_built() -> None:
         names=frozenset({"ieeecomputersociety", "excludedengineeringsociety"}),
     )
     # 直接用原字串建的清單，比對結果和設定檔載入的一樣。
-    assert built.matches(("P42",), ()) is True
-    assert built.matches(("not an id!",), ()) is True
-    assert built.matches((), ("IEEE Computer Society",)) is True
+    assert built.matches(("P42",), (), journal_issn_l=None) is True
+    assert built.matches(("not an id!",), (), journal_issn_l=None) is True
+    assert built.matches((), ("IEEE Computer Society",), journal_issn_l=None) is True
     assert (
         is_demo_eligible("cc-by", (), ("Excluded Engineering Society",), built, journal_issn_l=None)
         is False
@@ -788,15 +795,15 @@ def test_property_raw_and_normalized_exclusions_match_the_same_papers(
     normalized_names = frozenset(normalize_publisher_name(name) for name in names)
 
     assert raw.names == normalized_names
-    assert raw.matches((), paper_names) == any(
+    assert raw.matches((), paper_names, journal_issn_l=None) == any(
         normalize_publisher_name(name) in normalized_names for name in paper_names
     )
     for name in names:
-        assert raw.matches((), (name,)) is True
+        assert raw.matches((), (name,), journal_issn_l=None) is True
     # ID 也一樣（#118 審查 G4 補的斷言）：建立時正規化成和比對論文 ID 時同一個鍵，原字串對得上。
     assert raw.ids == frozenset(_expected_id_key(value) for value in ids)
     for value in ids:
-        assert raw.matches((value,), ()) is True
+        assert raw.matches((value,), (), journal_issn_l=None) is True
 
 
 def _expected_id_key(value: str) -> str:
@@ -827,7 +834,7 @@ def test_exclusion_written_with_separator_matches_the_composed_name() -> None:
     exclusions = PublisherExclusions(ids=frozenset(), names=frozenset({_RECOMPOSING_NAME}))
 
     assert exclusions.names == frozenset({_SYLLABLE})
-    assert exclusions.matches((), (_SYLLABLE,)) is True
+    assert exclusions.matches((), (_SYLLABLE,), journal_issn_l=None) is True
     assert PublisherExclusions(ids=frozenset(), names=exclusions.names) == exclusions
 
 

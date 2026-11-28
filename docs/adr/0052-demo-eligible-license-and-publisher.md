@@ -92,7 +92,7 @@ Kevin 2026-11-19 決定：授權只看**出版社自己那一版**（OpenAlex �
 
 - **鍵名**：`config/demo_publishers.yaml` 多一個清單 `excluded_journals`，每筆 `issn_l`、`name`（只給人看）、`note`。先放一筆：IEEE Transactions on Engineering Management，ISSN-L `0018-9391`（Kevin 2026-11-20 用唯讀查詢從資料庫查到，同「更新（2026-11-21）」那一次）。清單可以是空的或整個不寫（等於不依期刊排除，行為和加這一道之前完全一樣）；`excluded`（出版社）照舊至少一筆。
 - **正規化**：設定檔的 `issn_l` 與論文的期刊 ISSN-L 都經既有的 `normalize_issn_l`（有無連字號、小寫 x、`ISSN` 前綴都收）。設定檔寫錯格式時啟動檢查列出問題、不啟動；兩筆正規化後相同不算錯（合併成一筆）。`PublisherExclusions` 多一個欄位 `journal_issn_ls`（預設空的），建立時自己正規化（和名稱、ID 一樣），看不懂的丟 `ValueError`。類別不改名。
-- **判定**：`is_demo_eligible` 多收論文的期刊 ISSN-L（關鍵字參數 `journal_issn_l`，預設 None；2026-11-22 已改成必填，仍可傳 None，PR #127）；對到排除的期刊就是 False。其他判定一條都不變（授權、名稱是必要條件、出版社 ID 與名稱的比對）。
+- **判定**：`is_demo_eligible` 多收論文的期刊 ISSN-L（關鍵字參數 `journal_issn_l`，預設 None；2026-11-22 已改成必填，仍可傳 None，PR #127；2026-11-28 起 `PublisherExclusions.matches` 的 `journal_issn_l` 也改必填，Kevin 決定 K2=A）；對到排除的期刊就是 False。其他判定一條都不變（授權、名稱是必要條件、出版社 ID 與名稱的比對）。
 - **沒有期刊 ISSN-L**：這一道不算對上，結果照其他條件算。
 - **和出版社那一道的關係**：任一個（出版社 ID、出版社名稱、期刊 ISSN-L）對上就排除。
 - **寫入路徑**：判定仍然只有 `is_demo_eligible` 一份。`upsert_by_external_id` 帶解析出的 `journal_issn_l`；reparse 結束時的重判帶資料庫存下的 `paper.journal_issn_l`，仍然只往 false 改。不需要遷移（`journal_issn_l` 本來就存）。

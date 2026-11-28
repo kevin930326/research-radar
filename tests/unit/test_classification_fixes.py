@@ -281,6 +281,21 @@ def test_reason_allows_the_zero_width_joiner(reason: str) -> None:
     assert _check(reason=reason).reason == reason
 
 
+@pytest.mark.parametrize(
+    "reason",
+    ["\u200d", "\u200d\u200d", " \u200d ", "\u200d　", "　\u200d \u200d"],
+    ids=["joiner", "two-joiners", "spaces-around", "ideographic-space", "mixed"],
+)
+def test_reason_with_only_zero_width_joiners_and_spaces_counts_as_none(reason: str) -> None:
+    # 只剩零寬連接與空白，畫面上看起來是空的：當成沒寫，和回報中文重點的說明一樣（epic-4b K5）。
+    assert _check(reason=reason).reason is None
+
+
+def test_reason_with_a_zero_width_joiner_between_text_is_kept() -> None:
+    # 零寬連接夾在字中間（頭尾還有空白）：字照樣保留，只去掉前後空白。
+    assert _check(reason=" 跨\u200d平台 ").reason == "跨\u200d平台"
+
+
 # --- 目前的值 ---------------------------------------------------------------------------------
 
 PROVENANCE = Provenance(
