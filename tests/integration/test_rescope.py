@@ -187,16 +187,16 @@ def _add_to_library(database: Database, member_id: uuid.UUID, paper_id: uuid.UUI
 # 三種情況、符合的、沒有 DOI 的、EJIS 兩種合法前綴、JAIS 的 1jais 與 1cais。
 CASES: dict[str, tuple[str, str | None, bool]] = {
     # 名稱：（期刊, DOI, 套用正式前綴後的 in_scope）
-    "jais_cais": (JAIS, "10.17705/1cais.04501", False),
-    "jais_relc": (JAIS, "10.17705/1relc.00012", False),
-    "jais_proceedings": (JAIS, "10.18690/978-961-286-485-9.12", False),
-    "jais_researchgate": (JAIS, "10.13140/rg.2.2.12345.67890", False),
+    "jais_cais": (JAIS, "10.17705/1cais.0000.0001", False),
+    "jais_relc": (JAIS, "10.17705/1relc.0000.0001", False),
+    "jais_proceedings": (JAIS, "10.18690/978-0-00-000000-0.1", False),
+    "jais_researchgate": (JAIS, "10.13140/rg.0.0.00000.00001", False),
     "jais_fake": (JAIS, "10.1000/0000faketemporaryforimport", False),
-    "dss_ssrn": (DSS, "10.2139/ssrn.4123456", False),
-    "jais_real": (JAIS, "10.17705/1jais.00500", True),
-    "dss_real": (DSS, "10.1016/j.dss.2024.114200", True),
-    "ejis_tandf": (EJIS, "10.1080/0960085x.2024.2300001", True),
-    "ejis_palgrave": (EJIS, "10.1057/ejis.2014.1", True),
+    "dss_ssrn": (DSS, "10.2139/ssrn.0000001", False),
+    "jais_real": (JAIS, "10.17705/1jais.0000.0001", True),
+    "dss_real": (DSS, "10.1016/j.dss.0000.000001", True),
+    "ejis_tandf": (EJIS, "10.1080/0960085x.0000.0000001", True),
+    "ejis_palgrave": (EJIS, "10.1057/ejis.0000.0001", True),
     "isr_boundary": (ISR, "10.12870/isre.1", False),
     "jais_no_doi": (JAIS, None, True),
     "dss_no_doi": (DSS, None, True),
@@ -216,7 +216,7 @@ def _seed(database: Database, db: TestDatabase) -> tuple[dict[str, uuid.UUID], u
         count_in_snapshot(db, paper_id, snapshot)
     member = allow_member(SYSTEM, database, email=EMAIL_CANARY, display_name=NAME_CANARY)
     _add_to_library(database, member.member_id, ids["jais_cais"])
-    _add_relevant(db, "10.13140/rg.2.2.12345.67890")
+    _add_relevant(db, "10.13140/rg.0.0.00000.00001")
     return ids, snapshot
 
 
@@ -262,7 +262,11 @@ def test_preview_writes_nothing_and_reports_the_changes(
         doi = CASES[name][1]
         assert doi is not None
         assert doi in text
-    for kept in ("10.17705/1jais.00500", "10.1080/0960085x.2024.2300001", "10.1057/ejis.2014.1"):
+    for kept in (
+        "10.17705/1jais.0000.0001",
+        "10.1080/0960085x.0000.0000001",
+        "10.1057/ejis.0000.0001",
+    ):
         assert kept not in text
     for canary in (TITLE_CANARY, NAME_CANARY, EMAIL_CANARY, "Zq7"):
         assert canary not in text
@@ -364,7 +368,7 @@ def test_apply_marks_them_out_of_scope_once_and_keeps_everything_else(
 def test_relaxing_the_config_brings_them_back(db: TestDatabase, database: Database) -> None:
     ids, _ = _seed(database, db)
     # 部署後才寫入、一開始就被標掉的一篇：in_scope 與 lab_visible 都是 false、沒有快照。
-    late = _paper(database, 99, JAIS, "10.17705/1cais.09999", scope=REAL_SCOPE)
+    late = _paper(database, 99, JAIS, "10.17705/1cais.0000.0002", scope=REAL_SCOPE)
     assert _flags(db)[late] == (False, False)
     apply_rescope(SYSTEM, database, scope=REAL_SCOPE)
     assert _counted(db) == {ids[name] for name in CASES if name not in FLAGGED}
@@ -526,7 +530,7 @@ def test_weekly_apply_and_reparse_are_blocked_while_apply_rescope_holds_the_lock
     同一個做法）。
     """
     flagged = _paper(database, 1, JAIS, "10.17705/1cais.1")
-    run_id = _fetch_misq(database, [_work(1, "10.25300/misq/2022/16001")])
+    run_id = _fetch_misq(database, [_work(1, "10.25300/misq/0000/00001")])
     assert _staged_keys(db, run_id) == ["W600000001"]
     monkeypatch.setattr(rescope_service, "find_fetching_weekly_run", lambda *_: None)
     entered, release = _pause_before(monkeypatch, "create_audit_event")
@@ -681,6 +685,113 @@ def test_apply_rescope_waits_for_a_writer_that_holds_the_paper_and_reads_what_it
     assert execute(db, "SELECT journal_issn_l FROM paper") == [(DSS,)]
 
 
+def test_apply_is_refused_while_another_connection_holds_the_write_lock_then_succeeds(
+    db: TestDatabase, database: Database
+) -> None:
+    """另一條連線拿著寫入鎖（例如正在跑的 reparse）時，`apply_rescope` 丟 `RescopeBusyError`、什麼都
+    不寫；鎖放掉之後重跑就套用（第 2 輪修正 R1：M4 改寫時被換掉的那條，補回成獨立測試）。"""
+    paper_id = _paper(database, 1, JAIS, "10.17705/1cais.1")
+    before = _paper_table(db)
+    holder = Database(db.app_url, connect_timeout=5, pool_size=1)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hold() -> None:
+        with holder.session_lock(INGEST_WRITE_LOCK_KEY) as lock:
+            assert lock is not None
+            entered.set()
+            assert release.wait(30), "等太久：主執行緒沒有放行"
+
+    holding = _Background(hold)
+    holding.start()
+    try:
+        assert entered.wait(30)
+        with pytest.raises(RescopeBusyError):
+            apply_rescope(SYSTEM, database, scope=REAL_SCOPE)
+        assert _paper_table(db) == before
+        assert _audits(db) == []
+    finally:
+        release.set()
+        holding.join()
+    assert holding.error is None, holding.error
+
+    # 鎖放掉之後重跑就套用。
+    report = apply_rescope(SYSTEM, database, scope=REAL_SCOPE)
+    assert [c.paper_id for c in report.to_out_of_scope] == [paper_id]
+    assert _flags(db) == {paper_id: (False, True)}
+    assert [row[5] for row in _audits(db)] == [{"to_out_of_scope": 1, "to_in_scope": 0}]
+
+
+def test_apply_rescope_reads_a_doi_attached_by_a_writer_that_held_the_paper(
+    db: TestDatabase, database: Database
+) -> None:
+    """寫入者先鎖住一篇原本沒有 DOI 的論文、替它掛上不符合前綴的 DOI、還沒 commit；套用等它 commit
+    之後才讀，讀到新的 DOI：`in_scope` 維持 false，報表沒把它算成改回（第 2 輪修正 R2）。
+
+    這篇寫入時起始年是 2030（模擬設定改過），所以存下的是 false；套用用正式的追蹤範圍，如果讀到的
+    還是「沒有 DOI」，就會判成追蹤範圍內、把它改回 true（讀事實和鎖寫成同一句時就是這樣：等完鎖
+    之後 DOI 子查詢仍是等鎖前的快照）。"""
+    later = ScopeSettings(
+        REAL_SCOPE.journals, start_year=2030, doi_prefixes=REAL_SCOPE.doi_prefixes
+    )
+    paper_id = _paper(database, 1, JAIS, None, scope=later)
+    assert execute(db, "SELECT in_scope FROM paper") == [(False,)]
+    other = Database(db.app_url, connect_timeout=5, pool_size=2)
+    written = threading.Event()
+    release = threading.Event()
+    with_doi = ParsedPaper.model_validate(
+        {
+            "source": "openalex",
+            "fetched_at": T2,
+            "doi": "10.13140/rg.0.0.00000.00002",
+            "openalex_id": "W700000001",
+            "title": "Made-up study with a ResearchGate DOI",
+            "journal_issn_l": JAIS,
+            "publication_year": 2022,
+        }
+    )
+
+    def write() -> None:
+        with other.transaction() as connection:
+            upsert_by_external_id(
+                connection,
+                with_doi,
+                origin=PaperOrigin.TRACKED,
+                excluded_reason=None,
+                scope=REAL_SCOPE,
+            )
+            written.set()
+            assert release.wait(30), "等太久：主執行緒沒有放行"
+
+    writer = _Background(write)
+    rescope = _Background(lambda: apply_rescope(SYSTEM, database, scope=REAL_SCOPE))
+    writer.start()
+    try:
+        assert written.wait(30)
+        rescope.start()
+        _wait_until_a_backend_waits_on_a_lock(db)
+        assert rescope.is_alive()
+        # 寫入者還沒 commit：資料庫裡這篇仍沒有 DOI。
+        assert execute(
+            db, "SELECT count(*) FROM external_id WHERE paper_id = %s AND scheme = 'doi'", paper_id
+        ) == [(0,)]
+    finally:
+        release.set()
+        writer.join()
+        rescope.join()
+
+    assert writer.error is None, writer.error
+    assert rescope.error is None, rescope.error
+    assert rescope.result.to_in_scope == []
+    assert rescope.result.to_out_of_scope == []
+    assert rescope.result.no_doi_in_scope == 0
+    assert execute(db, "SELECT in_scope FROM paper") == [(False,)]
+    assert execute(
+        db, "SELECT value_norm FROM external_id WHERE paper_id = %s AND scheme = 'doi'", paper_id
+    ) == [("10.13140/rg.0.0.00000.00002",)]
+    assert [row[5] for row in _audits(db)] == [{"to_out_of_scope": 0, "to_in_scope": 0}]
+
+
 def test_a_failure_while_writing_the_audit_rolls_back_both_directions(
     db: TestDatabase, database: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -742,7 +853,7 @@ def test_paper_in_a_member_library_stays_there_after_it_is_marked(
 ) -> None:
     api = Api(database)
     # MISQ 名下、ResearchGate 的 DOI：部署前寫入、算數、有 AI 分類。
-    paper_id = create_paper(database, doi="10.13140/rg.2.2.77777", title="Made-up library paper")
+    paper_id = create_paper(database, doi="10.13140/rg.0.0.77777", title="Made-up library paper")
     insert_classification(db, paper_id, ["e_commerce"], ["experiment"])
     summary_id = insert_header(db, paper_id, "zh_summary", ZH_SUMMARY)
     snapshot = publish_snapshot(db)
@@ -818,8 +929,8 @@ def test_first_weekly_update_applies_the_real_prefixes(
     # 沒有 DOI 的每週更新本來就不收（`domain/collection.py`），所以這條路一定有 DOI；第 3 篇照舊
     # 不進暫存表，證明行為不變。
     works = [
-        _work(1, "10.25300/misq/2022/16001"),
-        _work(2, "10.13140/rg.2.2.10001"),
+        _work(1, "10.25300/misq/0000/00001"),
+        _work(2, "10.13140/rg.0.0.10001"),
         _work(3, None),
     ]
     records = [

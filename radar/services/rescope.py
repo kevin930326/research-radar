@@ -1,16 +1,20 @@
 """重算追蹤範圍：`radar rescope`（ADR-0011「哪些論文算數」第 1 點、ADR-0065）。
 
 依目前的設定（期刊清單、起始年、DOI 前綴）重算每篇既有論文的 `in_scope`。判定只經
-`domain/scope.is_in_scope`（`domain/rescope.rescoped_in_scope`），用存下的期刊、出版年與 DOI；
+`domain/scope.is_in_scope_for_dois`（`domain/rescope.rescoped_in_scope`；寫入論文時也用它），用存下的期刊、
+出版年與 DOI；
 不讀原始資料、不連任何外部來源、不改摘要與書目（這是和 `radar reparse` 的分工，ADR-0065）。
 
 - `preview_rescope`（試跑）：一個唯讀、REPEATABLE READ 的交易讀完所有論文，回報表；什麼都不寫。
 - `apply_rescope`（套用）：照 `radar reparse` 先拿寫入鎖（`INGEST_WRITE_LOCK_KEY` 的獨佔 session
   級 advisory lock，拿不到就失敗）；每週更新正在抓取（有 `fetching` 的 `weekly_run`）時也拒絕。
-  讀論文時用 `SELECT … FOR UPDATE OF paper` 把每一頁的論文列鎖到交易結束
+  讀論文時用 `SELECT … FOR NO KEY UPDATE OF paper` 把每一頁的論文列鎖到交易結束
   （`repo/papers.list_scope_facts(lock=True)`）：寫入鎖只擋得住每週更新與 reparse，之後若有別的
-  寫入路徑沒拿寫入鎖（例如 Epic 6 的上傳），改既有論文前也一定先鎖論文列
-  （`upsert_by_external_id` 第 2 點），所以兩邊會排隊，套用不會依讀到之後被改掉的舊資料寫錯。
+  寫入路徑沒拿寫入鎖（例如 Epic 6 的上傳），改既有論文前也一定先用 `FOR UPDATE` 鎖論文列
+  （`upsert_by_external_id` 第 2 點）；`FOR NO KEY UPDATE` 和 `FOR UPDATE` 互斥，所以兩邊會排隊，
+  套用不會依讀到之後被改掉的舊資料寫錯。用 `FOR NO KEY UPDATE`、不用 `FOR UPDATE`：它不擋外鍵
+  檢查的 `FOR KEY SHARE`，套用期間成員加文獻庫這類只新增「指向論文」的列不用排隊（AI 結果、向量的
+  寫入自己會先 `FOR UPDATE` 鎖論文列，仍會等套用 commit）。
   鎖論文列的順序是 id 由小到大；一個交易寫很多篇、順序不固定的寫入者和它仍可能死結，PostgreSQL
   會退回其中一個，退回的那個整個重跑即可（每週更新與 reparse 有寫入鎖，不會和它同時跑）。
   在**一個交易**裡重算 → 只改值會變的列的 `in_scope`（「實驗室看得到」的欄位怎麼跟著改見

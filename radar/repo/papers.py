@@ -1438,15 +1438,18 @@ def list_scope_facts(
     """依論文 id 順序讀一頁（`after_id` 之後、最多 `limit` 篇）重算 `in_scope` 要的欄位：存下的
     `journal_issn_l`、`publication_year`、`in_scope`、這篇所有 DOI（排序過），以及報表用的三個
     布林值（在不在 `counted_paper`、在不在任何成員的文獻庫、是不是評估題組的正解）。`radar rescope`
-    用（ADR-0065）；判定由呼叫端經 `domain/scope.is_in_scope` 算，這裡不判斷。
+    用（ADR-0065）；判定由呼叫端經 `domain/scope.is_in_scope_for_dois` 算，這裡不判斷。
 
     所有論文都讀（不分 `origin`）。不數篇數、不讀標題，也不帶是哪位成員的文獻庫。
 
-    `lock=True`（`radar rescope --apply` 用）：先用 `SELECT … FOR UPDATE OF paper` 依 id 順序鎖住
-    這一頁的論文列（鎖到呼叫端的交易結束），再用**下一句**讀這幾篇的事實。改既有論文的寫入
-    （`upsert_by_external_id` 第 2 點）一定先鎖論文列，所以讀完到 commit 之間沒有人改得了這幾篇的
-    期刊、出版年、`in_scope` 或替它掛 DOI；鎖之前別人已經拿著鎖的，這裡等它 commit，下一句
-    （READ COMMITTED 每句重新拿快照）讀到的就是它寫完的樣子。`lock=False`（試跑）不鎖。
+    `lock=True`（`radar rescope --apply` 用）：先用 `SELECT … FOR NO KEY UPDATE OF paper` 依 id 順序
+    鎖住這一頁的論文列（鎖到呼叫端的交易結束），再用**下一句**讀這幾篇的事實。改既有論文的寫入
+    （`upsert_by_external_id` 第 2 點）一定先用 `FOR UPDATE` 鎖論文列，和 `FOR NO KEY UPDATE` 互斥，
+    所以讀完到 commit 之間沒有人改得了這幾篇的期刊、出版年、`in_scope` 或替它掛 DOI；鎖之前別人
+    已經拿著鎖的，這裡等它 commit，下一句（READ COMMITTED 每句重新拿快照）讀到的就是它寫完的樣子。
+    不用 `FOR UPDATE`：`FOR NO KEY UPDATE` 不擋外鍵檢查的 `FOR KEY SHARE`，套用期間新增指向這幾篇的
+    列（例如成員加文獻庫）不用等；之後的 `update_papers_*_of_scope` 只改 `in_scope`、`lab_visible`
+    （不在任何唯一索引裡），也只要這一級的鎖。`lock=False`（試跑）不鎖。
 
     Raises:
         TypeError: `viewer` 不是 `SystemViewer`。
@@ -1463,7 +1466,7 @@ def list_scope_facts(
             connection.execute(
                 text(
                     f"SELECT paper.id FROM paper WHERE {visible}{after}"
-                    " ORDER BY paper.id LIMIT :limit FOR UPDATE OF paper"
+                    " ORDER BY paper.id LIMIT :limit FOR NO KEY UPDATE OF paper"
                 ),
                 {"after_id": after_id, "limit": limit},
             ).scalars()
@@ -1516,10 +1519,10 @@ def list_scope_facts(
 def update_papers_out_of_scope(connection: Connection, paper_ids: Sequence[uuid.UUID]) -> int:
     """把這幾篇的 `in_scope` 從 true 改成 false；回傳改了幾篇（`radar rescope --apply`，ADR-0065）。
 
-    哪幾篇要改由呼叫端經 `is_in_scope` 算好，這裡不判斷。`WHERE in_scope`：原本就是 false 的不動。
-    `lab_visible` 不動（設為真之後不改回去：實驗室成員本來看得到的照舊看得到）、`first_snapshot_id`
-    不動、`updated_at` 也不動（和 ADR-0052 第 9 點重判 `demo_eligible` 同一個先例：只寫這一欄）。
-    在呼叫端開好的交易裡做，不 commit。
+    哪幾篇要改由呼叫端經 `is_in_scope_for_dois` 算好，這裡不判斷。`WHERE in_scope`：原本就是 false
+    的不動。`lab_visible` 不動（設為真之後不改回去：實驗室成員本來看得到的照舊看得到）、
+    `first_snapshot_id` 不動、`updated_at` 也不動（和 ADR-0052 第 9 點重判 `demo_eligible` 同一個
+    先例：只寫這一欄）。在呼叫端開好的交易裡做，不 commit。
     """
     if not paper_ids:
         return 0
@@ -1534,10 +1537,10 @@ def update_papers_into_scope(connection: Connection, paper_ids: Sequence[uuid.UU
     """把這幾篇的 `in_scope` 從 false 改成 true，`lab_visible` 一起設成 true（CHECK
     `in_scope_implies_lab_visible`）；回傳改了幾篇（`radar rescope --apply`，ADR-0065）。
 
-    哪幾篇要改由呼叫端經 `is_in_scope` 算好，這裡不判斷。`WHERE NOT in_scope`：原本就是 true 的
-    不動。`first_snapshot_id` 不動（指向已發佈快照的立刻回到 `counted_paper`；還沒有著落的等下一次
-    每週更新指定）、`updated_at` 也不動（同 `update_papers_out_of_scope`）。在呼叫端開好的交易裡做，
-    不 commit。
+    哪幾篇要改由呼叫端經 `is_in_scope_for_dois` 算好，這裡不判斷。`WHERE NOT in_scope`：原本就是
+    true 的不動。`first_snapshot_id` 不動（指向已發佈快照的立刻回到 `counted_paper`；還沒有著落的
+    等下一次每週更新指定）、`updated_at` 也不動（同 `update_papers_out_of_scope`）。在呼叫端開好的
+    交易裡做，不 commit。
     """
     if not paper_ids:
         return 0

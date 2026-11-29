@@ -76,32 +76,32 @@ SETTINGS = ScopeSettings(
     ("journal", "doi", "expected"),
     [
         # 情況一：JAIS 名下、AIS 別本期刊的 DOI。
-        (JAIS, "10.17705/1cais.04501", False),
-        (JAIS, "10.17705/1relc.00012", False),
-        (JAIS, "10.17705/3jmwa.000077", False),
+        (JAIS, "10.17705/1cais.0000.0001", False),
+        (JAIS, "10.17705/1relc.0000.0001", False),
+        (JAIS, "10.17705/3jmwa.0000.0001", False),
         # JAIS 自己的。
-        (JAIS, "10.17705/1jais.00500", True),
+        (JAIS, "10.17705/1jais.0000.0001", True),
         # 情況二：JAIS 名下、典藏庫／研討會論文集／ResearchGate／假 DOI。
-        (JAIS, "10.18690/978-961-286-485-9.12", False),
-        (JAIS, "10.13140/rg.2.2.12345.67890", False),
-        (JAIS, "10.24451/arbor.12345", False),
+        (JAIS, "10.18690/978-0-00-000000-0.1", False),
+        (JAIS, "10.13140/rg.0.0.00000.00001", False),
+        (JAIS, "10.24451/arbor.0000.0001", False),
         (JAIS, "10.1000/0000faketemporaryforimport", False),
         # 情況三：其他期刊名下、不是出版社前綴。
-        (DSS, "10.2139/ssrn.4123456", False),
+        (DSS, "10.2139/ssrn.0000001", False),
         (ISR, "10.18154/rwth-0000-00001", False),
         # DOI 符合。
-        (DSS, "10.1016/j.dss.2024.114200", True),
+        (DSS, "10.1016/j.dss.0000.000001", True),
         (ISR, "10.1287/isre.0000.0001", True),
         # EJIS 兩種合法前綴都算。
-        (EJIS, "10.1080/0960085x.2024.2300001", True),
-        (EJIS, "10.1057/ejis.2014.1", True),
+        (EJIS, "10.1080/0960085x.0000.0000001", True),
+        (EJIS, "10.1057/ejis.0000.0001", True),
         (EJIS, "10.1111/ejis.1", False),
         # 前綴邊界：10.12870 不是 10.1287。
         (ISR, "10.12870/isre.1", False),
         (ISR, "10.128/isre.1", False),
         # 大小寫不分（DOI 與前綴都只轉 ASCII 小寫）。
-        (JAIS, "10.17705/1JAIS.00500", True),
-        (JAIS, "10.17705/1CAIS.04501", False),
+        (JAIS, "10.17705/1JAIS.0000.0001", True),
+        (JAIS, "10.17705/1CAIS.0000.0001", False),
         # 沒設前綴的期刊不檢查 DOI。
         (MISQ, "10.9999/anything", True),
         # 沒有 DOI：和加規則之前一樣。
@@ -141,9 +141,9 @@ def test_default_settings_check_no_doi() -> None:
         ("10.1287/isre.1", "10.1287", True),
         ("10.12870/isre.1", "10.1287", False),
         ("10.1287/isre.1", "10.12870", False),
-        ("10.17705/1jais.00500", "10.17705/1jais", True),
-        ("10.17705/1cais.04501", "10.17705/1jais", False),
-        ("10.17705/1jais.00500", "10.17705", True),
+        ("10.17705/1jais.0000.0001", "10.17705/1jais", True),
+        ("10.17705/1cais.0000.0001", "10.17705/1jais", False),
+        ("10.17705/1jais.0000.0001", "10.17705", True),
         ("10.1287/ISRE.1", "10.1287", True),
         ("10.17705/1JAIS.1", "10.17705/1jais", True),
         ("10.17705/1jais.1", "10.17705/1JAIS", True),
@@ -154,8 +154,8 @@ def test_doi_matches_prefix(doi: str, prefix: str, expected: bool) -> None:
 
 
 def test_doi_registrant() -> None:
-    assert doi_registrant("10.17705/1jais.00500") == "10.17705"
-    assert doi_registrant("10.18690/978-961-286-485-9.12") == "10.18690"
+    assert doi_registrant("10.17705/1jais.0000.0001") == "10.17705"
+    assert doi_registrant("10.18690/978-0-00-000000-0.1") == "10.18690"
     assert doi_registrant("10.1000.10/x/y") == "10.1000.10"
     assert doi_registrant("10.1287/ISRE") == "10.1287"
 
@@ -320,11 +320,13 @@ def test_rescoped_in_scope_any_doi_matches() -> None:
 
 def test_plan_and_render_report() -> None:
     facts = [
-        _facts(1, JAIS, ("10.17705/1cais.04501",), in_scope=True, counted=True, in_library=True),
-        _facts(2, JAIS, ("10.17705/1relc.00012",), in_scope=True, counted=True),
+        _facts(
+            1, JAIS, ("10.17705/1cais.0000.0001",), in_scope=True, counted=True, in_library=True
+        ),
+        _facts(2, JAIS, ("10.17705/1relc.0000.0001",), in_scope=True, counted=True),
         _facts(3, JAIS, ("10.13140/rg.2.2.1",), in_scope=True, eval_relevant=True),
-        _facts(4, DSS, ("10.2139/ssrn.4123456",), in_scope=True),
-        _facts(5, JAIS, ("10.17705/1jais.00500",), in_scope=True),
+        _facts(4, DSS, ("10.2139/ssrn.0000001",), in_scope=True),
+        _facts(5, JAIS, ("10.17705/1jais.0000.0001",), in_scope=True),
         # 沒有 DOI、在追蹤範圍內：不變，只列數字。
         _facts(6, DSS, (), in_scope=True),
         # 之前被標掉、現在符合：變回算數。
@@ -360,10 +362,10 @@ def test_plan_and_render_report() -> None:
     # 每一篇的 DOI，依期刊 key、前綴、DOI 排序。
     listed = [line for line in lines if line.startswith("   ") and "/" in line]
     assert listed == [
-        "   dss（0167-9236）　10.2139/ssrn.4123456",
+        "   dss（0167-9236）　10.2139/ssrn.0000001",
         "   jais（1536-9323）　10.13140/rg.2.2.1",
-        "   jais（1536-9323）　10.17705/1cais.04501",
-        "   jais（1536-9323）　10.17705/1relc.00012",
+        "   jais（1536-9323）　10.17705/1cais.0000.0001",
+        "   jais（1536-9323）　10.17705/1relc.0000.0001",
         "   isr（1047-7047）　10.1287/isre.0000.0001",
     ]
     assert "稽核事件" not in text
@@ -438,6 +440,11 @@ def test_no_doi_count_uses_the_stored_in_scope() -> None:
     assert [c.paper_id.int for c in report.to_out_of_scope] == [1, 4]
     lines = render_rescope_report(report, {DSS: "dss"})
     assert "4. 追蹤期刊裡沒有 DOI、in_scope 為真（不檢查 DOI，行為不變）：2" in lines
+    # 第 3 篇存下 false、重算後會變 true（列在第 2 項），但第 4 項照存下的值不算它；第 1 篇存下
+    # true、重算後會變 false，第 4 項照存下的值算它。各自單獨一組時，用重算後的值就會數錯。
+    assert [c.paper_id.int for c in report.to_in_scope] == [3]
+    assert plan_rescope([facts[2]], later).no_doi_in_scope == 0
+    assert plan_rescope([facts[0]], later).no_doi_in_scope == 1
 
 
 def test_each_registrant_of_a_paper_is_counted_once_and_the_total_is_per_paper() -> None:

@@ -34,8 +34,8 @@
 2. **判定（全專案唯一）**：`is_in_scope(期刊, 出版年, 設定, *, doi)`。`doi` 是**必填**的關鍵字參數（可以傳 None）：有預設值會讓新的呼叫端忘了帶。規則是原本的兩個條件**而且**（`doi` 是 None，或那本期刊沒設前綴，或 DOI 符合其中一個前綴）。**沒有 DOI 的論文行為和以前完全一樣。** 比對（`domain/scope.doi_matches_prefix`）：前綴沒有 `/`（`10.1287`）→ DOI 第一個 `/` 前面那段要完全相同（`10.12870/…` 不算）；前綴有 `/`（`10.17705/1jais`）→ DOI 以它開頭就算（`10.17705/1cais…` 不算）。大小寫不分。`ScopeSettings` 多一個 `doi_prefixes`（依 ISSN-L，預設空的＝不檢查任何期刊）；`JournalsConfig.scope_settings()` 與 `DomainConfig.scope_settings()` 都帶。
 3. **新資料**：`repo/papers.upsert_by_external_id` 用這篇論文**寫完之後保有的全部 DOI** 判定（`domain/scope.is_in_scope_for_dois`：任一個符合就算、都沒有 DOI 時照 `doi=None`；`radar rescope` 的重算也只經它）。新論文是這筆資料帶的 DOI；既有論文是已經存下的 DOI ∪ 這次認領到的，在鎖住論文列、認領完識別碼之後、寫論文之前算（鎖的順序不變）。每週更新（第一次匯入就是第一次每週更新）與 `radar reparse` 都經過它、都用 `DomainConfig.scope_settings()`（worker 的 `load_scope`、CLI 的 `reparse`）。STALE 照舊什麼都不寫；`lab_visible`＝原本的值 OR `in_scope` OR expansion；`first_snapshot_id` 照舊只指給 `in_scope` 的論文。
 4. **既有資料：`radar rescope`**。
-   - 預設是**試跑**：一個唯讀、REPEATABLE READ 的交易讀完所有論文（不分 `origin`），用存下的 `journal_issn_l`、`publication_year` 與這篇所有 DOI 重算完整的 `is_in_scope`（期刊清單、起始年、DOI 前綴），印報表、不寫任何東西（也不寫稽核）。
-   - 加 `--apply` 才寫：照 `radar reparse` 先拿寫入鎖（拿不到、或每週更新正在抓取，就拒絕、不寫）；讀論文時用 `SELECT … FOR UPDATE OF paper` 把每一頁的論文列鎖到交易結束（試跑不鎖）。寫入鎖只擋得住每週更新與 reparse；改既有論文的寫入（`upsert_by_external_id`）一定先鎖論文列，所以之後若有沒拿寫入鎖的寫入路徑（例如 Epic 6 的上傳），也會和套用排隊：套用讀完到 commit 之間別人改不了這幾篇的期刊、出版年、`in_scope` 或替它掛 DOI；別人先拿著鎖的，套用等它 commit 再讀（讀事實的那一句在鎖住之後另外執行，讀得到它寫完的樣子）。**一個交易**裡重算 → 只改值會變的列的 `in_scope`（false → true 時 `lab_visible` 一起設成 true，CHECK `in_scope_implies_lab_visible`；true → false 時 `lab_visible` 不動）→ 寫一筆稽核（`rescope_papers`、系統身分，`detail` 只有兩個篇數）。不寫 `first_snapshot_id`、`updated_at` 或其他欄位（`updated_at` 照 ADR-0052 第 9 點重判 `demo_eligible` 的先例不動）。跑第二次不會再改任何列，仍記一筆 0 的稽核。套用後印同一份報表、標明「已套用」。
+   - 預設是**試跑**：一個唯讀、REPEATABLE READ 的交易讀完所有論文（不分 `origin`），用存下的 `journal_issn_l`、`publication_year` 與這篇所有 DOI 重算完整的判定（`is_in_scope_for_dois`：期刊清單、起始年、DOI 前綴，任一個 DOI 符合就算），印報表、不寫任何東西（也不寫稽核）。
+   - 加 `--apply` 才寫：照 `radar reparse` 先拿寫入鎖（拿不到、或每週更新正在抓取，就拒絕、不寫）；讀論文時用 `SELECT … FOR NO KEY UPDATE OF paper` 把每一頁的論文列鎖到交易結束（試跑不鎖）。寫入鎖只擋得住每週更新與 reparse；改既有論文的寫入（`upsert_by_external_id`）一定先用 `FOR UPDATE` 鎖論文列，和 `FOR NO KEY UPDATE` 互斥，所以之後若有沒拿寫入鎖的寫入路徑（例如 Epic 6 的上傳），也會和套用排隊：套用讀完到 commit 之間別人改不了這幾篇的期刊、出版年、`in_scope` 或替它掛 DOI；別人先拿著鎖的，套用等它 commit 再讀（讀事實的那一句在鎖住之後另外執行，讀得到它寫完的樣子）。**一個交易**裡重算 → 只改值會變的列的 `in_scope`（false → true 時 `lab_visible` 一起設成 true，CHECK `in_scope_implies_lab_visible`；true → false 時 `lab_visible` 不動）→ 寫一筆稽核（`rescope_papers`、系統身分，`detail` 只有兩個篇數）。不寫 `first_snapshot_id`、`updated_at` 或其他欄位（`updated_at` 照 ADR-0052 第 9 點重判 `demo_eligible` 的先例不動）。跑第二次不會再改任何列，仍記一筆 0 的稽核。套用後印同一份報表、標明「已套用」。
    - 報表只印 DOI 與數字（不印標題、不印任何成員資料）：會從算數變成不算數的、會變回算數的（每本期刊×DOI 登記者前綴、合計；一篇有兩個以上不同前綴時每個前綴各算一次、合計照篇數，這時分組下面多印一行說明）；前者裡目前在 `counted_paper` 的、在至少一位成員文獻庫裡的、是評估題組正解的；追蹤期刊裡沒有 DOI、**存下的** `in_scope` 為真的（不用重算後的值：試跑還沒寫入）；有兩個以上 DOI 的；每一篇的 DOI。
 5. **同一個標題兩篇**（例：ISR 名下一篇典藏庫的 `10.18154/…` 與一篇出版社的 `10.1287/…`）：前綴規則把典藏版標掉，正式版還在 `counted_paper`；不另外做「合併重複」。
 
@@ -54,7 +54,7 @@
 ## 理由
 
 - B 只動一個判定函式與一個新指令，不改 schema、不改 view、不改 API 形狀，而且「看得到」的規則照既有的「追蹤範圍外」走，不用為這一類另外寫規則。
-- 判定只有 `is_in_scope` 一份（AD-5），試跑報表也呼叫同一個純函式（不在 SQL 另寫一份比對），套用和新資料兩條路不會算出不一樣的結果。
+- 判定只有 `domain/scope.py` 一份（`is_in_scope`，多個 DOI 時 `is_in_scope_for_dois` 逐一呼叫它；AD-5），試跑報表也呼叫同一個純函式（不在 SQL 另寫一份比對），套用和新資料兩條路不會算出不一樣的結果。
 - `doi` 必填：上一輪的教訓是「有預設值會讓新的呼叫端忘了帶」，必填時漏帶在型別檢查與執行時都會失敗。
 - 試跑預設、`--apply` 才寫：前綴表是推的初稿，先讓 Kevin 看報表再寫。
 
@@ -70,6 +70,7 @@
 - **一篇有兩個以上 DOI 時任一個符合就算符合**（`external_id` 只有 `(scheme, value_norm)` 唯一，理論上可能）；報表另外印有幾篇是這種情況。
 - **寫入與重算看的是同一組 DOI**：`upsert_by_external_id` 用這篇寫完之後保有的全部 DOI（已存的 ∪ 這次認領到的），不只看這筆來源資料帶的那一個。來源資料沒有 DOI、而資料庫裡那篇有一個不符合的 DOI 時，reparse 重寫後仍是追蹤範圍外；這次帶來的 DOI 不符合、但存下的另一個符合時，判成追蹤範圍內。兩種都和 `rescope` 的結論相同。STALE、「識別碼分屬兩篇」、「同一種識別碼對不上」照舊什麼都不寫。
 - **套用和沒拿寫入鎖的寫入者會死結的情況**：套用依 id 由小到大鎖論文列；一個交易寫很多篇、順序不固定的寫入者（沒拿寫入鎖時）可能和它死結，PostgreSQL 會退回其中一個，被退回的整個重跑即可。每週更新與 reparse 有寫入鎖，不會和它同時跑。
+- **套用期間別的寫入要等多久**：套用鎖論文列用 `FOR NO KEY UPDATE`、不用 `FOR UPDATE`。差別在外鍵：新增一筆指向論文的列（成員加文獻庫、`llm_ledger` 等）時 PostgreSQL 會對論文列拿 `FOR KEY SHARE`，它和 `FOR UPDATE` 衝突、和 `FOR NO KEY UPDATE` 不衝突，所以這類新增不用等套用。和 `FOR UPDATE` 互斥這點不變：改既有論文的 `upsert_by_external_id`、AI 結果切換（`repo/papers.find_paper_llm_source(for_update=True)`）、向量寫入（`repo/embeddings`）都先用 `FOR UPDATE` 鎖論文列，仍會等套用 commit（一篇一個短交易，只是等，不會死結）。套用自己的 `UPDATE` 只改 `in_scope`、`lab_visible`（不在任何唯一索引裡），PostgreSQL 也只拿 `FOR NO KEY UPDATE`，不會升級。
 - **前綴表是推的初稿**，要用試跑報表核對；期刊沒設前綴＝不檢查。
 - 期刊不在設定裡（被拿掉的期刊）的論文，報表的期刊 key 印「（設定沒有）」。
 
