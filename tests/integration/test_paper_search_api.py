@@ -784,6 +784,78 @@ def test_query_read_error_after_200_headers_is_unavailable_and_recorded_without_
     assert execute(db, "SELECT count(*) FROM embedding_quota_hold") == [(0,)]
 
 
+# 收到 200、內容卻不能用的幾種（epic-4e PR B）。回應是測試自己編的假內容；每一種都帶一段記號，
+# 用來確認日誌沒有記回應內容。gzip 的內容用串流給，讀內容時才解不開（和真的網路回應一樣；見
+# tests/unit/test_workers_ai_query_limits.py）。
+_BODY_MARKER = "distinctive-response-body"
+_UNUSABLE_200: dict[str, Callable[[], httpx2.Response]] = {
+    "gzip": lambda: httpx2.Response(
+        200, headers={"Content-Encoding": "gzip"}, content=iter([_BODY_MARKER.encode()])
+    ),
+    "not-json": lambda: httpx2.Response(200, content=_BODY_MARKER.encode()),
+    "envelope": lambda: httpx2.Response(
+        200,
+        json={
+            "result": {"data": [[1.0] + [0.0] * 7]},
+            "success": False,
+            "errors": [{"code": 1, "message": _BODY_MARKER}],
+        },
+    ),
+    "dimensions": lambda: httpx2.Response(
+        200,
+        json={
+            "result": {"data": [[1.0] * 7]},
+            "success": True,
+            "errors": [],
+            "messages": [_BODY_MARKER],
+        },
+    ),
+    "zero": lambda: httpx2.Response(
+        200,
+        json={
+            "result": {"data": [[0.0] * 8]},
+            "success": True,
+            "errors": [],
+            "messages": [_BODY_MARKER],
+        },
+    ),
+}
+
+
+@pytest.mark.usefixtures("_no_retry_wait")
+@pytest.mark.parametrize("kind", list(_UNUSABLE_200))
+def test_query_unusable_200_is_unavailable_and_recorded_without_status(
+    db: TestDatabase, database: Database, published: uuid.UUID, kind: str
+) -> None:
+    # epic-4e PR B（Kevin 2026-11-29 選 K-4b-1 乙）：收到 200、內容卻不能用（解壓縮失敗、不是 JSON、
+    # 信封或維度不合格、全 0）：API 照舊回 503 `search_embedding_unavailable`；`api_call` 記一列
+    # unreachable、沒有狀態碼（原本是 succeeded／200）；不重試；占用清乾淨。日誌不記回應內容，
+    # 和「連不上」分得開的是警告日誌的 `error_code`。
+    trust_papers(database, db, published, 1)
+    clock = _FakeClock()
+    sent: list[int] = []
+
+    def unusable(request: httpx2.Request) -> httpx2.Response:
+        sent.append(1)
+        return _UNUSABLE_200[kind]()
+
+    api = Api(database, search_setup(_workers_ai(unusable, clock, SHORT_QUERY), SHORT_QUERY))
+
+    with capture_logs() as logs:
+        problem(api.get([("q", "trust distinctivequeryterm")]), UNAVAILABLE_503)
+
+    assert len(sent) == 1
+    assert api_calls(db) == [("embed_query", "unreachable", None)]
+    assert execute(db, "SELECT count(*) FROM embedding_quota_hold") == [(0,)]
+    # 日誌不記回應內容、查詢字、token、account id（Codex 審查 epic-4e B M3 補）。
+    for secret in (_BODY_MARKER, "distinctivequeryterm", FAKE_TOKEN, FAKE_ACCOUNT):
+        assert secret not in repr(logs)
+    warnings = [entry for entry in logs if entry.get("event", "").startswith("查詢向量沒有轉成功")]
+    assert [(entry["error_code"], entry["http_status"]) for entry in warnings] == [
+        ("embed_response_invalid", None)
+    ]
+
+
 def test_without_cloudflare_keys_search_is_unavailable_and_similar_still_works(
     db: TestDatabase, database: Database, published: uuid.UUID
 ) -> None:
