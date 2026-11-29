@@ -188,6 +188,7 @@ actual_hours:
   - {round: "epic-4a＋epic-4a2", stories: "4.1、4.3（後端部分）、4.4", estimate_h: 6, elapsed_h: 15, kevin_h_low: 0.25, kevin_h_high: 0.5, rough: true}
   - {round: epic-3o, stories: "前端小修：409 清草稿、手機篩選底部列蓋住焦點（PR 168、169，不是 Story）", estimate_h: null, elapsed_h: 1.5, kevin_h_low: 0.15, kevin_h_high: 0.2, rough: true}
   - {round: epic-4b, stories: "後端小修六件（PR 170～175，不是 Story）", estimate_h: null, elapsed_h: 3, kevin_h_low: 0.15, kevin_h_high: 0.2, rough: true}
+  - {round: "epic-4d＋epic-4d2", stories: "DOI 不符合期刊前綴的論文標成不算數、radar rescope 試跑／套用（PR 177，不是 Story）", estimate_h: null, elapsed_h: 3.5, kevin_h_low: 0.5, kevin_h_high: 0.7, rough: true}
 
 generated: 11-14-2026 03:46
 last_updated: 11-17-2026 03:10
