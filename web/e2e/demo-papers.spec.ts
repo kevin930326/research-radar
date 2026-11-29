@@ -846,6 +846,70 @@ test.describe("demo paper list: filter menu layout", () => {
     });
   }
 
+  test("phone: moving through the sheet with Tab, the gold focus ring is never cut by the fixed top or bottom bar", async ({ page, browserName }) => {
+    // epic-3o SUMMARY 第 5 節第 2 項（Kevin 選 A）：只量元件本身時，捲出來之後往外 4px 的金色外框（寬 1px）貼著固定那一列、
+    // 被切掉一截。量的時候連外框一起算（MobileFilters.tsx 的 FOCUS_RING）。外框的寬與外擴照 styles.css 的 :focus-visible 讀出來。
+    const forward = browserName === "webkit" ? "Alt+Tab" : "Tab";
+    const backward = browserName === "webkit" ? "Alt+Shift+Tab" : "Shift+Tab";
+    await open(page, "?topic=erp", PHONE);
+    await page.getByRole("button", { name: fill(text("search:search.mobile.filterCount"), { count: 1 }), exact: true }).click();
+    const sheet = page.getByRole("dialog");
+    await sheet.getByRole("button", { name: text("search:search.filter.topic") }).click();
+    await expect(sheet.getByRole("checkbox", { name: text("paper:paper.classification.unclassified"), exact: true })).toBeAttached();
+    await page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined))));
+    const first = sheet.getByRole("button", { name: text("search:search.filter.journal") });
+    const last = sheet.getByRole("button", { name: fill(text("search:search.mobile.apply"), { count: count((at) => INDEX.topics[at]?.includes("erp") === true) }) });
+    /** 焦點所在的元件連外框被固定的頂部或底部那一列切掉多少；null 是完整看得到（頂部、底部裡面的元件不算）。 */
+    const cut = () =>
+      page.evaluate(() => {
+        const active = document.activeElement as HTMLElement;
+        const popup = active.closest<HTMLElement>("[role=dialog]")!;
+        const bars = [...popup.querySelectorAll<HTMLElement>("*")].filter((element) => getComputedStyle(element).position === "sticky");
+        const head = bars[0]!;
+        const foot = bars[bars.length - 1]!;
+        if (head.contains(active) || foot.contains(active)) return null;
+        const style = getComputedStyle(active);
+        const ring = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+        const box = active.getBoundingClientRect();
+        const top = head.getBoundingClientRect().bottom;
+        const bottom = foot.getBoundingClientRect().top;
+        // 已經捲到最上面（或最下面）就沒辦法再捲：捲動區第一格「期刊」在最上面時本來就緊貼頂部那一列，外框上緣會被蓋住，
+        // 要改版面的留白才能露出來（這一輪不改樣子，epic-3p SUMMARY 列給 Kevin）。這種情況不算捲動的錯。
+        const atTop = popup.scrollTop <= 0.5;
+        const atBottom = popup.scrollTop >= popup.scrollHeight - popup.clientHeight - 0.5;
+        const cutTop = box.top - ring < top - 0.5 && !atTop;
+        const cutBottom = box.bottom + ring > bottom + 0.5 && !atBottom;
+        if (!cutTop && !cutBottom) return null;
+        const label = (active.closest("label") ?? active).textContent?.trim() || active.getAttribute("aria-label");
+        return `${label} ring ${ring} ${Math.round(box.top - ring)}-${Math.round(box.bottom + ring)} (visible ${Math.round(top)}-${Math.round(bottom)})`;
+      });
+    const hidden: string[] = [];
+    let scrolled = 0;
+    let ringSeen = 0;
+    await first.focus();
+    for (const [key, end] of [
+      [forward, last],
+      [backward, first],
+    ] as const) {
+      for (let step = 0; step < 100; step += 1) {
+        await page.keyboard.press(key);
+        const where = await cut();
+        if (where !== null) hidden.push(`${key}: ${where}`);
+        scrolled = Math.max(scrolled, await sheet.evaluate((element) => element.scrollTop));
+        ringSeen = Math.max(ringSeen, await page.evaluate(() => {
+          const style = getComputedStyle(document.activeElement!);
+          return parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+        }));
+        if (await end.evaluate((element) => element === document.activeElement)) break;
+      }
+      await expect(end).toBeFocused();
+    }
+    // 真的捲動了、鍵盤焦點真的有外框（1＋4），這條才有測到。
+    expect(scrolled).toBeGreaterThan(0);
+    expect(ringSeen).toBe(5);
+    expect(hidden).toEqual([]);
+  });
+
   for (const how of ["keyboard", "mouse"] as const) {
     test(`phone: checking a second topic with the ${how} makes the bottom bar taller; ${how === "keyboard" ? "the focused topic is scrolled back into view above it" : "nothing extra is scrolled"}`, async ({ page, browserName }) => {
       // epic-3o PR B（epic-3n SUMMARY 第 6 節第 2 項）：勾到第二個主題時，底部那一列多出「任一個／同時符合」一行、往上長一截，

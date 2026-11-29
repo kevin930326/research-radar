@@ -97,9 +97,18 @@ interface FilterSheetProps {
 }
 
 /**
- * 焦點所在的元件被固定的頂部（`head`）或底部（`foot`）那一列蓋住多少，捲動區（`popup`）就往回（或往下）捲多少。
+ * 全站的鍵盤焦點外框（styles.css 的 `:focus-visible`：`outline: 1px`、`outline-offset: 4px`）往元件外面多畫的寬度。
+ * 量「有沒有被蓋住」時把它算進去，捲出來之後外框才不會被固定的那一列切掉（epic-3o SUMMARY 第 5 節第 2 項，Kevin 選 A；
+ * 和論文頁底部列的 scroll-padding-bottom 一樣，styles.css 的「再加焦點外框（1px）與外擴（4px）」）。改了外框要一起改。
+ */
+const FOCUS_RING_WIDTH = 1;
+const FOCUS_RING_OFFSET = 4;
+const FOCUS_RING = FOCUS_RING_WIDTH + FOCUS_RING_OFFSET;
+
+/**
+ * 焦點所在的元件（連外框）被固定的頂部（`head`）或底部（`foot`）那一列蓋住多少，捲動區（`popup`）就往回（或往下）捲多少。
  * 焦點移過來時（FilterSheet 的 onFocus）與底部那一列變高時（ResizeObserver）共用。
- * `footGrewBy`：底部那一列剛長高了多少。給了就只管「因為這次長高才被底部蓋住」的焦點（被蓋住的量不超過長高的量）：
+ * `footGrewBy`：底部那一列剛長高了多少。給了就只管「因為這次長高才被底部蓋住」的那一格（被蓋住的量不超過長高的量）：
  * 使用者自己把焦點捲出畫面、或焦點本來就在別處時不拉回來。
  */
 function revealFocused(popup: HTMLElement, head: HTMLElement, foot: HTMLElement, target: Element | null, footGrewBy?: number) {
@@ -110,15 +119,17 @@ function revealFocused(popup: HTMLElement, head: HTMLElement, foot: HTMLElement,
   // 放開時元件已經不在指頭底下，點擊就落空（epic-3n PR A 在本機 webkit 量到）。點的那一個本來就在看得到的地方。
   if (!target.matches(":focus-visible")) return;
   const box = target.getBoundingClientRect();
+  const boxTop = box.top - FOCUS_RING;
+  const boxBottom = box.bottom + FOCUS_RING;
   const top = head.getBoundingClientRect().bottom;
   const bottom = foot.getBoundingClientRect().top;
   if (footGrewBy !== undefined) {
-    const covered = box.bottom - bottom;
+    const covered = boxBottom - bottom;
     if (covered > 0 && covered <= footGrewBy + 0.5) popup.scrollTop += covered;
     return;
   }
-  if (box.top < top) popup.scrollTop -= top - box.top;
-  else if (box.bottom > bottom) popup.scrollTop += box.bottom - bottom;
+  if (boxTop < top) popup.scrollTop -= top - boxTop;
+  else if (boxBottom > bottom) popup.scrollTop += boxBottom - bottom;
 }
 
 /**
@@ -145,6 +156,8 @@ export function FilterSheet({ count, total, sections, extra, clear, children, ro
     if (popup === null || head === null || foot === null || typeof ResizeObserver === "undefined") return;
     let footHeight = foot.offsetHeight;
     const observer = new ResizeObserver(() => {
+      // 捲動留白只等於上下兩條的高度，不加外框：瀏覽器用滑鼠或手指給焦點時也照它捲，加了就會在點下去那一刻多捲幾 px
+      //（#158 的「點的不捲」；epic-3p 量到滑鼠點離底部 4px 的那一格被捲 1px）。外框只在 revealFocused（只管鍵盤）裡算。
       popup.style.scrollPaddingTop = `${head.offsetHeight}px`;
       popup.style.scrollPaddingBottom = `${foot.offsetHeight}px`;
       // 焦點沒有移動、底部那一列自己變高時（用鍵盤勾到第二個主題，底部多出「任一個／同時符合」那一行），焦點所在的
