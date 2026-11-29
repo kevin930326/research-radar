@@ -480,7 +480,7 @@ def coverage() -> None:
         _fail(
             f"計數裡有設定沒有的期刊（ISSN-L：{'、'.join(exc.issn_ls)}）；"
             "config/journals.yaml 改過但論文的追蹤範圍還沒重算",
-            ["重算追蹤範圍的 radar rescope 還沒做；在那之前先把那本期刊加回設定"],
+            ["跑 radar rescope 重算追蹤範圍：不加參數先試跑看報表，確認後加 --apply 套用"],
         )
     except Exception as exc:
         # 例外訊息可能含主機與帳號，只記類別名稱。

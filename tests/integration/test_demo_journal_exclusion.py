@@ -119,17 +119,27 @@ def test_upsert_with_the_real_config_excludes_ieee_tem_by_journal(
     snapshot = _published_snapshot(demo_db)
     tem = _write(
         database,
-        demo_work(
-            1, issn_l=IEEE_TEM_ISSN_L, publisher_id=UNLISTED_ID, publisher_name=UNLISTED_IEEE_NAME
-        ),
+        {
+            **demo_work(
+                1,
+                issn_l=IEEE_TEM_ISSN_L,
+                publisher_id=UNLISTED_ID,
+                publisher_name=UNLISTED_IEEE_NAME,
+            ),
+            # 正式設定下 DOI 要符合期刊的前綴（ADR-0065），尾段一眼看得出是編的。
+            "doi": "https://doi.org/10.1109/demo.1",
+        },
         scope,
     )
     # 對照：同樣的出版社欄位、別的期刊。
     other = _write(
         database,
-        demo_work(
-            2, issn_l=OTHER_ISSN_L, publisher_id=UNLISTED_ID, publisher_name=UNLISTED_IEEE_NAME
-        ),
+        {
+            **demo_work(
+                2, issn_l=OTHER_ISSN_L, publisher_id=UNLISTED_ID, publisher_name=UNLISTED_IEEE_NAME
+            ),
+            "doi": "https://doi.org/10.1016/demo.2",
+        },
         scope,
     )
     _owner(
