@@ -297,6 +297,22 @@ for (const size of [
     let visited = 0;
     for (let presses = 0; presses < 60; presses += 1) {
       await page.keyboard.press(key);
+      // 等瀏覽器把焦點捲進畫面做完再量：webkit 偶爾在按鍵之後還在捲（epic-3p PR C 在容器加負載重現 2/200，抓到的那一顆
+      // 再等 2～3 個畫面更新就露出來）。條件是連續兩個畫面更新 scrollY 都沒變，不是等固定的時間。
+      await page.evaluate(
+        () =>
+          new Promise<void>((settled) => {
+            let last = window.scrollY;
+            let still = 0;
+            const tick = () => {
+              still = window.scrollY === last ? still + 1 : 0;
+              last = window.scrollY;
+              if (still >= 2) settled();
+              else requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+          }),
+      );
       const focus = await page.evaluate(() => {
         const element = document.activeElement as HTMLElement | null;
         if (element === null || element === document.body) return null;
