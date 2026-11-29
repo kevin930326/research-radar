@@ -119,4 +119,4 @@
 
 ## 更新（2026-11-29）
 
-取捨裡「`radar rescope` 還沒做」的那兩點：`radar rescope` 在 epic-4d 做好了（預設試跑、`--apply` 才寫），見 [ADR-0065](0065-doi-prefix-not-counted.md)。`radar coverage` 錯誤訊息裡「rescope 還沒做」那句這一輪沒有改（有測試斷言它），列給 Kevin 決定。上面的原文不改。
+取捨裡「`radar rescope` 還沒做」的那兩點：`radar rescope` 在 epic-4d 做好了（預設試跑、`--apply` 才寫），見 [ADR-0065](0065-doi-prefix-not-counted.md)。`radar coverage` 錯誤訊息裡「rescope 還沒做」那句改成請對方跑 `radar rescope`（Kevin 2026-11-29 決定）。上面的原文不改。

@@ -49,7 +49,7 @@
 - **成員文獻庫、論文頁**：被標掉的論文 `lab_visible` 不動，照「追蹤範圍外的論文」的規則還在成員的文獻庫清單與 `personal` 範圍、論文頁看得到、修正過的分類還在（`judgment_event` 不動）。論文列與論文頁回應裡的 `in_scope` 欄位值會變成 false（欄位本來就有，API 的形狀不變）。
 - **上傳／成員加入**：目前沒有上傳 PDF 建立論文的路徑（`AddedVia.UPLOAD` 是 Epic 6 預留的），寫論文的只有每週更新與 reparse 兩條。成員加入文獻庫（`create_library_item`）不改 `in_scope`。之後 Epic 6 的上傳如果經 `upsert_by_external_id`，對到這種論文時 `in_scope` 會是 false，照「追蹤範圍外」的規則不自動分享。
 - **每週更新本來就不收沒有 DOI 的論文**（`domain/collection.py`）：所以「沒有 DOI 不檢查」只影響更早寫入或其他路徑的論文；試跑報表第 4 項列出有幾篇。
-- **`radar coverage` 的提示**：計數裡有設定沒有的期刊時，原本提示「rescope 還沒做、先把期刊加回設定」；這一輪沒有改這句（`tests/integration/test_coverage_cli.py` 斷言它），列給 Kevin 決定要不要改成叫人跑 `radar rescope`。
+- **`radar coverage` 的提示**：計數裡有設定沒有的期刊時，原本提示「rescope 還沒做、先把期刊加回設定」；改成請對方跑 `radar rescope`（不加參數先試跑看報表，確認後加 `--apply` 套用）（Kevin 2026-11-29 決定）。
 
 ## 理由
 
