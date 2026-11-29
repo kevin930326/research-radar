@@ -985,9 +985,73 @@ test.describe("demo paper list: filter menu layout", () => {
             return Math.round(Math.max(box.bottom - bars[bars.length - 1]!.getBoundingClientRect().top, bars[0]!.getBoundingClientRect().bottom - box.top));
           });
         await expect.poll(rowHiddenBy).toBeLessThanOrEqual(0);
+        // 沒有捲過頭（剛好露出來）。
+        expect(await rowHiddenBy()).toBeGreaterThanOrEqual(-1);
         // 真的捲了（不是本來就看得到）。
         expect(await sheet.evaluate((element) => element.scrollTop)).toBeGreaterThan(scrollTop);
       }
+    });
+  }
+});
+
+// epic-3o SUMMARY 第 5 節第 3 項（Kevin 選 A）：用手指勾第二個主題、底部那一列長高時，剛勾的那一列也捲出來。手指點的時候
+// 有的瀏覽器不把焦點給勾選框（MobileFilters.tsx 靠 change 記下剛勾的那一格），而且不會先把它捲出來：所以除了「完整露出」
+// 也從「已經被底部那一列蓋住 3px」開始勾（邊界審查 E1）。取消勾選讓底部那一列變矮時不捲。
+test.describe("phone filter sheet with touch", () => {
+  test.use({ hasTouch: true });
+  for (const start of [4, -3]) {
+    test(`tapping a second topic ${start > 0 ? `${start}px above` : `covered ${-start}px by`} the bottom bar scrolls that row (with its focus ring room) into view; unchecking it does not scroll`, async ({ page }) => {
+      await open(page, "?topic=erp", PHONE);
+      await page.getByRole("button", { name: fill(text("search:search.mobile.filterCount"), { count: 1 }), exact: true }).click();
+      const sheet = page.getByRole("dialog");
+      await sheet.getByRole("button", { name: text("search:search.filter.topic") }).click();
+      const unclassified = sheet.getByRole("checkbox", { name: text("paper:paper.classification.unclassified"), exact: true });
+      await expect(unclassified).toBeAttached();
+      await unclassified.evaluate((element) => element.setAttribute("data-probe-skip", ""));
+      await page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined))));
+      // 目標：「未分類」上面、還沒勾的最後一個主題，擺成下緣在底部那一列上面 start px（負的是被蓋住）。
+      const placed = await sheet.evaluate((popup, gap) => {
+        const bars = [...popup.querySelectorAll<HTMLElement>("*")].filter((element) => getComputedStyle(element).position === "sticky");
+        const foot = bars[bars.length - 1]!;
+        const checkboxes = [...popup.querySelectorAll<HTMLInputElement>("input[type=checkbox]")].filter((element) => !foot.contains(element));
+        const topics = checkboxes.slice(0, checkboxes.findIndex((element) => element.hasAttribute("data-probe-skip")));
+        const boxes = topics.filter((element) => !element.checked);
+        const target = boxes[boxes.length - 1]!;
+        popup.scrollTop = 0;
+        popup.scrollTop = target.getBoundingClientRect().bottom - foot.getBoundingClientRect().top + gap;
+        target.setAttribute("data-probe-target", "");
+        return { gap: Math.round(foot.getBoundingClientRect().top - target.getBoundingClientRect().bottom), foot: foot.offsetHeight };
+      }, start);
+      expect(placed.gap).toBe(start);
+      const target = sheet.locator("[data-probe-target]");
+      /** 剛勾的那一列（整個 label：勾選框往內 5px，正好是焦點外框的位置）被底部那一列蓋住多少；0 以下是完整看得到。 */
+      const rowHiddenBy = () =>
+        sheet.evaluate((popup) => {
+          const bars = [...popup.querySelectorAll<HTMLElement>("*")].filter((element) => getComputedStyle(element).position === "sticky");
+          const box = popup.querySelector("[data-probe-target]")!.closest("label")!.getBoundingClientRect();
+          return Math.round(box.bottom - bars[bars.length - 1]!.getBoundingClientRect().top);
+        });
+      const footHeight = () =>
+        sheet.evaluate((popup) => {
+          const bars = [...popup.querySelectorAll<HTMLElement>("*")].filter((element) => getComputedStyle(element).position === "sticky");
+          return bars[bars.length - 1]!.offsetHeight;
+        });
+      const scrollTop = () => sheet.evaluate((element) => element.scrollTop);
+      // 手指點在看得到的那一截（被蓋住時點上半部）。
+      await target.tap({ position: { x: 7, y: 5 } });
+      await expect(target).toBeChecked();
+      await expect.poll(footHeight).toBeGreaterThan(placed.foot + 4);
+      await expect.poll(rowHiddenBy).toBeLessThanOrEqual(0);
+      // 沒有捲過頭：剛好露出來（離底部那一列不到 1px）。
+      expect(await rowHiddenBy()).toBeGreaterThanOrEqual(-1);
+      // 取消勾選：底部那一列變矮，捲動位置不變，那一列照樣看得到。
+      const before = await scrollTop();
+      await target.tap({ position: { x: 7, y: 5 } });
+      await expect(target).not.toBeChecked();
+      await expect.poll(footHeight).toBe(placed.foot);
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      expect(await scrollTop()).toBe(before);
+      expect(await rowHiddenBy()).toBeLessThanOrEqual(0);
     });
   }
 });
