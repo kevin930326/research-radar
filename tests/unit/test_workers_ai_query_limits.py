@@ -349,6 +349,34 @@ def test_documents_unusable_200_keeps_the_status(kind: str) -> None:
     assert caught.value.http_status == 200
 
 
+@pytest.mark.parametrize(
+    ("query", "status"), [(True, None), (False, 200)], ids=["query", "documents"]
+)
+def test_unexpected_error_while_parsing_is_reported_like_unusable_200(
+    monkeypatch: pytest.MonkeyPatch, query: bool, status: int | None
+) -> None:
+    # Codex 審查 epic-4e B H2：解析途中出了不是 EmbeddingError 的錯（例如大回應解碼時
+    # MemoryError）：查詢回報的這次嘗試也不帶狀態碼（解析成功才算 200）；背景照舊帶 200。
+    # 錯誤原樣丟出。
+    def broken(*_args: object, **_kwargs: object) -> list[list[float]]:
+        raise MemoryError
+
+    monkeypatch.setattr("radar.adapters.workers_ai._parse_response", broken)
+    hooks = _Hooks()
+    ok = httpx2.Response(200, json=_envelope(_vectors(1)))
+    provider = _provider(lambda request: ok, _FakeClock())
+
+    def call() -> object:
+        if query:
+            return provider.embed_query(_query("trust in platforms"))
+        return provider.embed_documents([_document("an abstract")])
+
+    with report_attempts_to(hooks.hooks()), pytest.raises(MemoryError):
+        call()
+
+    assert hooks.attempts == [EmbeddingAttempt(sent=True, http_status=status, billable=True)]
+
+
 def test_query_api_must_use_the_same_base_url() -> None:
     other = QUERY_API.model_copy(update={"base_url": "https://elsewhere.example/client/v4"})
     with pytest.raises(ValueError, match="base_url"):

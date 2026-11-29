@@ -303,16 +303,21 @@ class WorkersAiEmbeddingProvider:
         status: int | None = None
         billable = True
         try:
-            status, content = self._post_once(
+            received, content = self._post_once(
                 body, min(api.timeout_seconds, remaining), deadline, query=query
             )
+            # 查詢解析成功才算拿到 200：解析途中出了任何錯（含 MemoryError 這類不是
+            # EmbeddingError 的），回報的都是沒有狀態碼（Codex 審查 epic-4e B H2）。背景照舊。
+            if not query:
+                status = received
             vectors = _parse_response(
                 content,
                 count=count,
                 dimensions=self._dimensions,
                 allow_zero=allow_zero,
-                http_status=None if query else status,
+                http_status=None if query else received,
             )
+            status = received
         except _RetryableWorkersAiError as exc:
             status = exc.http_status
             raise

@@ -375,7 +375,8 @@ class EmbeddingAttempt:
     """一次 HTTP 嘗試的結果，adapter 在每次嘗試之後交給 `AttemptHooks.after`。
 
     - `sent`：請求有沒有送出去；False＝嘗試前就停下（例如總時限到了），不記用量、只放掉占用。
-    - `http_status`：這次嘗試的狀態碼；沒有回應（連線錯誤、逾時）是 None。
+    - `http_status`：這次嘗試的狀態碼；沒有回應（連線錯誤、逾時）是 None；查詢收到 200 標頭後，內容
+      在讀取或驗證時判定不能用，也是 None（ADR-0005 決定 c 的 2026-11-29 補記）。
     - `billable`：可能已經用掉 neurons（要照估計記用量）。只有設定錯（401、403、404：驗證或路徑
       就被拒，沒有跑模型）與沒送出是 False。
     """
@@ -468,7 +469,8 @@ def embedding_call_outcome(http_status: int | None) -> EmbeddingCallOutcome:
 class EmbeddingApiCall:
     """一次向量化 HTTP 嘗試的紀錄（`api_call`，`source`＝`workers_ai`）。
 
-    - `http_status`：這次嘗試的狀態碼；沒有回應（連線錯誤、逾時）是 None。
+    - `http_status`：這次嘗試的狀態碼；沒有回應（連線錯誤、逾時）是 None；查詢收到 200 標頭後，內容
+      在讀取或驗證時判定不能用，也是 None（ADR-0005 決定 c 的 2026-11-29 補記）。
     - `estimated_input_tokens`：自己估的 token（Workers AI 不回報用量）；失敗也照記。
     - `cost_usd` 一律記 0：在免費額度內，用量到設定的比例就停（ADR-0040）。
     - `outcome`：查詢向量的結果代碼（`EmbeddingCallOutcome`）；背景向量化是 None。

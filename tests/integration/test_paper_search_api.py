@@ -842,12 +842,14 @@ def test_query_unusable_200_is_unavailable_and_recorded_without_status(
     api = Api(database, search_setup(_workers_ai(unusable, clock, SHORT_QUERY), SHORT_QUERY))
 
     with capture_logs() as logs:
-        problem(api.get([("q", "trust")]), UNAVAILABLE_503)
+        problem(api.get([("q", "trust distinctivequeryterm")]), UNAVAILABLE_503)
 
     assert len(sent) == 1
     assert api_calls(db) == [("embed_query", "unreachable", None)]
     assert execute(db, "SELECT count(*) FROM embedding_quota_hold") == [(0,)]
-    assert _BODY_MARKER not in repr(logs)
+    # 日誌不記回應內容、查詢字、token、account id（Codex 審查 epic-4e B M3 補）。
+    for secret in (_BODY_MARKER, "distinctivequeryterm", FAKE_TOKEN, FAKE_ACCOUNT):
+        assert secret not in repr(logs)
     warnings = [entry for entry in logs if entry.get("event", "").startswith("查詢向量沒有轉成功")]
     assert [(entry["error_code"], entry["http_status"]) for entry in warnings] == [
         ("embed_response_invalid", None)
