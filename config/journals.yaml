@@ -4,6 +4,14 @@
 # - key：期刊代號，小寫英文開頭、只用小寫英文、數字、底線，不可重複。
 # - name：期刊全名。
 # - issn_l：OpenAlex 的 ISSN-L（查詢用 primary_location.source.issn），不可重複。
+# - doi_prefixes：這本期刊「正式版」的 DOI 前綴（ADR-0065）。論文有 DOI、而且不符合其中任何一個
+#   時不算數（paper.in_scope 為 false，標成追蹤範圍外；資料不刪）。沒有 DOI 的論文不檢查。
+#   清單是空的或不寫＝這本不檢查 DOI。字串要加引號（不加的話 YAML 會把 10.1080 讀成數字）。
+#   比對：前綴沒有「/」（例如 "10.1287"）時，DOI 第一個「/」前面那段要完全相同（10.12870/… 不算）；
+#   有「/」（例如 "10.17705/1jais"）時，DOI 以它開頭就算。大小寫不分。
+#   來源：顧問 2026-11-28 依真實資料庫唯讀查詢的 DOI 前綴統計推的初稿，實作端無法確認真假。
+#   **上線前用 `radar rescope`（不加 --apply＝試跑，只讀）的報表核對**；改了這裡要再跑一次
+#   `radar rescope --apply` 重算既有論文（新抓到或 reparse 重寫的論文會自動照新設定判定）。
 #
 # 來源：spikes/oq-02/output/results.json（2026-11-11）各筆的 source.issn_l 與 expected；
 # 2016–2025 合計 9,643 篇，是 OQ-02 的基準。新增期刊只要在這裡加一筆。
@@ -12,42 +20,56 @@ journals:
   - key: misq
     name: MIS Quarterly
     issn_l: 0276-7783
+    doi_prefixes: ["10.25300"]
   - key: isr
     name: Information Systems Research
     issn_l: 1047-7047
+    doi_prefixes: ["10.1287"]
   - key: jmis
     name: Journal of Management Information Systems
     issn_l: 0742-1222
+    doi_prefixes: ["10.1080"]
   - key: jais
     name: Journal of the Association for Information Systems
     issn_l: 1536-9323
+    doi_prefixes: ["10.17705/1jais"]
   - key: ejis
     name: European Journal of Information Systems
     issn_l: 0960-085X
+    doi_prefixes: ["10.1080", "10.1057"]
   - key: isj
     name: Information Systems Journal
     issn_l: 1350-1917
+    doi_prefixes: ["10.1111"]
   - key: jit
     name: Journal of Information Technology
     issn_l: 0268-3962
+    doi_prefixes: ["10.1177", "10.1057"]
   - key: jsis
     name: Journal of Strategic Information Systems
     issn_l: 0963-8687
+    doi_prefixes: ["10.1016"]
   - key: dss
     name: Decision Support Systems
     issn_l: 0167-9236
+    doi_prefixes: ["10.1016"]
   - key: im
     name: Information & Management
     issn_l: 0378-7206
+    doi_prefixes: ["10.1016"]
   - key: io
     name: Information and Organization
     issn_l: 1471-7727
+    doi_prefixes: ["10.1016"]
   - key: pmj
     name: Project Management Journal
     issn_l: 1938-9507
+    doi_prefixes: ["10.1177", "10.1002"]
   - key: tem
     name: IEEE Transactions on Engineering Management
     issn_l: 0018-9391
+    doi_prefixes: ["10.1109"]
   - key: database
     name: The DATA BASE for Advances in Information Systems
     issn_l: 0095-0033
+    doi_prefixes: ["10.1145"]

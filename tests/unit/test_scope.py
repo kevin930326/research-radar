@@ -30,7 +30,7 @@ def test_start_year_is_2016() -> None:
     ],
 )
 def test_is_in_scope(journal: str | None, year: int | None, expected: bool) -> None:
-    assert is_in_scope(journal, year, SETTINGS) is expected
+    assert is_in_scope(journal, year, SETTINGS, doi=None) is expected
 
 
 def test_settings_normalize_journals() -> None:
@@ -47,5 +47,5 @@ def test_settings_reject_unreadable_journal() -> None:
 def test_custom_start_year() -> None:
     settings = ScopeSettings(frozenset({"0276-7783"}), start_year=2020)
 
-    assert is_in_scope("0276-7783", 2019, settings) is False
-    assert is_in_scope("0276-7783", 2020, settings) is True
+    assert is_in_scope("0276-7783", 2019, settings, doi=None) is False
+    assert is_in_scope("0276-7783", 2020, settings, doi=None) is True

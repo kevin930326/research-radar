@@ -125,6 +125,19 @@ def real_scope() -> ScopeSettings:
     return load_domain_config(CONFIG_ENV).scope_settings()
 
 
+def demo_doi(scope: ScopeSettings, issn_l: str, number: int) -> str:
+    """假論文的 DOI（OpenAlex 的 `doi` 欄位寫法）：用正式設定裡那本期刊的第一個 DOI 前綴，尾段
+    `demo.N` 一眼看得出是編的（ADR-0065；`tests/demo_works.py` 預設的 `10.9999/demo.N` 不符合任何
+    期刊的前綴，正式設定下會被算成追蹤範圍外）。那本期刊沒設前綴時維持 `10.9999/demo.N`。
+    """
+    prefixes = scope.prefixes_for(issn_l)
+    if not prefixes:
+        return f"https://doi.org/10.9999/demo.{number}"
+    prefix = prefixes[0]
+    separator = "." if "/" in prefix else "/"
+    return f"https://doi.org/{prefix}{separator}demo.{number}"
+
+
 def publish_snapshots(db: TestDatabase) -> tuple[uuid.UUID, uuid.UUID]:
     """兩個已發佈的快照（第 1、2 號），回（舊的, 最新的）id。"""
     ids: list[uuid.UUID] = []
@@ -171,6 +184,7 @@ def seed_papers(
             {"author": {"display_name": f"Test Author {spec.number}"}},
             {"author": {"display_name": "Second Author"}},
         ]
+        work["doi"] = demo_doi(scope, spec.issn_l, spec.number)
         work.update(spec.extra)
         paper = parse_openalex_work(demo_work_bytes(work), fetched_at=OLD_AS_OF)
         with database.transaction() as connection:

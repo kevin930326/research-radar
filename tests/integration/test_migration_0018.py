@@ -69,7 +69,10 @@ def _paper(db: TestDatabase, n: int) -> tuple[uuid.UUID, uuid.UUID]:
         }
     )
     in_scope = is_in_scope(
-        paper.journal_issn_l, paper.publication_year, ScopeSettings(frozenset({"0276-7783"}))
+        paper.journal_issn_l,
+        paper.publication_year,
+        ScopeSettings(frozenset({"0276-7783"})),
+        doi=paper.doi,
     )
     ids = paper.external_ids()
     id_rows = ", ".join("(%s, %s, %s)" for _ in ids)

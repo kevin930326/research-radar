@@ -93,6 +93,7 @@ from radar.domain.llm_batches import (
     render_wait_progress,
 )
 from radar.domain.papers import AbstractSource
+from radar.domain.rescope import render_rescope_report
 from radar.domain.run_reports import RunScope, parse_ids_file, parse_since, render_run_report
 from radar.domain.settings import Settings
 from radar.domain.trial_runs import (
@@ -169,6 +170,13 @@ from radar.services.reparse import (
     WeeklyUpdateInProgressError,
     reparse_papers,
 )
+from radar.services.rescope import AdvisoryLockLostError as RescopeLockLostError
+from radar.services.rescope import (
+    RescopeBusyError,
+    apply_rescope,
+    preview_rescope,
+)
+from radar.services.rescope import WeeklyUpdateInProgressError as RescopeWeeklyInProgressError
 from radar.services.run_reports import get_run_report
 from radar.services.run_retry import plan_retry, run_retry
 from radar.services.trial_runs import (
@@ -359,6 +367,54 @@ def reparse() -> None:
     typer.echo(f"識別碼衝突：{result.identifiers_split + result.same_scheme_mismatch}")
 
 
+@app.command()
+def rescope(
+    apply: Annotated[
+        bool, typer.Option("--apply", help="寫進資料庫；不加就是試跑（只讀，不寫任何東西）")
+    ] = False,
+) -> None:
+    """依目前的設定（期刊清單、起始年、DOI 前綴）重算既有論文的追蹤範圍（in_scope，ADR-0065）。
+
+    不加 --apply 是試跑：只讀，印報表（每本期刊、每個 DOI 前綴會改幾篇、合計、其中在已發佈數字裡
+    的、在成員文獻庫裡的、是評估題組正解的、沒有 DOI 的，以及每一篇的 DOI），不寫任何東西。
+    加 --apply 才寫：一個交易只改值會變的論文、記一筆稽核，印同一份報表（標明已套用）；跑第二次不會
+    再改。報表只印 DOI 與數字，不印標題與成員資料。不連 OpenAlex、不讀原始資料、不建立快照。
+    套用時每週更新正在抓取、或 reparse、另一個 rescope、每週更新正在寫入論文：拒絕執行、不寫任何
+    東西，退出碼 1。設定錯誤或執行失敗退出碼 1，只印錯誤類別，不印連線字串。
+    """
+    configure_logging()
+    try:
+        settings = load_settings()
+        domain_config = load_domain_config()
+    except ConfigError as exc:
+        log.error("設定錯誤，無法重算追蹤範圍", problems=exc.problems)
+        _fail("設定錯誤，沒有重算追蹤範圍：", exc.problems)
+    scope = domain_config.scope_settings()
+    try:
+        database = build_database(settings, pool_size=database_pool_size(settings, "cli"))
+        if apply:
+            report = apply_rescope(SystemViewer(), database, scope=scope)
+        else:
+            report = preview_rescope(SystemViewer(), database, scope=scope)
+    except RescopeWeeklyInProgressError as exc:
+        log.error("每週更新正在進行，沒有重算追蹤範圍", weekly_run_id=str(exc.weekly_run_id))
+        _fail(str(exc), [])
+    except RescopeBusyError as exc:
+        log.error("reparse、另一個 rescope 或每週更新正在寫入，沒有重算追蹤範圍")
+        _fail(str(exc), [])
+    except RescopeLockLostError as exc:
+        # 訊息與原因只帶錯誤類別，不帶連線字串（radar/repo/db.py）。
+        log.error("寫入鎖不見了，重算追蹤範圍中止", reason=exc.reason)
+        _fail(f"{exc}；直接重跑 radar rescope --apply 即可", [])
+    except Exception as exc:
+        # 例外訊息可能含主機與帳號，只記類別名稱。
+        log.error("重算追蹤範圍失敗", error_type=type(exc).__name__)
+        _fail(f"重算追蹤範圍失敗（{type(exc).__name__}）；細節見日誌", [])
+    keys = {journal.issn_l: journal.key for journal in domain_config.journals.journals}
+    for line in render_rescope_report(report, keys):
+        typer.echo(line)
+
+
 @weekly_run_app.command("report")
 def weekly_run_report(
     weekly_run_id: Annotated[
@@ -424,7 +480,7 @@ def coverage() -> None:
         _fail(
             f"計數裡有設定沒有的期刊（ISSN-L：{'、'.join(exc.issn_ls)}）；"
             "config/journals.yaml 改過但論文的追蹤範圍還沒重算",
-            ["重算追蹤範圍的 radar rescope 還沒做；在那之前先把那本期刊加回設定"],
+            ["跑 radar rescope 重算追蹤範圍：不加參數先試跑看報表，確認後加 --apply 套用"],
         )
     except Exception as exc:
         # 例外訊息可能含主機與帳號，只記類別名稱。

@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from radar.domain.identifiers import InvalidIdentifierError, normalize_issn_l, normalize_openalex_id
 from radar.domain.papers import KeywordSource
 from radar.domain.policy import PublisherExclusions, normalize_publisher_name
-from radar.domain.scope import ScopeSettings
+from radar.domain.scope import ScopeSettings, normalize_doi_prefix
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid")
 
@@ -35,6 +35,28 @@ class Journal(BaseModel):
     name: str = Field(min_length=1, max_length=300)
     # OpenAlex 的 ISSN-L；經 `normalize_issn_l`（只檢查格式，ADR-0020）。
     issn_l: str
+    # 正式版的 DOI 前綴（ADR-0065）：經 `normalize_doi_prefix`（去頭尾空白、ASCII 轉小寫、
+    # 檢查形狀）；同一本裡重複算錯。空的或不寫＝這本不檢查 DOI。
+    doi_prefixes: tuple[str, ...] = ()
+
+    @field_validator("doi_prefixes")
+    @classmethod
+    def _normalize_doi_prefixes(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        normalized: list[str] = []
+        problems: list[str] = []
+        for index, value in enumerate(values):
+            try:
+                prefix = normalize_doi_prefix(value)
+            except ValueError as exc:
+                problems.append(f"第 {index} 個：{exc}")
+                continue
+            if prefix in normalized:
+                first = normalized.index(prefix)
+                problems.append(f"第 {index} 個和第 {first} 個重複（{prefix!r}）")
+            normalized.append(prefix)
+        if problems:
+            raise ValueError("；".join(problems))
+        return tuple(normalized)
 
     @field_validator("name")
     @classmethod
@@ -78,14 +100,21 @@ class JournalsConfig(BaseModel):
         return journals
 
     def scope_settings(self) -> ScopeSettings:
-        """追蹤範圍的設定：這些期刊的 ISSN-L 與起始年（`domain/scope.py` 的 `is_in_scope` 用）。
+        """追蹤範圍的設定：這些期刊的 ISSN-L、起始年與 DOI 前綴（`domain/scope.py` 的
+        `is_in_scope` 用；DOI 前綴屬於追蹤範圍，ADR-0065）。
 
         **不帶示範站的排除清單**（`demo_publishers` 是 None）：拿它寫入的論文一律不算示範站可用。
         正式的寫入路徑（每週更新、reparse）要用 `DomainConfig.scope_settings()`；這個只留給只看
         追蹤範圍的地方與既有測試。
         """
         return ScopeSettings(
-            frozenset(journal.issn_l for journal in self.journals), start_year=self.start_year
+            frozenset(journal.issn_l for journal in self.journals),
+            start_year=self.start_year,
+            doi_prefixes=tuple(
+                (journal.issn_l, journal.doi_prefixes)
+                for journal in self.journals
+                if journal.doi_prefixes
+            ),
         )
 
 
@@ -305,7 +334,7 @@ class DomainConfig(BaseModel):
     demo_publishers: DemoPublishersConfig
 
     def scope_settings(self) -> ScopeSettings:
-        """寫入論文用的設定：追蹤範圍（`journals.yaml`）＋示範站排除的出版社與期刊。
+        """寫入論文用的設定：追蹤範圍（`journals.yaml`，含 DOI 前綴）＋示範站排除的出版社與期刊。
 
         正式的寫入路徑（每週更新、reparse）一律用這個，不用 `JournalsConfig.scope_settings()`
         （那個不帶排除清單，寫入的論文一律不算示範站可用）。

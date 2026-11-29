@@ -366,7 +366,10 @@ def test_journal_removed_from_config_exits_1(
     assert result.exit_code == 1
     assert f"計數裡有設定沒有的期刊（ISSN-L：{ISR_ISSN}）" in result.stderr
     assert "config/journals.yaml 改過但論文的追蹤範圍還沒重算" in result.stderr
-    assert "把那本期刊加回設定" in result.stderr
+    assert (
+        "跑 radar rescope 重算追蹤範圍：不加參數先試跑看報表，確認後加 --apply 套用"
+        in result.stderr
+    )
     assert _stdout_lines(result.stdout) == []
 
 
