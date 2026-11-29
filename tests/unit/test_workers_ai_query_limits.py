@@ -6,7 +6,7 @@ account id 與 token 是測試自己編的假值。
 """
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,7 @@ from radar.config import ConfigError, load_embedding_config, load_settings
 from radar.domain.embeddings import (
     EmbeddingAttempt,
     EmbeddingConfig,
+    EmbeddingResponseError,
     EmbeddingTransientError,
     WorkersAiApi,
     report_attempts_to,
@@ -289,6 +290,62 @@ def test_documents_read_error_after_200_headers_keeps_the_status() -> None:
 
     assert len(sent) == 5
     assert hooks.attempts == [EmbeddingAttempt(sent=True, http_status=200, billable=True)] * 5
+    assert caught.value.http_status == 200
+
+
+# 收到 200、內容卻不能用的幾種（epic-4e PR B）。回應是測試自己編的假內容。gzip 那一種的內容用
+# 串流給：直接給 bytes 時 httpx 在建立回應時就解壓縮、在拿到狀態碼之前就出錯，和真的網路回應
+# （收到 200 標頭之後、讀內容時才解不開）不一樣。
+UNUSABLE_200: dict[str, Callable[[], httpx2.Response]] = {
+    "gzip": lambda: httpx2.Response(
+        200, headers={"Content-Encoding": "gzip"}, content=iter([b"not gzip"])
+    ),
+    "not-json": lambda: httpx2.Response(200, content=b"not json"),
+    "envelope": lambda: httpx2.Response(200, json=_envelope(_vectors(1), success=False)),
+    "dimensions": lambda: httpx2.Response(
+        200, json=_envelope(_vectors(1, DIMENSIONS - 1), shape=None)
+    ),
+    "zero": lambda: httpx2.Response(200, json=_envelope([[0.0] * DIMENSIONS])),
+}
+
+
+@pytest.mark.parametrize("kind", list(UNUSABLE_200))
+def test_query_unusable_200_has_no_status(kind: str) -> None:
+    # epic-4e PR B（Kevin 2026-11-29 選 K-4b-1 乙）：查詢收到 200、內容卻不能用：不重試；回報的這次
+    # 嘗試與丟出的錯誤都不帶狀態碼（記帳是 unreachable，原本是 200／succeeded），照舊可能計費。
+    # `api_call` 的列與 API 回應在 tests/integration 的同名情境。
+    clock = _FakeClock()
+    sent: list[int] = []
+    hooks = _Hooks()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append(1)
+        return UNUSABLE_200[kind]()
+
+    with report_attempts_to(hooks.hooks()), pytest.raises(EmbeddingResponseError) as caught:
+        _provider(handler, clock).embed_query(_query("trust in platforms"))
+
+    assert len(sent) == 1
+    assert hooks.attempts == [EmbeddingAttempt(sent=True, http_status=None, billable=True)]
+    assert caught.value.http_status is None
+
+
+@pytest.mark.parametrize("kind", [kind for kind in UNUSABLE_200 if kind != "zero"])
+def test_documents_unusable_200_keeps_the_status(kind: str) -> None:
+    # 背景向量化不受 epic-4e PR B 影響：照舊帶 200（全 0 的向量背景照樣回傳，不在這裡）。
+    clock = _FakeClock()
+    sent: list[int] = []
+    hooks = _Hooks()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append(1)
+        return UNUSABLE_200[kind]()
+
+    with report_attempts_to(hooks.hooks()), pytest.raises(EmbeddingResponseError) as caught:
+        _provider(handler, clock).embed_documents([_document("an abstract")])
+
+    assert len(sent) == 1
+    assert hooks.attempts == [EmbeddingAttempt(sent=True, http_status=200, billable=True)]
     assert caught.value.http_status == 200
 
 

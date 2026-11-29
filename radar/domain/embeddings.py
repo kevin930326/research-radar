@@ -436,7 +436,9 @@ class EmbeddingCallOutcome(StrEnum):
     「2026-11 實作更新」）。背景向量化（`embed_documents`）不記（NULL）。"""
 
     SUCCEEDED = "succeeded"  # 回了 2xx
-    UNREACHABLE = "unreachable"  # 沒有回應（連線錯誤、逾時），或 408、429、5xx
+    # 沒有回應（連線錯誤、逾時）、408、429、5xx，或收到 200 但內容不能用（解壓縮失敗、不是 JSON、
+    # 信封或向量不合格；adapter 回報時不帶狀態碼，ADR-0005 決定 c 的 2026-11-29 補記）。
+    UNREACHABLE = "unreachable"
     REJECTED = "rejected"  # 其他 4xx（設定錯、請求不合法）
     QUOTA_EXHAUSTED = "quota_exhausted"  # 今天的額度放不下，沒有送出
     # 沒有送出的其他失敗：等額度鎖逾時、adapter 第一次送出前就停下（總時限已到）等（審查 H2）。

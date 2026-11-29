@@ -205,6 +205,8 @@ Story 4.1 PR B（epic-4a）：搜尋與找相似論文走同一個 `GET /api/v1/
 
 2026-11-28 修正：查詢收到 200 標頭後讀內容時連線出錯（`ReadTimeout`、`ReadError`、`RemoteProtocolError` 等），原本會帶著 200 記成 `succeeded`；改成和上一句一樣不帶狀態碼（記 `unreachable`），最後丟出的錯誤也不帶狀態碼，背景向量化照舊帶 200（Gemini 審查 PR163-sec 1，`docs/runs/epic-4b/reviews/A-decisions.md`）。
 
+2026-11-29 補記：查詢收到 200、內容卻不能用（解壓縮失敗、不是 JSON、信封或向量不合格）也一樣不帶狀態碼、記 `unreachable`，使用者看到的回應不變（epic-4e PR B；細節與取捨見 ADR-0005 決定 c 的 2026-11-29 補記）。
+
 **6. api 啟動**
 
 api 行程啟動時讀 `retrieval.yaml`（`load_retrieval_config`）與 `embeddings.yaml`，錯了就不啟動（AD-18）。Cloudflare 金鑰（`RADAR_CLOUDFLARE_ACCOUNT_ID`、`RADAR_CLOUDFLARE_API_TOKEN`）**兩個都沒有也照常啟動**：本機開發、CI、關機測試都沒有金鑰，正式環境預設也沒有；這時啟動時寫一筆警告，搜尋回 `search_embedding_unavailable`（先照常驗 `q`，不送、不記帳），找相似論文照常（不需要 Workers AI）。**只有其中一個**是設定寫錯，不啟動（訊息只列缺的變數名稱、不含值；審查 M6）。要搜尋的主機要在 api 的 `.env.radar` 放這兩個金鑰（和 worker 同一組）。

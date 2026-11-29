@@ -647,6 +647,45 @@ def test_real_adapter_records_one_row_per_attempt(
     assert execute(db, "SELECT count(*) FROM embedding_quota_hold") == [(0,)]
 
 
+# 收到 200、內容卻不能用的幾種（epic-4e PR B）。回應是測試自己編的假內容。gzip 的內容用串流給，
+# 讀內容時才解不開（和真的網路回應一樣；見 tests/unit/test_workers_ai_query_limits.py）。
+_UNUSABLE_200: dict[str, Callable[[], httpx2.Response]] = {
+    "gzip": lambda: httpx2.Response(
+        200, headers={"Content-Encoding": "gzip"}, content=iter([b"not gzip"])
+    ),
+    "not-json": lambda: httpx2.Response(200, content=b"not json"),
+    "envelope": lambda: httpx2.Response(
+        200,
+        json={"result": {"data": [[1.0] + [0.0] * (DIMENSIONS - 1)]}, "success": False},
+    ),
+    "dimensions": lambda: httpx2.Response(
+        200, json={"result": {"data": [[1.0] * (DIMENSIONS - 1)]}, "success": True, "errors": []}
+    ),
+    "zero": lambda: httpx2.Response(
+        200, json={"result": {"data": [[0.0] * DIMENSIONS]}, "success": True, "errors": []}
+    ),
+}
+
+
+@pytest.mark.usefixtures("_no_retry_wait")
+@pytest.mark.parametrize("kind", list(_UNUSABLE_200))
+def test_real_adapter_unusable_200_is_unreachable_without_status_and_still_billed(
+    db: TestDatabase, database: Database, kind: str
+) -> None:
+    # epic-4e PR B（Kevin 2026-11-29 選 K-4b-1 乙）：收到 200、內容卻不能用：記一列 `unreachable`、
+    # 沒有狀態碼（原本是 succeeded／200）；用量照記（對方可能已經算了 neurons）；不重試；占用
+    # 清乾淨。
+    transport = _Transport(lambda request: _UNUSABLE_200[kind]())
+
+    with pytest.raises(SearchEmbeddingUnavailableError) as caught:
+        search(database, setup_with(_workers_ai(transport)))
+
+    assert caught.value.code is ErrorCode.SEARCH_EMBEDDING_UNAVAILABLE
+    assert len(transport.requests) == 1
+    assert query_calls(db) == [("unreachable", None, QUERY_TOKENS)]
+    assert execute(db, "SELECT count(*) FROM embedding_quota_hold") == [(0,)]
+
+
 @pytest.mark.usefixtures("_no_retry_wait")
 def test_quota_running_out_before_a_retry_stops_without_sending_again(
     db: TestDatabase, database: Database

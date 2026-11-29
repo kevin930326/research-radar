@@ -11,6 +11,7 @@ Story 2.8）。
 - 回應防禦性解析：外層信封要是物件、`success` 是 `true`、`errors` 是空陣列、`result.data` 是
   陣列的陣列；筆數要等於送出的段數、每筆長度要等於登記的維度（1,024）、數字有限且在 halfvec 範圍
   內；`result.shape` 有給時要等於（筆數, 維度）。任何一項不符丟 `EmbeddingResponseError`，整批不寫。
+  回應在同一次嘗試裡解析完，`after()` 回報的是解析之後的結果（見下面查詢那一點的第 3 種）。
   轉成 halfvec 後全是 0 的向量：`embed_query` 當成回應不合格；`embed_documents` 照樣回傳，由服務
   逐篇判斷（只讓那一篇失敗，其他篇照寫）。
   回應信封的形狀是 REST 指南拿別的模型示範的，這個模型的頁面沒有回應範例（api-reference.md），
@@ -31,12 +32,14 @@ Story 2.8）。
   不在服務的區塊裡呼叫時照常送。
 - 查詢（`embed_query`）可以用自己的 `query_api`（較短的逾時、總時限與嘗試次數；建構時給，沒給時
   沿用 `api`）：背景向量化的總時限是為整批文件設的，搜尋的人在等（Story 4.1 PR B）。兩者只差這三個
-  數字，送出、重試、記帳的做法完全一樣，讀回應的做法有兩處不同（PR B 審查 M1、epic-4b PR A）：
-  查詢讀完回應的最後一塊、回應結束時再看一次總時限，過了一樣當成逾時（對方在時限內送完 JSON、
-  卻拖到時限後才結束回應，不算成功）；
-  查詢讀回應時超過總時限的錯誤不帶狀態碼（記帳是 `unreachable`，回應沒有在時限內讀完＝逾時）；
-  收到 200 標頭後讀內容時連線出錯（逾時、中斷）也不帶狀態碼（ADR-0050 第 5 節的 2026-11-28 修正）。
-  背景向量化讀回應的做法與帶的狀態碼都不變。
+  數字，送出、重試、記帳的做法完全一樣；只有讀回應有下面幾處不同，查詢在這些情況**不帶狀態碼**
+  （回報給 `after()` 與最後丟出的錯誤都是 None，記帳是 `unreachable`）：
+  1. 讀完回應的最後一塊、回應結束時再看一次總時限，過了一樣當成逾時（對方在時限內送完 JSON、
+     卻拖到時限後才結束回應，不算成功；PR B 審查 M1）；讀回應時超過總時限也一樣不帶狀態碼。
+  2. 收到 200 標頭後讀內容時連線出錯（逾時、中斷；ADR-0050 第 5 節的 2026-11-28 修正）。
+  3. 收到 200、內容卻不能用：解壓縮失敗、不是 JSON、信封或向量不合格（ADR-0005 決定 c 的
+     2026-11-29 補記）。照舊不重試、照舊可能計費（`billable` 是真）。
+  背景向量化讀回應的做法與帶的狀態碼（200）都不變。
 - token 與 account id 以 `SecretStr` 存在這個物件的私有欄位，送出前才取值：`repr`、錯誤訊息
   都不含它們，也不含完整網址
   （網址裡有 account id；stamina 重試時會把例外寫進日誌）。httpx 的例外不串在我們的例外後面。
@@ -233,7 +236,15 @@ class WorkersAiEmbeddingProvider:
             ):
                 with attempt:
                     attempts += 1
-                    content = self._attempt(body, api, deadline, hooks, query=query)
+                    vectors = self._attempt(
+                        body,
+                        api,
+                        deadline,
+                        hooks,
+                        query=query,
+                        count=count,
+                        allow_zero=allow_zero,
+                    )
         except _RetryableWorkersAiError as exc:
             if self._retry_after_too_long(exc, api):
                 raise EmbeddingTransientError(
@@ -249,9 +260,7 @@ class WorkersAiEmbeddingProvider:
             raise EmbeddingTransientError(
                 f"重試用完仍失敗（{exc.reason}）", http_status=exc.http_status
             ) from None
-        return _parse_response(
-            content, count=count, dimensions=self._dimensions, allow_zero=allow_zero
-        )
+        return vectors
 
     @staticmethod
     def _retry_after_too_long(error: _RetryableWorkersAiError, api: WorkersAiApi) -> bool:
@@ -271,8 +280,14 @@ class WorkersAiEmbeddingProvider:
         hooks: AttemptHooks | None,
         *,
         query: bool,
-    ) -> bytes:
-        """一次 HTTP 嘗試，前後呼叫 `hooks`；回 200 的回應內容。"""
+        count: int,
+        allow_zero: bool,
+    ) -> list[list[float]]:
+        """一次 HTTP 嘗試，前後呼叫 `hooks`；回解析好的向量。
+
+        回應在 `after()` 之前解析：內容不能用時回報的狀態碼和丟出的錯誤一致（查詢是 None、背景是
+        200，見模組說明）。
+        """
         if self._monotonic() >= deadline:
             # 還沒呼叫 before() 就到總時限：沒有送出，明確告訴服務（放掉沿用的占用、不記用量）。
             if hooks is not None:
@@ -291,6 +306,13 @@ class WorkersAiEmbeddingProvider:
             status, content = self._post_once(
                 body, min(api.timeout_seconds, remaining), deadline, query=query
             )
+            vectors = _parse_response(
+                content,
+                count=count,
+                dimensions=self._dimensions,
+                allow_zero=allow_zero,
+                http_status=None if query else status,
+            )
         except _RetryableWorkersAiError as exc:
             status = exc.http_status
             raise
@@ -304,7 +326,7 @@ class WorkersAiEmbeddingProvider:
         finally:
             if hooks is not None:
                 hooks.after(EmbeddingAttempt(sent=True, http_status=status, billable=billable))
-        return content
+        return vectors
 
     def _url(self) -> str:
         account_id = self.__account_id.get_secret_value()
@@ -360,21 +382,27 @@ class WorkersAiEmbeddingProvider:
                 type(exc).__name__, http_status=None if late else status
             ) from None
         except httpx2.HTTPError as exc:
-            # 例如回應的壓縮格式解不開：對方已經回應，不重試。
-            raise EmbeddingResponseError(type(exc).__name__, http_status=status) from None
+            # 例如回應的壓縮格式解不開：對方已經回應，不重試。查詢收到 200 卻解不開＝內容不能用，
+            # 不帶狀態碼（記帳是 unreachable，模組說明查詢那一點的第 3 種）；背景向量化照舊帶
+            # 狀態碼。
+            unusable = query and status == 200
+            raise EmbeddingResponseError(
+                type(exc).__name__, http_status=None if unusable else status
+            ) from None
         return status, b"".join(chunks)
 
 
 def _parse_response(
-    content: bytes, *, count: int, dimensions: int, allow_zero: bool
+    content: bytes, *, count: int, dimensions: int, allow_zero: bool, http_status: int | None
 ) -> list[list[float]]:
-    """解析 200 的回應信封（見模組說明）。不符丟 `EmbeddingResponseError`（帶狀態碼 200）。
+    """解析 200 的回應信封（見模組說明）。不符丟 `EmbeddingResponseError`，帶 `http_status`
+    （背景向量化是 200；查詢是 None，記帳是 `unreachable`）。
 
     `allow_zero`：轉成 halfvec 後全是 0 的向量照樣回傳（`embed_documents`：服務逐篇判斷）。
     """
 
     def bad(reason: str) -> EmbeddingResponseError:
-        return EmbeddingResponseError(reason, http_status=200)
+        return EmbeddingResponseError(reason, http_status=http_status)
 
     try:
         envelope = json.loads(content.decode("utf-8"))
