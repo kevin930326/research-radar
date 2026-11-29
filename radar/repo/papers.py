@@ -11,8 +11,9 @@
   這個模組只寫 `paper_keyword`、不讀它（讀的查詢只放之後的 `repo/keyword_stats.py`，AD-31）。
 - `demo_eligible` 由 `upsert_by_external_id` 依 `is_demo_eligible` 寫；另外只有
   `update_papers_not_demo_eligible`（`reparse` 結束時的重判）把 true 改成 false（ADR-0052）。
-- `in_scope` 由 `upsert_by_external_id` 依 `is_in_scope` 寫；另外只有 `radar rescope --apply` 呼叫的
-  `update_papers_out_of_scope`、`update_papers_into_scope` 依同一個判定重寫（ADR-0065）。
+- `in_scope` 由 `upsert_by_external_id` 依 `is_in_scope_for_dois`（這篇寫完之後保有的全部 DOI）寫；
+  另外只有 `radar rescope --apply` 呼叫的 `update_papers_out_of_scope`、`update_papers_into_scope`
+  依同一個判定重寫（ADR-0065）。
 - `lab_visible` 只由這個模組寫：追蹤範圍內的論文、引用擴展（之後加上傳批次勾了分享）設為真，
   設為真之後不改回去。
 - 寫入一律用 `text()` SQL（架構測試掃字串裡的 `INSERT INTO` 等，確認一張表一個寫入者）。
@@ -21,7 +22,6 @@
 
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime
 
 import structlog
 from sqlalchemy import (
@@ -65,7 +65,7 @@ from radar.domain.papers import (
 from radar.domain.policy import is_demo_eligible
 from radar.domain.processing import ProcessingFacts
 from radar.domain.rescope import ScopeFacts
-from radar.domain.scope import ScopeSettings, is_in_scope
+from radar.domain.scope import ScopeSettings, is_in_scope_for_dois
 from radar.domain.snapshot import SnapshotStatus
 from radar.domain.trial_runs import TrialCandidate
 from radar.domain.viewer import PublicViewer, SystemViewer, Viewer
@@ -769,7 +769,11 @@ def upsert_by_external_id(
     順序固定不了，和其他交易（含只寫一篇的）仍可能死結；PostgreSQL 會中止其中一個交易，
     那個交易要整個重跑。
 
-    `in_scope` 由 `is_in_scope` 算（期刊、出版年與這筆資料的 DOI，ADR-0065）；
+    `in_scope` 由 `is_in_scope_for_dois` 算（期刊、出版年與這篇論文**寫完之後保有的全部 DOI**，
+    任一個符合就算；和 `radar rescope` 同一個判定，ADR-0065）：新論文是這筆資料的 DOI；既有論文是
+    已經存下的 DOI ∪ 這次認領到的，在第 2 步鎖住論文、認領完識別碼之後、寫論文之前算（鎖住之後
+    沒有人能再替它掛識別碼，所以這時讀到的就是寫完之後的全部）。都沒有 DOI 時不檢查 DOI。
+    STALE、「識別碼分屬兩篇」、「同一種識別碼對不上」照舊什麼都不寫。
     `lab_visible`＝原本的值 OR `in_scope` OR `origin` 是
     `expansion`；`origin` 只在新增時寫；`excluded_reason` 由呼叫端明確決定、整欄覆寫。
     `demo_eligible` 由 `is_demo_eligible` 算（授權、出版社、期刊 ISSN-L、`scope.demo_publishers`；
@@ -804,7 +808,10 @@ def upsert_by_external_id(
         check_storable_text(excluded_reason, "excluded_reason")
 
     ids = paper.external_ids()
-    in_scope = is_in_scope(paper.journal_issn_l, paper.publication_year, scope, doi=paper.doi)
+    # 新論文寫完之後的 DOI 就是這筆資料帶的；既有論文在 `_update_existing` 裡依存下的 DOI 重算。
+    in_scope = is_in_scope_for_dois(
+        paper.journal_issn_l, paper.publication_year, scope, _dois_of(ids)
+    )
     demo_eligible = is_demo_eligible(
         paper.primary_license,
         paper.publisher_ids,
@@ -851,7 +858,16 @@ def upsert_by_external_id(
     split = _split_result(owners)
     if split is not None:
         return split
-    result = _update_existing(connection, target, ids, owners, values, paper.fetched_at)
+    result = _update_existing(
+        connection,
+        target,
+        ids,
+        owners,
+        values,
+        paper,
+        scope=scope,
+        expansion=origin is PaperOrigin.EXPANSION,
+    )
     if result.outcome is UpsertOutcome.UPDATED:
         _write_abstract(connection, result.paper_id, paper)
     return result
@@ -882,15 +898,15 @@ def _split_result(owners: Mapping[ExternalId, uuid.UUID]) -> UpsertResult | None
     return UpsertResult(split.doi_paper_id, UpsertOutcome.IDENTIFIERS_SPLIT, split=split)
 
 
-def _same_scheme_mismatch(
-    connection: Connection, paper_id: uuid.UUID, ids: Sequence[ExternalId]
-) -> UpsertResult | None:
-    """這篇已經有和這筆資料同一種、正規化後不同值的識別碼時，記警告並回「同一種識別碼對不上」。
+def _dois_of(ids: Iterable[ExternalId]) -> tuple[str, ...]:
+    """這些識別碼裡的 DOI（正規化後的值），去重、排序過。"""
+    return tuple(sorted({i.value_norm for i in ids if i.scheme is IdentifierScheme.DOI}))
 
-    要在鎖住論文之後呼叫。依優先序看這筆資料的每個識別碼：這篇有同一種識別碼、但沒有一個等於
-    帶來的值，就是對不上（找到這篇的那個識別碼一定屬於它，所以實際上只會是另一種）。這篇同一種
-    有好幾個值時，日誌與結果帶排序後的第一個。日誌只帶論文 id、識別碼的種類與兩個值。
-    """
+
+def _stored_identifiers(
+    connection: Connection, paper_id: uuid.UUID
+) -> dict[IdentifierScheme, list[str]]:
+    """這篇已經有的識別碼：種類 → 正規化後的值（排序過）。要在鎖住論文之後呼叫。"""
     rows = connection.execute(
         text(
             "SELECT scheme, value_norm FROM external_id WHERE paper_id = :paper_id"
@@ -901,6 +917,21 @@ def _same_scheme_mismatch(
     stored_by_scheme: dict[IdentifierScheme, list[str]] = {}
     for scheme, value_norm in rows:
         stored_by_scheme.setdefault(IdentifierScheme(scheme), []).append(value_norm)
+    return stored_by_scheme
+
+
+def _same_scheme_mismatch(
+    paper_id: uuid.UUID,
+    ids: Sequence[ExternalId],
+    stored_by_scheme: Mapping[IdentifierScheme, list[str]],
+) -> UpsertResult | None:
+    """這篇已經有和這筆資料同一種、正規化後不同值的識別碼時，記警告並回「同一種識別碼對不上」。
+
+    `stored_by_scheme` 是鎖住論文之後讀的（`_stored_identifiers`）。依優先序看這筆資料的每個
+    識別碼：這篇有同一種識別碼、但沒有一個等於帶來的值，就是對不上（找到這篇的那個識別碼一定屬於
+    它，所以實際上只會是另一種）。這篇同一種有好幾個值時，日誌與結果帶排序後的第一個。日誌只帶
+    論文 id、識別碼的種類與兩個值。
+    """
     for external_id in ids:
         stored_values = stored_by_scheme.get(external_id.scheme, [])
         if not stored_values or external_id.value_norm in stored_values:
@@ -1024,10 +1055,18 @@ def _update_existing(
     ids: Sequence[ExternalId],
     owners: Mapping[ExternalId, uuid.UUID],
     values: Mapping[str, object],
-    fetched_at: datetime,
+    paper: ParsedPaper,
+    *,
+    scope: ScopeSettings,
+    expansion: bool,
 ) -> UpsertResult:
     """先鎖住論文，看同一種識別碼對不對得上，再比抓取時間；對不上就不寫（`same_scheme_mismatch`），
     比較舊就不寫（`stale`，不掛識別碼），否則先掛上還沒有主人的識別碼、再更新論文。
+
+    `in_scope`（與跟著它的 `lab_visible`）在認領完、寫論文之前，用這篇寫完之後保有的全部 DOI
+    重算：鎖住之後讀到的 DOI ∪ 這次認領到的（`is_in_scope_for_dois`，和 `radar rescope` 同一個
+    判定，ADR-0065）。這筆資料沒帶 DOI、或帶的 DOI 不符合但存下的另一個符合時，結果和
+    `rescope` 一樣；`values` 裡依這筆資料算的那兩個值在這裡被蓋掉。
 
     掛識別碼時被並行的交易搶先掛到另一篇（認領失敗、主人不是這篇）：DOI 與 OpenAlex ID 分屬兩篇，
     什麼都不寫、回 `identifiers_split`（ADR-0020 更新 2026-11-22）。所以先掛識別碼、後寫論文：
@@ -1042,6 +1081,7 @@ def _update_existing(
     `clock_timestamp()`，在同一個套用交易的最後），不會因為交易開得早而落在快照之前被漏掉
     （Story 1.11 Codex C3）。
     """
+    fetched_at = paper.fetched_at
     stored, stored_hash = connection.execute(
         text("SELECT openalex_fetched_at, source_hash FROM paper WHERE id = :id FOR UPDATE"),
         {"id": paper_id},
@@ -1053,7 +1093,8 @@ def _update_existing(
     # 識別碼對不上」、不回「分屬兩篇」（兩種都不寫，只差分類）；P 沒有那一種的，會通過這裡，接著
     # 比新舊：比 P 舊先回 STALE；不比 P 舊，認領時查到主人是別篇，照舊回「分屬兩篇」（見
     # `upsert_by_external_id` 第 6 點）。
-    mismatch = _same_scheme_mismatch(connection, paper_id, ids)
+    stored_ids = _stored_identifiers(connection, paper_id)
+    mismatch = _same_scheme_mismatch(paper_id, ids, stored_ids)
     if mismatch is not None:
         return mismatch
     if stored is not None and fetched_at < stored:
@@ -1073,6 +1114,12 @@ def _update_existing(
         split = _split_result(current)
         if split is not None:
             return split
+
+    # 寫完之後保有的全部 DOI：鎖住之後讀到的（之後不會有人再替這篇掛）＋這次認領到的（`ids` 裡
+    # 走到這裡的都屬於這篇）。
+    dois = sorted(set(stored_ids.get(IdentifierScheme.DOI, [])) | set(_dois_of(ids)))
+    in_scope = is_in_scope_for_dois(paper.journal_issn_l, paper.publication_year, scope, dois)
+    values = {**values, "in_scope": in_scope, "shares_with_lab": in_scope or expansion}
 
     connection.execute(
         text(
@@ -1381,7 +1428,12 @@ def update_papers_not_demo_eligible(connection: Connection, paper_ids: Sequence[
 
 
 def list_scope_facts(
-    viewer: SystemViewer, connection: Connection, *, after_id: uuid.UUID | None, limit: int
+    viewer: SystemViewer,
+    connection: Connection,
+    *,
+    after_id: uuid.UUID | None,
+    limit: int,
+    lock: bool = False,
 ) -> list[ScopeFacts]:
     """依論文 id 順序讀一頁（`after_id` 之後、最多 `limit` 篇）重算 `in_scope` 要的欄位：存下的
     `journal_issn_l`、`publication_year`、`in_scope`、這篇所有 DOI（排序過），以及報表用的三個
@@ -1389,6 +1441,12 @@ def list_scope_facts(
     用（ADR-0065）；判定由呼叫端經 `domain/scope.is_in_scope` 算，這裡不判斷。
 
     所有論文都讀（不分 `origin`）。不數篇數、不讀標題，也不帶是哪位成員的文獻庫。
+
+    `lock=True`（`radar rescope --apply` 用）：先用 `SELECT … FOR UPDATE OF paper` 依 id 順序鎖住
+    這一頁的論文列（鎖到呼叫端的交易結束），再用**下一句**讀這幾篇的事實。改既有論文的寫入
+    （`upsert_by_external_id` 第 2 點）一定先鎖論文列，所以讀完到 commit 之間沒有人改得了這幾篇的
+    期刊、出版年、`in_scope` 或替它掛 DOI；鎖之前別人已經拿著鎖的，這裡等它 commit，下一句
+    （READ COMMITTED 每句重新拿快照）讀到的就是它寫完的樣子。`lock=False`（試跑）不鎖。
 
     Raises:
         TypeError: `viewer` 不是 `SystemViewer`。
@@ -1400,6 +1458,21 @@ def list_scope_facts(
     visible = visible_papers(viewer, alias="paper")
     library = visible_library_items(viewer, alias="li")
     after = "" if after_id is None else " AND paper.id > :after_id"
+    if lock:
+        locked = list(
+            connection.execute(
+                text(
+                    f"SELECT paper.id FROM paper WHERE {visible}{after}"
+                    " ORDER BY paper.id LIMIT :limit FOR UPDATE OF paper"
+                ),
+                {"after_id": after_id, "limit": limit},
+            ).scalars()
+        )
+        if not locked:
+            return []
+        after = " AND paper.id = ANY(CAST(:ids AS uuid[]))"
+    else:
+        locked = []
     rows = connection.execute(
         text(
             "SELECT paper.id, paper.journal_issn_l, paper.publication_year, paper.in_scope,"
@@ -1414,7 +1487,7 @@ def list_scope_facts(
             f" FROM paper WHERE {visible}{after}"
             " ORDER BY paper.id LIMIT :limit"
         ),
-        {"after_id": after_id, "limit": limit, "doi": IdentifierScheme.DOI.value},
+        {"after_id": after_id, "limit": limit, "doi": IdentifierScheme.DOI.value, "ids": locked},
     )
     return [
         ScopeFacts(

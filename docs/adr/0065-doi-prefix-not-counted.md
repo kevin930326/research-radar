@@ -32,17 +32,17 @@
 
 1. **設定**：`config/journals.yaml` 每本期刊加 `doi_prefixes`（字串清單，要加引號）。值是顧問 2026-11-28 依真實資料庫唯讀查詢的 DOI 前綴統計推的初稿（MISQ `10.25300`；ISR `10.1287`；JMIS `10.1080`；JAIS `10.17705/1jais`；EJIS `10.1080`、`10.1057`；ISJ `10.1111`；JIT `10.1177`、`10.1057`；JSIS、DSS、I&M、I&O `10.1016`；PMJ `10.1177`、`10.1002`；IEEE TEM `10.1109`；DATA BASE `10.1145`），實作端無法確認真假，**上線前用 `radar rescope` 的試跑報表核對**。空的或不寫＝那一本不檢查 DOI。驗證（錯了啟動檢查列出問題、不啟動）：去頭尾空白、ASCII 轉小寫；形狀 `10.<數字>(.<數字>)*`，後面可以接 `/<不是空的後段>`；同一本裡重複、空字串、不是字串（例如沒加引號被讀成數字）都算錯。
 2. **判定（全專案唯一）**：`is_in_scope(期刊, 出版年, 設定, *, doi)`。`doi` 是**必填**的關鍵字參數（可以傳 None）：有預設值會讓新的呼叫端忘了帶。規則是原本的兩個條件**而且**（`doi` 是 None，或那本期刊沒設前綴，或 DOI 符合其中一個前綴）。**沒有 DOI 的論文行為和以前完全一樣。** 比對（`domain/scope.doi_matches_prefix`）：前綴沒有 `/`（`10.1287`）→ DOI 第一個 `/` 前面那段要完全相同（`10.12870/…` 不算）；前綴有 `/`（`10.17705/1jais`）→ DOI 以它開頭就算（`10.17705/1cais…` 不算）。大小寫不分。`ScopeSettings` 多一個 `doi_prefixes`（依 ISSN-L，預設空的＝不檢查任何期刊）；`JournalsConfig.scope_settings()` 與 `DomainConfig.scope_settings()` 都帶。
-3. **新資料**：`repo/papers.upsert_by_external_id` 把這筆資料的 DOI 傳給 `is_in_scope`。每週更新（第一次匯入就是第一次每週更新）與 `radar reparse` 都經過它、都用 `DomainConfig.scope_settings()`（worker 的 `load_scope`、CLI 的 `reparse`）。STALE 照舊什麼都不寫；`lab_visible`＝原本的值 OR `in_scope` OR expansion；`first_snapshot_id` 照舊只指給 `in_scope` 的論文。
+3. **新資料**：`repo/papers.upsert_by_external_id` 用這篇論文**寫完之後保有的全部 DOI** 判定（`domain/scope.is_in_scope_for_dois`：任一個符合就算、都沒有 DOI 時照 `doi=None`；`radar rescope` 的重算也只經它）。新論文是這筆資料帶的 DOI；既有論文是已經存下的 DOI ∪ 這次認領到的，在鎖住論文列、認領完識別碼之後、寫論文之前算（鎖的順序不變）。每週更新（第一次匯入就是第一次每週更新）與 `radar reparse` 都經過它、都用 `DomainConfig.scope_settings()`（worker 的 `load_scope`、CLI 的 `reparse`）。STALE 照舊什麼都不寫；`lab_visible`＝原本的值 OR `in_scope` OR expansion；`first_snapshot_id` 照舊只指給 `in_scope` 的論文。
 4. **既有資料：`radar rescope`**。
    - 預設是**試跑**：一個唯讀、REPEATABLE READ 的交易讀完所有論文（不分 `origin`），用存下的 `journal_issn_l`、`publication_year` 與這篇所有 DOI 重算完整的 `is_in_scope`（期刊清單、起始年、DOI 前綴），印報表、不寫任何東西（也不寫稽核）。
-   - 加 `--apply` 才寫：照 `radar reparse` 先拿寫入鎖（拿不到、或每週更新正在抓取，就拒絕、不寫）；**一個交易**裡重算 → 只改值會變的列的 `in_scope`（false → true 時 `lab_visible` 一起設成 true，CHECK `in_scope_implies_lab_visible`；true → false 時 `lab_visible` 不動）→ 寫一筆稽核（`rescope_papers`、系統身分，`detail` 只有兩個篇數）。不寫 `first_snapshot_id`、`updated_at` 或其他欄位（`updated_at` 照 ADR-0052 第 9 點重判 `demo_eligible` 的先例不動）。跑第二次不會再改任何列，仍記一筆 0 的稽核。套用後印同一份報表、標明「已套用」。
-   - 報表只印 DOI 與數字（不印標題、不印任何成員資料）：會從算數變成不算數的、會變回算數的（每本期刊×DOI 登記者前綴、合計）；前者裡目前在 `counted_paper` 的、在至少一位成員文獻庫裡的、是評估題組正解的；追蹤期刊裡沒有 DOI、`in_scope` 為真的；有兩個以上 DOI 的；每一篇的 DOI。
-5. **同一個標題兩篇**（例：ISR 名下 `10.18154/rwth-2026-03417` 與 `10.1287/isre.2024.0829`）：前綴規則把典藏版標掉，正式版還在 `counted_paper`；不另外做「合併重複」。
+   - 加 `--apply` 才寫：照 `radar reparse` 先拿寫入鎖（拿不到、或每週更新正在抓取，就拒絕、不寫）；讀論文時用 `SELECT … FOR UPDATE OF paper` 把每一頁的論文列鎖到交易結束（試跑不鎖）。寫入鎖只擋得住每週更新與 reparse；改既有論文的寫入（`upsert_by_external_id`）一定先鎖論文列，所以之後若有沒拿寫入鎖的寫入路徑（例如 Epic 6 的上傳），也會和套用排隊：套用讀完到 commit 之間別人改不了這幾篇的期刊、出版年、`in_scope` 或替它掛 DOI；別人先拿著鎖的，套用等它 commit 再讀（讀事實的那一句在鎖住之後另外執行，讀得到它寫完的樣子）。**一個交易**裡重算 → 只改值會變的列的 `in_scope`（false → true 時 `lab_visible` 一起設成 true，CHECK `in_scope_implies_lab_visible`；true → false 時 `lab_visible` 不動）→ 寫一筆稽核（`rescope_papers`、系統身分，`detail` 只有兩個篇數）。不寫 `first_snapshot_id`、`updated_at` 或其他欄位（`updated_at` 照 ADR-0052 第 9 點重判 `demo_eligible` 的先例不動）。跑第二次不會再改任何列，仍記一筆 0 的稽核。套用後印同一份報表、標明「已套用」。
+   - 報表只印 DOI 與數字（不印標題、不印任何成員資料）：會從算數變成不算數的、會變回算數的（每本期刊×DOI 登記者前綴、合計；一篇有兩個以上不同前綴時每個前綴各算一次、合計照篇數，這時分組下面多印一行說明）；前者裡目前在 `counted_paper` 的、在至少一位成員文獻庫裡的、是評估題組正解的；追蹤期刊裡沒有 DOI、**存下的** `in_scope` 為真的（不用重算後的值：試跑還沒寫入）；有兩個以上 DOI 的；每一篇的 DOI。
+5. **同一個標題兩篇**（例：ISR 名下一篇典藏庫的 `10.18154/…` 與一篇出版社的 `10.1287/…`）：前綴規則把典藏版標掉，正式版還在 `counted_paper`；不另外做「合併重複」。
 
 ## 會怎麼影響已經看得到的東西（逐項）
 
 - **已發佈快照的數字會變少**：ADR-0011 乙是「統計即時算」——快照列只記編號與截至時間，篇數每次從 `counted_paper` 算。所以套用 `rescope --apply` 之後（或部署後第一次每週更新、reparse 重寫到那篇時），**同一個快照編號下**的總篇數、各期刊篇數、趨勢、覆蓋率都會少掉這些論文；快照列本身不變。「本週新增」同理（被標掉的那幾篇如果是本週新增，本週新增也少）。
-- **示範站**：`demo_eligible` 欄不變（判定只看授權與出版社）。`demo_full_paper` 與匯出都從 `counted_paper` 出發，所以**下一次匯出**就不含這些論文；已經匯出的檔案是凍結的，不變。
+- **示範站**：`demo_eligible` 的判定（授權、出版社、期刊排除清單，ADR-0052）不因為這一輪改變，`radar rescope` 不寫這一欄。`demo_full_paper` 與匯出都從 `counted_paper` 出發，所以**下一次匯出**就不含這些論文；已經匯出的檔案是凍結的，不變。
 - **每週更新的變動偵測（ADR-0028）**：`in_scope` 不算進 `source_hash`，所以不觸發 AI 或向量化重做。這些論文的 AI 產出、向量、原始資料、摘要都留著。AI 與向量化的計畫不看 `in_scope`（`domain/processing.plan_for` 只看 `origin`、`excluded_reason` 與目前的摘要；向量化的選取只看 `excluded_reason`），所以之後照舊會處理這些論文。
 - **部署順序**：部署後，每週更新與 reparse 重寫到的論文會**自動**照新規則判定（不用等 rescope），所以要先用新程式碼跑 `radar rescope` 試跑、核對前綴表，再換上新的 worker 與套用。
 - **搜尋**：`tracked` 範圍從 `counted_paper` 出發，會少這些論文；`lab`、個人文獻庫範圍照舊（檢索的程式與設定沒動）。
@@ -68,7 +68,8 @@
 ## 已知限制
 
 - **一篇有兩個以上 DOI 時任一個符合就算符合**（`external_id` 只有 `(scheme, value_norm)` 唯一，理論上可能）；報表另外印有幾篇是這種情況。
-- **新資料只看這筆來源資料帶的那一個 DOI**（`upsert_by_external_id` 的 `paper.doi`）。來源資料沒有 DOI、而資料庫裡那篇有一個不符合的 DOI 時，每週更新或 reparse 重寫會照「沒有 DOI」判成追蹤範圍內，下一次 `rescope` 又會改回 false；每週更新不收沒有 DOI 的論文，所以只有 reparse 可能遇到。
+- **寫入與重算看的是同一組 DOI**：`upsert_by_external_id` 用這篇寫完之後保有的全部 DOI（已存的 ∪ 這次認領到的），不只看這筆來源資料帶的那一個。來源資料沒有 DOI、而資料庫裡那篇有一個不符合的 DOI 時，reparse 重寫後仍是追蹤範圍外；這次帶來的 DOI 不符合、但存下的另一個符合時，判成追蹤範圍內。兩種都和 `rescope` 的結論相同。STALE、「識別碼分屬兩篇」、「同一種識別碼對不上」照舊什麼都不寫。
+- **套用和沒拿寫入鎖的寫入者會死結的情況**：套用依 id 由小到大鎖論文列；一個交易寫很多篇、順序不固定的寫入者（沒拿寫入鎖時）可能和它死結，PostgreSQL 會退回其中一個，被退回的整個重跑即可。每週更新與 reparse 有寫入鎖，不會和它同時跑。
 - **前綴表是推的初稿**，要用試跑報表核對；期刊沒設前綴＝不檢查。
 - 期刊不在設定裡（被拿掉的期刊）的論文，報表的期刊 key 印「（設定沒有）」。
 

@@ -2,7 +2,8 @@
 
 追蹤範圍＝期刊在設定的 ISSN-L 集合裡、出版年 ≥ 起始年，而且（有 DOI 時）DOI 符合那本期刊設定的
 DOI 前綴（`config/journals.yaml` 的 `doi_prefixes`，ADR-0065）。DOI 前綴的比對
-（`doi_matches_prefix`）與「登記者前綴」（`doi_registrant`，`radar rescope` 試跑報表分組用）
+（`doi_matches_prefix`）、一篇有好幾個 DOI 時的判定（`is_in_scope_for_dois`，寫入與
+`radar rescope` 共用）與「登記者前綴」（`doi_registrant`，`radar rescope` 試跑報表分組用）
 也只在這裡。
 """
 
@@ -150,3 +151,25 @@ def is_in_scope(
         return True
     prefixes = settings.prefixes_for(issn_l)
     return not prefixes or any(doi_matches_prefix(doi, prefix) for prefix in prefixes)
+
+
+def is_in_scope_for_dois(
+    journal_issn_l: str | None,
+    publication_year: int | None,
+    settings: ScopeSettings,
+    dois: Iterable[str],
+) -> bool:
+    """一篇論文所有 DOI 的追蹤範圍判定（ADR-0065）：沒有 DOI 時照 `doi=None`（不檢查 DOI）；
+    有 DOI 時任一個 `is_in_scope` 為真就算。
+
+    寫入論文（`repo/papers.upsert_by_external_id`，用這篇寫完之後保有的全部 DOI）與
+    `radar rescope` 的重算（`domain/rescope.rescoped_in_scope`，用存下的全部 DOI）都只經這裡，
+    兩條路對同一篇、同一份設定算出一樣的結果。
+
+    Raises:
+        InvalidIdentifierError: `journal_issn_l` 不是看得懂的 ISSN-L。
+    """
+    values = tuple(dois)
+    if not values:
+        return is_in_scope(journal_issn_l, publication_year, settings, doi=None)
+    return any(is_in_scope(journal_issn_l, publication_year, settings, doi=doi) for doi in values)

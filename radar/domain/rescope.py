@@ -1,9 +1,9 @@
 """`radar rescope`：依目前的設定重算既有論文的 `in_scope`（ADR-0011「哪些論文算數」第 1 點、
 ADR-0065）。
 
-判定只經 `domain/scope.is_in_scope`（期刊清單、起始年、DOI 前綴），用存下的 `journal_issn_l`、
-`publication_year` 與這篇所有 DOI（`external_id` 裡 scheme 是 doi 的 `value_norm`）。一篇有兩個以上
-DOI 時任一個符合就算符合；沒有 DOI 時不檢查 DOI。
+判定只經 `domain/scope.is_in_scope_for_dois`（期刊清單、起始年、DOI 前綴；寫入論文時也用它），用
+存下的 `journal_issn_l`、`publication_year` 與這篇所有 DOI（`external_id` 裡 scheme 是 doi 的
+`value_norm`）。一篇有兩個以上 DOI 時任一個符合就算符合；沒有 DOI 時不檢查 DOI。
 
 報表只印 DOI 與數字：不印標題、作者，也不印任何成員資料（成員的文獻庫只用「有沒有」這個布林值）。
 """
@@ -14,7 +14,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from radar.domain.audit import NewAuditEvent, system_audit_event
-from radar.domain.scope import ScopeSettings, doi_registrant, is_in_scope
+from radar.domain.identifiers import normalize_issn_l
+from radar.domain.scope import ScopeSettings, doi_registrant, is_in_scope_for_dois
 
 RESCOPE_ACTION = "rescope_papers"
 RESCOPE_TARGET = "paper"
@@ -45,13 +46,9 @@ class ScopeFacts:
 
 
 def rescoped_in_scope(facts: ScopeFacts, settings: ScopeSettings) -> bool:
-    """這篇照目前的設定重算後的 `in_scope`：沒有 DOI 時 `doi=None`；有 DOI 時任一個符合就算。"""
-    if not facts.dois:
-        return is_in_scope(facts.journal_issn_l, facts.publication_year, settings, doi=None)
-    return any(
-        is_in_scope(facts.journal_issn_l, facts.publication_year, settings, doi=doi)
-        for doi in facts.dois
-    )
+    """這篇照目前的設定重算後的 `in_scope`：沒有 DOI 時 `doi=None`；有 DOI 時任一個符合就算
+    （`is_in_scope_for_dois`，和寫入論文時同一個判定）。"""
+    return is_in_scope_for_dois(facts.journal_issn_l, facts.publication_year, settings, facts.dois)
 
 
 @dataclass(frozen=True)
@@ -66,9 +63,12 @@ class ScopeChange:
     eval_relevant: bool
 
     @property
-    def registrant(self) -> str:
-        """分組用的 DOI 登記者前綴（有好幾個 DOI 時用排序後的第一個）；沒有 DOI 是 `NO_DOI`。"""
-        return doi_registrant(self.dois[0]) if self.dois else NO_DOI
+    def registrants(self) -> tuple[str, ...]:
+        """分組用的 DOI 登記者前綴（去重、排序過；有兩個以上不同前綴時每個都列）；沒有 DOI 是
+        `(NO_DOI,)`。"""
+        if not self.dois:
+            return (NO_DOI,)
+        return tuple(sorted({doi_registrant(doi) for doi in self.dois}))
 
 
 @dataclass
@@ -77,7 +77,9 @@ class RescopeReport:
 
     - `to_out_of_scope`：`in_scope` true → false（會從算數變成不算數）。
     - `to_in_scope`：false → true（會從不算數變回算數；放寬設定後改回走這一條）。
-    - `no_doi_in_scope`：重算後 `in_scope` 為真、沒有 DOI 的篇數（不檢查 DOI，行為不變）。
+    - `no_doi_in_scope`：追蹤期刊（`settings.journals`）裡沒有 DOI、**存下的** `in_scope` 為真的
+      篇數（不檢查 DOI，行為不變）。用存下的值、不用重算後的：試跑還沒寫入，改了起始年之類的設定
+      也不該讓這個數字先變。
     - `multi_doi`：有兩個以上 DOI 的篇數（任一個符合就算符合）。
     - `applied`：已經寫進資料庫；`audit_event_id`：套用時寫的稽核事件。
     """
@@ -96,7 +98,7 @@ class RescopeReport:
         if len(facts.dois) > 1:
             self.multi_doi += 1
         new = rescoped_in_scope(facts, settings)
-        if new and not facts.dois:
+        if not facts.dois and facts.in_scope and _tracked_journal(facts.journal_issn_l, settings):
             self.no_doi_in_scope += 1
         if new == facts.in_scope:
             return
@@ -109,6 +111,10 @@ class RescopeReport:
             eval_relevant=facts.eval_relevant,
         )
         (self.to_in_scope if new else self.to_out_of_scope).append(change)
+
+
+def _tracked_journal(issn_l: str | None, settings: ScopeSettings) -> bool:
+    return issn_l is not None and normalize_issn_l(issn_l) in settings.journals
 
 
 def plan_rescope(facts: Iterable[ScopeFacts], settings: ScopeSettings) -> RescopeReport:
@@ -144,17 +150,29 @@ def _journal_label(issn_l: str | None, keys: Mapping[str, str]) -> str:
 
 def _sort_key(change: ScopeChange, keys: Mapping[str, str]) -> tuple[str, str, str, str]:
     issn_l = change.journal_issn_l or ""
-    return (keys.get(issn_l, "￿"), issn_l, change.registrant, "、".join(change.dois))
+    return (keys.get(issn_l, "￿"), issn_l, change.registrants[0], "、".join(change.dois))
+
+
+# 分組下面的說明：只在真的有一篇兩個以上不同前綴時印。
+MULTI_REGISTRANT_NOTE = "   （一篇有兩個以上前綴時各算一次，分組加總可能大於合計）"
 
 
 def _grouped(changes: list[ScopeChange], keys: Mapping[str, str]) -> list[str]:
-    counts = Counter(
-        (_journal_label(change.journal_issn_l, keys), change.registrant)
-        for change in sorted(changes, key=lambda change: _sort_key(change, keys))
-    )
-    return [
+    """每本期刊×每個登記者前綴的篇數。一篇有兩個以上不同前綴時每個前綴各算一次（合計仍照篇數），
+    這時多印一行說明。"""
+    groups: list[tuple[tuple[str, str, str], str, str]] = []
+    for change in changes:
+        journal = _journal_label(change.journal_issn_l, keys)
+        issn_l = change.journal_issn_l or ""
+        for registrant in change.registrants:
+            groups.append(((keys.get(issn_l, "￿"), issn_l, registrant), journal, registrant))
+    counts = Counter((journal, registrant) for _, journal, registrant in sorted(groups))
+    lines = [
         f"   {journal}　{registrant}：{count:,}" for (journal, registrant), count in counts.items()
     ]
+    if any(len(change.registrants) > 1 for change in changes):
+        lines.append(MULTI_REGISTRANT_NOTE)
+    return lines
 
 
 def _listed(changes: list[ScopeChange], keys: Mapping[str, str]) -> list[str]:

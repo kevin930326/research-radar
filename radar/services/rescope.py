@@ -7,6 +7,12 @@
 - `preview_rescope`（試跑）：一個唯讀、REPEATABLE READ 的交易讀完所有論文，回報表；什麼都不寫。
 - `apply_rescope`（套用）：照 `radar reparse` 先拿寫入鎖（`INGEST_WRITE_LOCK_KEY` 的獨佔 session
   級 advisory lock，拿不到就失敗）；每週更新正在抓取（有 `fetching` 的 `weekly_run`）時也拒絕。
+  讀論文時用 `SELECT … FOR UPDATE OF paper` 把每一頁的論文列鎖到交易結束
+  （`repo/papers.list_scope_facts(lock=True)`）：寫入鎖只擋得住每週更新與 reparse，之後若有別的
+  寫入路徑沒拿寫入鎖（例如 Epic 6 的上傳），改既有論文前也一定先鎖論文列
+  （`upsert_by_external_id` 第 2 點），所以兩邊會排隊，套用不會依讀到之後被改掉的舊資料寫錯。
+  鎖論文列的順序是 id 由小到大；一個交易寫很多篇、順序不固定的寫入者和它仍可能死結，PostgreSQL
+  會退回其中一個，退回的那個整個重跑即可（每週更新與 reparse 有寫入鎖，不會和它同時跑）。
   在**一個交易**裡重算 → 只改值會變的列的 `in_scope`（「實驗室看得到」的欄位怎麼跟著改見
   `repo/papers.update_papers_into_scope`、`update_papers_out_of_scope`）→ 寫一筆稽核。不寫
   `first_snapshot_id`、`updated_at` 或其他欄位。跑第二次不會再改任何列（仍記一筆兩個數字都是
@@ -67,12 +73,20 @@ def _check_batch_size(batch_size: int) -> None:
 
 
 def _plan(
-    viewer: SystemViewer, connection: Connection, scope: ScopeSettings, batch_size: int
+    viewer: SystemViewer,
+    connection: Connection,
+    scope: ScopeSettings,
+    batch_size: int,
+    *,
+    lock: bool,
 ) -> RescopeReport:
-    """依 id 分頁讀完所有論文、逐篇重算（在呼叫端開好的交易裡）。"""
+    """依 id 分頁讀完所有論文、逐篇重算（在呼叫端開好的交易裡）；`lock` 時讀的同時鎖住論文列
+    （`list_scope_facts`）。"""
     report = RescopeReport()
     after_id: uuid.UUID | None = None
-    while page := list_scope_facts(viewer, connection, after_id=after_id, limit=batch_size):
+    while page := list_scope_facts(
+        viewer, connection, after_id=after_id, limit=batch_size, lock=lock
+    ):
         for facts in page:
             report.add(facts, scope)
         after_id = page[-1].paper_id
@@ -92,7 +106,7 @@ def preview_rescope(
     _check_batch_size(batch_size)
     viewer = SystemViewer()
     with database.read_only_snapshot_transaction() as connection:
-        report = _plan(viewer, connection, scope, batch_size)
+        report = _plan(viewer, connection, scope, batch_size, lock=False)
     log.info(
         "rescope 試跑",
         papers=report.papers,
@@ -125,7 +139,7 @@ def apply_rescope(
             fetching = find_fetching_weekly_run(viewer, connection)
             if fetching is not None:
                 raise WeeklyUpdateInProgressError(fetching.id)
-            report = _plan(viewer, connection, scope, batch_size)
+            report = _plan(viewer, connection, scope, batch_size, lock=True)
             out_ids = [change.paper_id for change in report.to_out_of_scope]
             in_ids = [change.paper_id for change in report.to_in_scope]
             out = update_papers_out_of_scope(connection, out_ids)

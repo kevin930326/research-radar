@@ -13,6 +13,7 @@ import pytest
 from radar.config import ConfigError, load_domain_config
 from radar.domain.audit import AuditActorRole
 from radar.domain.rescope import (
+    MULTI_REGISTRANT_NOTE,
     NO_DOI,
     RESCOPE_ACTION,
     ScopeFacts,
@@ -26,6 +27,7 @@ from radar.domain.scope import (
     doi_matches_prefix,
     doi_registrant,
     is_in_scope,
+    is_in_scope_for_dois,
     normalize_doi_prefix,
 )
 
@@ -86,10 +88,10 @@ SETTINGS = ScopeSettings(
         (JAIS, "10.1000/0000faketemporaryforimport", False),
         # 情況三：其他期刊名下、不是出版社前綴。
         (DSS, "10.2139/ssrn.4123456", False),
-        (ISR, "10.18154/rwth-2026-03417", False),
+        (ISR, "10.18154/rwth-0000-00001", False),
         # DOI 符合。
         (DSS, "10.1016/j.dss.2024.114200", True),
-        (ISR, "10.1287/isre.2024.0829", True),
+        (ISR, "10.1287/isre.0000.0001", True),
         # EJIS 兩種合法前綴都算。
         (EJIS, "10.1080/0960085x.2024.2300001", True),
         (EJIS, "10.1057/ejis.2014.1", True),
@@ -326,7 +328,7 @@ def test_plan_and_render_report() -> None:
         # 沒有 DOI、在追蹤範圍內：不變，只列數字。
         _facts(6, DSS, (), in_scope=True),
         # 之前被標掉、現在符合：變回算數。
-        _facts(7, ISR, ("10.1287/isre.2024.0829",), in_scope=False),
+        _facts(7, ISR, ("10.1287/isre.0000.0001",), in_scope=False),
         # 兩個 DOI，一個符合。
         _facts(8, ISR, ("10.1287/isre.2", "10.18154/rwth-2"), in_scope=True),
         # 追蹤範圍外、沒有期刊：不變。
@@ -362,7 +364,7 @@ def test_plan_and_render_report() -> None:
         "   jais（1536-9323）　10.13140/rg.2.2.1",
         "   jais（1536-9323）　10.17705/1cais.04501",
         "   jais（1536-9323）　10.17705/1relc.00012",
-        "   isr（1047-7047）　10.1287/isre.2024.0829",
+        "   isr（1047-7047）　10.1287/isre.0000.0001",
     ]
     assert "稽核事件" not in text
 
@@ -400,3 +402,70 @@ def test_rescope_audit_only_has_counts() -> None:
     assert dict(event.detail) == {"to_out_of_scope": 3, "to_in_scope": 1}
     with pytest.raises(ValueError, match="篇數"):
         rescope_audit(to_out_of_scope=-1, to_in_scope=0)
+
+
+# --- 第 1 輪修正（Codex H1、M1、M2） -------------------------------------------------------------
+
+
+def test_is_in_scope_for_dois_any_doi_matches_and_no_doi_is_not_checked() -> None:
+    # 寫入與 rescope 共用的判定：任一個符合就算；沒有 DOI 照 doi=None。
+    assert is_in_scope_for_dois(ISR, 2022, SETTINGS, ("10.1287/isre.1", "10.18154/rwth-1")) is True
+    assert is_in_scope_for_dois(ISR, 2022, SETTINGS, ["10.18154/rwth-1"]) is False
+    assert is_in_scope_for_dois(ISR, 2022, SETTINGS, ()) is True
+    assert is_in_scope_for_dois(ISR, 2010, SETTINGS, ()) is False
+    assert is_in_scope_for_dois("1234-5679", 2022, SETTINGS, ()) is False
+    assert is_in_scope_for_dois(ISR, 2022, SETTINGS, iter(["10.1287/isre.1"])) is True
+
+
+def test_no_doi_count_uses_the_stored_in_scope() -> None:
+    # 起始年調高到 2020：一篇 2018 年、沒有 DOI、存下的 in_scope 為真的論文會變成不算數，
+    # 但試跑還沒寫入，第 4 項照存下的值仍把它算進去。
+    later = ScopeSettings(SETTINGS.journals, start_year=2020, doi_prefixes=SETTINGS.doi_prefixes)
+    facts = [
+        _facts(1, DSS, (), in_scope=True, year=2018),
+        _facts(2, DSS, (), in_scope=True, year=2022),
+        # 存下的 in_scope 是 false：不算。
+        _facts(3, DSS, (), in_scope=False, year=2022),
+        # 期刊不在設定裡：不算（雖然存下的是 true）。
+        _facts(4, "1234-5679", (), in_scope=True, year=2022),
+        # 有 DOI：不算。
+        _facts(5, DSS, ("10.1016/j.dss.1",), in_scope=True, year=2022),
+    ]
+
+    report = plan_rescope(facts, later)
+
+    assert report.no_doi_in_scope == 2
+    assert [c.paper_id.int for c in report.to_out_of_scope] == [1, 4]
+    lines = render_rescope_report(report, {DSS: "dss"})
+    assert "4. 追蹤期刊裡沒有 DOI、in_scope 為真（不檢查 DOI，行為不變）：2" in lines
+
+
+def test_each_registrant_of_a_paper_is_counted_once_and_the_total_is_per_paper() -> None:
+    facts = [
+        # 兩個不同登記者前綴、都不符合 ISR 的前綴：兩個前綴各算一次。
+        _facts(1, ISR, ("10.18154/rwth-1", "10.2139/ssrn.1"), in_scope=True),
+        # 同一個登記者前綴的兩個 DOI：只算一次。
+        _facts(2, ISR, ("10.18154/rwth-2", "10.18154/rwth-3"), in_scope=True),
+        _facts(3, ISR, ("10.2139/ssrn.2",), in_scope=True),
+    ]
+
+    report = plan_rescope(facts, SETTINGS)
+    lines = render_rescope_report(report, {ISR: "isr"})
+
+    assert "1. 會從算數變成不算數（in_scope true → false）：合計 3" in lines
+    start = lines.index("1. 會從算數變成不算數（in_scope true → false）：合計 3")
+    assert lines[start + 1 : start + 4] == [
+        "   isr（1047-7047）　10.18154：2",
+        "   isr（1047-7047）　10.2139：2",
+        MULTI_REGISTRANT_NOTE,
+    ]
+    # 第 2 項沒有兩個前綴的論文：不印說明。
+    back = lines.index("2. 會從不算數變回算數（in_scope false → true）：合計 0")
+    assert lines[back + 1] == "3. 第 1 項裡："
+    assert lines.count(MULTI_REGISTRANT_NOTE) == 1
+
+
+def test_report_without_multi_registrant_papers_has_no_note() -> None:
+    report = plan_rescope([_facts(1, JAIS, ("10.17705/1cais.1",), in_scope=True)], SETTINGS)
+
+    assert MULTI_REGISTRANT_NOTE not in render_rescope_report(report, {JAIS: "jais"})
