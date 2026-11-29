@@ -66,7 +66,7 @@ export function SummaryReportArea({ parts, control }: { parts: ZhSummaryParts; c
     setForm({ ...draft, status: "sending" });
     void control.send({ field: form.field, note }).then((done) => {
       sending.current = false;
-      // 等回應時使用者可能已經按 Tab 走到別處：焦點還在表單裡（或掉到 body）才移回「回報錯誤」。
+      // 等回應時使用者可能已經按 Tab 走到別處：焦點還在表單裡（或掉到 body）才移焦點（成功移回「回報錯誤」、409 移到第一個欄位）。
       const focusInForm = formRef.current?.contains(document.activeElement) === true || document.activeElement === document.body;
       if (done === "summaryChanged") {
         // 草稿是對舊的那一筆寫的：清掉選的與寫的，免得再按一次就把舊說明貼到新版上（epic-3i D5，Kevin 選清掉）。

@@ -270,6 +270,8 @@ test("keyboard: after the summary changed and the draft is cleared, the focus go
   await page.keyboard.press("Enter");
   expect((await write).status).toBe(409);
   await expect(note(page)).toHaveValue("");
+  // 等重讀論文頁回來、換上新的一筆之後再看焦點：重讀不能把焦點搶走。
+  await expect(page.locator("main [data-summary-field='findings']")).toContainText(REGENERATED_FINDINGS);
   await expect(pick(page, FIELD_KEYS[0])).toBeFocused();
   await expect(pick(page, FIELD_KEYS[0])).toHaveAttribute("tabindex", "0");
   // 報讀器念得到這一顆是「欄位」這一組的單選，而且沒有選。
@@ -278,8 +280,31 @@ test("keyboard: after the summary changed and the draft is cleared, the focus go
   await expect(form(page).getByRole("radiogroup", { name: text("paper:paper.report.field") })).toBeVisible();
 });
 
+test("keyboard: if the user tabbed out of the form while sending, the summary-changed answer does not pull the focus back", async ({ page, apiMock: state }) => {
+  const [hold, release] = gate();
+  state.summaryReportGate = hold;
+  state.summaryReport = "changed";
+  await openForm(page);
+  await pick(page, "findings").click();
+  await note(page).fill(NOTE);
+  const write = nextReport(page);
+  await send(page).focus();
+  await page.keyboard.press("Enter");
+  await expect(send(page)).toHaveText(text("paper:paper.report.sending"));
+  // 送出中，使用者把焦點移到表單外面（「回報錯誤」上面的論文標題區之外的任何地方都可以；這裡用第一個可聚焦的連結）。
+  await page.locator("main a[href]").first().focus();
+  const outside = await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 120));
+  release();
+  expect((await write).status).toBe(409);
+  await expect(note(page)).toHaveValue("");
+  await expect(page.locator("main [data-summary-field='findings']")).toContainText(REGENERATED_FINDINGS);
+  for (const key of FIELD_KEYS) await expect(pick(page, key)).not.toBeFocused();
+  expect(await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 120))).toBe(outside);
+});
+
 for (const how of ["failed", "unreachable"] as const) {
-  test(`keyboard: other failures (${how}) leave the focus where it was, not on the first field`, async ({ page, apiMock: state }) => {
+  // 送出中按鈕都不能按，焦點的去處各瀏覽器不同（多半掉到 body），所以只斷言「沒有被移到欄位」，不指定在哪裡。
+  test(`keyboard: other failures (${how}) do not move the focus to a field`, async ({ page, apiMock: state }) => {
     await openForm(page);
     await pick(page, "findings").click();
     await note(page).fill(NOTE);
