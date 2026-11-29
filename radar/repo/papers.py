@@ -11,6 +11,8 @@
   這個模組只寫 `paper_keyword`、不讀它（讀的查詢只放之後的 `repo/keyword_stats.py`，AD-31）。
 - `demo_eligible` 由 `upsert_by_external_id` 依 `is_demo_eligible` 寫；另外只有
   `update_papers_not_demo_eligible`（`reparse` 結束時的重判）把 true 改成 false（ADR-0052）。
+- `in_scope` 由 `upsert_by_external_id` 依 `is_in_scope` 寫；另外只有 `radar rescope --apply` 呼叫的
+  `update_papers_out_of_scope`、`update_papers_into_scope` 依同一個判定重寫（ADR-0065）。
 - `lab_visible` 只由這個模組寫：追蹤範圍內的論文、引用擴展（之後加上傳批次勾了分享）設為真，
   設為真之後不改回去。
 - 寫入一律用 `text()` SQL（架構測試掃字串裡的 `INSERT INTO` 等，確認一張表一個寫入者）。
@@ -62,13 +64,19 @@ from radar.domain.papers import (
 )
 from radar.domain.policy import is_demo_eligible
 from radar.domain.processing import ProcessingFacts
+from radar.domain.rescope import ScopeFacts
 from radar.domain.scope import ScopeSettings, is_in_scope
 from radar.domain.snapshot import SnapshotStatus
 from radar.domain.trial_runs import TrialCandidate
 from radar.domain.viewer import PublicViewer, SystemViewer, Viewer
 from radar.repo.db import Database
 from radar.repo.models import Base
-from radar.repo.visibility import visible_in_own_library, visible_papers, visible_to_system_only
+from radar.repo.visibility import (
+    visible_in_own_library,
+    visible_library_items,
+    visible_papers,
+    visible_to_system_only,
+)
 
 log = structlog.get_logger(__name__)
 
@@ -761,7 +769,8 @@ def upsert_by_external_id(
     順序固定不了，和其他交易（含只寫一篇的）仍可能死結；PostgreSQL 會中止其中一個交易，
     那個交易要整個重跑。
 
-    `in_scope` 由 `is_in_scope` 算；`lab_visible`＝原本的值 OR `in_scope` OR `origin` 是
+    `in_scope` 由 `is_in_scope` 算（期刊、出版年與這筆資料的 DOI，ADR-0065）；
+    `lab_visible`＝原本的值 OR `in_scope` OR `origin` 是
     `expansion`；`origin` 只在新增時寫；`excluded_reason` 由呼叫端明確決定、整欄覆寫。
     `demo_eligible` 由 `is_demo_eligible` 算（授權、出版社、期刊 ISSN-L、`scope.demo_publishers`；
     ADR-0052），
@@ -795,7 +804,7 @@ def upsert_by_external_id(
         check_storable_text(excluded_reason, "excluded_reason")
 
     ids = paper.external_ids()
-    in_scope = is_in_scope(paper.journal_issn_l, paper.publication_year, scope)
+    in_scope = is_in_scope(paper.journal_issn_l, paper.publication_year, scope, doi=paper.doi)
     demo_eligible = is_demo_eligible(
         paper.primary_license,
         paper.publisher_ids,
@@ -1365,6 +1374,104 @@ def update_papers_not_demo_eligible(connection: Connection, paper_ids: Sequence[
         text(
             "UPDATE paper SET demo_eligible = false"
             " WHERE id = ANY(CAST(:ids AS uuid[])) AND demo_eligible"
+        ),
+        {"ids": list(paper_ids)},
+    )
+    return rows.rowcount
+
+
+def list_scope_facts(
+    viewer: SystemViewer, connection: Connection, *, after_id: uuid.UUID | None, limit: int
+) -> list[ScopeFacts]:
+    """依論文 id 順序讀一頁（`after_id` 之後、最多 `limit` 篇）重算 `in_scope` 要的欄位：存下的
+    `journal_issn_l`、`publication_year`、`in_scope`、這篇所有 DOI（排序過），以及報表用的三個
+    布林值（在不在 `counted_paper`、在不在任何成員的文獻庫、是不是評估題組的正解）。`radar rescope`
+    用（ADR-0065）；判定由呼叫端經 `domain/scope.is_in_scope` 算，這裡不判斷。
+
+    所有論文都讀（不分 `origin`）。不數篇數、不讀標題，也不帶是哪位成員的文獻庫。
+
+    Raises:
+        TypeError: `viewer` 不是 `SystemViewer`。
+        ValueError: `limit` 不是正整數。
+    """
+    if type(limit) is not int or limit < 1:
+        raise ValueError("limit 要是正整數")
+    visible_to_system_only(viewer)
+    visible = visible_papers(viewer, alias="paper")
+    library = visible_library_items(viewer, alias="li")
+    after = "" if after_id is None else " AND paper.id > :after_id"
+    rows = connection.execute(
+        text(
+            "SELECT paper.id, paper.journal_issn_l, paper.publication_year, paper.in_scope,"
+            " ARRAY(SELECT d.value_norm FROM external_id AS d"
+            " WHERE d.paper_id = paper.id AND d.scheme = :doi ORDER BY d.value_norm),"
+            " EXISTS (SELECT 1 FROM counted_paper AS c WHERE c.id = paper.id),"
+            " EXISTS (SELECT 1 FROM library_item AS li"
+            f" WHERE li.paper_id = paper.id AND {library}),"
+            " EXISTS (SELECT 1 FROM eval_query_relevant AS r"
+            " JOIN external_id AS e ON e.scheme = :doi AND e.value_norm = r.relevant_doi"
+            " WHERE e.paper_id = paper.id)"
+            f" FROM paper WHERE {visible}{after}"
+            " ORDER BY paper.id LIMIT :limit"
+        ),
+        {"after_id": after_id, "limit": limit, "doi": IdentifierScheme.DOI.value},
+    )
+    return [
+        ScopeFacts(
+            paper_id=paper_id,
+            journal_issn_l=journal_issn_l,
+            publication_year=publication_year,
+            in_scope=in_scope,
+            dois=tuple(dois),
+            counted=counted,
+            in_library=in_library,
+            eval_relevant=eval_relevant,
+        )
+        for (
+            paper_id,
+            journal_issn_l,
+            publication_year,
+            in_scope,
+            dois,
+            counted,
+            in_library,
+            eval_relevant,
+        ) in rows
+    ]
+
+
+def update_papers_out_of_scope(connection: Connection, paper_ids: Sequence[uuid.UUID]) -> int:
+    """把這幾篇的 `in_scope` 從 true 改成 false；回傳改了幾篇（`radar rescope --apply`，ADR-0065）。
+
+    哪幾篇要改由呼叫端經 `is_in_scope` 算好，這裡不判斷。`WHERE in_scope`：原本就是 false 的不動。
+    `lab_visible` 不動（設為真之後不改回去：實驗室成員本來看得到的照舊看得到）、`first_snapshot_id`
+    不動、`updated_at` 也不動（和 ADR-0052 第 9 點重判 `demo_eligible` 同一個先例：只寫這一欄）。
+    在呼叫端開好的交易裡做，不 commit。
+    """
+    if not paper_ids:
+        return 0
+    rows = connection.execute(
+        text("UPDATE paper SET in_scope = false WHERE id = ANY(CAST(:ids AS uuid[])) AND in_scope"),
+        {"ids": list(paper_ids)},
+    )
+    return rows.rowcount
+
+
+def update_papers_into_scope(connection: Connection, paper_ids: Sequence[uuid.UUID]) -> int:
+    """把這幾篇的 `in_scope` 從 false 改成 true，`lab_visible` 一起設成 true（CHECK
+    `in_scope_implies_lab_visible`）；回傳改了幾篇（`radar rescope --apply`，ADR-0065）。
+
+    哪幾篇要改由呼叫端經 `is_in_scope` 算好，這裡不判斷。`WHERE NOT in_scope`：原本就是 true 的
+    不動。`first_snapshot_id` 不動（指向已發佈快照的立刻回到 `counted_paper`；還沒有著落的等下一次
+    每週更新指定）、`updated_at` 也不動（同 `update_papers_out_of_scope`）。在呼叫端開好的交易裡做，
+    不 commit。
+    """
+    if not paper_ids:
+        return 0
+    rows = connection.execute(
+        text(
+            "UPDATE paper SET in_scope = true, lab_visible = true"
+            " WHERE id = ANY(CAST(:ids AS uuid[])) AND NOT in_scope"
         ),
         {"ids": list(paper_ids)},
     )

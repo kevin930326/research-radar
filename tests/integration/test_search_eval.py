@@ -1156,3 +1156,35 @@ def test_dois_that_stop_matching_are_skipped_when_running(
         ("q04", None, EvalSkipReason.NO_RELEVANT_LEFT.value),
         ("s01", "10.9999/fake.0001", EvalSkipReason.ANCHOR_NOT_FOUND.value),
     ]
+
+
+def test_relevant_paper_marked_out_of_scope_by_rescope_is_still_warned(
+    db: TestDatabase, env: Path, papers: dict[int, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """epic-4d（ADR-0065）：正解 fake.0002 被 `radar rescope --apply` 依 DOI 前綴標成追蹤範圍外
+    （`in_scope` false、`excluded_reason` 照舊是空的）之後，報告照樣每篇印一行警告。"""
+    from radar.domain.scope import ScopeSettings
+    from radar.services.rescope import apply_rescope
+
+    assert _invoke("import-queries", input=SAMPLE.read_bytes()).exit_code == 0
+    kept = tuple(f"10.9999/fake.{number:04d}" for number in (1, 3, 4, 5))
+    scope = ScopeSettings(SCOPE.journals, doi_prefixes=((MISQ, kept),))
+    report = apply_rescope(SystemViewer(), Database(db.app_url, connect_timeout=5), scope=scope)
+    assert [change.paper_id for change in report.to_out_of_scope] == [papers[2]]
+    assert execute(db, "SELECT in_scope, excluded_reason FROM paper WHERE id = %s", papers[2]) == [
+        (False, None)
+    ]
+    _provider(monkeypatch, FakeQueries())
+
+    result = _invoke("search", "--min-similarity", "0.2")
+
+    assert result.exit_code == 0, result.output
+    sections = _sections(_lines(result.output))
+    warnings = [line for line in sections["head"] if "不在追蹤範圍" in line]
+    tail = "不在追蹤範圍（tracked），搜不到；這一題照樣算進題數"
+    assert warnings == [
+        f"注意：search q01 的正解 10.9999/fake.0002 {tail}",
+        f"注意：search q02 的正解 10.9999/fake.0002 {tail}",
+        f"注意：similar s01 的正解 10.9999/fake.0002 {tail}",
+    ]
+    assert "題數：5（範圍 tracked；看前 10 名）" in sections["head"]
