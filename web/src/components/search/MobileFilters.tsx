@@ -110,22 +110,34 @@ const FOCUS_RING = FOCUS_RING_WIDTH + FOCUS_RING_OFFSET;
  * 焦點移過來時（FilterSheet 的 onFocus）與底部那一列變高時（ResizeObserver）共用。
  * `footGrewBy`：底部那一列剛長高了多少。給了就只管「因為這次長高才被底部蓋住」的那一格（被蓋住的量不超過長高的量）：
  * 使用者自己把焦點捲出畫面、或焦點本來就在別處時不拉回來。
+ * `byPointer`：`target` 是剛用滑鼠或手指勾的那一格（不是鍵盤焦點），只在底部列長高時用，見 FilterSheet 的 `lastChanged`。
  */
-function revealFocused(popup: HTMLElement, head: HTMLElement, foot: HTMLElement, target: Element | null, footGrewBy?: number) {
+function revealFocused(
+  popup: HTMLElement,
+  head: HTMLElement,
+  foot: HTMLElement,
+  target: Element | null,
+  footGrewBy?: number,
+  byPointer = false,
+) {
   // 捲動區自己拿到焦點（例如焦點所在的元件被拆掉時）不算：它的上緣永遠在頂部列底下，量了會白白往上捲。
   // 焦點不在捲動區裡、或在上下那一列裡也不算。
   if (target === null || target === popup || !popup.contains(target) || head.contains(target) || foot.contains(target)) return;
-  // 只管鍵盤移過來的焦點：用滑鼠或手指點的時候，瀏覽器（Mac 的 Safari、webkit）在按下那一刻就給焦點，這時一捲，
+  // 焦點移動時只管鍵盤移過來的焦點：用滑鼠或手指點的時候，瀏覽器（Mac 的 Safari、webkit）在按下那一刻就給焦點，這時一捲，
   // 放開時元件已經不在指頭底下，點擊就落空（epic-3n PR A 在本機 webkit 量到）。點的那一個本來就在看得到的地方。
-  if (!target.matches(":focus-visible")) return;
+  // 底部列長高是勾完（放開、change 之後）才發生，不會讓點擊落空，所以剛勾的那一格（byPointer）不看這條。
+  if (!byPointer && !target.matches(":focus-visible")) return;
   const box = target.getBoundingClientRect();
   const boxTop = box.top - FOCUS_RING;
   const boxBottom = box.bottom + FOCUS_RING;
   const top = head.getBoundingClientRect().bottom;
   const bottom = foot.getBoundingClientRect().top;
   if (footGrewBy !== undefined) {
+    // 「是不是這次長高才蓋住的」看元件本身（外框本來就可能被切掉一點，例如滑鼠點的那一格離底部不到 5px）；
+    // 要捲的量連外框一起算。
+    const coveredBox = box.bottom - bottom;
     const covered = boxBottom - bottom;
-    if (covered > 0 && covered <= footGrewBy + 0.5) popup.scrollTop += covered;
+    if (covered > 0 && coveredBox <= footGrewBy + 0.5) popup.scrollTop += covered;
     return;
   }
   if (boxTop < top) popup.scrollTop -= top - boxTop;
@@ -145,6 +157,9 @@ export function FilterSheet({ count, total, sections, extra, clear, children, ro
   const popupRef = useRef<HTMLDivElement>(null);
   const headRef = useRef<HTMLDivElement>(null);
   const footRef = useRef<HTMLDivElement>(null);
+  // 剛勾（或取消勾）的那一格：捲動區裡的勾選框送出 change 時記下（鍵盤的空白鍵、滑鼠、手指都會送）。手指點的時候焦點
+  // 不一定在那一格上（各瀏覽器不同），所以不靠 document.activeElement 認；底部列長高時用它（attachPopup）。
+  const lastChanged = useRef<HTMLInputElement | null>(null);
   // 頂部與底部那一列固定在捲動區的上下兩端；用 Tab 移動時，瀏覽器只把焦點捲進「捲動區」裡，不知道上下各黏著一條，
   // 選項會被捲到它們底下看不到（WCAG 2.4.11、ADR-0037；epic-3l PR E 審查 Y1）。捲動留白（scroll-padding）等於這兩條
   // 實際的高度：量出來的，不是寫死的值（底部那一列有「任一個／同時符合」時會變高），高度變了就重量。
@@ -160,12 +175,17 @@ export function FilterSheet({ count, total, sections, extra, clear, children, ro
       //（#158 的「點的不捲」；epic-3p 量到滑鼠點離底部 4px 的那一格被捲 1px）。外框只在 revealFocused（只管鍵盤）裡算。
       popup.style.scrollPaddingTop = `${head.offsetHeight}px`;
       popup.style.scrollPaddingBottom = `${foot.offsetHeight}px`;
-      // 焦點沒有移動、底部那一列自己變高時（用鍵盤勾到第二個主題，底部多出「任一個／同時符合」那一行），焦點所在的
-      // 那一格可能被蓋住：用同一套量法再看一次，只捲「這次長高蓋住的」那一截（epic-3n SUMMARY 第 6 節第 2 項）。
+      // 焦點沒有移動、底部那一列自己變高時（勾到第二個主題，底部多出「任一個／同時符合」那一行），剛勾的那一格可能被蓋住：
+      // 用同一套量法再看一次，只捲「這次長高蓋住的」那一截（epic-3n SUMMARY 第 6 節第 2 項）。鍵盤、滑鼠、手指都一樣
+      // （epic-3o SUMMARY 第 5 節第 3 項，Kevin 選 A）：剛勾的那一格是 lastChanged（見下面）；用完就清掉。
       // 變矮或高度沒變時不量、不捲。
       const grewBy = foot.offsetHeight - footHeight;
       footHeight = foot.offsetHeight;
-      if (grewBy > 0) revealFocused(popup, head, foot, document.activeElement, grewBy);
+      const changed = lastChanged.current;
+      lastChanged.current = null;
+      if (grewBy <= 0) return;
+      if (changed !== null && changed.isConnected) revealFocused(popup, head, foot, changed, grewBy, true);
+      else revealFocused(popup, head, foot, document.activeElement, grewBy);
     });
     observer.observe(head);
     observer.observe(foot);
@@ -216,6 +236,9 @@ export function FilterSheet({ count, total, sections, extra, clear, children, ro
         <Dialog.Popup
           ref={attachPopup}
           onFocus={keepFocusInView}
+          onChangeCapture={(event) => {
+            if (event.target instanceof HTMLInputElement) lastChanged.current = event.target;
+          }}
           finalFocus={() => {
             // 關閉動畫（0.25 秒）結束時才還焦點。
             // 焦點已經移到別處（關的同時點了或聚焦在別的東西上）就留在那裡，不拉回「篩選」（同 FilterMenus.tsx 的 finalFocus，

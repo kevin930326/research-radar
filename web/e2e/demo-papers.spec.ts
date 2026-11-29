@@ -911,10 +911,11 @@ test.describe("demo paper list: filter menu layout", () => {
   });
 
   for (const how of ["keyboard", "mouse"] as const) {
-    test(`phone: checking a second topic with the ${how} makes the bottom bar taller; ${how === "keyboard" ? "the focused topic is scrolled back into view above it" : "nothing extra is scrolled"}`, async ({ page, browserName }) => {
+    test(`phone: checking a second topic with the ${how} makes the bottom bar taller; ${how === "keyboard" ? "the focused topic is scrolled back into view above it" : "the just-checked topic is scrolled into view above it, focus ring included"}`, async ({ page, browserName }) => {
       // epic-3o PR B（epic-3n SUMMARY 第 6 節第 2 項）：勾到第二個主題時，底部那一列多出「任一個／同時符合」一行、往上長一截，
       // 剛勾的那一格被蓋住一部分。焦點沒有移動，所以「焦點移過來時量一次」（上面兩條）碰不到；底部那一列的高度變了要再量一次。
-      // 滑鼠點的不捲（同焦點移動時的規則：點的那一個本來就在看得到的地方，一捲點擊會落空）。
+      // 滑鼠（手指）勾的也捲（epic-3o SUMMARY 第 5 節第 3 項，Kevin 選 A）：長高發生在勾完之後，不會讓點擊落空；
+      // 焦點移動時滑鼠點的不捲（#158）照舊。
       const forward = browserName === "webkit" ? "Alt+Tab" : "Tab";
       await open(page, "?topic=erp", PHONE);
       await page.getByRole("button", { name: fill(text("search:search.mobile.filterCount"), { count: 1 }), exact: true }).click();
@@ -976,9 +977,16 @@ test.describe("demo paper list: filter menu layout", () => {
         await expect(target).toBeFocused();
         await expect.poll(hiddenBy).toBeLessThanOrEqual(0);
       } else {
-        // 等這一輪畫完（底部那一列的高度量過）再看捲動位置沒有變。
-        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-        expect(await sheet.evaluate((element) => element.scrollTop)).toBe(scrollTop);
+        // 剛勾的那一列（含外框：勾選框往內 5px、外框往外 5px，剛好是整個 label）完整露在底部那一列上方。
+        const rowHiddenBy = () =>
+          sheet.evaluate((popup) => {
+            const bars = [...popup.querySelectorAll<HTMLElement>("*")].filter((element) => getComputedStyle(element).position === "sticky");
+            const box = popup.querySelector("[data-probe-target]")!.closest("label")!.getBoundingClientRect();
+            return Math.round(Math.max(box.bottom - bars[bars.length - 1]!.getBoundingClientRect().top, bars[0]!.getBoundingClientRect().bottom - box.top));
+          });
+        await expect.poll(rowHiddenBy).toBeLessThanOrEqual(0);
+        // 真的捲了（不是本來就看得到）。
+        expect(await sheet.evaluate((element) => element.scrollTop)).toBeGreaterThan(scrollTop);
       }
     });
   }
