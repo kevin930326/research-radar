@@ -324,7 +324,7 @@ describe("the previous check is paused while offline (epic-3n C-5)", () => {
     // epic-3o SUMMARY 第 5 節第 4 項（Gemini PR160-test #2）：上面兩條只走到「上一次認出換了人（或登入過期）」那一半；
     // 上一次問到的是同一位（"same"）時，第二次不能照抄成「換了人」，等著的加入要照常送出。
     const queryClient = mountedClient();
-    vi.spyOn(datasource.session!, "me").mockResolvedValue(A);
+    const me = vi.spyOn(datasource.session!, "me").mockResolvedValue(A);
     const swap = vi.fn();
     const toLogin = vi.fn();
     const { confirm, leave } = memberCheckOnReturn(queryClient, { swap, toLogin, reload: () => {} });
@@ -340,8 +340,10 @@ describe("the previous check is paused while offline (epic-3n C-5)", () => {
     await nextEvent();
     onlineManager.setOnline(true);
     await Promise.all([first, second]);
-    expect(await sent).not.toBe("failed");
+    expect(await sent).toBe("done");
     expect(source.add).toHaveBeenCalledTimes(1);
+    // 上一次是「同一位」時，第二次不照抄、自己再問一次（照抄的只有「換了人」與「登入過期」）。
+    expect(me).toHaveBeenCalledTimes(2);
     expect(swap).not.toHaveBeenCalled();
     expect(toLogin).not.toHaveBeenCalled();
     expect(memberGeneration(queryClient)).toBe(0);

@@ -298,16 +298,19 @@ for (const size of [
     for (let presses = 0; presses < 60; presses += 1) {
       await page.keyboard.press(key);
       // 等瀏覽器把焦點捲進畫面做完再量：webkit 偶爾在按鍵之後還在捲（epic-3p PR C 在容器加負載重現 2/200，抓到的那一顆
-      // 再等 2～3 個畫面更新就露出來）。條件是連續兩個畫面更新 scrollY 都沒變，不是等固定的時間。
+      // 再等 2～3 個畫面更新就露出來）。條件是連續兩個畫面更新 scrollY 都沒變，不是等固定的時間；最多看 120 個畫面更新，
+      // 等滿了照常量（一直在捲時由下面的斷言決定，不會卡到逾時才紅）。
       await page.evaluate(
         () =>
           new Promise<void>((settled) => {
             let last = window.scrollY;
             let still = 0;
+            let frames = 0;
             const tick = () => {
+              frames += 1;
               still = window.scrollY === last ? still + 1 : 0;
               last = window.scrollY;
-              if (still >= 2) settled();
+              if (still >= 2 || frames >= 120) settled();
               else requestAnimationFrame(tick);
             };
             requestAnimationFrame(tick);
