@@ -30,6 +30,8 @@ const form = (page: Page) => area(page).locator("[data-report-form]");
 const pick = (page: Page, key: string) => form(page).locator(`[data-report-pick="${key}"]`);
 const send = (page: Page) => form(page).locator("[data-report-send]");
 const note = (page: Page) => form(page).getByLabel(text("paper:paper.report.note"));
+// 「欄位」四個標籤在畫面上的順序（components/paper/SummaryReport.tsx 的 FIELD_LABELS）。
+const FIELD_KEYS = ["research_question", "method", "theory", "findings"] as const;
 const mark = (page: Page, field: string) => page.locator(`main [data-summary-field="${field}"] [data-note="reported"]`);
 
 /** 下一個回報的送出：帶的預期成員、本文、替身回的狀態。 */
@@ -256,6 +258,65 @@ test("the summary changed before sending: 'not sent', the draft is cleared, noth
   expect(resent.body).toEqual({ field: "findings", note: NOTE, zh_summary_id: `${before.zh_summary_id}-regenerated` });
   await expect(mark(page, "findings")).toBeVisible();
 });
+
+test("keyboard: after the summary changed and the draft is cleared, the focus goes to the first field (epic-3o item 1, Kevin chose B)", async ({ page, apiMock: state }) => {
+  // 清掉之後「送出回報」不能按，焦點原本會掉到 body；改成移到第一個「欄位」（它就是 role=radio 的按鈕，沒選時是整組唯一在 Tab 順序裡的那顆）。
+  await openForm(page);
+  await pick(page, "findings").click();
+  await note(page).fill(NOTE);
+  state.summaryReport = "changed";
+  const write = nextReport(page);
+  await send(page).focus();
+  await page.keyboard.press("Enter");
+  expect((await write).status).toBe(409);
+  await expect(note(page)).toHaveValue("");
+  // 等重讀論文頁回來、換上新的一筆之後再看焦點：重讀不能把焦點搶走。
+  await expect(page.locator("main [data-summary-field='findings']")).toContainText(REGENERATED_FINDINGS);
+  await expect(pick(page, FIELD_KEYS[0])).toBeFocused();
+  await expect(pick(page, FIELD_KEYS[0])).toHaveAttribute("tabindex", "0");
+  // 報讀器念得到這一顆是「欄位」這一組的單選，而且沒有選。
+  await expect(page.locator(":focus")).toHaveAttribute("role", "radio");
+  await expect(page.locator(":focus")).toHaveAttribute("aria-checked", "false");
+  await expect(form(page).getByRole("radiogroup", { name: text("paper:paper.report.field") })).toBeVisible();
+});
+
+test("keyboard: if the user tabbed out of the form while sending, the summary-changed answer does not pull the focus back", async ({ page, apiMock: state }) => {
+  const [hold, release] = gate();
+  state.summaryReportGate = hold;
+  state.summaryReport = "changed";
+  await openForm(page);
+  await pick(page, "findings").click();
+  await note(page).fill(NOTE);
+  const write = nextReport(page);
+  await send(page).focus();
+  await page.keyboard.press("Enter");
+  await expect(send(page)).toHaveText(text("paper:paper.report.sending"));
+  // 送出中，使用者把焦點移到表單外面（「回報錯誤」上面的論文標題區之外的任何地方都可以；這裡用第一個可聚焦的連結）。
+  await page.locator("main a[href]").first().focus();
+  const outside = await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 120));
+  release();
+  expect((await write).status).toBe(409);
+  await expect(note(page)).toHaveValue("");
+  await expect(page.locator("main [data-summary-field='findings']")).toContainText(REGENERATED_FINDINGS);
+  for (const key of FIELD_KEYS) await expect(pick(page, key)).not.toBeFocused();
+  expect(await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 120))).toBe(outside);
+});
+
+for (const how of ["failed", "unreachable"] as const) {
+  // 送出中按鈕都不能按，焦點的去處各瀏覽器不同（多半掉到 body），所以只斷言「沒有被移到欄位」，不指定在哪裡。
+  test(`keyboard: other failures (${how}) do not move the focus to a field`, async ({ page, apiMock: state }) => {
+    await openForm(page);
+    await pick(page, "findings").click();
+    await note(page).fill(NOTE);
+    if (how === "failed") state.summaryReport = "failed";
+    else await page.route("**/summary-reports", (route) => route.abort("internetdisconnected"));
+    await send(page).focus();
+    await page.keyboard.press("Enter");
+    await expect(form(page).getByRole("alert")).toHaveText(text("paper:paper.report.failed"));
+    await expect(note(page)).toHaveValue(NOTE);
+    for (const key of FIELD_KEYS) await expect(pick(page, key)).not.toBeFocused();
+  });
+}
 
 test("a field someone already reported shows the mark on load, and 'report' is still there", async ({ page }) => {
   await page.setViewportSize(DESKTOP);
