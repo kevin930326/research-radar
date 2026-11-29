@@ -29,7 +29,9 @@ jobs:
     name: checks
     runs-on: ubuntu-24.04
     # 20 分鐘在 2026-11-18 起不夠用（main 上已要 16～18 分鐘，整合測試還在增加）。
-    timeout-minutes: 30
+    # 30 分鐘在 2026-11-29 起不夠用：正常約 22 分鐘，排到慢的機器（約 1.45 倍）會被切斷、整輪重跑
+    # （epic-4b 六個 PR 被切 2 次）。Kevin 2026-11-29 決定調到 40。
+    timeout-minutes: 40
     steps:
       - name: 取出程式碼（含完整歷史，給 gitleaks 掃）
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -155,7 +157,8 @@ jobs:
   web:
     name: web
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # 30 → 40：理由同 checks（Kevin 2026-11-29 決定）。
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: web

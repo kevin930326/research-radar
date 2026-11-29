@@ -160,6 +160,9 @@
 #   2026-11-27 23:42 開工、2026-11-28 14:42（台北）PR 165 合併，約 15 小時。Kevin 2026-11-28 回報自己動手「不到半小時」，記成 0.25～0.5。
 #   estimate_h 是 4.1 與 4.4 的加總；4.3 是前端＋後端一個估計，前端還沒做，估計留到做完那一輪再算，這裡不重複算。
 #   合併之後 Kevin 當晚在 Mac 的真實資料庫跑遷移、出 19 題評估題組、量測（約 18:20～21:40，Kevin 全程在場）不在這一筆裡。
+# epic-3o 那一筆：前端小修兩件（PR 168、169，不是 Story）。2026-11-28 22:00～23:32，約 1.5 小時；Kevin 2026-11-29 回報自己約 10 分鐘。
+# epic-4b 那一筆：後端小修六個 PR（170～175，不是 Story）。2026-11-28 22:00～2026-11-29 01:07，約 3 小時；Kevin 2026-11-29 回報自己約 10 分鐘。
+#   合併後 Kevin 在 Mac 的真實資料庫備份、升到 0025（約 5 分鐘）不在這一筆裡。
 # 重估的倍率只用 kevin_h_low、kevin_h_high（見上面「怎麼重估」第 1 點），elapsed_h 只留著對照。
 # 這個區塊要留在 generated 上面，重跑 skill 才不會洗掉註解（2026-11-14 測過）。
 actual_hours:
@@ -183,6 +186,8 @@ actual_hours:
   - {round: epic-3m, stories: "後端小修（PR 154、155、156，不是 Story）", estimate_h: null, elapsed_h: 4, kevin_h_low: 0.2, kevin_h_high: 0.2, rough: true}
   - {round: epic-3n, stories: "前端小修（PR 158、160、161、162、164，不是 Story）", estimate_h: null, elapsed_h: 13.5, kevin_h_low: 0.25, kevin_h_high: 0.5, rough: true}
   - {round: "epic-4a＋epic-4a2", stories: "4.1、4.3（後端部分）、4.4", estimate_h: 6, elapsed_h: 15, kevin_h_low: 0.25, kevin_h_high: 0.5, rough: true}
+  - {round: epic-3o, stories: "前端小修：409 清草稿、手機篩選底部列蓋住焦點（PR 168、169，不是 Story）", estimate_h: null, elapsed_h: 1.5, kevin_h_low: 0.15, kevin_h_high: 0.2, rough: true}
+  - {round: epic-4b, stories: "後端小修六件（PR 170～175，不是 Story）", estimate_h: null, elapsed_h: 3, kevin_h_low: 0.15, kevin_h_high: 0.2, rough: true}
 
 generated: 11-14-2026 03:46
 last_updated: 11-17-2026 03:10
