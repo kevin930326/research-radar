@@ -51,8 +51,9 @@
 **一次比多組設定**（`--variant`，epic-4c PR A、ADR-0066）：`parse_eval_variants` 把每組
 `鍵=值;鍵=值` 照對照表 `EVAL_VARIANT_KEYS`（鍵 → 改哪一份設定的哪個欄位、值怎麼讀）套到
 `EmbeddingConfig`／`RetrievalConfig`，再用 `model_validate` 整份重新驗；不收的情況一次列出（第幾組、
-哪個鍵）。`eval_run_settings_json` 是存進 `eval_run.settings` 的內容（這組實際生效的全部可覆蓋
-設定）。
+哪個鍵）。鍵：`query_instruction`、`vector_weight`、`text_weight`、`text_match`（後三個是
+epic-4c PR B、ADR-0067 加的，值照 `RetrievalConfig` 的規則驗）。`eval_run_settings_json` 是存進
+`eval_run.settings` 的內容（這組實際生效的全部可覆蓋設定）。
 `render_search_eval_comparison` 印報告：只有一組、沒有覆蓋、沒有分半時就是 `render_search_eval`
 （和以前一模一樣），否則每組一段、兩組以上加並排表。
 """
@@ -71,6 +72,7 @@ from types import MappingProxyType
 from typing import Final
 
 from pydantic import ValidationError
+from pydantic_core import ErrorDetails
 
 from radar.domain.embeddings import EmbeddingConfig
 from radar.domain.fingerprints import named_lock_key
@@ -80,6 +82,7 @@ from radar.domain.retrieval import (
     InvalidSearchQueryError,
     RetrievalConfig,
     RetrievalHit,
+    TextMatch,
     clean_search_query,
 )
 
@@ -663,8 +666,9 @@ _TARGET_FILES: Final[Mapping[EvalVariantTarget, str]] = {
 @dataclass(frozen=True, slots=True)
 class EvalVariantKey:
     """對照表的一列：這個鍵改哪一份設定的哪個欄位、值的文字怎麼讀（`parse`：不收丟 `ValueError`，
-    訊息不含原值）。讀完之後整份設定再用 `model_validate` 重新驗一次（長度、範圍等規則只寫在設定
-    的模型裡，這裡不另寫一份）。"""
+    訊息不含原值；丟 `decimal.InvalidOperation` 也接住，當成「不是合法的數字」）。讀完之後整份設定
+    再用 `model_validate` 重新驗一次（長度、範圍等規則只寫在設定的模型裡，這裡不另寫一份）。設定
+    模型自己的驗證函式丟的 `ValueError` 訊息會原文印在問題裡，所以那些訊息不能含設定的值。"""
 
     target: EvalVariantTarget
     field: str
@@ -681,13 +685,35 @@ def _parse_query_instruction(raw: str) -> str | None:
     return raw
 
 
+def _parse_leg_weight(raw: str) -> str:
+    # 原字串照樣交給 `RetrievalConfig` 驗（epic-4c PR B、ADR-0067：只收字串、0 到 10、最多 3 位
+    # 小數，空的或看不懂的字是「不是合法的數字」，兩個權重都是 0 整份不收）：數字的規則只寫在設定的
+    # 模型裡，這裡不另寫一份。
+    return raw
+
+
+def _parse_text_match(raw: str) -> TextMatch:
+    # 照 `TextMatch` 的值比（和設定檔一樣只收小寫）；`TextMatch(raw)` 自己的錯誤訊息會帶原值，不用。
+    if raw not in {match.value for match in TextMatch}:
+        raise ValueError(f"只能是 {' 或 '.join(match.value for match in TextMatch)}（小寫）")
+    return TextMatch(raw)
+
+
 # 可覆蓋的鍵 → 怎麼讀、改哪一份設定的哪個欄位（純資料；加鍵＝在這裡加一列）。改了會換查詢向量的
-# 只有指示文字：評估服務照「實際送出的指示文字」決定要不要多轉一次向量，其他鍵一律重用。
+# 只有指示文字：評估服務照「實際送出的指示文字」決定要不要多轉一次向量，其他鍵（兩條腿的權重、全文
+# 檢索腿的比對方式）一律重用同一個向量。
 EVAL_VARIANT_KEYS: Final[Mapping[str, EvalVariantKey]] = MappingProxyType(
     {
         "query_instruction": EvalVariantKey(
             EvalVariantTarget.EMBEDDING, "query_instruction", _parse_query_instruction
         ),
+        "vector_weight": EvalVariantKey(
+            EvalVariantTarget.RETRIEVAL, "vector_weight", _parse_leg_weight
+        ),
+        "text_weight": EvalVariantKey(
+            EvalVariantTarget.RETRIEVAL, "text_weight", _parse_leg_weight
+        ),
+        "text_match": EvalVariantKey(EvalVariantTarget.RETRIEVAL, "text_match", _parse_text_match),
     }
 )
 
@@ -725,7 +751,9 @@ def _current(variant: EvalVariant, spec: EvalVariantKey) -> object:
 
 
 def _json_value(value: object) -> object:
-    """設定值 → 存進 JSON 的值（`Decimal` 存字串，不用浮點數）。"""
+    """設定值 → 存進 JSON 的值（`Decimal` 存字串，不用浮點數；`TextMatch` 存它的值）。"""
+    if isinstance(value, TextMatch):
+        return value.value
     return str(value) if isinstance(value, Decimal) else value
 
 
@@ -768,9 +796,76 @@ def _parse_variant_text(number: int, raw: str) -> tuple[list[tuple[str, object]]
             continue
         try:
             overrides.append((key, spec.parse(raw_value.strip())))
+        except InvalidOperation:
+            # `Decimal` 讀不懂的字丟的不是 `ValueError`（審查 A 新問題 6）；訊息可能帶原值，不印。
+            problems.append(f"第 {number} 組：{key} 不收（不是合法的數字）")
         except ValueError as exc:
             problems.append(f"第 {number} 組：{key} 不收（{exc}）")
     return overrides, problems
+
+
+def _rule_reason(error: ErrorDetails) -> str:
+    # 設定模型自己的驗證函式丟的 `ValueError`（訊息是我們寫的、不含值）印原文；pydantic 內建的規則
+    # 只印錯誤種類（它的訊息可能帶值）。
+    if error["type"] == "value_error":
+        cause = error.get("ctx", {}).get("error")
+        if cause is not None:
+            return str(cause)
+    return error["type"]
+
+
+def _check_variant(
+    number: int,
+    overrides: Sequence[tuple[str, object]],
+    *,
+    embedding: EmbeddingConfig,
+    retrieval: RetrievalConfig,
+) -> tuple[EvalVariant | None, list[str], list[str]]:
+    """套用一組覆蓋值並整份重新驗。回（套用後的組，不收時是 None；欄位的問題；整份設定的問題）。
+
+    欄位的問題有位置（哪個欄位），訊息指出覆蓋的鍵（沒覆蓋的欄位就寫欄位名）；整份設定的問題沒有
+    欄位位置（例如兩個權重都是 0，`RetrievalConfig` 的 model validator 丟的），訊息寫哪一份設定檔
+    與設定模型自己的說明（說明裡有牽涉的鍵），不寫成 `retrieval` 這種設定的代號。
+    """
+    values: dict[EvalVariantTarget, dict[str, object]] = {}
+    fields: dict[tuple[EvalVariantTarget, str], str] = {}
+    for key, value in overrides:
+        spec = EVAL_VARIANT_KEYS[key]
+        if spec.target not in values:
+            source = embedding if spec.target is EvalVariantTarget.EMBEDDING else retrieval
+            values[spec.target] = source.model_dump()
+        values[spec.target][spec.field] = value
+        fields[(spec.target, spec.field)] = key
+    field_problems: list[str] = []
+    whole_problems: list[str] = []
+    checked: dict[EvalVariantTarget, EmbeddingConfig | RetrievalConfig] = {}
+    for target, dumped in values.items():
+        model = EmbeddingConfig if target is EvalVariantTarget.EMBEDDING else RetrievalConfig
+        try:
+            checked[target] = model.model_validate(dumped)
+        except ValidationError as exc:
+            for error in exc.errors(include_input=False, include_url=False):
+                reason = _rule_reason(error)
+                if not error["loc"]:
+                    whole_problems.append(
+                        f"第 {number} 組：套用後 {_TARGET_FILES[target]} 整份不合規則：{reason}"
+                    )
+                    continue
+                loc = str(error["loc"][0])
+                key = fields.get((target, loc), loc)
+                field_problems.append(
+                    f"第 {number} 組：{key} 不收（不符合 {_TARGET_FILES[target]} 的規則：{reason}）"
+                )
+    if field_problems or whole_problems:
+        return None, field_problems, whole_problems
+    new_embedding = checked.get(EvalVariantTarget.EMBEDDING, embedding)
+    new_retrieval = checked.get(EvalVariantTarget.RETRIEVAL, retrieval)
+    assert isinstance(new_embedding, EmbeddingConfig)
+    assert isinstance(new_retrieval, RetrievalConfig)
+    variant = EvalVariant(number, (), new_embedding, new_retrieval)
+    # 覆蓋值記驗證後的值（權重 `1.50` 記成 `Decimal("1.5")`），報告的標題印的就是實際用的值。
+    applied = tuple((key, _current(variant, EVAL_VARIANT_KEYS[key])) for key, _value in overrides)
+    return EvalVariant(number, applied, new_embedding, new_retrieval), [], []
 
 
 def apply_eval_variant(
@@ -784,38 +879,15 @@ def apply_eval_variant(
     下限的做法，不繞過設定的規則）。沒覆蓋到的那一份原樣沿用。
 
     Raises:
-        EvalVariantError: 套用後的設定不符合規則（訊息有組別、鍵與 pydantic 的錯誤種類，不含值）。
+        EvalVariantError: 套用後的設定不符合規則（訊息有組別、鍵與 pydantic 的錯誤種類或設定模型
+            自己的說明，不含值；整份設定的錯誤寫哪一份設定檔，見 `_check_variant`）。
     """
-    values: dict[EvalVariantTarget, dict[str, object]] = {}
-    fields: dict[tuple[EvalVariantTarget, str], str] = {}
-    for key, value in overrides:
-        spec = EVAL_VARIANT_KEYS[key]
-        if spec.target not in values:
-            source = embedding if spec.target is EvalVariantTarget.EMBEDDING else retrieval
-            values[spec.target] = source.model_dump()
-        values[spec.target][spec.field] = value
-        fields[(spec.target, spec.field)] = key
-    problems: list[str] = []
-    checked: dict[EvalVariantTarget, EmbeddingConfig | RetrievalConfig] = {}
-    for target, dumped in values.items():
-        model = EmbeddingConfig if target is EvalVariantTarget.EMBEDDING else RetrievalConfig
-        try:
-            checked[target] = model.model_validate(dumped)
-        except ValidationError as exc:
-            for error in exc.errors(include_input=False, include_url=False):
-                loc = error["loc"][0] if error["loc"] else ""
-                key = fields.get((target, str(loc)), str(loc) or target.value)
-                problems.append(
-                    f"第 {number} 組：{key} 不收（不符合 {_TARGET_FILES[target]} 的規則："
-                    f"{error['type']}）"
-                )
-    if problems:
-        raise EvalVariantError(problems)
-    new_embedding = checked.get(EvalVariantTarget.EMBEDDING, embedding)
-    new_retrieval = checked.get(EvalVariantTarget.RETRIEVAL, retrieval)
-    assert isinstance(new_embedding, EmbeddingConfig)
-    assert isinstance(new_retrieval, RetrievalConfig)
-    return EvalVariant(number, tuple(overrides), new_embedding, new_retrieval)
+    variant, field_problems, whole_problems = _check_variant(
+        number, overrides, embedding=embedding, retrieval=retrieval
+    )
+    if variant is None:
+        raise EvalVariantError([*field_problems, *whole_problems])
+    return variant
 
 
 def parse_eval_variants(
@@ -825,6 +897,10 @@ def parse_eval_variants(
     （和以前一樣）。不收：組數超過 `MAX_EVAL_VARIANTS`、空的組、空的一段、不是「鍵=值」、不認得的
     鍵、同一組同一鍵兩次、值不收、套用後設定不合規則、兩組實際生效的設定完全一樣。全部的問題一次
     列出。
+
+    一組裡有一段寫錯時，其他讀得懂的鍵照樣套用、重新驗，報欄位的問題（審查 M2）；整份設定的問題
+    （例如兩個權重都是 0）這時不報：少了寫錯的那一段，整份設定本來就不是使用者要的樣子，報了可能是
+    假的錯（審查 A 新問題 5）。改好那一段再跑，真的有問題會照常報。
 
     Raises:
         EvalVariantError: 有任何一個問題。
@@ -841,16 +917,14 @@ def parse_eval_variants(
         problems += found
         if not overrides:
             continue
-        # 有一段寫錯時，其他讀得懂的鍵照樣套用、整份重新驗，問題一次列齊（審查 M2）。
-        try:
-            variant = apply_eval_variant(
-                number, overrides, embedding=embedding, retrieval=retrieval
-            )
-        except EvalVariantError as exc:
-            problems += exc.problems
-            continue
+        variant, field_problems, whole_problems = _check_variant(
+            number, overrides, embedding=embedding, retrieval=retrieval
+        )
+        problems += field_problems
         if not found:
-            variants.append(variant)
+            problems += whole_problems
+            if variant is not None:
+                variants.append(variant)
     # 兩組一樣：用驗證後的原始值比（審查 M5），不用存 JSON 的字串。組數超過上限時不比（要拿掉哪幾組
     # 還沒定，比了只是多一堆訊息）。
     if not too_many:

@@ -969,3 +969,136 @@ def test_cli_names_the_instruction_when_the_provider_does_not_match(
     assert provider.queries == []
     assert execute(db, "SELECT count(*) FROM eval_run") == [(0,)]
     assert execute(db, "SELECT count(*) FROM api_call") == [(0,)]
+
+
+# --- 兩條腿的權重與比對方式（epic-4c PR B、ADR-0067） --------------------------------------------
+
+# 兩題的正解都是 fake.0002（標題 "Made-up trust in online reviews"）。q01 的每個字 fake.0002 都有；
+# q02 沒有任何一篇三個字都有（`all` 對不到）；`any` 時 fake.0002 對到兩個字、fake.0004 對到一個。
+LEG_QUESTIONS = (
+    "set,query_id,query,relevant_doi\n"
+    "search,q01,online reviews trust,10.9999/fake.0002\n"
+    "search,q02,trust online cloud,10.9999/fake.0002\n"
+)
+# 假 provider 照這張表回向量。q01 用 FAR：向量腿只有 3（0.87）、2（0.8）過下限，2 排第 2；q02 用
+# QUERY：向量腿 1、4、2、3，2 排第 3。
+LEG_VECTORS: dict[str, tuple[float, ...]] = {
+    "online reviews trust": FAR,
+    "trust online cloud": QUERY,
+}
+
+
+class _LegVectors:
+    """假的 `build_embedding_provider`：每次建立記下帶的指示文字，回一個照 `LEG_VECTORS` 回向量的
+    假 provider（每次 `embed_query` 記下查詢）。"""
+
+    def __init__(self) -> None:
+        self.instructions: list[str | None] = []
+        self.queries: list[str] = []
+        self.providers: list[Instructed] = []
+
+    def __call__(self, settings: object, embedding: EmbeddingConfig) -> Instructed:
+        del settings
+        self.instructions.append(embedding.query_instruction)
+        queries = self.queries
+
+        class Legs(Instructed):
+            def embed_query(self, text: CloudSafeText) -> list[float]:
+                queries.append(cloud_text(text))
+                return list(LEG_VECTORS[cloud_text(text)])
+
+        provider = Legs(embedding.query_instruction)
+        self.providers.append(provider)
+        return provider
+
+
+def _search_ranks(results: dict[str, Any]) -> dict[str, dict[str, int | None]]:
+    """一筆 `eval_run.results` 的 search 題：題號 → 三組排名的命中名次。"""
+    questions = results["floors"][0]["sets"]["search"]["questions"]
+    return {question["query_id"]: question["ranks"] for question in questions}
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "key", "values", "ranks"),
+    [
+        (
+            "text_weight=1",
+            "text_weight=0",
+            "text_weight",
+            ("1", "0"),
+            (
+                # 等權：q01 的 2 兩條腿都有，融合第 1；q02 全文檢索腿沒結果，只剩向量腿的第 3。
+                {
+                    "q01": {"text": 1, "vector": 2, "fused": 1},
+                    "q02": {"text": None, "vector": 3, "fused": 3},
+                },
+                # 全文檢索腿權重 0＝沒有那條腿：q01 只剩向量腿的第 2。
+                {
+                    "q01": {"text": None, "vector": 2, "fused": 2},
+                    "q02": {"text": None, "vector": 3, "fused": 3},
+                },
+            ),
+        ),
+        (
+            "text_match=all",
+            "text_match=any",
+            "text_match",
+            ("all", "any"),
+            (
+                {
+                    "q01": {"text": 1, "vector": 2, "fused": 1},
+                    "q02": {"text": None, "vector": 3, "fused": 3},
+                },
+                # any：q02 的全文檢索腿 2 排第 1（對到兩個字），融合後從第 3 升到第 1。
+                {
+                    "q01": {"text": 1, "vector": 2, "fused": 1},
+                    "q02": {"text": 1, "vector": 3, "fused": 1},
+                },
+            ),
+        ),
+    ],
+    ids=["leg-weight", "text-match"],
+)
+def test_groups_differing_in_leg_settings_embed_once_and_rank_by_their_own_settings(
+    db: TestDatabase,
+    env: Path,
+    papers: dict[int, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+    second: str,
+    key: str,
+    values: tuple[str, str],
+    ranks: tuple[dict[str, dict[str, int | None]], dict[str, dict[str, int | None]]],
+) -> None:
+    # 兩組只差權重或比對方式：只建一個 provider、每題只轉一次向量；兩筆 eval_run 各記自己的設定，
+    # 結果照各自的設定排（兩組排出不同的名次）。
+    assert _invoke("import-queries", input=LEG_QUESTIONS.encode("utf-8")).exit_code == 0
+    built = _LegVectors()
+    monkeypatch.setattr(cli_evaluation, "build_embedding_provider", built)
+
+    result = _invoke("search", "--variant", first, "--variant", second, "--min-similarity", "0.2")
+
+    assert result.exit_code == 0, result.output
+    assert built.instructions == [None]
+    assert all(provider.closed for provider in built.providers)
+    assert sorted(built.queries) == sorted(LEG_VECTORS)
+    assert [(operation, outcome) for operation, outcome, _ in _api_calls(db)] == [
+        ("embed_query", "succeeded")
+    ] * 2
+    lines = _lines(result.output)
+    assert "查詢向量：2 次（search 題 2 題 × 不同的指示文字 1 種）" in lines
+    assert [f"第 1 組：{first}", f"第 2 組：{second}"] == [
+        line for line in lines if line.startswith("第 ") and "組：" in line
+    ]
+    runs = _runs(db)
+    assert [settings for settings, *_ in runs] == [
+        {
+            "format_version": 1,
+            "variant": number,
+            "variant_count": 2,
+            "overridden": [key],
+            "values": _expected_values(env, **{key: value}),
+        }
+        for number, value in ((1, values[0]), (2, values[1]))
+    ]
+    assert [_search_ranks(results) for *_, results in runs] == list(ranks)

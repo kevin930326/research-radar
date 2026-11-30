@@ -21,7 +21,7 @@ import pytest
 from sqlalchemy import Connection, text
 
 from radar.domain.paper_list import PaperListFilters, PaperListScope
-from radar.domain.retrieval import FusedMatch, RetrievalScope
+from radar.domain.retrieval import FusedMatch, RetrievalScope, TextMatch
 from radar.domain.viewer import MemberViewer, PublicViewer, SystemViewer
 from radar.repo.db import Database
 from radar.repo.retrieval import search_papers
@@ -282,3 +282,45 @@ def test_demo_scope_uses_the_model_hnsw_index_with_iterative_scan(
     assert {match.paper_id for match in matches} == set(papers)
     assert scans >= 1
     assert tuple(settings) == ("relaxed_order", "100")
+
+
+# --- 全文檢索腿的 `any`（epic-4c PR B、ADR-0067）------------------------------------------------
+
+
+@pytest.mark.parametrize("scope", [RetrievalScope.LAB, RetrievalScope.TRACKED, RetrievalScope.DEMO])
+def test_text_match_any_still_uses_the_full_text_gin_index(
+    db: TestDatabase, database: Database, scope: RetrievalScope
+) -> None:
+    # 和上面的混合檢索同一個做法（關掉循序掃描、排序與巢狀迴圈），查詢換成 `any`：查詢裡有一個每篇
+    # 都對不到的字（`all` 會一篇都找不到），`any` 照樣用 GIN 索引找出標題有 study 的三篇。掃描次數
+    # 比同一個交易裡查詢前後的差（同一條連線上前一個交易的計數可能還沒送出）。
+    papers = _demo_ready_papers(db, database)
+
+    def run(connection: Connection, text_match: TextMatch) -> list[FusedMatch]:
+        return search_papers(
+            _viewer(scope),
+            connection,
+            model_id=QWEN,
+            vector=vector(0),
+            text_query="study zzyzxnotaword",
+            scope=scope,
+            filters=PaperListFilters(),
+            current_snapshot_id=None,
+            leg_limit=100,
+            rrf_k=60,
+            max_distance=Decimal(2),
+            text_match=text_match,
+        )
+
+    with database.transaction() as connection:
+        connection.execute(text("SET LOCAL enable_seqscan = off"))
+        connection.execute(text("SET LOCAL enable_sort = off"))
+        connection.execute(text("SET LOCAL enable_nestloop = off"))
+        before = _index_scans(connection, GIN)
+        matches = run(connection, TextMatch.ANY)
+        gin_scans = _index_scans(connection, GIN) - before
+        strict = run(connection, TextMatch.ALL)
+
+    assert {match.paper_id for match in matches if match.text_rank is not None} == set(papers)
+    assert gin_scans >= 1
+    assert all(match.text_rank is None for match in strict)

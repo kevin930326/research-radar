@@ -5,7 +5,11 @@
   `demo` 是示範站有完整內容的論文（view `demo_full_paper`），只給 `PublicViewer`。清單的範圍型別不加
   `demo`（清單 API 不收它），檢索另外一個型別；`retrieval_scope_for` 把清單的範圍換成檢索的。
 - 設定（`config/retrieval.yaml` → `RetrievalConfig`）：向量腿的相似度下限、每條腿取幾名、RRF 的
-  k、每頁幾篇、問答取幾篇、查詢字串的長度上限。
+  k、每頁幾篇、問答取幾篇、查詢字串的長度上限；兩條腿的權重（`vector_weight`、`text_weight`）與
+  全文檢索腿的比對方式（`text_match`，epic-4c PR B、ADR-0067）。預設（1、1、`all`）等於原本的行為。
+  - 權重只收字串（YAML 的浮點數會失真）或 `Decimal`（同一份設定 `model_dump` 再驗回來時），0 到
+    `MAX_LEG_WEIGHT`、最多 `LEG_WEIGHT_DECIMALS` 位小數，存成去掉尾端 0 的寫法（`"1.0"` 和 `"1"`
+    是同一個值）；兩個都是 0 不收。權重 0＝沒有那條腿（見 `repo/retrieval.search_papers`）。
 - 查詢字串當使用者輸入驗（`clean_search_query`）：不是字串、有控制字元或看不見的格式字元
   （`domain/member_text_characters` 的共用清單）、去掉頭尾空白後是空的、超過長度上限都不收
   （`InvalidSearchQueryError`，訊息只有原因代號，不含查詢內容）。
@@ -19,11 +23,11 @@ import base64
 import binascii
 import uuid
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
-from typing import ClassVar, Final
+from typing import Annotated, ClassVar, Final, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 from radar.domain.errors import ErrorCode
 from radar.domain.member_text_characters import ZERO_WIDTH_JOINER, is_rejected_character
@@ -49,8 +53,53 @@ def retrieval_scope_for(scope: PaperListScope) -> RetrievalScope:
     return RetrievalScope(PaperListScope(scope).value)
 
 
+# 兩條腿權重的上限與小數位數（設定檔寫錯成很大或很細的數字時擋下）。
+MAX_LEG_WEIGHT: Final = Decimal(10)
+LEG_WEIGHT_DECIMALS: Final = 3
+_LEG_WEIGHT_QUANTUM: Final = Decimal(1).scaleb(-LEG_WEIGHT_DECIMALS)
+
+
+def _leg_weight(value: object) -> Decimal:
+    """一條腿的權重：只收字串或 `Decimal`（不收浮點數、整數、布林），有限、0 到 `MAX_LEG_WEIGHT`、
+    最多 `LEG_WEIGHT_DECIMALS` 位小數；回去掉尾端 0 的寫法（`1.50` → `1.5`，`10.0` → `10`）。"""
+    if isinstance(value, str):
+        try:
+            number = Decimal(value.strip())
+        except InvalidOperation:
+            raise ValueError("不是合法的數字") from None
+    elif isinstance(value, Decimal):
+        number = value
+    else:
+        raise ValueError("權重要寫成字串（加引號），不收數字或其他型別")
+    if not number.is_finite() or not Decimal(0) <= number <= MAX_LEG_WEIGHT:
+        raise ValueError(f"權重要是 0 到 {MAX_LEG_WEIGHT} 之間的有限數字")
+    rounded = number.quantize(_LEG_WEIGHT_QUANTUM)
+    if rounded != number:
+        raise ValueError(f"權重最多 {LEG_WEIGHT_DECIMALS} 位小數")
+    if rounded.is_zero():
+        return Decimal(0)
+    whole = rounded.to_integral_value()
+    return whole if whole == rounded else rounded.normalize()
+
+
+type LegWeight = Annotated[Decimal, BeforeValidator(_leg_weight)]
+
+
+class TextMatch(StrEnum):
+    """全文檢索腿怎麼比對查詢（`config/retrieval.yaml` 的 `text_match`）。"""
+
+    # 每個字都要出現（`websearch_to_tsquery`，看得懂引號與減號）：原本的行為。
+    ALL = "all"
+    # 任一個詞對到就算（查詢先用 english 設定拆成詞根，各詞之間用 OR），照 `ts_rank_cd` 排。
+    ANY = "any"
+
+
 class RetrievalConfig(BaseModel):
-    """`config/retrieval.yaml`（數字的意思見那份檔案的註解）。"""
+    """`config/retrieval.yaml`（數字的意思見那份檔案的註解）。
+
+    Raises:
+        pydantic.ValidationError: 欄位不合規則，或 `vector_weight` 與 `text_weight` 都是 0。
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -62,6 +111,17 @@ class RetrievalConfig(BaseModel):
     page_size: int = Field(ge=1, le=100, strict=True)
     qa_paper_count: int = Field(ge=1, le=100, strict=True)
     query_max_length: int = Field(ge=1, le=MAX_QUERY_LENGTH_LIMIT, strict=True)
+    # 兩條腿的權重（RRF 每條腿的分數乘上它再相加；0＝沒有那條腿）與全文檢索腿的比對方式
+    # （epic-4c PR B、ADR-0067）。預設等於原本的行為；找相似論文只有向量腿，不看這三個值。
+    vector_weight: LegWeight = Decimal(1)
+    text_weight: LegWeight = Decimal(1)
+    text_match: TextMatch = TextMatch.ALL
+
+    @model_validator(mode="after")
+    def _some_leg_counts(self) -> Self:
+        if self.vector_weight.is_zero() and self.text_weight.is_zero():
+            raise ValueError("vector_weight 與 text_weight 不能都是 0（至少要留一條腿）")
+        return self
 
     @property
     def max_results(self) -> int:

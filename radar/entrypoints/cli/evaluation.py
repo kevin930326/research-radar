@@ -10,8 +10,10 @@
   向量模型、快照編號、題數，結果存一筆 `eval_run`。要 Cloudflare 的金鑰
   （`RADAR_CLOUDFLARE_ACCOUNT_ID`、`RADAR_CLOUDFLARE_API_TOKEN`）。
   - `--variant`（可以給多次，epic-4c PR A、ADR-0066）：一次比多組設定，每次是一組的覆蓋值
-    `鍵=值;鍵=值`（分號隔開、值不能含分號，整段要加引號）。現在只認 `query_instruction`（查詢向量的
-    指示文字；`none`＝不帶）。每組 × 每個 `--min-similarity` 都跑；一組一筆 `eval_run`（同一個
+    `鍵=值;鍵=值`（分號隔開、值不能含分號，整段要加引號）。認得的鍵：`query_instruction`（查詢向量
+    的指示文字；`none`＝不帶）、`vector_weight`／`text_weight`（兩條腿的權重，0 到 10、最多 3 位
+    小數，不能都是 0）、`text_match`（全文檢索腿的比對方式：`all` 或 `any`）；後三個不換查詢向量
+    （epic-4c PR B、ADR-0067）。每組 × 每個 `--min-similarity` 都跑；一組一筆 `eval_run`（同一個
     交易）。
     依每段不同的指示文字各建一個 provider（指示文字在 adapter 建立時帶入），用 `ExitStack` 一起關。
     Workers AI 的用量是「`search` 題數 × 各組不同的指示文字有幾種」次（報告開頭印這個數）。
@@ -163,8 +165,10 @@ def search(
             "--variant",
             help=(
                 "一組設定的覆蓋值，格式「鍵=值;鍵=值」（分號隔開，值不能含分號，整段加引號）；"
-                f"可以給多次一起比（最多 {MAX_EVAL_VARIANTS} 組）。現在只認 query_instruction"
-                "（查詢向量的指示文字；none＝不帶）。不給＝一組、用設定檔的值"
+                f"可以給多次一起比（最多 {MAX_EVAL_VARIANTS} 組）。認得的鍵：query_instruction"
+                "（查詢向量的指示文字；none＝不帶）、vector_weight 與 text_weight（兩條腿的權重，"
+                "0 到 10、最多 3 位小數，不能都是 0）、text_match（all 或 any）。不給＝一組、用"
+                "設定檔的值"
             ),
         ),
     ] = None,

@@ -8,11 +8,13 @@
   `services/embeddings.embed_search_query`
   （`embed_query`、記帳、額度可以用到 100%；額度用完或連不上丟固定的錯，不降級成只用關鍵字）→
   一個唯讀、REPEATABLE READ 的交易裡讀目前已發佈的快照（`this_week` 用）並跑兩條腿＋RRF
-  （`repo/retrieval.search_papers`）。
+  （`repo/retrieval.search_papers`；兩條腿的權重與全文檢索腿的比對方式照 `setup.retrieval`，
+  epic-4c PR B、ADR-0067）。權重 0 的腿不跑；`vector_weight` 是 0 時查詢照樣轉成向量（呼叫流程
+  不變），只是向量腿不進結果。
 - **找相似論文（`paper_id`）**：不呼叫 provider、不占額度。同一個交易裡讀起點
   （`repo/embeddings.find_visible_paper_embedding`：看不到、不存在、被排除都丟
   `RetrievalAnchorNotFoundError`）→ 起點沒有這個模型的向量回空結果（不是錯誤）→ 只用向量腿、拿存好的
-  向量查、不含起點自己。
+  向量查、不含起點自己。不看兩條腿的權重與比對方式（只有一條腿；`vector_weight` 是 0 也照樣找）。
 - 向量一律只比 `setup.embedding.model_id`（設定指定的那一個模型）。
 - 範圍：先套 viewer 的可見條件、再套 `scope`；`demo` 只給 `PublicViewer`（overload 讓型別檢查擋；
   執行時 `retrieve` 一進來、送查詢向量或讀起點之前就擋，`repo/visibility.visible_demo_papers`
@@ -322,6 +324,9 @@ def _search(
             leg_limit=config.leg_limit,
             rrf_k=config.rrf_k,
             max_distance=config.vector_max_distance,
+            vector_weight=config.vector_weight,
+            text_weight=config.text_weight,
+            text_match=config.text_match,
         )
     return matches, snapshot
 
