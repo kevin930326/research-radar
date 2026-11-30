@@ -36,9 +36,10 @@
     不同的組才多轉（不得不：指示文字不同，向量就不同）；其他設定不同的組一律重用。所以 Workers AI
     的用量是「`search` 題數 × 各組不同的指示文字有幾種」次，和下限的個數、其他設定無關。每組用自己
     的 `setup`（CLI 依每段不同的指示文字各建一個 provider，指示文字在 adapter 建立時帶入）；
-    `retrieve` 核對向量的指示文字和這組的設定一樣（封條也把指示文字算進去）。每組 provider 建立時
-    帶的指示文字（唯讀屬性 `query_instruction`）要和這組的設定一樣，讀題目之前先全部核對，不同就丟
-    `EmbeddingModelMismatchError`、一題都不送（審查 H1；`embed_search_query` 送出前也再核對）。
+    `retrieve` 核對向量的指示文字和這組的設定一樣（封條也把指示文字算進去）。每組 provider 的模型
+    （`model_id`）與建立時帶的指示文字（唯讀屬性 `query_instruction`）要和這組的設定一樣，讀題目
+    之前先全部核對，不同就丟 `EmbeddingModelMismatchError`、一題都不送（審查 H1、Gemini sec 低1；
+    `embed_search_query` 送出前也再核對）。
   - `similar` 題：起點 DOI 換成論文 ID 後用 `retrieve(paper_id=…)`（只有向量腿、用存好的向量、不呼叫
     Workers AI、不用額度）。起點被排除或看不到：整題跳過。
   - 額度用完或連不上：丟出原本的錯（不降級、不存半套的 `eval_run`）。
@@ -314,8 +315,8 @@ def run_search_eval_variants(
         TypeError: `actor` 不是 `SystemViewer`。
         ValueError: `min_similarities` 是空的、有重複，或有不合法的值；`variants` 是空的、編號不是
             1、2、3…、組的設定和它的 `setup` 對不上，或各組的向量模型不同。
-        EmbeddingModelMismatchError: 某一組的 provider 建立時帶的指示文字和這組的設定不同（還沒讀
-            題目、沒送任何查詢）；或 provider 的模型和設定不同（送出前擋）。
+        EmbeddingModelMismatchError: 某一組的 provider 的模型或建立時帶的指示文字和這組的設定不同
+            （還沒讀題目、沒送任何查詢）。
         EvalQueriesMissingError: 還沒有任何評估題目。
         EvalSplitEmptyError: 給了 `split`，但這一半一題都沒有。
         EvalNothingToRunError: 有題目但一題都跑不了（沒有存 `eval_run`）。
@@ -480,12 +481,12 @@ def run_search_eval_variants(
 
 def _check_variants(variants: Sequence[EvalVariantSetup]) -> None:
     """各組要編號 1、2、3…，`setup` 用的就是這組套用後的設定，向量模型都一樣（比的是同一個模型的
-    不同設定；`retrieve` 只比 `setup.embedding.model_id` 的向量）。provider 的模型和設定一不一樣由
-    `services/embeddings.embed_search_query` 在送出前擋（`EmbeddingModelMismatchError`）。
+    不同設定；`retrieve` 只比 `setup.embedding.model_id` 的向量）。
 
-    每組 provider 建立時帶的指示文字也要和這組的設定一樣（審查 H1）：這裡在讀題目、送任何查詢之前
-    先全部核對一次，任何一組對不上就丟 `EmbeddingModelMismatchError`（一次都不送、不記帳）；
-    `embed_search_query` 送出前還會再核對一次。"""
+    每組 provider 的模型（`model_id`）與建立時帶的指示文字也要和這組的設定一樣（審查 H1；模型是
+    Gemini 審查 sec 低1）：這裡在讀題目、送任何查詢之前先全部核對一次，任何一組對不上就丟
+    `EmbeddingModelMismatchError`（一次都不送、不記帳；不會第 1 組送完才發現第 2 組接錯）；
+    `services/embeddings.embed_search_query` 送出前還會再核對一次。"""
     if not variants:
         raise ValueError("variants 要至少一組")
     if [item.variant.number for item in variants] != list(range(1, len(variants) + 1)):
@@ -498,6 +499,10 @@ def _check_variants(variants: Sequence[EvalVariantSetup]) -> None:
     if len({item.setup.embedding.model_id for item in variants}) != 1:
         raise ValueError("各組的向量模型要一樣")
     for item in variants:
+        if item.setup.provider.model_id != item.setup.embedding.model_id:
+            raise EmbeddingModelMismatchError(
+                f"第 {item.variant.number} 組的 provider 的模型和這組的 model_id 不同"
+            )
         instruction = item.setup.embedding.query_instruction
         if provider_query_instruction(item.setup.provider) != instruction:
             raise EmbeddingModelMismatchError(
