@@ -4,8 +4,12 @@
 - 兩組只差在兩條腿的權重或全文檢索腿的比對方式：查詢向量不多轉（每題 provider 只被呼叫 1 次、
   `api_call` 一題一筆），兩組各自照自己的設定跑（只用向量腿的那一組，全文檢索腿的排名是空的）。
 
-`--variant` 的鍵（`vector_weight`、`text_weight`、`text_match`）這個 PR 沒有加進對照表（見決定
-紀錄）；這裡直接給服務兩組套好的設定，和 `test_search_eval_variants.py` 模擬之後的鍵的做法一樣。
+`--variant` 的鍵（`vector_weight`、`text_weight`、`text_match`）已加進對照表（ADR-0067 決定第 5
+點），從 CLI 走的那一條由 `test_search_eval_variants.py` 的
+`test_groups_differing_in_leg_settings_embed_once_and_rank_by_their_own_settings` 守著。這裡刻意
+不經 `--variant` 的解析，直接把套好的設定交給服務層（`run_search_eval_variants`）：只驗「只差這三個
+值時查詢向量不多轉、各組照自己的設定跑」這件事，和鍵怎麼寫、怎麼驗分開（鍵的解析壞了，這支不會跟著
+紅，問題比較好找）。
 
 向量、論文、DOI（`10.9999/fake.*`）、查詢都是測試自己編的；provider 是假的，不連網路。
 """

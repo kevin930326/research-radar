@@ -1,21 +1,26 @@
 """兩條腿的權重與全文檢索腿的比對方式（epic-4c PR B、ADR-0067）對真的 PostgreSQL：經
 `services/retrieval.retrieve`（和 `test_retrieval.py` 同一套假資料與假 provider）。
 
-- 預設（權重 1、1，`all`）和原本的融合逐筆一樣：順序、名次、`total` 都等於「原本的排序規則」
-  （測試自己用分數 Σ 1 ÷ (k ＋ 名次) 的精確分數寫的對照，同分時名次較前、再依論文 id）。
+- 預設（權重 1、1，`all`）和原本的融合逐筆一樣：同一批資料直接跑 origin/main 的舊 SQL 對照
+  （`test_retrieval_legs_main_sql.py`，捨入邊界的資料也在那裡），順序、名次、`total` 都一樣。
 - 權重改變順序，而且和「Σ 權重 × 1 ÷ (k ＋ 名次)」的對照一致（含小數權重）。
 - 權重 0＝沒有那條腿：論文不進結果、不算 `total`、名次是 None；`text_weight=0` 時全文檢索資料
   一次都沒讀（交易內的掃描次數是 0）；`vector_weight=0` 時查詢照樣轉一次向量。
-- 找相似論文不看權重與比對方式（`vector_weight=0` 也不會變成空結果）。
+- 找相似論文不看權重與比對方式（`vector_weight=0` 也不會變成空結果）：每一組的名次、兩條腿的
+  名次、`total` 都和預設逐筆一樣。
 - `any`：只對到部分字的論文也找得到（`all` 找不到）；查詢裡的引號、反斜線、冒號、tsquery 運算子、
   websearch 的減號與雙引號都只當普通字，不丟錯；沒有任何詞對得到時全文檢索腿沒有結果，結果等於只用
-  向量腿。
+  向量腿。詞根本身含特殊字元或非拉丁文字時，經 repo 同一段轉換後每個詞根仍是一個查詢詞。
+- 中文查詢：english 設定把一串連續的中文字當成一個詞根，只對得到標題或摘要裡有同一串中文（前後
+  有空白或標點隔開）的論文；全英文的論文對不到，結果等於只用向量腿。
 - 換人與可見範圍：`any` 與權重下，看不到的論文（別人私人的、被排除的、不在範圍的）不會從全文檢索腿
-  冒出來。
+  冒出來；示範站（`PublicViewer`、`demo`）在融合、只向量、只全文三種下都不出現沒有示範資格的論文。
+- 清單的欄位篩選（年份）在兩條腿、各種權重與 `any` 下照樣套用。
 
 向量、標題、email 都是測試自己編的。
 """
 
+import re
 import uuid
 from collections.abc import Sequence
 from decimal import Decimal
@@ -33,9 +38,9 @@ from radar.domain.retrieval import (
     RetrievalScope,
     TextMatch,
 )
-from radar.domain.viewer import MemberViewer
+from radar.domain.viewer import MemberViewer, PublicViewer
 from radar.repo.db import Database
-from radar.repo.retrieval import search_papers
+from radar.repo.retrieval import _TEXT_CONFIG, _TEXT_QUERIES, search_papers
 from radar.services.retrieval import retrieve
 from tests.database import TestDatabase
 from tests.integration.test_embeddings import MODEL
@@ -59,6 +64,8 @@ from tests.integration.test_retrieval import (
     search,
     setup_with,
 )
+from tests.integration.test_retrieval_legs_main_sql import assert_same_as_main
+from tests.llm_support import execute
 
 __all__ = ["database", "db", "other", "owner", "published"]  # fixture 從 test_retrieval 借來
 
@@ -72,7 +79,11 @@ def reference_order(
     hits: Sequence[RetrievalHit], *, k: int, vector_weight: str = "1", text_weight: str = "1"
 ) -> list[uuid.UUID]:
     """融合規則的獨立對照：分數＝Σ 權重 × 1 ÷ (k ＋ 名次)（精確分數），由高到低；同分時兩條腿裡較前
-    的名次優先，再依論文 id。權重 1、1 就是原本（這個 PR 之前）的規則。"""
+    的名次優先，再依論文 id。
+
+    SQL 是每一項先做 numeric 除法（捨入到 20 位小數）再相加，精確同分的兩組名次捨入後可能有先後
+    （例如 k＝60 的 (12, 84) 與 (36, 36)），這個對照在那裡會判錯。所以「預設和原本一樣」改用
+    舊 SQL 對照（`test_retrieval_legs_main_sql.py`）；這個函式只用在分數差遠大於捨入誤差的資料。"""
     weights = (Fraction(vector_weight), Fraction(text_weight))
 
     def key(hit: RetrievalHit) -> tuple[Fraction, int, uuid.UUID]:
@@ -130,6 +141,8 @@ def test_default_legs_fuse_exactly_like_before_paper_by_paper(
     assert ids(page) == reference_order(page.hits, k=RETRIEVAL.rrf_k)
     assert [hit.rank for hit in page.hits] == [1, 2, 3, 4, 5]
     assert page.total == 5
+    # 同一批資料直接跑 origin/main 的舊 SQL：逐筆一樣（審查 M1）。
+    assert_same_as_main(owner, database, "trust", page)
     # 設定檔明寫 1、1、all（寫法不同、值相同）：每一筆都一樣。
     explicit = legs(vector_weight="1.0", text_weight="1.000", text_match="all")
     again = search(owner, database, "trust", setup=setup_with(retrieval=explicit))
@@ -296,8 +309,14 @@ def test_similar_papers_ignore_the_leg_settings(
     put_vector(db, near_one, near(1))
     put_vector(db, near_two, near(3))
 
-    expected = ids(similar(owner, database, anchor, RETRIEVAL))
-    assert expected == [near_one, near_two]
+    expected = similar(owner, database, anchor, RETRIEVAL)
+    assert ids(expected) == [near_one, near_two]
+    # 預設的每一筆寫死（審查 M5）：融合後的名次、向量腿的名次、全文檢索腿沒有名次。
+    assert expected.hits == (
+        RetrievalHit(paper_id=near_one, rank=1, vector_rank=1, text_rank=None),
+        RetrievalHit(paper_id=near_two, rank=2, vector_rank=2, text_rank=None),
+    )
+    assert expected.total == 2
     for config in (
         legs(vector_weight="0"),
         legs(vector_weight="0", text_match="any"),
@@ -305,8 +324,9 @@ def test_similar_papers_ignore_the_leg_settings(
         legs(vector_weight="5", text_weight="0.001"),
     ):
         page = similar(owner, database, anchor, config)
-        assert ids(page) == expected
-        assert page.total == 2
+        assert ids(page) == ids(expected)
+        assert page.hits == expected.hits
+        assert page.total == expected.total
         assert all(hit.text_rank is None for hit in page.hits)
 
 
@@ -513,3 +533,247 @@ def test_weights_and_any_reach_the_paper_list_scope_filters_unchanged(
     )
 
     assert ids(page) == [mine]
+
+
+# --- 審查 M2：中文查詢在全文檢索腿的實際行為 ----------
+
+# 合成的中文詞（不是真實的論文用語）。english 設定把一串連續的中文字當成一個詞根，不拆字、不 stem。
+SYNTHETIC_CHINESE = "合成詞甲乙"
+
+
+@pytest.mark.parametrize("text_match", list(TextMatch))
+def test_chinese_query_matches_only_papers_with_the_same_chinese_run(
+    db: TestDatabase,
+    database: Database,
+    published: uuid.UUID,
+    owner: MemberViewer,
+    text_match: TextMatch,
+) -> None:
+    # 全英文的論文：中文查詢在全文檢索腿對不到，只能從向量腿來。
+    english = make_paper(database, db, 1, snapshot_id=published, title="Trust in shared ledgers")
+    put_vector(db, english, near(0))
+    found_english_only = search(
+        owner, database, SYNTHETIC_CHINESE, setup=setup_with(retrieval=legs(text_match=text_match))
+    )
+    vector_alone = search(
+        owner, database, SYNTHETIC_CHINESE, setup=setup_with(retrieval=legs(text_weight="0"))
+    )
+    assert found_english_only.hits == vector_alone.hits
+    assert [(hit.paper_id, hit.vector_rank, hit.text_rank) for hit in found_english_only.hits] == [
+        (english, 1, None)
+    ]
+
+    # 標題裡有同一串中文（前後有空白或標點）的合成論文：全文檢索腿對得到（向量低於下限，結果只能
+    # 來自全文檢索腿）。中文接著別的字（沒有隔開）是另一個詞根，對不到。
+    same_run = make_paper(
+        database, db, 2, snapshot_id=published, title=f"Synthetic {SYNTHETIC_CHINESE} study"
+    )
+    punctuated = make_paper(
+        database, db, 3, snapshot_id=published, title=f"合成標題：{SYNTHETIC_CHINESE}。"
+    )
+    glued = make_paper(
+        database, db, 4, snapshot_id=published, title=f"Synthetic {SYNTHETIC_CHINESE}研究"
+    )
+    for paper in (same_run, punctuated, glued):
+        put_vector(db, paper, FAR)
+
+    page = search(
+        owner, database, SYNTHETIC_CHINESE, setup=setup_with(retrieval=legs(text_match=text_match))
+    )
+
+    text_hits = {hit.paper_id: hit.text_rank for hit in page.hits if hit.text_rank is not None}
+    assert set(text_hits) == {same_run, punctuated}
+    assert sorted(text_hits.values()) == [1, 2]
+    assert english in ids(page)
+    assert glued not in ids(page)
+    assert page.total == 3
+
+
+# --- 審查 M3：詞根本身含特殊字元時的往返 ----------
+
+# 用 `array_to_tsvector` 直接造的詞根（`to_tsvector` 通常會把這些字元丟掉，所以要另外造）：
+# 單引號、反斜線、冒號（像權重或前綴的寫法）、星號、tsquery 的運算子、空白、非拉丁文字。
+ODD_LEXEMES = (
+    "it's",
+    "back\\slash",
+    "'",
+    "''",
+    "\\",
+    "\\'",
+    "a:b",
+    "ab:1",
+    "x:A",
+    "x:*",
+    "x:*A",
+    "*",
+    "&",
+    "|",
+    "!",
+    "(",
+    ")",
+    "<",
+    ">",
+    "<->",
+    "a & b",
+    "a | b",
+    "c <-> d",
+    "!x",
+    "(y)",
+    "two words",
+    "信任",
+    "доверие",
+    SYNTHETIC_CHINESE,
+)
+
+
+def _any_tsquery_from_lexemes() -> str:
+    """repo 的 `any` 轉換那一段 SQL（從 `radar/repo/retrieval.py` 取，不另寫一份），只把輸入從
+    `to_tsvector('english', :text_query)` 換成參數給的詞根陣列 `:lexemes`。"""
+    fragment = _TEXT_QUERIES[TextMatch.ANY]
+    source = f"to_tsvector('{_TEXT_CONFIG}', :text_query)"
+    assert fragment.count(source) == 1
+    return fragment.replace(source, "array_to_tsvector(CAST(:lexemes AS text[]))")
+
+
+def _parts(lexeme: str) -> list[str]:
+    """詞根被拆開時會變成的字（只留英數與文字）。"""
+    return [part for part in re.split(r"\W+", lexeme) if part and part != lexeme]
+
+
+def test_lexemes_with_special_characters_stay_one_query_term_each(database: Database) -> None:
+    converted = _any_tsquery_from_lexemes()
+    matches = (
+        "SELECT CAST(q AS text), numnode(q),"
+        " array_to_tsvector(CAST(:same AS text[])) @@ q,"
+        " array_to_tsvector(CAST(:others AS text[])) @@ q"
+        f" FROM (SELECT {converted} AS q) AS converted"
+    )
+    with database.transaction() as connection:
+        # 一個一個轉：每個詞根都是剛好一個查詢詞（numnode 1），只對得到自己；加長的字（前綴比對）、
+        # 拆開的字、其他詞根都對不到。
+        for lexeme in ODD_LEXEMES:
+            others = [lexeme + "zz", *_parts(lexeme), *(o for o in ODD_LEXEMES if o != lexeme)]
+            query, nodes, same, other = connection.execute(
+                text(matches), {"lexemes": [lexeme], "same": [lexeme], "others": others}
+            ).one()
+            assert (nodes, same, other) == (1, True, False), (lexeme, query)
+        # 全部一起轉：n 個詞根以 n－1 個 OR 接起來（2n－1 個節點），每一個都對得到；加長的字、
+        # 拆開的字都對不到。
+        near_misses = sorted(
+            {lexeme + "zz" for lexeme in ODD_LEXEMES}
+            | {part for lexeme in ODD_LEXEMES for part in _parts(lexeme)}
+        )
+        assert not set(near_misses) & set(ODD_LEXEMES)
+        query, nodes, same, other = connection.execute(
+            text(matches),
+            {"lexemes": list(ODD_LEXEMES), "same": [ODD_LEXEMES[0]], "others": near_misses},
+        ).one()
+        assert (nodes, same, other) == (2 * len(ODD_LEXEMES) - 1, True, False), query
+        for lexeme in ODD_LEXEMES:
+            assert connection.execute(
+                text(
+                    "SELECT array_to_tsvector(ARRAY[CAST(:lexeme AS text)])"
+                    f" @@ (SELECT {converted})"
+                ),
+                {"lexemes": list(ODD_LEXEMES), "lexeme": lexeme},
+            ).scalar_one(), lexeme
+
+
+# --- 審查 M4：示範站的範圍外論文 ----------
+
+
+@pytest.mark.parametrize(
+    ("vector_weight", "text_weight", "text_match"),
+    [("1", "1", "any"), ("1", "1", "all"), ("1", "0", "any"), ("0", "1", "any")],
+    ids=["fused-any", "fused-all", "vector-only", "text-only"],
+)
+def test_public_viewer_demo_scope_never_shows_papers_without_demo_eligibility(
+    db: TestDatabase,
+    database: Database,
+    published: uuid.UUID,
+    vector_weight: str,
+    text_weight: str,
+    text_match: str,
+) -> None:
+    # 兩篇示範站可用的論文，兩篇不可用（沒有示範資格、有資格但沒有摘要）；四篇的標題都對得到查詢、
+    # 向量都在下限之上，不可用的兩篇還比較像查詢（兩條腿都排在前面）。
+    def paper(
+        number: int, title: str, vector: Sequence[float], *, abstract: bool = True
+    ) -> uuid.UUID:
+        made = make_paper(
+            database, db, number, snapshot_id=published, title=title, abstract=abstract
+        )
+        put_vector(db, made, vector)
+        return made
+
+    shown = [
+        paper(1, "Synthetic ledger study", near(2)),
+        paper(2, "Synthetic ledger review", near(3)),
+    ]
+    not_eligible = paper(3, "Synthetic ledger ledger ledger", QUERY)
+    no_abstract = paper(4, "Synthetic ledger ledger notes", near(1), abstract=False)
+    execute(db, "UPDATE paper SET demo_eligible = true WHERE id = ANY(%s)", [*shown, no_abstract])
+    config = legs(vector_weight=vector_weight, text_weight=text_weight, text_match=text_match)
+    public = PublicViewer()
+
+    page = search(
+        public,
+        database,
+        "synthetic ledger",
+        scope=RetrievalScope.DEMO,
+        setup=setup_with(retrieval=config),
+    )
+
+    assert set(ids(page)) == set(shown)
+    assert page.total == 2
+    assert not_eligible not in ids(page)
+    assert no_abstract not in ids(page)
+    # 對照：同一位訪客用 tracked 看得到四篇（兩篇不可用的真的對得到查詢）。
+    tracked = search(public, database, "synthetic ledger", setup=setup_with(retrieval=config))
+    assert set(ids(tracked)) == {*shown, not_eligible, no_abstract}
+    assert tracked.total == 4
+
+
+# --- 審查 M6：清單的欄位篩選 ----------
+
+
+@pytest.mark.parametrize(
+    ("vector_weight", "text_weight", "text_match"),
+    [("1", "1", "any"), ("0", "1", "any"), ("1", "2", "any"), ("1", "0", "all")],
+    ids=["fused-any", "text-only", "weighted", "vector-only"],
+)
+def test_year_filter_applies_to_both_legs_under_weights_and_any(
+    db: TestDatabase,
+    database: Database,
+    published: uuid.UUID,
+    owner: MemberViewer,
+    vector_weight: str,
+    text_weight: str,
+    text_match: str,
+) -> None:
+    # 兩篇都在 tracked、都對得到 any 的查詢、向量都在下限之上；只差出版年。2020 那篇兩條腿都排第 1。
+    kept = make_paper(database, db, 1, snapshot_id=published, year=2021, title="Trust in ledgers")
+    dropped = make_paper(
+        database, db, 2, snapshot_id=published, year=2020, title="Trust in markets"
+    )
+    put_vector(db, kept, near(2))
+    put_vector(db, dropped, near(0))
+    config = legs(vector_weight=vector_weight, text_weight=text_weight, text_match=text_match)
+
+    def run(filters: PaperListFilters) -> RetrievalPage:
+        return search(
+            owner, database, "trust markets", filters=filters, setup=setup_with(retrieval=config)
+        )
+
+    unfiltered = run(PaperListFilters())
+    assert set(ids(unfiltered)) == {kept, dropped}
+    assert unfiltered.total == 2
+
+    filtered = run(PaperListFilters(years=(2021,)))
+    assert ids(filtered) == [kept]
+    assert filtered.total == 1
+    (hit,) = filtered.hits
+    assert (hit.vector_rank is None, hit.text_rank is None) == (
+        vector_weight == "0",
+        text_weight == "0",
+    )
