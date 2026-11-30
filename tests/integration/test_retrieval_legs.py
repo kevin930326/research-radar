@@ -956,10 +956,13 @@ def test_search_papers_rejects_bad_leg_settings_before_any_retrieval_sql(
 
     with pytest.raises(ValueError, match=r"vector_weight|text_weight|text_match"):
         run(**overrides)
-    # 丟錯之前只送過 `_check_model` 查模型維度的那一句（現有順序：它在參數檢查之前）；沒有設定
-    # HNSW、沒有主查詢。
-    assert len(statements) == 1
-    assert statements[0].startswith("SELECT dimensions FROM embedding_model")
+    # 丟錯之前送出的只有 `_check_model` 查模型維度的那一句（現有順序：它在參數檢查之前；之後把
+    # 參數檢查移到前面、一句都不送也成立）；沒有設定 HNSW、沒有主查詢。
+    assert all(
+        statement.startswith("SELECT dimensions FROM embedding_model") for statement in statements
+    )
+    assert not any("set_config" in statement for statement in statements)
+    assert not any(statement.startswith("WITH ") for statement in statements)
 
 
 # 中英夾雜的查詢：合成中文詞＋英文字（english 設定拆成兩個詞根）。
@@ -1029,3 +1032,41 @@ def test_text_leg_alone_with_only_stopwords_gives_an_empty_page(
         owner, database, "the of and", setup=setup_with(retrieval=legs(text_match=text_match))
     )
     assert set(ids(fused)) == {first, second}
+
+
+def test_without_query_text_vector_weight_zero_still_uses_the_vector_leg(
+    db: TestDatabase, database: Database, published: uuid.UUID, owner: MemberViewer
+) -> None:
+    """沒有查詢文字（找相似論文那條路）時一定用向量腿、不看權重：直接呼叫 `search_papers` 帶
+    `vector_weight=0`，結果和預設權重逐筆一樣（不會兩條腿都不跑）。"""
+    anchor = make_paper(database, db, 1, snapshot_id=published, title="Trust anchor")
+    near_one = make_paper(database, db, 2, snapshot_id=published, title="Trust ledger")
+    near_two = make_paper(database, db, 3, snapshot_id=published, title="Ledger adoption")
+    put_vector(db, anchor, QUERY)
+    put_vector(db, near_one, near(1))
+    put_vector(db, near_two, near(3))
+
+    def run(**settings: Any) -> list[tuple[uuid.UUID, int | None, int | None]]:
+        with database.transaction() as connection:
+            matches = search_papers(
+                owner,
+                connection,
+                model_id=MODEL,
+                vector=QUERY,
+                text_query=None,
+                scope=RetrievalScope.TRACKED,
+                filters=PaperListFilters(),
+                current_snapshot_id=None,
+                leg_limit=100,
+                rrf_k=60,
+                max_distance=Decimal("0.8"),
+                exclude_paper_id=anchor,
+                **settings,
+            )
+        return [(match.paper_id, match.vector_rank, match.text_rank) for match in matches]
+
+    expected = [(near_one, 1, None), (near_two, 2, None)]
+    assert run() == expected
+    for text_match in TextMatch:
+        assert run(vector_weight=Decimal(0), text_match=text_match) == expected
+        assert run(vector_weight=Decimal(0), text_weight=Decimal(5)) == expected
