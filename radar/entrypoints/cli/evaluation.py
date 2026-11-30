@@ -6,15 +6,25 @@
   主機上不留檔（`docs/deploy/migrate-mac-to-trial.md`）。
 - `search`：跑全部題目（`tracked` 範圍、系統的 viewer），印每題前 10 名有沒有命中、命中名次，以及
   「只用全文檢索腿／只用向量腿／融合」三組各自的命中率、MRR、「找不到相關的論文」的題數；可以帶多個
-  `--min-similarity` 一次比多個相似度下限（每題的查詢向量只算一次，多個下限共用；Workers AI 的用量是
-  `search` 的題數次）。印出相似度下限、向量模型、快照編號、題數，結果存一筆 `eval_run`。要
-  Cloudflare 的金鑰（`RADAR_CLOUDFLARE_ACCOUNT_ID`、`RADAR_CLOUDFLARE_API_TOKEN`）。
+  `--min-similarity` 一次比多個相似度下限（每題的查詢向量只算一次，多個下限共用）。印出相似度下限、
+  向量模型、快照編號、題數，結果存一筆 `eval_run`。要 Cloudflare 的金鑰
+  （`RADAR_CLOUDFLARE_ACCOUNT_ID`、`RADAR_CLOUDFLARE_API_TOKEN`）。
+  - `--variant`（可以給多次，epic-4c PR A、ADR-0066）：一次比多組設定，每次是一組的覆蓋值
+    `鍵=值;鍵=值`（分號隔開、值不能含分號，整段要加引號）。現在只認 `query_instruction`（查詢向量的
+    指示文字；`none`＝不帶）。每組 × 每個 `--min-similarity` 都跑；一組一筆 `eval_run`（同一個
+    交易）。
+    依每段不同的指示文字各建一個 provider（指示文字在 adapter 建立時帶入），用 `ExitStack` 一起關。
+    Workers AI 的用量是「`search` 題數 × 各組不同的指示文字有幾種」次（報告開頭印這個數）。
+  - `--split tune|holdout`：只跑題組的那一半（題目檔 `note` 的分組標記）；沒分組的題不算，報告印
+    有幾題沒算。不帶＝跑全部題目。
+  - 只有一組、沒有覆蓋、沒有 `--split`：輸出和以前一模一樣。
 
 誰能跑：只限能登入主機、拿得到資料庫設定的維運者（Kevin）。評估不是 pytest，不在 CI 用真的服務跑
 （Conventions「評估」）。題目、查詢內容不寫進日誌。
 """
 
 import sys
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, NoReturn
@@ -31,26 +41,34 @@ from radar.config import (
 )
 from radar.domain.admin_runs import terminal_text
 from radar.domain.evaluation import (
+    MAX_EVAL_VARIANTS,
     MAX_FILE_BYTES,
     MAX_PROBLEMS_SHOWN,
+    SPLIT_LABELS,
     EvalQueriesFileError,
+    EvalSplit,
+    EvalVariantError,
     parse_eval_queries_csv,
+    parse_eval_variants,
     parse_min_similarities,
     render_eval_import,
     render_eval_skips,
-    render_search_eval,
+    render_search_eval_comparison,
 )
 from radar.domain.retrieval import SearchEmbeddingUnavailableError, SearchQuotaExhaustedError
 from radar.domain.viewer import SystemViewer
 from radar.entrypoints.bootstrap import build_database, build_embedding_provider
 from radar.entrypoints.logging_config import configure_logging
+from radar.ports import EmbeddingProvider
 from radar.services.embeddings import EmbeddingModelMismatchError
 from radar.services.evaluation import (
     EvalImportNothingKeptError,
     EvalNothingToRunError,
     EvalQueriesMissingError,
+    EvalSplitEmptyError,
+    EvalVariantSetup,
     import_eval_queries,
-    run_search_eval,
+    run_search_eval_variants,
 )
 from radar.services.retrieval import RetrievalSetup
 
@@ -94,7 +112,8 @@ def import_queries(
     """匯入評估題目（整份取代資料庫裡原本的題目）。
 
     欄位：set（search／similar）、query_id、query（search 是查詢，similar 是起點論文的 DOI）、
-    relevant_doi、note（選填）；一列一個「查詢＋一篇正解」，每題 1～5 篇正解。題目檔有問題：列出
+    relevant_doi、note（選填；可以寫分組標記 split=tune 或 split=holdout，和其他字用空白或分號
+    隔開，同一題每一列要一樣）；一列一個「查詢＋一篇正解」，每題 1～5 篇正解。題目檔有問題：列出
     問題（最多列前 50 個）、什麼都不寫、退出碼 1。DOI 對不到論文的列印出來並跳過；一題都匯不進去時
     原本的題目不動、退出碼 1。
     """
@@ -138,12 +157,30 @@ def search(
             help="相似度下限（0 到 1，可以給多次一起比）；不給就用 config/retrieval.yaml 的值",
         ),
     ] = None,
+    variant: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--variant",
+            help=(
+                "一組設定的覆蓋值，格式「鍵=值;鍵=值」（分號隔開，值不能含分號，整段加引號）；"
+                f"可以給多次一起比（最多 {MAX_EVAL_VARIANTS} 組）。現在只認 query_instruction"
+                "（查詢向量的指示文字；none＝不帶）。不給＝一組、用設定檔的值"
+            ),
+        ),
+    ] = None,
+    split: Annotated[
+        str | None,
+        typer.Option(
+            "--split",
+            help="只跑題組的一半：tune（調整用）或 holdout（保留用）；不給＝全部題目",
+        ),
+    ] = None,
 ) -> None:
-    """跑全部評估題目，印命中率與 MRR（三組分開），存一筆 eval_run。
+    """跑評估題目，印命中率與 MRR（三組分開），每組設定存一筆 eval_run。
 
-    還沒有題目、一題都跑不了、設定錯誤、缺 Cloudflare 金鑰、Workers AI 額度用完或連不上：退出碼 1，
-    不存 eval_run。錯誤只印類別或代碼，不印金鑰、帳號或連線字串。用系統的 viewer 跑（這是主機上的
-    維運指令、不登入；候選與起點都限 tracked 範圍）。
+    還沒有題目、一題都跑不了、這一半沒有題目、設定錯誤、--variant 或 --split 不收、缺 Cloudflare
+    金鑰、Workers AI 額度用完或連不上：退出碼 1，不存 eval_run。錯誤只印類別或代碼，不印金鑰、帳號或
+    連線字串。用系統的 viewer 跑（這是主機上的維運指令、不登入；候選與起點都限 tracked 範圍）。
     """
     configure_logging()
     try:
@@ -157,22 +194,53 @@ def search(
         floors = parse_min_similarities(min_similarity or [str(retrieval.vector_min_similarity)])
     except ValueError as exc:
         _fail(str(exc))
+    chosen_split: EvalSplit | None = None
+    if split is not None:
+        try:
+            chosen_split = EvalSplit(split)
+        except ValueError:
+            _fail("--split 只能是 tune 或 holdout（小寫）")
+    try:
+        variants = parse_eval_variants(variant or [], embedding=embedding, retrieval=retrieval)
+    except EvalVariantError as exc:
+        _fail(f"--variant 有 {len(exc.problems)} 個問題，沒有評估：", list(exc.problems))
     try:
         database = build_database(settings, pool_size=database_pool_size(settings, "cli"))
-        with build_embedding_provider(settings, embedding) as provider:
-            setup = RetrievalSetup(
-                embedding=embedding,
-                retrieval=retrieval,
-                cloud_policy=settings.cloud_policy,
-                provider=provider,
-                clock=_utc_now,
+        with ExitStack() as stack:
+            # 每段不同的指示文字各建一個 provider（指示文字在 adapter 建立時帶入）；同一段的組共用。
+            providers: dict[str | None, EmbeddingProvider] = {}
+            for item in variants:
+                instruction = item.embedding.query_instruction
+                if instruction not in providers:
+                    providers[instruction] = stack.enter_context(
+                        build_embedding_provider(settings, item.embedding)
+                    )
+            setups = [
+                EvalVariantSetup(
+                    item,
+                    RetrievalSetup(
+                        embedding=item.embedding,
+                        retrieval=item.retrieval,
+                        cloud_policy=settings.cloud_policy,
+                        provider=providers[item.embedding.query_instruction],
+                        clock=_utc_now,
+                    ),
+                )
+                for item in variants
+            ]
+            comparison = run_search_eval_variants(
+                SystemViewer(), database, setups, min_similarities=floors, split=chosen_split
             )
-            report = run_search_eval(SystemViewer(), database, setup, min_similarities=floors)
     except ConfigError as exc:
         log.error("設定錯誤，無法評估", problems=exc.problems)
         _fail("設定錯誤，沒有評估：", exc.problems)
     except EvalQueriesMissingError:
         _fail("還沒有評估題目：先用 radar eval import-queries 匯入")
+    except EvalSplitEmptyError as exc:
+        _fail(
+            f"題目裡沒有{SPLIT_LABELS[exc.split]}那一半的題（split={exc.split.value}；沒分組的有"
+            f" {exc.unsplit} 題），沒有存這次的評估：在題目檔的 note 標好分組後重新匯入"
+        )
     except EvalNothingToRunError as exc:
         _fail(
             "沒有任何一題可以跑（全部跳過），沒有存這次的評估：",
@@ -188,5 +256,5 @@ def search(
         # 例外訊息可能含主機與帳號，只記類別名稱。
         log.error("評估失敗", error_type=type(exc).__name__)
         _fail(f"評估失敗（{type(exc).__name__}）；細節見日誌")
-    for line in render_search_eval(report, label=terminal_text):
+    for line in render_search_eval_comparison(comparison, label=terminal_text):
         typer.echo(line)
