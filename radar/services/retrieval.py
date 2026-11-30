@@ -217,7 +217,8 @@ def retrieve(
         RetrievalAnchorNotFoundError: 找相似論文的起點不存在、看不到或被排除。
         SearchQuotaExhaustedError: Workers AI 今天的額度用完了。
         SearchEmbeddingUnavailableError: 查詢沒能轉成向量（連不上等）。
-        EmbeddingModelMismatchError: provider 的模型和設定不同。
+        EmbeddingModelMismatchError: provider 的模型或建立時帶的指示文字和設定不同（傳 `query`、
+            沒給 `query_vector` 時；沒送任何請求、沒占額度、沒記帳）。
     """
     config = setup.retrieval
     scope = RetrievalScope(scope)

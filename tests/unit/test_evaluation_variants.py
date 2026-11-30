@@ -22,6 +22,7 @@ import pytest
 
 import radar.domain.evaluation as evaluation_domain
 from radar.config import load_embedding_config, load_retrieval_config
+from radar.domain.embeddings import EmbeddingConfig
 from radar.domain.evaluation import (
     MAX_EVAL_VARIANTS,
     EvalFloorResult,
@@ -35,6 +36,7 @@ from radar.domain.evaluation import (
     EvalSplit,
     EvalVariantError,
     EvalVariantRun,
+    EvalVariantTarget,
     SearchEvalComparison,
     SearchEvalReport,
     SplitMarkerError,
@@ -51,7 +53,7 @@ from radar.domain.evaluation import (
     render_search_eval_comparison,
     variant_heading,
 )
-from radar.domain.retrieval import RetrievalHit
+from radar.domain.retrieval import RetrievalConfig, RetrievalHit
 
 ROOT = Path(__file__).resolve().parents[2]
 ENV = {"RADAR_CONFIG_DIR": str(ROOT / "config")}
@@ -59,6 +61,24 @@ EMBEDDING = load_embedding_config(ENV)
 RETRIEVAL = load_retrieval_config(ENV)
 HEADER = "set,query_id,query,relevant_doi,note\n"
 INSTRUCTION = "Find made-up papers"
+# `--variant` 的鍵不寫死：對照表加鍵（PR B 之後）不用改測試。不認得的鍵用一定不會成為設定名的假鍵；
+# 「只收…」照對照表的順序列出全部的鍵。
+UNKNOWN_KEY = "no_such_key"
+KNOWN_KEYS = "、".join(evaluation_domain.EVAL_VARIANT_KEYS)
+
+
+def expected_values(
+    embedding: EmbeddingConfig, retrieval: RetrievalConfig, **overrides: object
+) -> dict[str, object]:
+    """`settings.values` 的期望值：對照表的每個鍵都在，值是設定裡實際的值（`Decimal` 存字串），
+    `overrides` 是這組覆蓋過的值（由呼叫端照字面寫）。"""
+    values: dict[str, object] = {}
+    for key, spec in evaluation_domain.EVAL_VARIANT_KEYS.items():
+        source = embedding if spec.target is EvalVariantTarget.EMBEDDING else retrieval
+        value = getattr(source, spec.field)
+        values[key] = str(value) if isinstance(value, Decimal) else value
+    assert set(overrides) <= set(values)
+    return values | overrides
 
 
 def parse(text: str) -> tuple[EvalQuestion, ...]:
@@ -247,8 +267,8 @@ def test_query_instruction_and_none_are_applied_to_the_embedding_config() -> Non
         (("query_instruction=none", "   "), "第 2 組是空的"),
         (("query_instruction=a;",), "第 1 組：第 2 段是空的（多了分號？）"),
         (("query_instruction",), "第 1 組：第 1 段不是「鍵=值」"),
-        (("vector_weight=0.5",), "第 1 組：不認得的鍵 'vector_weight'（只收 query_instruction）"),
-        (("x\x1b[2J=1",), "第 1 組：不認得的鍵 'x\\x1b[2J'（只收 query_instruction）"),
+        ((f"{UNKNOWN_KEY}=0.5",), f"第 1 組：不認得的鍵 '{UNKNOWN_KEY}'（只收 {KNOWN_KEYS}）"),
+        (("x\x1b[2J=1",), f"第 1 組：不認得的鍵 'x\\x1b[2J'（只收 {KNOWN_KEYS}）"),
         (
             ("query_instruction=a;query_instruction=b",),
             "第 1 組：query_instruction 寫了兩次",
@@ -307,7 +327,7 @@ def test_bad_variants_are_refused_with_group_and_key(texts: tuple[str, ...], exp
 
 def test_every_variant_problem_is_listed_at_once() -> None:
     assert variant_problems("foo=1", "query_instruction=a", "query_instruction=a") == (
-        "第 1 組：不認得的鍵 'foo'（只收 query_instruction）",
+        f"第 1 組：不認得的鍵 'foo'（只收 {KNOWN_KEYS}）",
         "第 3 組和第 2 組實際的設定完全一樣",
     )
 
@@ -341,19 +361,30 @@ def test_settings_json_lists_every_overridable_value() -> None:
         )[0],
     )
 
-    assert eval_run_settings_json(plain, variant_count=1) == {
+    plain_json = eval_run_settings_json(plain, variant_count=1)
+    chosen_json = eval_run_settings_json(chosen, variant_count=3)
+
+    # 對照表的每個鍵都記下（不只覆蓋的那個），值是設定裡實際的值。
+    plain_values, chosen_values = plain_json["values"], chosen_json["values"]
+    assert isinstance(plain_values, dict)
+    assert isinstance(chosen_values, dict)
+    assert set(plain_values) == set(evaluation_domain.EVAL_VARIANT_KEYS)
+    assert set(chosen_values) == set(evaluation_domain.EVAL_VARIANT_KEYS)
+    assert plain_values["query_instruction"] is None
+    assert chosen_values["query_instruction"] == INSTRUCTION
+    assert plain_json == {
         "format_version": 1,
         "variant": 1,
         "variant_count": 1,
         "overridden": [],
-        "values": {"query_instruction": None},
+        "values": expected_values(EMBEDDING, RETRIEVAL, query_instruction=None),
     }
-    assert eval_run_settings_json(chosen, variant_count=3) == {
+    assert chosen_json == {
         "format_version": 1,
         "variant": 1,
         "variant_count": 3,
         "overridden": ["query_instruction"],
-        "values": {"query_instruction": INSTRUCTION},
+        "values": expected_values(EMBEDDING, RETRIEVAL, query_instruction=INSTRUCTION),
     }
 
 
@@ -524,7 +555,7 @@ def test_ordinary_spaces_around_a_value_are_still_trimmed() -> None:
 def test_a_group_with_a_bad_segment_still_validates_its_other_keys() -> None:
     # 審查 M2：不認得的鍵和空的指示文字一次報。
     assert variant_problems("bad=1;query_instruction=") == (
-        "第 1 組：不認得的鍵 'bad'（只收 query_instruction）",
+        f"第 1 組：不認得的鍵 'bad'（只收 {KNOWN_KEYS}）",
         "第 1 組：query_instruction 不收（不符合 config/embeddings.yaml 的規則：string_too_short）",
     )
 
@@ -537,7 +568,7 @@ def test_too_many_groups_still_reports_each_groups_problems() -> None:
         f"--variant 最多給 {MAX_EVAL_VARIANTS} 組（給了 {MAX_EVAL_VARIANTS + 2} 組）",
         f"第 {MAX_EVAL_VARIANTS + 1} 組：query_instruction 不收"
         "（不符合 config/embeddings.yaml 的規則：string_too_short）",
-        f"第 {MAX_EVAL_VARIANTS + 2} 組：不認得的鍵 'foo'（只收 query_instruction）",
+        f"第 {MAX_EVAL_VARIANTS + 2} 組：不認得的鍵 'foo'（只收 {KNOWN_KEYS}）",
     )
 
 

@@ -251,7 +251,7 @@ def search(
     except SearchEmbeddingUnavailableError:
         _fail("查詢沒能轉成向量（Workers AI 連不上或回了錯），沒有存這次的評估；細節見日誌")
     except EmbeddingModelMismatchError as exc:
-        _fail("向量模型的設定對不上，沒有送任何請求：", [str(exc)])
+        _fail("向量模型或指示文字的設定對不上，沒有送任何請求：", [str(exc)])
     except Exception as exc:
         # 例外訊息可能含主機與帳號，只記類別名稱。
         log.error("評估失敗", error_type=type(exc).__name__)

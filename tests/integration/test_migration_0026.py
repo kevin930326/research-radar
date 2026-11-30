@@ -220,13 +220,29 @@ def test_downgrade_drops_recorded_settings_and_splits_but_keeps_the_old_columns(
             ),
             split,
         )
-    old_runs = "SELECT id, kind, query_sets, min_similarities, query_count, results FROM eval_run"
-    old_questions = "SELECT id, query_set, query_key, query_text FROM eval_query"
+    # 0025 時代的全部欄位（降版後再對 information_schema 核對一次，確定一欄都沒漏比）。
+    old_run_columns = (
+        "id, kind, query_sets, min_similarities, embedding_model_id, snapshot_id, query_count,"
+        " results, started_at, finished_at, created_at"
+    )
+    old_question_columns = "id, query_set, query_key, query_text, created_at"
+    old_runs = f"SELECT {old_run_columns} FROM eval_run"
+    old_questions = f"SELECT {old_question_columns} FROM eval_query"
     runs_before = sorted(execute(db, old_runs))
     questions_before = sorted(execute(db, old_questions))
     assert execute(db, "SELECT count(*) FROM eval_run WHERE settings <> '{}'") == [(2,)]
 
     _down_to_0025(db)
+    columns = (
+        "SELECT column_name FROM information_schema.columns"
+        " WHERE table_schema = 'public' AND table_name = %s"
+    )
+    assert {name for (name,) in execute(db, columns, "eval_run")} == set(
+        old_run_columns.split(", ")
+    )
+    assert {name for (name,) in execute(db, columns, "eval_query")} == set(
+        old_question_columns.split(", ")
+    )
     assert sorted(execute(db, old_runs)) == runs_before
     assert sorted(execute(db, old_questions)) == questions_before
     up = _alembic(db, "upgrade", "0026")

@@ -28,15 +28,24 @@ import pytest
 from pydantic import SecretStr
 
 import radar.entrypoints.cli.evaluation as cli_evaluation
+import radar.services.embeddings as services_embeddings
+import radar.services.evaluation as services_evaluation
 from radar.adapters.fake import FakeEmbeddingProvider
 from radar.adapters.workers_ai import WorkersAiEmbeddingProvider
-from radar.config import load_embedding_config
+from radar.config import load_embedding_config, load_retrieval_config
 from radar.domain.embeddings import (
     EmbeddingConfig,
     EmbeddingTransientError,
     estimate_embedding_tokens,
 )
-from radar.domain.evaluation import EvalLeg, EvalQuerySet, EvalVariant, apply_eval_variant
+from radar.domain.evaluation import (
+    EVAL_VARIANT_KEYS,
+    EvalLeg,
+    EvalQuerySet,
+    EvalVariant,
+    EvalVariantTarget,
+    apply_eval_variant,
+)
 from radar.domain.paper_list import PaperListFilters
 from radar.domain.policy import CloudPolicy, CloudSafeText, cloud_text
 from radar.domain.retrieval import RetrievalScope
@@ -86,6 +95,24 @@ MARKED = (
     "search,q04,區塊鏈治理,10.9999/fake.0001,split=tune 自己編的\n"
     "similar,s01,10.9999/fake.0001,10.9999/fake.0002,split=holdout\n"
 )
+
+
+# `--variant` 的鍵不寫死：對照表加鍵（PR B 之後）不用改測試。不認得的鍵用一定不會成為設定名的假鍵。
+UNKNOWN_KEY = "no_such_key"
+
+
+def _expected_values(env: Path, **overrides: object) -> dict[str, object]:
+    """`eval_run.settings.values` 的期望值：對照表的每個鍵都在，值是 CLI 讀到的設定（`env` 那份
+    設定資料夾）裡實際的值（`Decimal` 存字串），`overrides` 是這組覆蓋過的值（呼叫端照字面寫）。"""
+    paths = {"RADAR_CONFIG_DIR": str(env)}
+    embedding, retrieval = load_embedding_config(paths), load_retrieval_config(paths)
+    values: dict[str, object] = {}
+    for key, spec in EVAL_VARIANT_KEYS.items():
+        source = embedding if spec.target is EvalVariantTarget.EMBEDDING else retrieval
+        value = getattr(source, spec.field)
+        values[key] = str(value) if isinstance(value, Decimal) else value
+    assert set(overrides) <= set(values)
+    return values | overrides
 
 
 class Instructed(FakeQueries):
@@ -268,17 +295,22 @@ def test_each_group_saves_its_own_run_with_settings_and_the_usual_results(
     )
 
     assert result.exit_code == 0, result.output
+    # 對照表的每個鍵都記下（不只覆蓋的那個），值是設定裡實際的值。
+    assert set(plain_settings["values"]) == set(EVAL_VARIANT_KEYS)
+    assert plain_settings["values"]["query_instruction"] is None
     assert (plain_settings, plain_split) == (
         {
             "format_version": 1,
             "variant": 1,
             "variant_count": 1,
             "overridden": [],
-            "values": {"query_instruction": None},
+            "values": _expected_values(env, query_instruction=None),
         },
         None,
     )
     runs = _runs(db)
+    assert [set(row[0]["values"]) for row in runs] == [set(EVAL_VARIANT_KEYS)] * 2
+    assert [row[0]["values"]["query_instruction"] for row in runs] == [INSTRUCTION_A, INSTRUCTION_B]
     assert [row[:4] for row in runs] == [
         (
             {
@@ -286,7 +318,7 @@ def test_each_group_saves_its_own_run_with_settings_and_the_usual_results(
                 "variant": number,
                 "variant_count": 2,
                 "overridden": ["query_instruction"],
-                "values": {"query_instruction": instruction},
+                "values": _expected_values(env, query_instruction=instruction),
             },
             None,
             [Decimal("0.2")],
@@ -386,7 +418,8 @@ def test_split_tune_runs_only_that_half(
     assert not any(line.startswith(("    q02：", "    q03：", "    s01：")) for line in lines)
     [(settings, split, _, count, results)] = _runs(db)
     assert (split, count) == ("tune", 2)
-    assert settings["values"] == {"query_instruction": None}
+    assert set(settings["values"]) == set(EVAL_VARIANT_KEYS)
+    assert settings["values"] == _expected_values(env, query_instruction=None)
     assert list(results["floors"][0]["sets"]) == ["search"]
     assert execute(db, "SELECT query_sets FROM eval_run") == [(["search"],)]
 
@@ -573,10 +606,10 @@ def test_query_vector_is_sealed_to_its_instruction(
     ("args", "expected"),
     [
         (
-            ("--variant", "vector_weight=0.5"),
+            ("--variant", f"{UNKNOWN_KEY}=0.5"),
             [
                 "--variant 有 1 個問題，沒有評估：",
-                "- 第 1 組：不認得的鍵 'vector_weight'（只收 query_instruction）",
+                f"- 第 1 組：不認得的鍵 '{UNKNOWN_KEY}'（只收 {'、'.join(EVAL_VARIANT_KEYS)}）",
             ],
         ),
         (
@@ -621,11 +654,30 @@ class _Requests:
         raise AssertionError("指示文字對不上時不該送出")
 
 
+def _count_calls(monkeypatch: pytest.MonkeyPatch, owner: object, name: str) -> list[object]:
+    """把 `owner.name` 包一層：照常呼叫原本的函式，並記下每次呼叫（直接觀察「有沒有被呼叫」，
+    不只看事後留下的紀錄；先占再釋放、先讀再丟錯都抓得到）。"""
+    original = getattr(owner, name)
+    calls: list[object] = []
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(name)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, counted)
+    return calls
+
+
 def test_provider_built_for_another_instruction_is_refused_before_sending(
-    db: TestDatabase, database: Database, papers: dict[int, uuid.UUID]
+    db: TestDatabase,
+    database: Database,
+    papers: dict[int, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # 審查 H1：B 指示的設定配上 A 指示建的 provider（假的與真的 adapter 都試）→ 丟錯、provider 沒被
-    # 呼叫、沒占額度、`api_call` 沒有新的列。
+    # 呼叫、沒占額度（占額度的函式一次都沒被呼叫）、`api_call` 沒有新的列。
+    reserved = _count_calls(monkeypatch, services_embeddings._QueryLedger, "start")
+    holds = _count_calls(monkeypatch, services_embeddings, "create_embedding_quota_hold")
     fake = FakeEmbeddingProvider(dimensions=8, model_id=MODEL, query_instruction=INSTRUCTION_A)
     sent = _Requests()
     adapter = WorkersAiEmbeddingProvider(
@@ -655,19 +707,27 @@ def test_provider_built_for_another_instruction_is_refused_before_sending(
     assert instructed.queries == []
     assert execute(db, "SELECT count(*) FROM api_call") == [(0,)]
     assert execute(db, "SELECT count(*) FROM embedding_quota_hold") == [(0,)]
-    # 對的配對照常送（同一個 provider、A 指示的設定）。
+    assert (reserved, holds) == ([], [])
+    # 對的配對照常送（同一個 provider、A 指示的設定）；占額度的函式這時才被呼叫（包裝有效）。
     embed_retrieval_query(
         SystemViewer(), database, _instruction_setup(instructed, INSTRUCTION_A), "平台採用"
     )
     assert instructed.queries == ["平台採用"]
+    assert (reserved, holds) == (["start"], ["create_embedding_quota_hold"])
 
 
 def test_eval_checks_every_groups_provider_before_reading_any_question(
-    db: TestDatabase, database: Database, papers: dict[int, uuid.UUID]
+    db: TestDatabase,
+    database: Database,
+    papers: dict[int, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # 審查 H1：第 2 組的設定是 B 指示、provider 卻是 A 指示建的 → 讀題目、送任何查詢之前就丟錯
-    # （第 1 組也一次都沒送）、不存 eval_run。
+    # （第 1 組也一次都沒送；讀題與占額度的函式一次都沒被呼叫）、不存 eval_run。
     import_eval_queries(SystemViewer(), database, _parsed(SAMPLE.read_text(encoding="utf-8")))
+    read = _count_calls(monkeypatch, services_evaluation, "list_eval_queries")
+    reserved = _count_calls(monkeypatch, services_embeddings._QueryLedger, "start")
+    holds = _count_calls(monkeypatch, services_embeddings, "create_embedding_quota_hold")
     first_provider, second_provider = Instructed(None), Instructed(INSTRUCTION_A)
     groups = [
         EvalVariantSetup(
@@ -688,8 +748,12 @@ def test_eval_checks_every_groups_provider_before_reading_any_question(
         )
 
     assert (first_provider.queries, second_provider.queries) == ([], [])
+    assert (read, reserved, holds) == ([], [], [])
     assert execute(db, "SELECT count(*) FROM api_call") == [(0,)]
     assert execute(db, "SELECT count(*) FROM eval_run") == [(0,)]
+    # 包裝有效：評估讀題目走的就是被包的函式。
+    services_evaluation._prepare(SystemViewer(), database, None)
+    assert read == ["list_eval_queries"]
 
 
 class _Fixed(Instructed):
@@ -882,3 +946,26 @@ def test_retrieve_runs_inside_a_read_only_repeatable_read_transaction(
     assert questions == 5
     # 5 題（search 4、similar 1）× 2 組 × 2 個下限。
     assert seen == [("repeatable read", "on")] * (questions * 4)
+
+
+def test_cli_names_the_instruction_when_the_provider_does_not_match(
+    db: TestDatabase, env: Path, papers: dict[int, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 確認審查新問題 2：指示文字對不上時，CLI 的開頭不能只說是「向量模型」的問題。設定沒有指示文字、
+    # 建出來的 provider 卻帶 A 指示 → 退出碼 1、沒送、沒存。
+    assert _invoke("import-queries", input=SAMPLE.read_bytes()).exit_code == 0
+    provider = Instructed(INSTRUCTION_A)
+    monkeypatch.setattr(
+        cli_evaluation, "build_embedding_provider", lambda settings, embedding: provider
+    )
+
+    result = _invoke("search", "--min-similarity", "0.2")
+
+    assert result.exit_code == 1
+    assert _lines(result.output) == [
+        "向量模型或指示文字的設定對不上，沒有送任何請求：",
+        "- 第 1 組的 provider 帶的指示文字和這組的 query_instruction 不同",
+    ]
+    assert provider.queries == []
+    assert execute(db, "SELECT count(*) FROM eval_run") == [(0,)]
+    assert execute(db, "SELECT count(*) FROM api_call") == [(0,)]
