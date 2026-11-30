@@ -9,8 +9,13 @@ ADR-0066）。
 provider，配上「不帶指示」的設定會通過核對。
 
 這裡把缺口在正式程式這一側關掉：`radar/` 裡（不含 `ports.py` 的 Protocol）每一個定義了
-`embed_query` 的類別，都要在同一個類別裡定義 `query_instruction`（屬性或方法）。會把指示文字送出去的
-只有正式程式的 adapter，所以正式程式都宣告，就不會有「送了卻沒報」的 provider。
+`embed_query`（`def`、`async def` 或 `embed_query = …`）的類別，都要在同一個類別裡**給值地**宣告
+`query_instruction`（屬性、方法或有值的類別屬性；只寫型別不給值的不算）。會把指示文字送出去的只有
+正式程式的 adapter，所以正式程式都宣告，就不會有「送了卻沒報」的 provider。
+
+這條檢查的是**寫法**，不看執行時的值：繼承來的 `embed_query`、包一層轉送給別的 provider 的寫法它
+判斷不了。「報出來的值＝真的送出去的值」由行為測試守：
+`tests/unit/test_workers_ai_reports_instruction.py`（正式的建立入口與 Workers AI adapter）。
 
 檢查函式另外拿故意寫錯的假原始碼證明抓得到。
 """
@@ -24,47 +29,56 @@ RADAR = ROOT / "radar"
 PROTOCOL_FILE = "radar/ports.py"
 
 
+def _defined_names(node: ast.ClassDef) -> set[str]:
+    """類別本身（不看繼承）定義的名稱：方法、有值的類別屬性。只寫型別不給值的不算。"""
+    names: set[str] = set()
+    for item in node.body:
+        if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+            names.add(item.name)
+        elif isinstance(item, ast.Assign):
+            names |= {target.id for target in item.targets if isinstance(target, ast.Name)}
+        elif (
+            isinstance(item, ast.AnnAssign)
+            and item.value is not None
+            and isinstance(item.target, ast.Name)
+        ):
+            names.add(item.target.id)
+    return names
+
+
 def _offences(relative: str, source: str) -> Iterator[str]:
     for node in ast.walk(ast.parse(source)):
         if not isinstance(node, ast.ClassDef):
             continue
-        names = {
-            item.name
-            for item in node.body
-            if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef)
-        } | {
-            target.id
-            for item in node.body
-            if isinstance(item, ast.Assign | ast.AnnAssign)
-            for target in (item.targets if isinstance(item, ast.Assign) else [item.target])
-            if isinstance(target, ast.Name)
-        }
+        names = _defined_names(node)
         if "embed_query" in names and "query_instruction" not in names:
             yield f"{relative}:{node.lineno} {node.name} 有 embed_query 卻沒宣告 query_instruction"
 
 
 def _providers() -> Iterator[str]:
+    """`radar/` 裡全部的 .py（不用字串先篩，`embed_query = …` 的寫法也要掃到）。"""
     for path in sorted(RADAR.rglob("*.py")):
         relative = path.relative_to(ROOT).as_posix()
-        if relative == PROTOCOL_FILE:
-            continue
-        source = path.read_text(encoding="utf-8")
-        if "def embed_query" in source:
+        if relative != PROTOCOL_FILE:
             yield relative
 
 
 def test_every_production_embedding_provider_declares_its_query_instruction() -> None:
-    providers = list(_providers())
-    # 至少要看到真的 adapter、替身與 api 的「沒設定金鑰」那三個，確認掃描真的有掃到。
+    sources = {relative: (ROOT / relative).read_text(encoding="utf-8") for relative in _providers()}
+    # 至少要看到真的 adapter、替身與 api 的「沒設定金鑰」那三個定義了 embed_query，確認掃描有掃到。
+    with_embed_query = {
+        relative
+        for relative, source in sources.items()
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.ClassDef) and "embed_query" in _defined_names(node)
+    }
     assert {
         "radar/adapters/workers_ai/__init__.py",
         "radar/adapters/fake/embedding.py",
         "radar/entrypoints/api/paper_list.py",
-    } <= set(providers)
+    } <= with_embed_query
     offences = [
-        offence
-        for relative in providers
-        for offence in _offences(relative, (ROOT / relative).read_text(encoding="utf-8"))
+        offence for relative, source in sources.items() for offence in _offences(relative, source)
     ]
     assert offences == []
 
@@ -100,3 +114,28 @@ def test_the_check_accepts_a_property_or_a_class_attribute() -> None:
     )
     assert list(_offences("radar/x.py", as_property)) == []
     assert list(_offences("radar/x.py", as_attribute)) == []
+
+
+def test_the_check_refuses_an_annotation_without_a_value_and_sees_assigned_methods() -> None:
+    annotation_only = (
+        "class C:\n"
+        "    query_instruction: str | None\n"
+        "    def embed_query(self, text):\n"
+        "        return [0.0]\n"
+    )
+    assigned = "def _send(self, text):\n    return [0.0]\nclass D:\n    embed_query = _send\n"
+    nested_async = (
+        "class Outer:\n"
+        "    class Inner:\n"
+        "        async def embed_query(self, text):\n"
+        "            return [0.0]\n"
+    )
+    assert list(_offences("radar/x.py", annotation_only)) == [
+        "radar/x.py:1 C 有 embed_query 卻沒宣告 query_instruction"
+    ]
+    assert list(_offences("radar/x.py", assigned)) == [
+        "radar/x.py:3 D 有 embed_query 卻沒宣告 query_instruction"
+    ]
+    assert list(_offences("radar/x.py", nested_async)) == [
+        "radar/x.py:2 Inner 有 embed_query 卻沒宣告 query_instruction"
+    ]
