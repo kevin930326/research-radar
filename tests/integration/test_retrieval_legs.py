@@ -5,14 +5,18 @@
   （`test_retrieval_legs_main_sql.py`，捨入邊界的資料也在那裡），順序、名次、`total` 都一樣。
 - 權重改變順序，而且和「Σ 權重 × 1 ÷ (k ＋ 名次)」的對照一致（含小數權重）。
 - 權重 0＝沒有那條腿：論文不進結果、不算 `total`、名次是 None；`text_weight=0` 時全文檢索資料
-  一次都沒讀（交易內的掃描次數是 0）；`vector_weight=0` 時查詢照樣轉一次向量。
+  一次都沒讀（交易內的掃描次數是 0）；`vector_weight=0` 時查詢照樣轉一次向量，但 `embedding` 一次
+  都沒讀、交易裡沒有打開 iterative scan，只跑全文腿時照 `ts_rank_cd` 由高到低排。
+- `search_papers` 的權重與比對方式不合法（範圍外、不是 `Decimal`、NaN、無限大、兩個都 0、
+  `text_match` 不是 `TextMatch`）一律丟 `ValueError`，丟錯前除了查模型維度沒有送出別的 SQL。
 - 找相似論文不看權重與比對方式（`vector_weight=0` 也不會變成空結果）：每一組的名次、兩條腿的
   名次、`total` 都和預設逐筆一樣。
 - `any`：只對到部分字的論文也找得到（`all` 找不到）；查詢裡的引號、反斜線、冒號、tsquery 運算子、
   websearch 的減號與雙引號都只當普通字，不丟錯；沒有任何詞對得到時全文檢索腿沒有結果，結果等於只用
   向量腿。詞根本身含特殊字元或非拉丁文字時，經 repo 同一段轉換後每個詞根仍是一個查詢詞。
 - 中文查詢：english 設定把一串連續的中文字當成一個詞根，只對得到標題或摘要裡有同一串中文（前後
-  有空白或標點隔開）的論文；全英文的論文對不到，結果等於只用向量腿。
+  有空白或標點隔開）的論文；全英文的論文對不到，結果等於只用向量腿。中英夾雜時 `all` 要兩種
+  詞根都有，`any` 對到其中一個就算；只跑全文腿、查詢只有停用詞時是空頁、不丟錯。
 - 換人與可見範圍：`any` 與權重下，看不到的論文（別人私人的、被排除的、不在範圍的）不會從全文檢索腿
   冒出來；示範站（`PublicViewer`、`demo`）在融合、只向量、只全文三種下都不出現沒有示範資格的論文。
 - 清單的欄位篩選（年份）在兩條腿、各種權重與 `any` 下照樣套用。
@@ -25,9 +29,10 @@ import uuid
 from collections.abc import Sequence
 from decimal import Decimal
 from fractions import Fraction
+from typing import Any
 
 import pytest
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, event, text
 
 from radar.domain.paper_list import PaperListFilters, PaperListScope
 from radar.domain.papers import PaperOrigin
@@ -777,3 +782,250 @@ def test_year_filter_applies_to_both_legs_under_weights_and_any(
         vector_weight == "0",
         text_weight == "0",
     )
+
+
+# --- Gemini 審查（PR186-c33006e）：向量腿不跑、只全文的順序、參數防呆、中英夾雜 ----------
+
+
+def _scans_of_embeddings(connection: Connection) -> int:
+    """這個交易裡 `embedding` 本身與它每個索引（含 HNSW）被掃了幾次。"""
+    return int(
+        connection.execute(
+            text(
+                "SELECT pg_stat_get_xact_numscans(CAST('embedding' AS regclass))"
+                " + COALESCE((SELECT sum(pg_stat_get_xact_numscans(indexrelid)) FROM pg_index"
+                " WHERE indrelid = CAST('embedding' AS regclass)), 0)"
+            )
+        ).scalar_one()
+    )
+
+
+@pytest.mark.parametrize("text_match", list(TextMatch))
+def test_vector_weight_zero_never_reads_the_embeddings(
+    db: TestDatabase,
+    database: Database,
+    published: uuid.UUID,
+    owner: MemberViewer,
+    text_match: TextMatch,
+) -> None:
+    _three_kinds(db, database, published)
+
+    def run(weight: Decimal) -> tuple[int, int, str | None]:
+        with database.transaction() as connection:
+            # 和 `test_text_weight_zero_never_reads_the_full_text_documents` 一樣比同一交易前後的差
+            # （同一條連線上前一個交易的計數可能還算在「這個交易」裡）。
+            before = _scans_of_embeddings(connection)
+            matches = search_papers(
+                owner,
+                connection,
+                model_id=MODEL,
+                vector=QUERY,
+                text_query="trust",
+                scope=RetrievalScope.TRACKED,
+                filters=PaperListFilters(),
+                current_snapshot_id=None,
+                leg_limit=100,
+                rrf_k=60,
+                max_distance=Decimal("0.8"),
+                vector_weight=weight,
+                text_match=text_match,
+            )
+            scans = _scans_of_embeddings(connection) - before
+            # 向量腿的 CTE 一組好就會在交易裡打開 iterative scan：沒組就不會有這個設定。
+            iterative = connection.execute(
+                text("SELECT current_setting('hnsw.iterative_scan', true)")
+            ).scalar_one()
+            return len(matches), scans, iterative
+
+    with_vector, without_vector = run(Decimal(1)), run(Decimal(0))
+
+    # 對照：向量腿在的時候會讀 `embedding`（3 篇：兩條腿合起來）、交易裡打開了 iterative scan。
+    assert with_vector[0] == 3
+    assert with_vector[1] >= 1
+    assert with_vector[2] == "relaxed_order"
+    assert without_vector[:2] == (2, 0)
+    assert without_vector[2] != "relaxed_order"
+
+
+def test_text_leg_alone_keeps_the_ts_rank_order(
+    db: TestDatabase, database: Database, published: uuid.UUID, owner: MemberViewer
+) -> None:
+    # 兩篇先建好，再把 id 比較小的那篇改成只有一次 trust、比較大的改成三次：全文腿的名次和 id 的
+    # 順序相反（照 id 排或排反都會被抓到）。另一篇只有向量（標題沒有 trust、向量最像查詢）。
+    first = make_paper(database, db, 1, snapshot_id=published, title="Placeholder one")
+    second = make_paper(database, db, 2, snapshot_id=published, title="Placeholder two")
+    weaker, stronger = sorted([first, second])
+    execute(db, "UPDATE paper SET title = %s WHERE id = %s", "Trust", weaker)
+    execute(db, "UPDATE paper SET title = %s WHERE id = %s", "Trust trust trust", stronger)
+    vector_only = make_paper(database, db, 3, snapshot_id=published, title="Ledger adoption")
+    put_vector(db, vector_only, QUERY)
+    for paper in (weaker, stronger):
+        put_vector(db, paper, near(1))
+    # 前提：兩篇的 ts_rank_cd 分數明確有高低（不是同分靠 id 決定）。
+    scores = dict(
+        execute(
+            db,
+            "SELECT paper_id, ts_rank_cd(document, websearch_to_tsquery('english', 'trust'))"
+            " FROM paper_search_document WHERE paper_id = ANY(%s)",
+            [weaker, stronger],
+        )
+    )
+    assert scores[stronger] > scores[weaker] > 0
+
+    for mode in TextMatch:
+        page = search(
+            owner,
+            database,
+            "trust",
+            setup=setup_with(retrieval=legs(vector_weight="0", text_match=mode)),
+        )
+        assert [(hit.paper_id, hit.rank, hit.vector_rank, hit.text_rank) for hit in page.hits] == [
+            (stronger, 1, None, 1),
+            (weaker, 2, None, 2),
+        ], mode
+        assert page.total == 2, mode
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"vector_weight": Decimal(-1)},
+        {"text_weight": Decimal("-0.001")},
+        {"vector_weight": Decimal("10.001")},
+        {"text_weight": Decimal(11)},
+        {"vector_weight": 1.5},
+        {"text_weight": 1},
+        {"vector_weight": Decimal("NaN")},
+        {"text_weight": Decimal("sNaN")},
+        {"vector_weight": Decimal("Infinity")},
+        {"text_weight": Decimal("-Infinity")},
+        {"vector_weight": Decimal(0), "text_weight": Decimal(0)},
+        {"text_match": "any"},
+    ],
+    ids=[
+        "negative",
+        "negative-small",
+        "over-10",
+        "over-10-int",
+        "float",
+        "int",
+        "nan",
+        "snan",
+        "infinity",
+        "minus-infinity",
+        "both-zero",
+        "text-match-str",
+    ],
+)
+def test_search_papers_rejects_bad_leg_settings_before_any_retrieval_sql(
+    database: Database, owner: MemberViewer, overrides: dict[str, Any]
+) -> None:
+    statements: list[str] = []
+
+    def run(**settings: Any) -> list[str]:
+        statements.clear()
+
+        def record(*args: Any) -> None:
+            statements.append(str(args[2]))
+
+        with database.transaction() as connection:
+            event.listen(connection, "before_cursor_execute", record)
+            try:
+                search_papers(
+                    owner,
+                    connection,
+                    model_id=MODEL,
+                    vector=QUERY,
+                    text_query="trust",
+                    scope=RetrievalScope.TRACKED,
+                    filters=PaperListFilters(),
+                    current_snapshot_id=None,
+                    leg_limit=100,
+                    rrf_k=60,
+                    max_distance=Decimal("0.8"),
+                    **settings,
+                )
+            finally:
+                event.remove(connection, "before_cursor_execute", record)
+        return list(statements)
+
+    # 對照：合法的設定會跑到設定 HNSW 與主查詢（證明記錄得到 search_papers 送出的每一句）。
+    valid = run()
+    assert len(valid) >= 3
+    assert any(statement.startswith("WITH ") for statement in valid)
+
+    with pytest.raises(ValueError, match=r"vector_weight|text_weight|text_match"):
+        run(**overrides)
+    # 丟錯之前只送過 `_check_model` 查模型維度的那一句（現有順序：它在參數檢查之前）；沒有設定
+    # HNSW、沒有主查詢。
+    assert len(statements) == 1
+    assert statements[0].startswith("SELECT dimensions FROM embedding_model")
+
+
+# 中英夾雜的查詢：合成中文詞＋英文字（english 設定拆成兩個詞根）。
+MIXED_QUERY = f"{SYNTHETIC_CHINESE} trust"
+
+
+def test_mixed_chinese_and_english_query_differs_between_all_and_any(
+    db: TestDatabase, database: Database, published: uuid.UUID, owner: MemberViewer
+) -> None:
+    both, english_only, chinese_only, unrelated = _titled_far(
+        db,
+        database,
+        published,
+        [
+            f"Synthetic {SYNTHETIC_CHINESE} trust study",
+            "Trust in shared ledgers",
+            f"合成標題：{SYNTHETIC_CHINESE}。",
+            "Auction design",
+        ],
+    )
+
+    found_all = search(
+        owner, database, MIXED_QUERY, setup=setup_with(retrieval=legs(text_match="all"))
+    )
+    found_any = search(
+        owner, database, MIXED_QUERY, setup=setup_with(retrieval=legs(text_match="any"))
+    )
+
+    # all：兩個詞根都要有，只有中英都有的那篇；純英文、純中文的都對不到。
+    assert [(hit.paper_id, hit.vector_rank, hit.text_rank) for hit in found_all.hits] == [
+        (both, None, 1)
+    ]
+    assert found_all.total == 1
+    # any：任一個詞根對到就算；兩個都對到的排第一，純英文與純中文的也找得到。
+    assert ids(found_any)[0] == both
+    assert set(ids(found_any)) == {both, english_only, chinese_only}
+    assert [hit.text_rank for hit in found_any.hits] == [1, 2, 3]
+    assert unrelated not in ids(found_any)
+    assert found_any.total == 3
+
+
+@pytest.mark.parametrize("text_match", list(TextMatch))
+def test_text_leg_alone_with_only_stopwords_gives_an_empty_page(
+    db: TestDatabase,
+    database: Database,
+    published: uuid.UUID,
+    owner: MemberViewer,
+    text_match: TextMatch,
+) -> None:
+    # 兩篇的向量都很像查詢、標題也有這些停用詞：只跑全文腿時仍然一篇都沒有，不丟錯。
+    first = make_paper(database, db, 1, snapshot_id=published, title="The theory of and platforms")
+    second = make_paper(database, db, 2, snapshot_id=published, title="Of the and markets")
+    put_vector(db, first, near(0))
+    put_vector(db, second, near(1))
+
+    page = search(
+        owner,
+        database,
+        "the of and",
+        setup=setup_with(retrieval=legs(vector_weight="0", text_match=text_match)),
+    )
+
+    assert page.hits == ()
+    assert page.total == 0
+    # 對照：向量腿在的時候兩篇都在（空頁不是因為資料沒建好）。
+    fused = search(
+        owner, database, "the of and", setup=setup_with(retrieval=legs(text_match=text_match))
+    )
+    assert set(ids(fused)) == {first, second}

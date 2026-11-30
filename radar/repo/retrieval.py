@@ -64,7 +64,7 @@ from sqlalchemy.dialects.postgresql import TSVECTOR
 
 from radar.domain.embeddings import PAPER_ITEM_TYPE, VectorMatch, halfvec_literal
 from radar.domain.paper_list import PaperListFilters
-from radar.domain.retrieval import FusedMatch, RetrievalScope, TextMatch
+from radar.domain.retrieval import MAX_LEG_WEIGHT, FusedMatch, RetrievalScope, TextMatch
 from radar.domain.viewer import Viewer
 from radar.repo.models import Base
 from radar.repo.paper_filters import _field_conditions
@@ -273,8 +273,8 @@ def search_papers(
             `PublicViewer`。
         LookupError: `model_id` 沒有登記在 `embedding_model`。
         ValueError: `vector` 的維度不對或有非有限的數字、`leg_limit`／`rrf_k` 不是正整數、
-            `max_distance` 不在 0 到 2 之間、`text_query` 是空字串、權重不是 0 到 10 的
-            `Decimal` 或兩個都是 0，或 `text_match` 不是 `TextMatch`。
+            `max_distance` 不在 0 到 2 之間、`text_query` 是空字串、權重不是 0 到 `MAX_LEG_WEIGHT`
+            的有限 `Decimal` 或兩個都是 0，或 `text_match` 不是 `TextMatch`。
     """
     size = _check_model(connection, model_id, vector)
     for name, value in (("leg_limit", leg_limit), ("rrf_k", rrf_k)):
@@ -285,8 +285,13 @@ def search_papers(
     if text_query is not None and (not isinstance(text_query, str) or not text_query.strip()):
         raise ValueError("text_query 要是 None 或有字的字串")
     for name, weight in (("vector_weight", vector_weight), ("text_weight", text_weight)):
-        if not isinstance(weight, Decimal) or not Decimal(0) <= weight <= Decimal(10):
-            raise ValueError(f"{name} 要是 0 到 10 之間的 Decimal")
+        # 先看有限（NaN 比大小會丟 decimal.InvalidOperation，不是 ValueError），再看範圍。
+        if (
+            not isinstance(weight, Decimal)
+            or not weight.is_finite()
+            or not Decimal(0) <= weight <= MAX_LEG_WEIGHT
+        ):
+            raise ValueError(f"{name} 要是 0 到 {MAX_LEG_WEIGHT} 之間的有限 Decimal")
     if vector_weight.is_zero() and text_weight.is_zero():
         raise ValueError("vector_weight 與 text_weight 不能都是 0")
     if not isinstance(text_match, TextMatch):
