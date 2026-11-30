@@ -19,8 +19,9 @@
 - `note` 最多 500 個字；空的＝沒有。
 - **分組標記**（題組分兩半，epic-4c PR A、ADR-0066）：寫在 `note` 裡。`note` 用空白或分號（半形
   `;`、全形 `；`）切成幾段，以 `split=` 開頭的那一段就是分組標記，只能是 `split=tune`（調整用）或
-  `split=holdout`（保留用），小寫、完全相同；其餘的字照舊是備註（`note` 整格照原樣存）。沒有標記＝
-  沒分組。值不認得（`split=test`、`split=`、`split=Tune`、`Split=tune`）、同一格兩個標記、或看得出
+  `split=holdout`（保留用），小寫、完全相同；其餘的字照舊是備註。`note` 沿用原本的匯入規則：控制
+  字元（含定位字元、換行）整格不收，所以題目檔裡能當分隔的空白只有一般空白與全形空白；整格去掉頭尾
+  空白後存（標記不從備註拿掉）。沒有標記＝沒分組。值不認得（`split=test`、`split=`、`split=Tune`、`Split=tune`）、同一格兩個標記、或看得出
   想寫標記卻寫歪了（`split = tune`、`備註split=tune`：`split` 後面接 `=`／`＝`、卻不是獨立的一段）
   都不收，不會默默當成沒分組。同一題（`set`＋`query_id`）每一列的標記要一樣（都沒標也算一樣），
   不一樣整份不收，問題訊息列出題號與各列的標記（不印 `query`）。
@@ -708,9 +709,14 @@ class EvalVariant:
     embedding: EmbeddingConfig
     retrieval: RetrievalConfig
 
+    def effective(self) -> dict[str, object]:
+        """這組實際生效的全部可覆蓋設定（對照表的每個鍵，不只有覆蓋的）：驗證後的原始值（`Decimal`
+        照原樣），比較兩組是不是一樣用這個（審查 M5：`0.5` 和 `0.50` 是同一個值）。"""
+        return {key: _current(self, spec) for key, spec in EVAL_VARIANT_KEYS.items()}
+
     def values(self) -> dict[str, object]:
-        """這組實際生效的全部可覆蓋設定（對照表的每個鍵，不只有覆蓋的；存 JSON 用的值）。"""
-        return {key: _json_value(_current(self, spec)) for key, spec in EVAL_VARIANT_KEYS.items()}
+        """`effective()` 轉成存 JSON 用的值（`Decimal` 存字串）；只在寫入時轉。"""
+        return {key: _json_value(value) for key, value in self.effective().items()}
 
 
 def _current(variant: EvalVariant, spec: EvalVariantKey) -> object:
@@ -738,8 +744,8 @@ def _parse_variant_text(number: int, raw: str) -> tuple[list[tuple[str, object]]
         if not part.strip():
             problems.append(f"第 {number} 組：第 {index} 段是空的（多了分號？）")
             continue
-        key, equals, value = part.partition("=")
-        key = key.strip()
+        raw_key, equals, raw_value = part.partition("=")
+        key = raw_key.strip()
         if not equals:
             problems.append(f"第 {number} 組：第 {index} 段不是「鍵=值」")
             continue
@@ -752,8 +758,16 @@ def _parse_variant_text(number: int, raw: str) -> tuple[list[tuple[str, object]]
             problems.append(f"第 {number} 組：{key} 寫了兩次")
             continue
         seen.add(key)
+        # 控制字元與看不見的格式字元先看原始的字，再去頭尾空白、判讀 none（審查 M1：`詞\t`、
+        # `none\n` 的定位字元、換行不能被 strip 默默吃掉）。鍵名前後的也一樣不收。
+        if any(is_rejected_character(char) for char in raw_key):
+            problems.append(f"第 {number} 組：{key} 的鍵名前後有控制字元或看不見的格式字元")
+            continue
+        if any(is_rejected_character(char) for char in raw_value):
+            problems.append(f"第 {number} 組：{key} 不收（有控制字元或看不見的格式字元）")
+            continue
         try:
-            overrides.append((key, spec.parse(value.strip())))
+            overrides.append((key, spec.parse(raw_value.strip())))
         except ValueError as exc:
             problems.append(f"第 {number} 組：{key} 不收（{exc}）")
     return overrides, problems
@@ -817,28 +831,36 @@ def parse_eval_variants(
     """
     if not texts:
         return (apply_eval_variant(1, (), embedding=embedding, retrieval=retrieval),)
-    if len(texts) > MAX_EVAL_VARIANTS:
-        raise EvalVariantError([f"--variant 最多給 {MAX_EVAL_VARIANTS} 組（給了 {len(texts)} 組）"])
     problems: list[str] = []
+    too_many = len(texts) > MAX_EVAL_VARIANTS
+    if too_many:
+        problems.append(f"--variant 最多給 {MAX_EVAL_VARIANTS} 組（給了 {len(texts)} 組）")
     variants: list[EvalVariant] = []
     for number, raw in enumerate(texts, start=1):
         overrides, found = _parse_variant_text(number, raw)
         problems += found
-        if found:
+        if not overrides:
             continue
+        # 有一段寫錯時，其他讀得懂的鍵照樣套用、整份重新驗，問題一次列齊（審查 M2）。
         try:
-            variants.append(
-                apply_eval_variant(number, overrides, embedding=embedding, retrieval=retrieval)
+            variant = apply_eval_variant(
+                number, overrides, embedding=embedding, retrieval=retrieval
             )
         except EvalVariantError as exc:
             problems += exc.problems
-    first_with: dict[tuple[tuple[str, object], ...], int] = {}
-    for variant in variants:
-        settings = tuple(variant.values().items())
-        if (earlier := first_with.get(settings)) is not None:
-            problems.append(f"第 {variant.number} 組和第 {earlier} 組實際的設定完全一樣")
-        else:
-            first_with[settings] = variant.number
+            continue
+        if not found:
+            variants.append(variant)
+    # 兩組一樣：用驗證後的原始值比（審查 M5），不用存 JSON 的字串。組數超過上限時不比（要拿掉哪幾組
+    # 還沒定，比了只是多一堆訊息）。
+    if not too_many:
+        for index, variant in enumerate(variants):
+            settings = variant.effective()
+            earlier = next(
+                (other for other in variants[:index] if other.effective() == settings), None
+            )
+            if earlier is not None:
+                problems.append(f"第 {variant.number} 組和第 {earlier.number} 組實際的設定完全一樣")
     if problems:
         raise EvalVariantError(problems)
     return tuple(variants)
@@ -1155,8 +1177,9 @@ class SearchEvalComparison:
     """`radar eval search` 一次的全部結果（可能有多組設定）。
 
     - `runs`：每組一個（照 `--variant` 的順序）。
-    - `split`：這次只跑哪一半（None＝全部題目）；`split_questions` 是資料庫裡這一半有幾題（還沒扣
-      跳過的），`unsplit_questions` 是沒分組、這次沒算的題數（跑全部時兩個都是 0）。
+    - `split`：這次只跑哪一半（None＝全部題目）；`split_questions` 是資料庫裡這一半有幾題（選中
+      的，還沒扣跳過的），`unsplit_questions` 是沒分組、這次沒算的題數（跑全部時兩個都是 0）。
+      實際跑了幾題是 `ran_questions`（各組一樣，扣掉跳過的）。
     - `query_embeddings`：這次要轉幾次查詢向量＝`search_questions`（要跑的 `search` 題數）×
       `instructions`（各組不同的指示文字有幾種）。開始跑之前就算好（日誌也記）。
     """
@@ -1171,6 +1194,11 @@ class SearchEvalComparison:
     @property
     def query_embeddings(self) -> int:
         return self.search_questions * self.instructions
+
+    @property
+    def ran_questions(self) -> int:
+        """實際跑了幾題（扣掉起點或正解對不到而跳過的；各組都一樣）。"""
+        return self.runs[0].report.query_count
 
     @property
     def plain(self) -> bool:
@@ -1211,8 +1239,16 @@ def render_search_eval_comparison(
             f"這次只跑{SPLIT_LABELS[comparison.split]}那一半："
             f"{comparison.split_questions} 題（{SPLIT_MARKER}{comparison.split.value}）"
         )
-        if comparison.unsplit_questions:
-            lines.append(f"有 {comparison.unsplit_questions} 題沒分組，這次沒算")
+        # 選中的題有幾題跳過（起點或正解對不到）時，另外寫實際跑了幾題，不讓上一行的題數高報
+        # （審查 M3）；都跑了時上一行的題數就是實際跑的。
+        skipped = comparison.split_questions - comparison.ran_questions
+        if skipped:
+            lines.append(
+                f"實際跑 {comparison.ran_questions} 題（選中 {comparison.split_questions} 題，"
+                f"{skipped} 題跳過，原因見各組報告的「跳過的」）"
+            )
+        # 沒分組的題數一律印（0 題也印），看得出有沒有題目漏標。
+        lines.append(f"有 {comparison.unsplit_questions} 題沒分組，這次沒算")
     lines.append(
         f"查詢向量：{comparison.query_embeddings} 次（search 題 {comparison.search_questions} 題"
         f" × 不同的指示文字 {comparison.instructions} 種）"

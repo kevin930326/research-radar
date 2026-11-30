@@ -18,16 +18,24 @@ ADR-0066）對真的 PostgreSQL（`CliRunner`＋環境變數，和 `test_search_
 
 import dataclasses
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import pytest
+from pydantic import SecretStr
 
 import radar.entrypoints.cli.evaluation as cli_evaluation
+from radar.adapters.fake import FakeEmbeddingProvider
+from radar.adapters.workers_ai import WorkersAiEmbeddingProvider
 from radar.config import load_embedding_config
-from radar.domain.embeddings import EmbeddingConfig, estimate_embedding_tokens
+from radar.domain.embeddings import (
+    EmbeddingConfig,
+    EmbeddingTransientError,
+    estimate_embedding_tokens,
+)
 from radar.domain.evaluation import EvalLeg, EvalQuerySet, EvalVariant, apply_eval_variant
 from radar.domain.paper_list import PaperListFilters
 from radar.domain.policy import CloudPolicy, CloudSafeText, cloud_text
@@ -35,6 +43,7 @@ from radar.domain.retrieval import RetrievalScope
 from radar.domain.viewer import SystemViewer
 from radar.repo.db import Database
 from radar.repo.evaluation import create_eval_run
+from radar.services.embeddings import EmbeddingModelMismatchError
 from radar.services.evaluation import (
     EvalVariantSetup,
     import_eval_queries,
@@ -42,8 +51,8 @@ from radar.services.evaluation import (
 )
 from radar.services.retrieval import RetrievalSetup, embed_retrieval_query, retrieve
 from tests.database import TestDatabase
-from tests.integration.test_embeddings import CONFIG
-from tests.integration.test_retrieval import RETRIEVAL
+from tests.integration.test_embeddings import CONFIG, MODEL
+from tests.integration.test_retrieval import FAR, QUERY, RETRIEVAL
 from tests.integration.test_search_eval import (
     NOW,
     QUERY_VECTORS,
@@ -59,6 +68,7 @@ from tests.integration.test_search_eval import (
     env,
     papers,
 )
+from tests.integration.test_search_query_quota import FAKE_ACCOUNT, FAKE_TOKEN
 from tests.llm_support import execute
 
 __all__ = ["database", "db", "env", "papers"]  # pytest 的 fixture 從 test_search_eval 借來
@@ -78,6 +88,14 @@ MARKED = (
 )
 
 
+class Instructed(FakeQueries):
+    """帶指示文字的 `FakeQueries`（和真的 adapter 一樣報出建立時帶的指示文字，審查 H1）。"""
+
+    def __init__(self, instruction: str | None, *, fail: bool = False) -> None:
+        super().__init__(fail=fail)
+        self.query_instruction = instruction
+
+
 class Built:
     """假的 `build_embedding_provider`：每次建立記下帶的指示文字，回一個記得自己指示文字的假
     provider（每次 `embed_query` 記下（指示文字, 查詢））。"""
@@ -94,6 +112,9 @@ class Built:
         calls = self.calls
 
         class WithInstruction(FakeQueries):
+            # 和真的 adapter 一樣報出建立時帶的指示文字（服務送出前核對，審查 H1）。
+            query_instruction = instruction
+
             def embed_query(self, text: CloudSafeText) -> list[float]:
                 calls.append((instruction, cloud_text(text)))
                 return super().embed_query(text)
@@ -339,7 +360,7 @@ def test_import_stores_the_split_and_prints_the_halves(
         ("search", "q04", "tune"),
         ("similar", "s01", "holdout"),
     ]
-    # 備註照原樣存（分組標記不從備註拿掉）。
+    # 備註整格存（去頭尾空白，沿用匯入規則；分組標記不從備註拿掉）。
     assert ("search", "q01", "平台採用", "10.9999/fake.0001", "測試資料；split=tune") in _questions(
         db
     )
@@ -473,17 +494,17 @@ def test_every_group_and_floor_of_a_question_reads_the_same_data(
         return page
 
     monkeypatch.setattr("radar.services.evaluation.retrieve", retrieve_then_write)
-    provider = FakeQueries()
     with_a = CONFIG.model_copy(update={"query_instruction": INSTRUCTION_A})
     groups = [
         EvalVariantSetup(
-            apply_eval_variant(1, (), embedding=CONFIG, retrieval=RETRIEVAL), _setup(provider)
+            apply_eval_variant(1, (), embedding=CONFIG, retrieval=RETRIEVAL),
+            _setup(Instructed(None)),
         ),
         EvalVariantSetup(
             apply_eval_variant(
                 2, (("query_instruction", INSTRUCTION_A),), embedding=CONFIG, retrieval=RETRIEVAL
             ),
-            dataclasses.replace(_setup(provider), embedding=with_a),
+            dataclasses.replace(_setup(Instructed(INSTRUCTION_A)), embedding=with_a),
         ),
     ]
 
@@ -516,10 +537,10 @@ def _instruction_setup(provider: Any, instruction: str | None) -> RetrievalSetup
 def test_query_vector_is_sealed_to_its_instruction(
     db: TestDatabase, database: Database, papers: dict[int, uuid.UUID]
 ) -> None:
-    provider = FakeQueries()
+    provider = Instructed(INSTRUCTION_A)
     with_a = _instruction_setup(provider, INSTRUCTION_A)
-    with_b = _instruction_setup(provider, INSTRUCTION_B)
-    without = _instruction_setup(provider, None)
+    with_b = _instruction_setup(Instructed(INSTRUCTION_B), INSTRUCTION_B)
+    without = _instruction_setup(Instructed(None), None)
     viewer = SystemViewer()
     vector = embed_retrieval_query(viewer, database, with_a, "平台採用")
     common: dict[str, Any] = {
@@ -584,3 +605,280 @@ def test_bad_options_stop_before_sending(
     assert built.instructions == []
     assert execute(db, "SELECT count(*) FROM eval_run") == [(0,)]
     assert execute(db, "SELECT count(*) FROM api_call") == [(0,)]
+
+
+# --- 審查修正（epic-4c PR A 審查 H1、M6、M7、M8） ----------------------------------------------
+
+
+class _Requests:
+    """記下 Workers AI adapter 送出的請求（不該有任何一個）。"""
+
+    def __init__(self) -> None:
+        self.requests: list[httpx2.Request] = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        self.requests.append(request)
+        raise AssertionError("指示文字對不上時不該送出")
+
+
+def test_provider_built_for_another_instruction_is_refused_before_sending(
+    db: TestDatabase, database: Database, papers: dict[int, uuid.UUID]
+) -> None:
+    # 審查 H1：B 指示的設定配上 A 指示建的 provider（假的與真的 adapter 都試）→ 丟錯、provider 沒被
+    # 呼叫、沒占額度、`api_call` 沒有新的列。
+    fake = FakeEmbeddingProvider(dimensions=8, model_id=MODEL, query_instruction=INSTRUCTION_A)
+    sent = _Requests()
+    adapter = WorkersAiEmbeddingProvider(
+        SecretStr(FAKE_ACCOUNT),
+        SecretStr(FAKE_TOKEN),
+        CONFIG.api,
+        model_id=MODEL,
+        dimensions=8,
+        query_instruction=INSTRUCTION_A,
+        transport=httpx2.MockTransport(sent),
+    )
+    instructed = Instructed(INSTRUCTION_A)
+
+    with adapter:
+        for provider in (fake, adapter, instructed):
+            for instruction in (INSTRUCTION_B, None):
+                with pytest.raises(EmbeddingModelMismatchError, match="指示文字"):
+                    embed_retrieval_query(
+                        SystemViewer(),
+                        database,
+                        _instruction_setup(provider, instruction),
+                        "平台採用",
+                    )
+
+    assert fake.query_calls == []
+    assert sent.requests == []
+    assert instructed.queries == []
+    assert execute(db, "SELECT count(*) FROM api_call") == [(0,)]
+    assert execute(db, "SELECT count(*) FROM embedding_quota_hold") == [(0,)]
+    # 對的配對照常送（同一個 provider、A 指示的設定）。
+    embed_retrieval_query(
+        SystemViewer(), database, _instruction_setup(instructed, INSTRUCTION_A), "平台採用"
+    )
+    assert instructed.queries == ["平台採用"]
+
+
+def test_eval_checks_every_groups_provider_before_reading_any_question(
+    db: TestDatabase, database: Database, papers: dict[int, uuid.UUID]
+) -> None:
+    # 審查 H1：第 2 組的設定是 B 指示、provider 卻是 A 指示建的 → 讀題目、送任何查詢之前就丟錯
+    # （第 1 組也一次都沒送）、不存 eval_run。
+    import_eval_queries(SystemViewer(), database, _parsed(SAMPLE.read_text(encoding="utf-8")))
+    first_provider, second_provider = Instructed(None), Instructed(INSTRUCTION_A)
+    groups = [
+        EvalVariantSetup(
+            apply_eval_variant(1, (), embedding=CONFIG, retrieval=RETRIEVAL),
+            _instruction_setup(first_provider, None),
+        ),
+        EvalVariantSetup(
+            apply_eval_variant(
+                2, (("query_instruction", INSTRUCTION_B),), embedding=CONFIG, retrieval=RETRIEVAL
+            ),
+            _instruction_setup(second_provider, INSTRUCTION_B),
+        ),
+    ]
+
+    with pytest.raises(EmbeddingModelMismatchError, match="第 2 組"):
+        run_search_eval_variants(
+            SystemViewer(), database, groups, min_similarities=[Decimal("0.2")]
+        )
+
+    assert (first_provider.queries, second_provider.queries) == ([], [])
+    assert execute(db, "SELECT count(*) FROM api_call") == [(0,)]
+    assert execute(db, "SELECT count(*) FROM eval_run") == [(0,)]
+
+
+class _Fixed(Instructed):
+    """不管查詢是什麼都回同一個向量（每段指示文字一個，排出不同的名次）。"""
+
+    def __init__(self, instruction: str | None, vector: Sequence[float]) -> None:
+        super().__init__(instruction)
+        self._vector = list(vector)
+
+    def embed_query(self, text: CloudSafeText) -> list[float]:
+        self.queries.append(cloud_text(text))
+        return list(self._vector)
+
+
+def test_each_group_is_ranked_with_its_own_instructions_vector(
+    db: TestDatabase, database: Database, papers: dict[int, uuid.UUID]
+) -> None:
+    # 審查 M6：A 指示回 FAR、不帶指示回 QUERY，兩組排出不同的名次；逐組核對存下來的名次。
+    # 正解 fake.0003 和 FAR 的相似度 0.87（向量腿第 1 名）、和 QUERY 的 0.5（第 4 名）。
+    import_eval_queries(
+        SystemViewer(),
+        database,
+        _parsed("set,query_id,query,relevant_doi\nsearch,q01,平台採用,10.9999/fake.0003\n"),
+    )
+    with_a, without = _Fixed(INSTRUCTION_A, FAR), _Fixed(None, QUERY)
+    groups = [
+        EvalVariantSetup(
+            apply_eval_variant(
+                1, (("query_instruction", INSTRUCTION_A),), embedding=CONFIG, retrieval=RETRIEVAL
+            ),
+            _instruction_setup(with_a, INSTRUCTION_A),
+        ),
+        EvalVariantSetup(
+            apply_eval_variant(
+                2, (("query_instruction", None),), embedding=CONFIG, retrieval=RETRIEVAL
+            ),
+            _instruction_setup(without, None),
+        ),
+    ]
+
+    comparison = run_search_eval_variants(
+        SystemViewer(), database, groups, min_similarities=[Decimal("0.2")]
+    )
+
+    assert (with_a.queries, without.queries) == (["平台採用"], ["平台採用"])
+    ranks = [
+        run.report.floors[0].sets[0].outcomes[0].legs[EvalLeg.VECTOR].rank
+        for run in comparison.runs
+    ]
+    assert ranks == [1, 4]
+    stored = [
+        (settings["values"]["query_instruction"], results["floors"][0]["sets"]["search"])
+        for settings, _, _, _, results in _runs(db)
+    ]
+    assert [(instruction, s["questions"][0]["ranks"]["vector"]) for instruction, s in stored] == [
+        (INSTRUCTION_A, 1),
+        (None, 4),
+    ]
+
+
+class _FailLater:
+    """假的 `build_embedding_provider`：每段指示文字一個 provider；全部 provider 合計的前 `ok` 次
+    呼叫照常回向量（第 `ok` 次回完之後呼叫 `after_ok`），之後的呼叫都丟 `error`。"""
+
+    def __init__(
+        self, error: Exception, *, ok: int, after_ok: Callable[[], None] | None = None
+    ) -> None:
+        self.error = error
+        self.ok = ok
+        self.after_ok = after_ok
+        self.calls = 0
+        self.providers: list[Instructed] = []
+
+    def __call__(self, settings: object, embedding: EmbeddingConfig) -> Instructed:
+        del settings
+        owner = self
+
+        class Failing(Instructed):
+            def embed_query(self, text: CloudSafeText) -> list[float]:
+                owner.calls += 1
+                if owner.calls > owner.ok:
+                    raise owner.error
+                vector = super().embed_query(text)
+                if owner.calls == owner.ok and owner.after_ok is not None:
+                    owner.after_ok()
+                return vector
+
+        provider = Failing(embedding.query_instruction)
+        self.providers.append(provider)
+        return provider
+
+
+def _use_up_todays_quota(db: TestDatabase) -> Callable[[], None]:
+    """今天（UTC）的額度在這之後就放不下任何查詢（背景向量化記了一大筆用量）。"""
+
+    def use_up() -> None:
+        execute(
+            db,
+            "INSERT INTO api_call (source, operation, http_status, cost_usd,"
+            " estimated_input_tokens, called_at)"
+            " VALUES ('workers_ai', 'embed_documents', 200, 0, 1000000000, %s)",
+            NOW,
+        )
+
+    return use_up
+
+
+@pytest.mark.parametrize("failure", ["quota", "unreachable"])
+def test_failure_after_the_first_question_saves_nothing_and_closes_every_provider(
+    db: TestDatabase,
+    env: Path,
+    papers: dict[int, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    # 審查 M7：第一題兩段指示文字都轉成功，第二題轉第一段時額度用完（送出前占不到額度、不呼叫
+    # provider）／連不上 → 一筆 eval_run 都不存、已建的 provider 都關掉；已經送出的照樣記帳。
+    assert _invoke("import-queries", input=SAMPLE.read_bytes()).exit_code == 0
+    if failure == "quota":
+        built = _FailLater(
+            AssertionError("額度用完後不該再送"), ok=2, after_ok=_use_up_todays_quota(db)
+        )
+        message = "Workers AI 今天的額度用完了，沒有存這次的評估（明天再跑）"
+        outcome, calls = "quota_exhausted", 2
+    else:
+        built = _FailLater(EmbeddingTransientError("連不上（測試）"), ok=2)
+        message = "查詢沒能轉成向量（Workers AI 連不上或回了錯），沒有存這次的評估；細節見日誌"
+        outcome, calls = "unreachable", 3
+    monkeypatch.setattr(cli_evaluation, "build_embedding_provider", built)
+
+    result = _invoke(
+        "search",
+        "--variant",
+        f"query_instruction={INSTRUCTION_A}",
+        "--variant",
+        "query_instruction=none",
+    )
+
+    assert result.exit_code == 1
+    assert _lines(result.output) == [message]
+    assert built.calls == calls
+    assert len(built.providers) == 2
+    assert all(provider.closed for provider in built.providers)
+    assert execute(db, "SELECT count(*) FROM eval_run") == [(0,)]
+    queries = [row[1] for row in _api_calls(db) if row[0] == "embed_query"]
+    assert queries == ["succeeded", "succeeded", outcome]
+
+
+def test_retrieve_runs_inside_a_read_only_repeatable_read_transaction(
+    db: TestDatabase,
+    database: Database,
+    papers: dict[int, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 M8：交給 retrieve 的那條連線上，交易一定是唯讀＋REPEATABLE READ（search 與 similar 題、
+    # 每組每個下限都看）。
+    import_eval_queries(SystemViewer(), database, _parsed(SAMPLE.read_text(encoding="utf-8")))
+    real_retrieve = retrieve
+    seen: list[tuple[str, str]] = []
+
+    def checking(*args: Any, **kwargs: Any) -> Any:
+        connection = kwargs["connection"]
+        seen.append(
+            (
+                str(connection.exec_driver_sql("SHOW transaction_isolation").scalar()),
+                str(connection.exec_driver_sql("SHOW transaction_read_only").scalar()),
+            )
+        )
+        return real_retrieve(*args, **kwargs)
+
+    monkeypatch.setattr("radar.services.evaluation.retrieve", checking)
+    groups = [
+        EvalVariantSetup(
+            apply_eval_variant(1, (), embedding=CONFIG, retrieval=RETRIEVAL),
+            _instruction_setup(Instructed(None), None),
+        ),
+        EvalVariantSetup(
+            apply_eval_variant(
+                2, (("query_instruction", INSTRUCTION_A),), embedding=CONFIG, retrieval=RETRIEVAL
+            ),
+            _instruction_setup(Instructed(INSTRUCTION_A), INSTRUCTION_A),
+        ),
+    ]
+
+    comparison = run_search_eval_variants(
+        SystemViewer(), database, groups, min_similarities=[Decimal("0.2"), Decimal("0.3")]
+    )
+
+    questions = comparison.ran_questions
+    assert questions == 5
+    # 5 題（search 4、similar 1）× 2 組 × 2 個下限。
+    assert seen == [("repeatable read", "on")] * (questions * 4)

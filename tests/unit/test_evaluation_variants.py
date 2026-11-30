@@ -16,9 +16,11 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
+import radar.domain.evaluation as evaluation_domain
 from radar.config import load_embedding_config, load_retrieval_config
 from radar.domain.evaluation import (
     MAX_EVAL_VARIANTS,
@@ -136,7 +138,7 @@ def test_marked_question_keeps_its_split_and_the_whole_note() -> None:
         ("q2", EvalSplit.HOLDOUT),
         ("q3", None),
     ]
-    # note 整格照原樣存（分組標記不從備註裡拿掉）。
+    # note 整格存（去掉頭尾空白，沿用匯入規則；分組標記不從備註裡拿掉）。
     assert [item.note for item in questions[0].relevant] == ["測試資料；split=tune", "split=tune"]
 
 
@@ -473,3 +475,153 @@ def test_one_group_with_an_override_is_labelled_but_has_no_table() -> None:
     assert f"第 1 組：query_instruction={INSTRUCTION}" in lines
     assert not any(line.startswith("== 並排比較") for line in lines)
     assert "比較 1 組設定" not in lines
+
+
+# --- 審查修正（epic-4c PR A 審查 M1～M5、M9） -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "query_instruction=詞\t",
+            "第 1 組：query_instruction 不收（有控制字元或看不見的格式字元）",
+        ),
+        (
+            "query_instruction=\t詞",
+            "第 1 組：query_instruction 不收（有控制字元或看不見的格式字元）",
+        ),
+        (
+            "query_instruction=none\n",
+            "第 1 組：query_instruction 不收（有控制字元或看不見的格式字元）",
+        ),
+        (
+            "query_instruction=\u200bnone",
+            "第 1 組：query_instruction 不收（有控制字元或看不見的格式字元）",
+        ),
+        (
+            "query_instruction\t=a",
+            "第 1 組：query_instruction 的鍵名前後有控制字元或看不見的格式字元",
+        ),
+    ],
+    ids=["trailing-tab", "leading-tab", "none-newline", "leading-invisible", "key-tab"],
+)
+def test_control_characters_at_either_end_are_refused_before_stripping(
+    text: str, expected: str
+) -> None:
+    # 審查 M1：先看原始的字，頭尾的定位字元、換行不能被 strip 吃掉（`none\n` 不能變成不帶指示）。
+    assert variant_problems(text) == (expected,)
+
+
+def test_ordinary_spaces_around_a_value_are_still_trimmed() -> None:
+    (variant,) = parse_eval_variants(
+        ["query_instruction=  none  "], embedding=EMBEDDING, retrieval=RETRIEVAL
+    )
+
+    assert variant.overrides == (("query_instruction", None),)
+
+
+def test_a_group_with_a_bad_segment_still_validates_its_other_keys() -> None:
+    # 審查 M2：不認得的鍵和空的指示文字一次報。
+    assert variant_problems("bad=1;query_instruction=") == (
+        "第 1 組：不認得的鍵 'bad'（只收 query_instruction）",
+        "第 1 組：query_instruction 不收（不符合 config/embeddings.yaml 的規則：string_too_short）",
+    )
+
+
+def test_too_many_groups_still_reports_each_groups_problems() -> None:
+    texts = [f"query_instruction=指示{number}" for number in range(MAX_EVAL_VARIANTS)]
+    texts += ["query_instruction=", "foo=1"]
+
+    assert variant_problems(*texts) == (
+        f"--variant 最多給 {MAX_EVAL_VARIANTS} 組（給了 {MAX_EVAL_VARIANTS + 2} 組）",
+        f"第 {MAX_EVAL_VARIANTS + 1} 組：query_instruction 不收"
+        "（不符合 config/embeddings.yaml 的規則：string_too_short）",
+        f"第 {MAX_EVAL_VARIANTS + 2} 組：不認得的鍵 'foo'（只收 query_instruction）",
+    )
+
+
+def _with_decimal_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模擬之後加的小數鍵（PR B 的權重之類）：拿 `vector_min_similarity` 當例子。"""
+    keys = dict(evaluation_domain.EVAL_VARIANT_KEYS)
+    keys["min_similarity_example"] = evaluation_domain.EvalVariantKey(
+        evaluation_domain.EvalVariantTarget.RETRIEVAL, "vector_min_similarity", Decimal
+    )
+    monkeypatch.setattr(evaluation_domain, "EVAL_VARIANT_KEYS", MappingProxyType(keys))
+
+
+def test_equal_decimals_written_differently_are_the_same_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 M5：0.5 和 0.50 是同一個值（比驗證後的值，不比存 JSON 的字串）。
+    _with_decimal_key(monkeypatch)
+
+    assert variant_problems("min_similarity_example=0.5", "min_similarity_example=0.50") == (
+        "第 2 組和第 1 組實際的設定完全一樣",
+    )
+    first, second = parse_eval_variants(
+        ["min_similarity_example=0.5", "min_similarity_example=0.6"],
+        embedding=EMBEDDING,
+        retrieval=RETRIEVAL,
+    )
+    # 寫入時才轉字串。
+    assert first.values()["min_similarity_example"] == "0.5"
+    assert second.effective()["min_similarity_example"] == Decimal("0.6")
+
+
+def test_the_whole_config_is_revalidated_not_only_the_overridden_field() -> None:
+    # 審查 M9：沒覆蓋的欄位不合法（基底的維度是 0），配上合法的指示文字也整組不收。
+    broken = EMBEDDING.model_copy(update={"dimensions": 0})
+
+    with pytest.raises(EvalVariantError) as caught:
+        apply_eval_variant(
+            1, [("query_instruction", INSTRUCTION)], embedding=broken, retrieval=RETRIEVAL
+        )
+
+    assert caught.value.problems == (
+        "第 1 組：dimensions 不收（不符合 config/embeddings.yaml 的規則：greater_than_equal）",
+    )
+
+
+def _ran(comparison: SearchEvalComparison, ran: int) -> SearchEvalComparison:
+    runs = tuple(
+        replace(run, report=replace(run.report, query_count=ran)) for run in comparison.runs
+    )
+    return replace(comparison, runs=runs)
+
+
+def test_split_report_says_how_many_actually_ran_when_some_were_skipped() -> None:
+    # 審查 M3：選中 2 題、實際跑 1 題時另外寫出來，不讓開頭的題數高報。
+    comparison = _ran(_comparison(split=EvalSplit.TUNE), 1)
+
+    assert render_search_eval_comparison(comparison)[:3] == [
+        "這次只跑調整用（tune）那一半：2 題（split=tune）",
+        "實際跑 1 題（選中 2 題，1 題跳過，原因見各組報告的「跳過的」）",
+        "有 3 題沒分組，這次沒算",
+    ]
+
+
+def test_split_report_prints_zero_unsplit_questions_too() -> None:
+    # 審查 M3：沒分組的是 0 題也印。
+    comparison = replace(_comparison(split=EvalSplit.HOLDOUT), unsplit_questions=0)
+
+    assert render_search_eval_comparison(comparison)[:3] == [
+        "這次只跑保留用（holdout）那一半：2 題（split=holdout）",
+        "有 0 題沒分組，這次沒算",
+        "查詢向量：2 次（search 題 2 題 × 不同的指示文字 1 種）",
+    ]
+
+
+def test_a_tab_between_note_and_marker_refuses_the_whole_file() -> None:
+    # 審查 M4：題目檔裡 note 的定位字元照原本的匯入規則整格不收（不會被當成分隔）。
+    assert problems("search,q1,平台採用,10.9999/fake.0001,測試資料\tsplit=tune\n") == (
+        "第 2 列：note 有控制字元或看不見的格式字元",
+    )
+
+
+def test_note_is_trimmed_and_the_marker_still_counts() -> None:
+    # 審查 M4：整格去掉頭尾空白後存（沿用原本的匯入規則），標記照樣讀得到；全形空白也能當分隔。
+    (question,) = parse('search,q1,平台採用,10.9999/fake.0001,"  測試資料\u3000split=tune  "\n')
+
+    assert question.split is EvalSplit.TUNE
+    assert [item.note for item in question.relevant] == ["測試資料\u3000split=tune"]

@@ -4,8 +4,10 @@ PostgreSQL：從 0025 升版時舊的列補值、CHECK 約束、降版丟掉三�
 - 0025 有題目與評估紀錄時升到 0026：舊的 `eval_run.settings` 是 `{}`（那時還沒記）、`query_split`
   是 NULL；舊的題目 `split` 是 NULL（沒分組）；其他欄位不變。
 - CHECK 擋下：`split`、`query_split` 不是 tune／holdout（含大小寫不同、空字串）、`settings` 不是
-  JSON 物件。NULL 都可以。
-- 降到 0025：三欄與三個 CHECK 都不見、列還在；再升回 0026 照樣補 `{}`。
+  JSON 物件。`eval_query.split` 與 `eval_run.query_split` 可以是 NULL；`settings` 不行（NOT NULL，
+  沒帶時用預設值 `{}`）。
+- 降到 0025：三欄與三個 CHECK 都不見、列還在；再升回 0026 照樣補 `{}`。降版前存了非空的
+  `settings` 與兩種分組值，重升後三欄都回到預設（`{}`、NULL、NULL），舊欄位原樣不變（審查 M10）。
 - 應用程式角色對 `eval_run` 照樣只能新增與讀（改 `settings` 也不行）。
 
 資料全是測試自己編的。
@@ -196,3 +198,41 @@ def test_app_role_still_only_appends_runs(db: TestDatabase) -> None:
         ):
             connection.execute(sql)
     assert execute(db, "SELECT settings FROM eval_run") == [({"variant": 1},)]
+
+
+def test_downgrade_drops_recorded_settings_and_splits_but_keeps_the_old_columns(
+    db: TestDatabase,
+) -> None:
+    # 審查 M10：降版前放會被抹掉的資料（非空 settings、兩種分組值），重升後三欄回預設、舊欄位不變。
+    for key, split in (("q-tune", "tune"), ("q-holdout", "holdout")):
+        execute(
+            db,
+            "INSERT INTO eval_query (query_set, query_key, query_text, split)"
+            " VALUES ('search', %s, '平台', %s)",
+            key,
+            split,
+        )
+    for split in ("tune", "holdout"):
+        execute(
+            db,
+            OLD_RUN.replace("query_count,", "query_count, settings, query_split,").replace(
+                "1, '{", "1, '{\"variant\": 1}', %s, '{"
+            ),
+            split,
+        )
+    old_runs = "SELECT id, kind, query_sets, min_similarities, query_count, results FROM eval_run"
+    old_questions = "SELECT id, query_set, query_key, query_text FROM eval_query"
+    runs_before = sorted(execute(db, old_runs))
+    questions_before = sorted(execute(db, old_questions))
+    assert execute(db, "SELECT count(*) FROM eval_run WHERE settings <> '{}'") == [(2,)]
+
+    _down_to_0025(db)
+    assert sorted(execute(db, old_runs)) == runs_before
+    assert sorted(execute(db, old_questions)) == questions_before
+    up = _alembic(db, "upgrade", "0026")
+
+    assert up.returncode == 0, up.stdout + up.stderr
+    assert execute(db, "SELECT settings, query_split FROM eval_run") == [({}, None)] * 2
+    assert execute(db, "SELECT split FROM eval_query") == [(None,)] * 2
+    assert sorted(execute(db, old_runs)) == runs_before
+    assert sorted(execute(db, old_questions)) == questions_before

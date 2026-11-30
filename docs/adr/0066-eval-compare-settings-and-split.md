@@ -32,17 +32,18 @@
 ### 指示文字怎麼帶進 provider
 
 - **改 adapter，讓 `embed_query` 每次帶指示文字**：每次呼叫都能換，但 adapter 是對外的程式，改它的風險比較高（ADR-0040 的嚴格檢查、重試、記帳都在那裡），這一輪不值得。
-- **每段不同的指示文字各建一個 provider**（選這個）：指示文字照舊在 adapter 建立時帶入（`build_embedding_provider(settings, embedding_config)`），CLI 依每段不同的指示文字各建一個、用 `contextlib.ExitStack` 一起關。`radar/adapters/` 不動。
+- **每段不同的指示文字各建一個 provider**（選這個）：指示文字照舊在 adapter 建立時帶入（`build_embedding_provider(settings, embedding_config)`），CLI 依每段不同的指示文字各建一個、用 `contextlib.ExitStack` 一起關。adapter 送出、重試、記帳的做法都不動，只加一個唯讀屬性 `query_instruction` 報出建立時帶的指示文字，讓服務核對（見決定第 7 點，審查 H1）。
 
 ## 決定
 
 1. **分組標記的確切寫法**（題目檔 `note` 欄）：
-   - `note` 用空白、半形分號 `;` 或全形分號 `；` 切成幾段；以 `split=` 開頭的那一段就是分組標記，值只能是 `tune` 或 `holdout`（小寫、完全相同）。例：`split=tune`、`測試資料；split=holdout`、`split=tune 這題比較難`。其餘的字照舊是備註；`note` 整格照原樣存進 `eval_query_relevant.note`（標記不從備註拿掉）。
+   - `note` 用空白、半形分號 `;` 或全形分號 `；` 切成幾段；以 `split=` 開頭的那一段就是分組標記，值只能是 `tune` 或 `holdout`（小寫、完全相同）。例：`split=tune`、`測試資料；split=holdout`、`split=tune 這題比較難`。其餘的字照舊是備註。
+   - `note` 沿用原本的匯入規則（這個 PR 沒改）：格子裡有控制字元（含定位字元、換行）或看不見的格式字元，整份題目檔不收，所以能當分隔的「空白」實際上只有一般空白（半形）與全形空白；整格去掉頭尾空白後存進 `eval_query_relevant.note`（標記不從備註拿掉；例如 ` split=tune ` 存成 `split=tune`）。
    - 不收（整份題目檔不收、什麼都不寫，問題訊息有列號、不印格子的內容）：值不認得（`split=test`、`split=`、`split=Tune`、`Split=tune`、全形 `split＝tune`）；同一格兩個標記（即使值一樣）；看得出想寫標記卻寫歪了（`split = tune`、`備註split=tune`：`split` 後面接 `=` 或 `＝`、卻不是獨立的一段）。
    - 同一題（`set`＋`query_id`）每一列的標記要一樣，都沒標也算一樣；不一樣整份不收，訊息列出題號與每種標記在哪幾列（不印 `query`）。
    - 存：`eval_query.split`（`tune`／`holdout`／NULL＝沒分組，CHECK `ck_eval_query_split`）。不另建第二套題目表。匯入有標記時多印一行各半的題數；沒有任何標記時輸出和以前一模一樣。
-2. **`--split tune|holdout`**：只跑那一半；沒分組的題不算，報告開頭印「這次只跑調整用（tune）那一半：N 題」與「有 K 題沒分組，這次沒算」。這一半一題都沒有：退出碼 1、不送查詢、不存。不帶：跑全部題目（含沒分組的），輸出和以前一模一樣。值不是小寫的 `tune`／`holdout`：退出碼 1。
-3. **`--variant` 的格式**：可以給多次，每次是一組的覆蓋值 `鍵=值;鍵=值`（分號隔開，值不能含分號，整段在 shell 裡要加引號；鍵與值去頭尾空白）。不給＝一組、沒有覆蓋（以前的行為）。`--min-similarity` 套用在每一組（組 × 下限）。最多 `MAX_EVAL_VARIANTS`＝8 組。不收（退出碼 1、一次列出全部問題，訊息指出第幾組、哪個鍵）：不認得的鍵、同一組同一鍵兩次、空的組、空的一段（多了分號）、不是「鍵=值」、值不收、套用後設定不合規則、兩組**實際生效的設定**完全一樣、組數超過上限。
+2. **`--split tune|holdout`**：只跑那一半；沒分組的題不算，報告開頭印「這次只跑調整用（tune）那一半：N 題」（N＝選中的題數）與「有 K 題沒分組，這次沒算」（K 是 0 也印）；選中的題有跳過的（起點或正解對不到）時，多印一行「實際跑 M 題（選中 N 題，L 題跳過…）」，不讓開頭的題數高報（審查 M3）。這一半一題都沒有：退出碼 1、不送查詢、不存。不帶：跑全部題目（含沒分組的），輸出和以前一模一樣。值不是小寫的 `tune`／`holdout`：退出碼 1。
+3. **`--variant` 的格式**：可以給多次，每次是一組的覆蓋值 `鍵=值;鍵=值`（分號隔開，值不能含分號，整段在 shell 裡要加引號；鍵與值去頭尾空白，但控制字元與看不見的格式字元先看原始的字，頭尾的也不收）。不給＝一組、沒有覆蓋（以前的行為）。`--min-similarity` 套用在每一組（組 × 下限）。最多 `MAX_EVAL_VARIANTS`＝8 組。不收（退出碼 1、一次列出全部問題，訊息指出第幾組、哪個鍵）：不認得的鍵、同一組同一鍵兩次、空的組、空的一段（多了分號）、不是「鍵=值」、值不收、套用後設定不合規則、兩組**實際生效的設定**完全一樣（用驗證後的值比，`0.5` 和 `0.50` 算一樣）、組數超過上限。一組裡有一段寫錯時，其他讀得懂的鍵照樣套用、重新驗，問題一次列齊；組數超過上限時每組照樣驗，只是不比兩組是否一樣。
 4. **鍵的對照表**（`domain/evaluation.EVAL_VARIANT_KEYS`，純資料）：每個鍵一列，寫「改哪一份設定（`embedding`＝`EmbeddingConfig`、`retrieval`＝`RetrievalConfig`）的哪個欄位、值的文字怎麼讀」。讀完之後整份設定用 `model_validate` 重新驗（照換相似度下限的 `_setup_for` 做法），長度、範圍等規則只寫在設定的模型裡。這個 PR 只有一列：
 
    | 鍵 | 設定 | 欄位 | 值 |
@@ -53,6 +54,7 @@
 5. **一組一筆 `eval_run`**：`results` 的格式不變（`eval_results_json`）；遷移 0026 加 `settings`（jsonb NOT NULL，舊的列是 `'{}'`＝那時還沒記；CHECK 一定是 JSON 物件）與 `query_split`（text，NULL＝全部題目，CHECK 兩個值）。`settings` 存這組**實際生效的全部可覆蓋設定**：`{"format_version": 1, "variant": 第幾組, "variant_count": 共幾組, "overridden": [這組覆蓋了哪些鍵], "values": {對照表的每個鍵: 值}}`（`Decimal` 存字串）。之後加的鍵自動進 `values`，不用升格式版本。同一次指令的各組在同一個交易寫入，寫到一半失敗一筆都不留。`settings` 的預設值 `'{}'` 留著：寫入的程式一定明寫這欄（`create_eval_run` 的 `settings`、`query_split` 是必填參數），預設值只讓沒帶這欄的舊寫法（例如遷移 0024 的測試）照樣寫得進去。權限照 0024：應用程式角色對 `eval_run` 只能新增與讀。
 6. **查詢向量的重用規則**：一題、同一段**實際送出的指示文字**只轉一次查詢向量，所有組與所有下限共用；只有指示文字不同才多轉（不得不：指示文字不同，向量就不同）。其他鍵（之後 B、C 加的）一律重用，不多呼叫 provider。做法：每題先照各組的指示文字（照組的順序去重）各轉一次，放在以指示文字為鍵的字典裡，跑每組時拿它自己那段指示文字的向量。Workers AI 的用量是「`search` 題數 × 不同的指示文字有幾種」次，開始前記在日誌（`planned_query_embeddings`），報告開頭也印。
 7. **封條綁指示文字**：`SearchQueryVector` 加 `instruction`（轉向量時實際帶的指示文字；provider 由同一份 `setup.embedding` 建，記帳也照它估 token）。`domain/fingerprints.query_vector_seal` 加必填的關鍵字參數 `instruction`（可以是 None），封條把它算進去（前面一個位元組標有沒有，後面接長度與內容；向量前也加個數，每段都分得開）。`retrieve` 先核對封條，再核對 `query_vector.instruction == setup.embedding.query_instruction`，對不上丟 `ValueError`（和模型對不上同一種處理）。所以 A 指示算的向量交給 B 指示的設定一定被擋。
+   - **provider 和設定接錯也擋（審查 H1）**：封條只能保證「向量和設定記的指示文字一樣」；如果呼叫端把 A 指示建的 provider 配上 B 的設定，向量其實是 A 轉的、卻會被記成 B。所以 provider 用唯讀屬性 `query_instruction` 報出建立時帶的指示文字（Workers AI adapter 與 `FakeEmbeddingProvider` 都有），`services/embeddings.embed_search_query` 送出前（還沒占額度、沒記帳）核對它等於設定的 `query_instruction`，不同就丟 `EmbeddingModelMismatchError`（和 provider 模型對不上同一種處理）；`run_search_eval_variants` 在讀題目之前也先把每一組核對一次，一題都不送。這個屬性沒有列成 `ports.EmbeddingProvider` 的成員（既有的測試替身與 api 的 `_ProviderNotConfigured` 沒有它，列進去型別檢查會擋）；沒有這個屬性的 provider 當成不帶指示文字，設定有指示文字時就對不上、不送。背景整批向量化（`embed_documents`）不看這個屬性，行為不變。
 8. **同一題的全部組 × 全部下限在同一個唯讀、REPEATABLE READ 交易裡跑**（向量在交易外先算好），各組的差異只來自設定。
 9. **報告**：只有一組、沒有覆蓋、沒有 `--split`：和以前一模一樣（就是 `render_search_eval`）。其他情況：開頭印這次跑哪一半（有 `--split` 時）與查詢向量的次數；每組一段，開頭一行「第 N 組：鍵=值、…」（指示文字超過 40 字截短顯示、標總字數，存的值不截；沒有覆蓋寫「沒有覆蓋（用設定檔的值）」），接那一組的報告；兩組以上最後印並排表：每個下限 × 每組題目 × 每組排名一行，一行裡各組的命中數、命中率與 MRR 並排。
 
@@ -61,7 +63,7 @@
 - 標記放 `note`：題目檔格式不變、舊檔照樣能用；寫歪的標記一律不收，不會默默把該分組的題目當成沒分組（「明明有卻沒算」比多擋一次嚴重）。
 - 一組一筆 `eval_run`：`results` 不用改格式，既有讀它的程式不動；每筆都看得出當時用了什麼設定，之後比較不同天跑的結果也對得起來。
 - 向量以「實際送出的指示文字」為鍵：重用規則只有一條、和其他鍵無關，B、C 加鍵時不用再想要不要多轉；封條與 `retrieve` 的核對讓「拿錯向量」在程式裡就擋下，而不是量出錯的數字。
-- 不改 adapter：指示文字本來就是 adapter 建立時帶入，多建一個 provider 的成本只有一個 HTTP 用戶端；改 adapter 會碰到重試、記帳、回應檢查，風險比這個 PR 的目的大。
+- 不改 adapter 的送出方式：指示文字本來就是 adapter 建立時帶入，多建一個 provider 的成本只有一個 HTTP 用戶端；改 adapter 會碰到重試、記帳、回應檢查，風險比這個 PR 的目的大。只加一個唯讀屬性讓服務核對（不碰送出、重試、記帳），換來「provider 和設定接錯」在送出前就擋下。
 
 ## 取捨
 

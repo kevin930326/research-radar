@@ -131,7 +131,8 @@ DEFAULT_PAGE_SIZE = 500
 
 
 class EmbeddingModelMismatchError(Exception):
-    """設定、provider 與 `embedding_model` 的模型或維度對不上（還沒送任何請求、沒寫任何列）。"""
+    """設定、provider 與 `embedding_model` 的模型或維度對不上，或 provider 建立時帶的查詢指示文字和
+    設定不同（還沒送任何請求、沒寫任何列）。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -866,6 +867,14 @@ class _BatchRunner:
 # --- 搜尋的查詢向量（Story 4.1、ADR-0005 的「2026-11 實作更新」） -------------------------------
 
 
+def provider_query_instruction(provider: EmbeddingProvider) -> str | None:
+    """provider 建立時帶的指示文字（唯讀屬性 `query_instruction`）；沒有這個屬性的當成 None。"""
+    value: object = getattr(provider, "query_instruction", None)
+    if value is not None and not isinstance(value, str):
+        raise EmbeddingModelMismatchError("provider 的 query_instruction 要是文字或 None")
+    return value
+
+
 def embed_search_query(
     actor: Viewer,
     database: Database,
@@ -896,7 +905,8 @@ def embed_search_query(
     `actor` 是發出搜尋的讀者身分（只用來表明這次寫帳是誰的請求；寫的是共用的用量帳，不看權限）。
 
     Raises:
-        EmbeddingModelMismatchError: provider 的模型和設定不同（沒送任何請求）。
+        EmbeddingModelMismatchError: provider 的模型或指示文字和設定不同（沒送任何請求、沒占額度、
+            沒記帳）。
         SearchQuotaExhaustedError: 今天的額度放不下這次查詢。
         SearchEmbeddingUnavailableError: 其他原因沒能轉成向量。
     """
@@ -904,6 +914,12 @@ def embed_search_query(
     if provider.model_id != config.model_id:
         raise EmbeddingModelMismatchError(
             "provider 的模型和 config/embeddings.yaml 的 model_id 不同"
+        )
+    # provider 建立時帶的指示文字要和這次的設定一樣（審查 H1）：不然 A 指示轉的向量會被當成 B 的
+    # 設定記帳、蓋封條。沒有這個屬性的 provider 當成不帶指示文字（見 `ports.EmbeddingProvider`）。
+    if provider_query_instruction(provider) != config.query_instruction:
+        raise EmbeddingModelMismatchError(
+            "provider 的指示文字和 config/embeddings.yaml 的 query_instruction 不同"
         )
     texts = [cloud_text(text)]
     if config.query_instruction is not None:

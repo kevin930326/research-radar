@@ -127,14 +127,14 @@ def embed_retrieval_query(
         InvalidSearchQueryError: 查詢字串不收（不呼叫 provider）。
         SearchQuotaExhaustedError: Workers AI 今天的額度用完了。
         SearchEmbeddingUnavailableError: 查詢沒能轉成向量（連不上等）。
-        EmbeddingModelMismatchError: provider 的模型和設定不同。
+        EmbeddingModelMismatchError: provider 的模型或指示文字和設定不同（沒送、沒記帳）。
     """
     text = clean_search_query(query, max_length=setup.retrieval.query_max_length)
     log.info("檢索：查詢向量", **query_log_facts(text))
     values = tuple(float(v) for v in _embed_cleaned_query(viewer, database, setup, text))
     model_id = setup.embedding.model_id
-    # provider 由同一份 `setup.embedding` 建立（指示文字在 adapter 建立時帶入），記帳也照它估
-    # token，所以這就是實際送出的指示文字。
+    # `embed_search_query` 送出前已核對 provider 建立時帶的指示文字＝`setup.embedding` 的（不同就
+    # 丟錯、不送；審查 H1），記帳也照它估 token，所以這就是實際送出的指示文字。
     instruction = setup.embedding.query_instruction
     return SearchQueryVector(
         text=text,
