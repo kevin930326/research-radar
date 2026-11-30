@@ -252,3 +252,26 @@ def test_downgrade_drops_recorded_settings_and_splits_but_keeps_the_old_columns(
     assert execute(db, "SELECT split FROM eval_query") == [(None,)] * 2
     assert sorted(execute(db, old_runs)) == runs_before
     assert sorted(execute(db, old_questions)) == questions_before
+
+
+# --- Gemini 審查 test 中3：settings 的 NOT NULL 與 JSON null ----------------------------------
+
+WITH_SETTINGS = OLD_RUN.replace("query_count,", "query_count, settings,")
+
+
+def test_settings_refuses_sql_null(db: TestDatabase) -> None:
+    # SQL 的 NULL 會通過 CHECK（`jsonb_typeof(NULL)` 是 NULL），要靠 NOT NULL 擋。
+    with pytest.raises(psycopg.errors.NotNullViolation) as caught:
+        execute(db, WITH_SETTINGS.replace("1, '{", "1, NULL, '{"))
+
+    assert caught.value.diag.column_name == "settings"
+    assert execute(db, "SELECT count(*) FROM eval_run") == [(0,)]
+
+
+def test_settings_refuses_json_null(db: TestDatabase) -> None:
+    # JSON 的 null 不是 SQL 的 NULL：過得了 NOT NULL，要靠 CHECK（不是 JSON 物件）擋。
+    with pytest.raises(psycopg.errors.CheckViolation) as caught:
+        execute(db, WITH_SETTINGS.replace("1, '{", "1, 'null', '{"))
+
+    assert caught.value.diag.constraint_name == "ck_eval_run_settings_is_object"
+    assert execute(db, "SELECT count(*) FROM eval_run") == [(0,)]

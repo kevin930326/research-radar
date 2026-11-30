@@ -656,3 +656,90 @@ def test_note_is_trimmed_and_the_marker_still_counts() -> None:
 
     assert question.split is EvalSplit.TUNE
     assert [item.note for item in question.relevant] == ["測試資料\u3000split=tune"]
+
+
+# --- Gemini 審查 test 中1：不同鍵但實際生效的設定相同、合法的多鍵組 ---------------------------
+
+
+def test_different_keys_that_end_up_the_same_are_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 兩組各覆蓋一個不同的鍵、值都等於設定檔的值：覆蓋的鍵不同，實際生效的設定卻一樣 → 不收。
+    _with_decimal_key(monkeypatch)
+    base_floor = str(RETRIEVAL.vector_min_similarity)
+    assert EMBEDDING.query_instruction is None
+
+    assert variant_problems("query_instruction=none", f"min_similarity_example={base_floor}") == (
+        "第 2 組和第 1 組實際的設定完全一樣",
+    )
+
+
+def test_extra_key_equal_to_the_base_value_is_still_the_same_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 一組只寫 a，另一組寫 a 再加一個等於設定檔值的鍵：多寫的鍵沒改到任何東西 → 不收。
+    _with_decimal_key(monkeypatch)
+    base_floor = str(RETRIEVAL.vector_min_similarity)
+
+    assert variant_problems(
+        f"query_instruction={INSTRUCTION}",
+        f"query_instruction={INSTRUCTION};min_similarity_example={base_floor}",
+    ) == ("第 2 組和第 1 組實際的設定完全一樣",)
+
+
+def test_one_group_with_two_keys_applies_both_in_the_given_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 單組帶兩個合法的鍵（分號分隔）：兩份設定都套用；覆蓋的順序照給的順序；標題用「、」連接。
+    _with_decimal_key(monkeypatch)
+
+    (forward,) = parse_eval_variants(
+        [f"query_instruction={INSTRUCTION};min_similarity_example=0.5"],
+        embedding=EMBEDDING,
+        retrieval=RETRIEVAL,
+    )
+    (backward,) = parse_eval_variants(
+        [f"min_similarity_example=0.5; query_instruction={INSTRUCTION}"],
+        embedding=EMBEDDING,
+        retrieval=RETRIEVAL,
+    )
+
+    for variant in (forward, backward):
+        assert variant.embedding.query_instruction == INSTRUCTION
+        assert variant.retrieval.vector_min_similarity == Decimal("0.5")
+        # 沒覆蓋到的欄位原樣沿用。
+        assert variant.embedding.model_copy(update={"query_instruction": None}) == EMBEDDING
+        assert (
+            variant.retrieval.model_copy(
+                update={"vector_min_similarity": RETRIEVAL.vector_min_similarity}
+            )
+            == RETRIEVAL
+        )
+    assert forward.overrides == (
+        ("query_instruction", INSTRUCTION),
+        ("min_similarity_example", Decimal("0.5")),
+    )
+    assert backward.overrides == (
+        ("min_similarity_example", Decimal("0.5")),
+        ("query_instruction", INSTRUCTION),
+    )
+    assert eval_run_settings_json(forward, variant_count=2) == {
+        "format_version": 1,
+        "variant": 1,
+        "variant_count": 2,
+        "overridden": ["query_instruction", "min_similarity_example"],
+        # 鍵不寫死（PR B 之後對照表會加鍵）：對照表的每個鍵都在，覆蓋的兩個是新的值。
+        "values": expected_values(
+            EMBEDDING, RETRIEVAL, query_instruction=INSTRUCTION, min_similarity_example="0.5"
+        ),
+    }
+    assert eval_run_settings_json(backward, variant_count=2)["overridden"] == [
+        "min_similarity_example",
+        "query_instruction",
+    ]
+    assert variant_heading(forward) == (
+        f"第 1 組：query_instruction={INSTRUCTION}、min_similarity_example=0.5"
+    )
+    assert variant_heading(backward) == (
+        f"第 1 組：min_similarity_example=0.5、query_instruction={INSTRUCTION}"
+    )
