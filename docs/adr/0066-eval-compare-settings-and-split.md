@@ -43,14 +43,19 @@
    - 同一題（`set`＋`query_id`）每一列的標記要一樣，都沒標也算一樣；不一樣整份不收，訊息列出題號與每種標記在哪幾列（不印 `query`）。
    - 存：`eval_query.split`（`tune`／`holdout`／NULL＝沒分組，CHECK `ck_eval_query_split`）。不另建第二套題目表。匯入有標記時多印一行各半的題數；沒有任何標記時輸出和以前一模一樣。
 2. **`--split tune|holdout`**：只跑那一半；沒分組的題不算，報告開頭印「這次只跑調整用（tune）那一半：N 題」（N＝選中的題數）與「有 K 題沒分組，這次沒算」（K 是 0 也印）；選中的題有跳過的（起點或正解對不到）時，多印一行「實際跑 M 題（選中 N 題，L 題跳過…）」，不讓開頭的題數高報（審查 M3）。這一半一題都沒有：退出碼 1、不送查詢、不存。不帶：跑全部題目（含沒分組的），輸出和以前一模一樣。值不是小寫的 `tune`／`holdout`：退出碼 1。
-3. **`--variant` 的格式**：可以給多次，每次是一組的覆蓋值 `鍵=值;鍵=值`（分號隔開，值不能含分號，整段在 shell 裡要加引號；鍵與值去頭尾空白，但控制字元與看不見的格式字元先看原始的字，頭尾的也不收）。不給＝一組、沒有覆蓋（以前的行為）。`--min-similarity` 套用在每一組（組 × 下限）。最多 `MAX_EVAL_VARIANTS`＝8 組。不收（退出碼 1、一次列出全部問題，訊息指出第幾組、哪個鍵）：不認得的鍵、同一組同一鍵兩次、空的組、空的一段（多了分號）、不是「鍵=值」、值不收、套用後設定不合規則、兩組**實際生效的設定**完全一樣（用驗證後的值比，`0.5` 和 `0.50` 算一樣）、組數超過上限。一組裡有一段寫錯時，其他讀得懂的鍵照樣套用、重新驗，問題一次列齊；組數超過上限時每組照樣驗，只是不比兩組是否一樣。
-4. **鍵的對照表**（`domain/evaluation.EVAL_VARIANT_KEYS`，純資料）：每個鍵一列，寫「改哪一份設定（`embedding`＝`EmbeddingConfig`、`retrieval`＝`RetrievalConfig`）的哪個欄位、值的文字怎麼讀」。讀完之後整份設定用 `model_validate` 重新驗（照換相似度下限的 `_setup_for` 做法），長度、範圍等規則只寫在設定的模型裡。這個 PR 只有一列：
+3. **`--variant` 的格式**：可以給多次，每次是一組的覆蓋值 `鍵=值;鍵=值`（分號隔開，值不能含分號，整段在 shell 裡要加引號；鍵與值去頭尾空白，但控制字元與看不見的格式字元先看原始的字，頭尾的也不收）。不給＝一組、沒有覆蓋（以前的行為）。`--min-similarity` 套用在每一組（組 × 下限）。最多 `MAX_EVAL_VARIANTS`＝8 組。不收（退出碼 1、一次列出全部問題，訊息指出第幾組、哪個鍵）：不認得的鍵、同一組同一鍵兩次、空的組、空的一段（多了分號）、不是「鍵=值」、值不收、套用後設定不合規則、兩組**實際生效的設定**完全一樣（用驗證後的值比，`0.5` 和 `0.50` 算一樣）、組數超過上限。一組裡有一段寫錯時，其他讀得懂的鍵照樣套用、重新驗，欄位的問題一次列齊（整份設定的問題這時不報，見第 4 點）；組數超過上限時每組照樣驗，只是不比兩組是否一樣。
+4. **鍵的對照表**（`domain/evaluation.EVAL_VARIANT_KEYS`，純資料）：每個鍵一列，寫「改哪一份設定（`embedding`＝`EmbeddingConfig`、`retrieval`＝`RetrievalConfig`）的哪個欄位、值的文字怎麼讀」。讀完之後整份設定用 `model_validate` 重新驗（照換相似度下限的 `_setup_for` 做法），長度、範圍等規則只寫在設定的模型裡。PR A 只有第一列，PR B（ADR-0067）加了後三列：
 
    | 鍵 | 設定 | 欄位 | 值 |
    |---|---|---|---|
    | `query_instruction` | `embedding` | `query_instruction` | 指示文字（1～1000 字，`EmbeddingConfig` 驗）；`none`＝不帶；控制字元與看不見的格式字元不收（`member_text_characters.is_rejected_character`）；`None`、`NONE` 這種大小寫不同的不收（避免被當成指示文字） |
+   | `vector_weight` | `retrieval` | `vector_weight` | 向量腿的權重：原字串交給 `RetrievalConfig` 驗（0 到 10、最多 3 位小數；空的或看不懂的字是「不是合法的數字」）；和 `text_weight` 不能都是 0。不換查詢向量 |
+   | `text_weight` | `retrieval` | `text_weight` | 全文檢索腿的權重，規則同上。不換查詢向量 |
+   | `text_match` | `retrieval` | `text_match` | `all` 或 `any`（小寫，照 `TextMatch` 的值比）。不換查詢向量 |
 
-   PR B 會加 `vector_weight`、`text_weight`、`text_match`，PR C 會加翻譯的兩個鍵，都是在這張表加一列。不是 interface 或 factory（還沒有第二種實作）。
+   PR C 會加翻譯的兩個鍵，也是在這張表加一列。不是 interface 或 factory（還沒有第二種實作）。
+   - **錯誤訊息**：欄位不合規則時寫「第 N 組：鍵 不收（不符合 設定檔 的規則：原因）」；原因是設定模型自己驗證函式的說明（我們寫的、不含值），pydantic 內建的規則只寫錯誤種類（它的訊息可能帶值）。整份設定不合規則（沒有欄位位置，例如兩個權重都是 0）寫「第 N 組：套用後 config/retrieval.yaml 整份不合規則：vector_weight 與 text_weight 不能都是 0（至少要留一條腿）」，不寫成設定的代號 `retrieval`。讀值的函式丟 `decimal.InvalidOperation`（`Decimal` 讀不懂的字）也列成「不是合法的數字」，不會讓指令當掉。
+   - **一組裡有一段寫錯時**（PR B 補充）：其他讀得懂的鍵照樣套用、報欄位的問題，但**整份設定的問題不報**——少了寫錯的那一段，整份設定本來就不是使用者要的樣子（例如想改 `text_weight` 卻拼錯鍵名，配上 `vector_weight=0` 就會多一條假的「兩個權重都是 0」）。代價：那一組真的兩個權重都寫 0、又有另一段寫錯時，要改好那一段再跑一次才會看到。
 5. **一組一筆 `eval_run`**：`results` 的格式不變（`eval_results_json`）；遷移 0026 加 `settings`（jsonb NOT NULL，舊的列是 `'{}'`＝那時還沒記；CHECK 一定是 JSON 物件）與 `query_split`（text，NULL＝全部題目，CHECK 兩個值）。`settings` 存這組**實際生效的全部可覆蓋設定**：`{"format_version": 1, "variant": 第幾組, "variant_count": 共幾組, "overridden": [這組覆蓋了哪些鍵], "values": {對照表的每個鍵: 值}}`（`Decimal` 存字串）。之後加的鍵自動進 `values`，不用升格式版本。同一次指令的各組在同一個交易寫入，寫到一半失敗一筆都不留。`settings` 的預設值 `'{}'` 留著：寫入的程式一定明寫這欄（`create_eval_run` 的 `settings`、`query_split` 是必填參數），預設值只讓沒帶這欄的舊寫法（例如遷移 0024 的測試）照樣寫得進去。權限照 0024：應用程式角色對 `eval_run` 只能新增與讀。
 6. **查詢向量的重用規則**：一題、同一段**實際送出的指示文字**只轉一次查詢向量，所有組與所有下限共用；只有指示文字不同才多轉（不得不：指示文字不同，向量就不同）。其他鍵（之後 B、C 加的）一律重用，不多呼叫 provider。做法：每題先照各組的指示文字（照組的順序去重）各轉一次，放在以指示文字為鍵的字典裡，跑每組時拿它自己那段指示文字的向量。Workers AI 的用量是「`search` 題數 × 不同的指示文字有幾種」次，開始前記在日誌（`planned_query_embeddings`），報告開頭也印。
 7. **封條綁指示文字**：`SearchQueryVector` 加 `instruction`（轉向量時實際帶的指示文字；provider 由同一份 `setup.embedding` 建，記帳也照它估 token）。`domain/fingerprints.query_vector_seal` 加必填的關鍵字參數 `instruction`（可以是 None），封條把它算進去（前面一個位元組標有沒有，後面接長度與內容；向量前也加個數，每段都分得開）。`retrieve` 先核對封條，再核對 `query_vector.instruction == setup.embedding.query_instruction`，對不上丟 `ValueError`（和模型對不上同一種處理）。所以 A 指示算的向量交給 B 指示的設定一定被擋。

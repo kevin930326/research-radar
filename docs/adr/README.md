@@ -68,6 +68,7 @@
 | [0064](0064-summary-report-endpoint.md) | 回報中文重點錯誤 `POST /api/v1/papers/{id}/summary-reports`（要登入、比對預期成員、本站 Origin、看不到一律 404 且先於本文的 422、`no-store`）；四欄選一欄＋必填說明（100 個 code point，不收控制、分隔與格式字元，零寬連接例外）；中文重點 ready 才收、指向當時有效的那一筆；事件＋稽核同一個交易、同一個時間；標記只給成員與系統讀；管理指令 `radar summary-reports list`／`confirm-ok`；「重新產生」這次不接（動到 LLM 閘門的規則，列給 Kevin） | 提議 | AD-10、AD-26 |
 | [0065](0065-doi-prefix-not-counted.md) | DOI 不符合期刊前綴的論文不算數：`config/journals.yaml` 每本期刊加 `doi_prefixes`，`is_in_scope` 多看 DOI（必填的關鍵字參數、沒有 DOI 不檢查），不符合的 `in_scope` 是 false（追蹤範圍外：不進 `counted_paper`，成員文獻庫與論文頁照舊看得到）；新指令 `radar rescope` 重算既有論文（預設試跑只讀、`--apply` 才寫，一個交易、寫入鎖、稽核、可重跑）；不用遷移 | 提議 | AD-5 |
 | [0066](0066-eval-compare-settings-and-split.md) | `radar eval search` 一次比多組設定與題組分兩半：分組標記寫在題目檔 `note` 的獨立一段 `split=tune`／`split=holdout`（寫歪或同一題不一致整份不收），存 `eval_query.split`，`--split` 只跑一半；`--variant 鍵=值;鍵=值` 可給多次（最多 8 組），鍵的對照表在 domain（這次只有 `query_instruction`），套用後用 `model_validate` 重新驗；一組一筆 `eval_run`（`results` 不變，遷移 0026 加 `settings`、`query_split`）、同一個交易寫入；一題同一段實際送出的指示文字只轉一次查詢向量，封條綁指示文字；每段指示文字各建一個 provider、不改 adapter | 提議 | FR-26、FR-27、FR-41 |
+| [0067](0067-retrieval-leg-weights-and-text-match.md) | 兩條腿的權重與全文檢索腿的比對方式改成設定值（`config/retrieval.yaml` 的 `vector_weight`、`text_weight`、`text_match`，預設 1、1、`all`＝原本的行為）：RRF 每條腿的分數乘上權重再相加，權重 0＝不跑那條腿（兩個都是 0 不收）；`any`＝查詢用 english 拆成詞根、資料庫自己加引號後以 OR 組成 tsquery，照 `ts_rank_cd` 排；找相似論文不看這三個值；三個鍵已加進 `radar eval search --variant` 的對照表（只差這三個值的組不多轉查詢向量） | 提議 | FR-26、FR-27 |
 
 「提議」表示還沒經過 Kevin 確認；PR 合併後改成「已接受」。
 
