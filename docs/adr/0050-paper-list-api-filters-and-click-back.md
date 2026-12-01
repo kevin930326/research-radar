@@ -186,6 +186,8 @@ Story 4.1 PR B（epic-4a）：搜尋與找相似論文走同一個 `GET /api/v1/
 - 每翻一頁都重跑一次檢索；兩頁之間資料變了名次可能移動（ADR-0005 更新第 6 點的取捨）。記帳（PR B 審查 M11）：`q` 每翻一頁就是一次查詢向量，照 ADR-0005 的約定**每次 HTTP 嘗試記一列** `api_call`（重試就有多列；送出前就停下記一列 `not_sent`、額度不夠記一列 `quota_exhausted`）；`similar_to` 用存好的向量，不送 Workers AI、不記帳。
 - 同一頁的快照（PR B 審查 M3）：`this_week` 篩選用的快照和回應的 `snapshot` 是同一個——`retrieve` 排名的交易讀一次快照、放在結果裡（`RetrievalPage.snapshot`），讀論文列的交易不重讀。排名和論文列仍是兩個交易（查詢向量要先呼叫 Workers AI，外部呼叫不在交易裡），中間被排除的那一篇讀不到、跳過，那一頁可能少一篇、`total` 多算一篇。
 
+2026-12-01 補記：上一句「中間被排除的那一篇讀不到、跳過」從這一天起才成立；之前 `find_paper_rows` 不濾被排除的，那一篇會在那一頁出現一次（epic-4e 查到、Kevin 2026-11-30 選 K-4e-1 甲）。做法：`find_paper_rows` 照舊不濾（ADR-0049 第 6 點），讀出的 `PaperRowFacts` 多帶 `is_excluded`（只說有沒有被排除，不帶原因、不進 API 回應，`openapi.json` 不變）；`services/paper_list.list_ranked_papers` 看到它就和讀不到走同一條處理：跳過、記同一句只有 `paper_id` 的警告、`next_cursor` 照命中的篇數往前推。找論文清單（`list_papers`）選 id 那一步已經擋了、而且和讀論文列在同一份資料快照裡，沒有另外加檢查；文獻庫照列，行為不變。
+
 **4. 錯誤（RFC 9457，代碼在 `domain/errors.py`、狀態在 `problems.py`）**
 
 這個端點自己丟的錯誤都帶 `no-store`。例外（PR B 審查 M10）：框架在進到處理函式之前就擋下的型別錯誤（`similar_to` 不是 UUID、不認得的 `scope`、`year=abc` 等）由全站共用的驗證處理器回 422 `request_invalid`，**不帶** `no-store`；這是清單原本就有的行為（見「已知限制」），這次不改共用處理器。404 與兩個 503 宣告在端點的 OpenAPI 回應上（`application/problem+json`，審查 M9），前端產生的型別分得出來。

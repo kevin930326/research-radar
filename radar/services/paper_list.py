@@ -11,9 +11,11 @@
 
 `list_ranked_papers`：搜尋與找相似論文（`services/retrieval.retrieve` 排好的名次，Story 4.1 PR B）
 那一頁的論文列，在一個唯讀、REPEATABLE READ 的交易裡讀。名次是 `retrieve` 另一個交易排的（查詢向量
-要先呼叫 Workers AI，外部呼叫不在交易裡），中間被排除或看不到的那一篇讀不到、跳過，記一筆只有 id 的
-警告。快照不在這裡重讀：回應用 `retrieve` 排名時讀到的那一個（`RetrievalPage.snapshot`），
-`this_week` 的篩選和回應的 `snapshot` 才是同一個（PR B 審查 M3）。
+要先呼叫 Workers AI，外部呼叫不在交易裡），中間被排除或看不到的那一篇跳過，記一筆只有 id 的警告。
+看不到的本來就讀不到；被排除的讀得到（`find_paper_rows` 不濾，文獻庫要照列），由這裡看
+`is_excluded` 跳過，和讀不到走同一條處理（K-4e-1 甲）。快照不在這裡重讀：回應用 `retrieve` 排名
+時讀到的那一個（`RetrievalPage.snapshot`），`this_week` 的篩選和回應的 `snapshot` 才是同一個
+（PR B 審查 M3）。
 """
 
 import uuid
@@ -80,10 +82,16 @@ def list_papers(
 def list_ranked_papers(
     viewer: MemberViewer, database: Database, paper_ids: Sequence[uuid.UUID]
 ) -> tuple[PaperRowFacts, ...]:
-    """`paper_ids`（已照名次排好）裡 `viewer` 看得到的論文列（照同一個順序；讀不到的跳過）。"""
+    """`paper_ids`（已照名次排好）裡 `viewer` 看得到、沒被排除的論文列（照同一個順序；讀不到與被
+    排除的跳過）。"""
     with database.read_only_snapshot_transaction() as connection:
         rows = find_paper_rows(viewer, connection, paper_ids)
+    listed = []
     for paper_id in paper_ids:
-        if paper_id not in rows:
+        row = rows.get(paper_id)
+        if row is None or row.is_excluded:
+            # 被排除的和讀不到的同一句警告、只帶 id：日誌不帶排除原因或標題。
             log.warning("搜尋結果的一篇讀不到論文列，跳過", paper_id=str(paper_id))
-    return tuple(rows[paper_id] for paper_id in paper_ids if paper_id in rows)
+            continue
+        listed.append(row)
+    return tuple(listed)

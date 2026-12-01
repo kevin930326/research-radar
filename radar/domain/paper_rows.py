@@ -9,6 +9,10 @@
 - `has_abstract`：有沒有目前的摘要（`paper_abstract.is_current` 那一筆）。
 - `in_my_library`：這篇在不在讀的人自己的文獻庫（Story 3.17、ADR-0053）；系統與訪客讀時一律假。
   預設假：沒有算的地方不會說成「在」。
+- `is_excluded`：這篇有沒有被排除（`excluded_reason` 有值）；只帶「有沒有」，不帶原因。不進 API
+  回應（`contracts.PaperRow` 沒有這一欄）：呼叫端自己判斷要不要列——文獻庫照列，搜尋與找相似論文
+  跳過（K-4e-1 甲、ADR-0050 第 3 節、ADR-0049 第 6 點）。預設假，和 `in_my_library` 一樣只有
+  `find_paper_rows` 讀出時才是真的值。
 """
 
 import uuid
@@ -39,6 +43,7 @@ class PaperRowFacts:
     in_scope: bool
     is_retracted: bool
     in_my_library: bool = False
+    is_excluded: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.authors, tuple) or not all(
