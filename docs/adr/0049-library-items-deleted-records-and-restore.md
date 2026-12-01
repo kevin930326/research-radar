@@ -60,7 +60,7 @@
    - 不重新檢查論文看不看得到、有沒有被排除：復原是「回到原本那一筆」，和清單照列「加入之後才被排除的論文」一致。
    - 後端不設期限（UX「離開頁面後消失」由前端決定）。
 5. **清單**：排序鍵 `added_at DESC, id DESC`（同一時間用 ID 當第二鍵）；keyset，`cursor` 是上一頁最後一筆的（`added_at`, `id`）編成 URL 安全的 base64，只收重新編碼後一模一樣的字串。一頁 50 篇是 `domain/library.LIBRARY_PAGE_SIZE`，經 `GET /api/v1/client-config` 的 `library_page_size` 給前端（ADR-0048 的形狀加一欄）。總數另一句只數 `library_item`。
-6. **共用的論文列**：`domain/contracts.PaperRow`（`id`、`title`、前 3 位 `authors`＋`author_count`、`publication_year`、`journal`（設定檔代號）、`journal_issn_l`、`doi`、`doi_url`、`has_abstract`、`in_scope`、`is_retracted`）；取欄位只經 `repo/paper_rows.find_paper_rows(viewer, connection, ids)`（一句帶可見條件的查詢，回 dict，呼叫端照自己的順序排；不濾被排除的，由呼叫端決定）。文獻庫的一列是 `{paper: PaperRow, added_via, added_at}`；3.13 的找論文清單用同一個 `PaperRow` 與同一個函式。
+6. **共用的論文列**：`domain/contracts.PaperRow`（`id`、`title`、前 3 位 `authors`＋`author_count`、`publication_year`、`journal`（設定檔代號）、`journal_issn_l`、`doi`、`doi_url`、`has_abstract`、`in_scope`、`is_retracted`）；取欄位只經 `repo/paper_rows.find_paper_rows(viewer, connection, ids)`（一句帶可見條件的查詢，回 dict，呼叫端照自己的順序排；不濾被排除的，由呼叫端決定；2026-12-01 補記：讀出的欄位帶 `is_excluded`「是不是被排除」給呼叫端判斷，不帶原因、不進回應，見 ADR-0050 第 3 節的補記）。文獻庫的一列是 `{paper: PaperRow, added_via, added_at}`；3.13 的找論文清單用同一個 `PaperRow` 與同一個函式。
 
 ## 理由
 

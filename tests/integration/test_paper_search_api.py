@@ -62,6 +62,7 @@ from radar.entrypoints.api.main import install_api_routes
 from radar.entrypoints.api.paper_list import PaperSearchSetup
 from radar.entrypoints.logging_config import configure_logging
 from radar.repo.db import Database
+from radar.repo.paper_rows import find_paper_rows
 from radar.services import embeddings as embeddings_service
 from radar.services import paper_list as paper_list_service
 from radar.services import retrieval as retrieval_service
@@ -1050,8 +1051,8 @@ def test_a_hit_that_can_no_longer_be_read_is_skipped_with_a_warning(
     # 審查 PR163-test 5：排名（`retrieve`）之後、讀論文列（`list_ranked_papers`）之前，第一名變成讀
     # 不到：那一篇跳過、記一筆只有 `paper_id` 的警告，其他照常；`next_cursor` 照命中的篇數往前推，
     # 下一頁不漏不重複。讀不到的做法：A 的私人論文（只因為在 A 的文獻庫才看得到）在兩個交易之間被
-    # 移出文獻庫。不用「設 `excluded_reason`」：目前 `find_paper_rows` 沒擋被排除的論文，和 ADR-0050
-    # 第 3 點不一致，已列給 Kevin 決定，這支測試不把那個行為當成預期。讀完這一頁的論文列之後
+    # 移出文獻庫。「設 `excluded_reason`」的另有一條（Kevin 2026-11-30 選 K-4e-1 甲、2026-12-01
+    # 修）：`test_a_hit_excluded_after_ranking_is_skipped_with_a_warning`。讀完這一頁的論文列之後
     # 再放回去，第二頁的排名才和第一頁一樣（名次位移的分頁本來就不保證資料變了之後不漏）。
     api = Api(database, search_setup(QueryVectors()))
     owner, _token = api.owner
@@ -1107,6 +1108,89 @@ def test_a_hit_that_can_no_longer_be_read_is_skipped_with_a_warning(
     assert asked[1][0] not in asked[0]
     assert sorted(ids(first) + ids(second)) == sorted(papers)
     assert second["next_cursor"] is None
+
+
+@pytest.mark.parametrize("mode", ["q", "similar_to"])
+def test_a_hit_excluded_after_ranking_is_skipped_with_a_warning(
+    db: TestDatabase,
+    database: Database,
+    published: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    # K-4e-1 甲（Kevin 2026-11-30）、ADR-0050 第 3 節：排名（`retrieve`）之後、讀論文列
+    # （`list_ranked_papers`）之前，第一名被標成排除（`excluded_reason`）。和「讀不到」走同一條
+    # 處理：那一篇跳過、記一筆只有 `paper_id` 的警告（不帶排除原因），其他照常；`next_cursor`
+    # 照命中的篇數往前推，下一頁不漏不重複。讀完這一頁的論文列之後取消排除，第二頁的排名才和第一頁
+    # 一樣（名次位移的分頁本來就不保證資料變了之後不漏）。
+    papers = trust_papers(database, db, published, 22)
+    value = "trust"
+    if mode == "similar_to":
+        anchor = make_paper(database, db, 99, snapshot_id=published, title="Trust anchor")
+        put_vector(db, anchor, near(0))
+        value = str(anchor)
+    real_rows = paper_list_service.list_ranked_papers
+    asked: list[list[uuid.UUID]] = []
+
+    def rows_after_an_exclusion(*args: Any) -> Any:
+        ranked = list(args[2])
+        asked.append(ranked)
+        if len(asked) > 1:
+            return real_rows(*args)
+        execute(db, "UPDATE paper SET excluded_reason = 'erratum' WHERE id = %s", ranked[0])
+        rows = real_rows(*args)
+        execute(db, "UPDATE paper SET excluded_reason = NULL WHERE id = %s", ranked[0])
+        return rows
+
+    monkeypatch.setattr(paper_list_service, "list_ranked_papers", rows_after_an_exclusion)
+    api = Api(database, search_setup(QueryVectors() if mode == "q" else NeverCalled()))
+    params = [(mode, value)]
+
+    with capture_logs() as logs:
+        first = api.ok(params)
+
+    excluded = asked[0][0]
+    assert len(asked[0]) == 20
+    assert ids(first) == asked[0][1:]
+    assert all(set(item) == ITEM_KEYS for item in first["items"])
+    assert first["total"] == 22  # 排名時算得上結果的篇數
+    cursor_mode = RetrievalMode.SEARCH if mode == "q" else RetrievalMode.SIMILAR
+    assert decode_retrieval_cursor(first["next_cursor"], mode=cursor_mode).offset == 20
+    skipped = [entry for entry in logs if entry["log_level"] == "warning"]
+    assert skipped == [
+        {
+            "event": "搜尋結果的一篇讀不到論文列，跳過",
+            "log_level": "warning",
+            "paper_id": str(excluded),
+        }
+    ]
+    assert "erratum" not in repr(logs)
+    second = api.ok([*params, ("cursor", first["next_cursor"])])
+    assert ids(second) == asked[1]
+    assert excluded not in asked[1]
+    walked = ids(first) + ids(second)
+    assert len(walked) == len(set(walked)) == 21
+    assert set(walked) == set(papers) - {excluded}
+    assert second["next_cursor"] is None
+
+
+def test_paper_rows_read_excluded_papers_and_say_only_whether(
+    db: TestDatabase, database: Database, published: uuid.UUID
+) -> None:
+    # agy 審查 PR187-test 中 1：`find_paper_rows` 照舊不濾被排除的（文獻庫要照列），讀出的
+    # `is_excluded` 是真正的 True／False，不是排除原因的字串（原因不出 repo 層）。
+    listed = make_paper(database, db, 0, snapshot_id=published, title="Listed")
+    excluded = make_paper(
+        database, db, 1, snapshot_id=published, excluded_reason="erratum", title="Excluded"
+    )
+
+    with database.transaction() as connection:
+        rows = find_paper_rows(SystemViewer(), connection, [listed, excluded])
+
+    assert set(rows) == {listed, excluded}
+    assert rows[listed].is_excluded is False
+    assert rows[excluded].is_excluded is True
+    assert "erratum" not in repr(rows)
 
 
 def test_anchor_without_a_vector_still_reports_the_snapshot(

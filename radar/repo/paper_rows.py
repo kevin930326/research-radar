@@ -2,7 +2,8 @@
 
 - 只有 `find_paper_rows`：一句帶可見條件的查詢，一次讀好幾篇；回 dict（論文 id → 欄位），呼叫端照
   自己的順序排。看不到、不存在的論文不在結果裡（不先查存在，ADR-0002）。
-- 不濾被排除的文章：要不要列由呼叫端的條件決定（文獻庫裡的一篇照列）。
+- 不濾被排除的文章：要不要列由呼叫端決定（文獻庫裡的一篇照列；搜尋與找相似論文跳過）。讀出的
+  `is_excluded` 只說「有沒有被排除」（`excluded_reason` 有沒有值），不帶原因（K-4e-1 甲）。
 - DOI 取最早記上的那一個（`external_id.created_at, id`），和論文頁的 `find_paper_page_facts` 一樣；
   `has_abstract` 看有沒有 `is_current` 的摘要；作者只取前 `PAPER_ROW_AUTHOR_LIMIT` 位＋總人數。
 - `in_my_library`（Story 3.17、ADR-0053）：這篇在不在 `viewer` 自己的文獻庫，由
@@ -50,7 +51,7 @@ def find_paper_rows(
                 f" paper.authors[1:{PAPER_ROW_AUTHOR_LIMIT}] AS authors,"
                 " cardinality(paper.authors) AS author_count,"
                 " paper.publication_year, paper.journal_issn_l, paper.in_scope,"
-                " paper.is_retracted,"
+                " paper.is_retracted, paper.excluded_reason IS NOT NULL AS is_excluded,"
                 " (SELECT d.value_norm FROM external_id AS d"
                 "  WHERE d.paper_id = paper.id AND d.scheme = :doi"
                 "  ORDER BY d.created_at, d.id LIMIT 1) AS doi,"
@@ -77,6 +78,7 @@ def find_paper_rows(
             in_scope=row["in_scope"],
             is_retracted=row["is_retracted"],
             in_my_library=row["in_my_library"],
+            is_excluded=row["is_excluded"],
         )
         for row in rows
     }
