@@ -6,6 +6,8 @@ DOI、SSRN），不是真的論文；標題、成員姓名與 email 也是編的
 沒有帶出去。正式前綴用正式的 `config/`（`load_domain_config()`）。每個測試一個全新、已遷移的資料庫。
 """
 
+import dataclasses
+import json
 import logging
 import threading
 import time
@@ -16,6 +18,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
 from sqlalchemy import text
 from typer.testing import CliRunner, Result
@@ -35,9 +38,9 @@ from radar.domain.rescope import RESCOPE_ACTION, render_rescope_report
 from radar.domain.scope import ScopeSettings
 from radar.domain.storage_keys import RAW_CONTENT_TYPE, raw_object_key
 from radar.domain.viewer import MemberViewer, SystemViewer
-from radar.repo.db import INGEST_WRITE_LOCK_KEY, Database
+from radar.repo.db import INGEST_WRITE_LOCK_KEY, AdvisoryLockLostError, Database
 from radar.repo.library import create_library_item
-from radar.repo.papers import upsert_by_external_id
+from radar.repo.papers import list_scope_facts, upsert_by_external_id
 from radar.repo.raw_fetches import create_raw_fetches
 from radar.services.members import allow_member
 from radar.services.reparse import ReparseBusyError, reparse_papers
@@ -1171,3 +1174,271 @@ def test_cli_apply_without_the_lock_exits_1(
     assert "正在寫入論文" in result.stderr
     assert _flags(db) == {next(iter(_flags(db))): (True, True)}
     assert _audits(db) == []
+
+
+# --- 分頁到第二頁以後（Gemini PR177-test 1）----------------------------------------------------
+
+
+def _spy_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[uuid.UUID | None, int, bool, list[uuid.UUID]]]:
+    """記下 `services/rescope` 每讀一頁的（after_id, limit, lock, 讀到的 id）。"""
+    calls: list[tuple[uuid.UUID | None, int, bool, list[uuid.UUID]]] = []
+    original = list_scope_facts
+
+    def spy(
+        viewer: SystemViewer,
+        connection: Any,
+        *,
+        after_id: uuid.UUID | None,
+        limit: int,
+        lock: bool = False,
+    ) -> Any:
+        # 分頁壞成不往下讀時讓測試失敗，而不是一直讀下去（13 篇每頁 1 篇是 14 次）。
+        assert len(calls) < 50, "讀太多頁：分頁沒有往下走"
+        page = original(viewer, connection, after_id=after_id, limit=limit, lock=lock)
+        calls.append((after_id, limit, lock, [facts.paper_id for facts in page]))
+        return page
+
+    monkeypatch.setattr(rescope_service, "list_scope_facts", spy)
+    return calls
+
+
+def _assert_paged(
+    calls: list[tuple[uuid.UUID | None, int, bool, list[uuid.UUID]]],
+    paper_ids: list[uuid.UUID],
+    batch_size: int,
+    *,
+    lock: bool,
+) -> None:
+    """真的分了頁：每頁最多 `batch_size` 篇、從上一頁最後一篇之後接著讀、最後一次是空的一頁；
+    全部接起來剛好是每篇一次（照 id 排）。"""
+    assert len(calls) == -(-len(paper_ids) // batch_size) + 1
+    after: uuid.UUID | None = None
+    seen: list[uuid.UUID] = []
+    for after_id, limit, locked, page in calls:
+        assert (after_id, limit, locked) == (after, batch_size, lock)
+        assert len(page) <= batch_size
+        seen.extend(page)
+        if page:
+            after = page[-1]
+    assert calls[-1][3] == []
+    assert seen == sorted(paper_ids)
+
+
+@pytest.mark.parametrize("batch_size", [1, 3, 13])
+def test_preview_over_several_pages_is_the_same_as_one_page(
+    db: TestDatabase, database: Database, monkeypatch: pytest.MonkeyPatch, batch_size: int
+) -> None:
+    # 13 篇：每頁 1 篇（14 次讀取）、3 篇（最後一頁 1 篇）、13 篇（剛好一整頁，再讀一次空的）。
+    ids, _ = _seed(database, db)
+    whole = preview_rescope(SYSTEM, database, scope=REAL_SCOPE)
+    calls = _spy_pages(monkeypatch)
+
+    paged = preview_rescope(SYSTEM, database, scope=REAL_SCOPE, batch_size=batch_size)
+
+    _assert_paged(calls, list(ids.values()), batch_size, lock=False)
+    assert paged == whole
+    assert paged.papers == len(CASES)
+    assert {c.paper_id for c in paged.to_out_of_scope} == {ids[name] for name in FLAGGED}
+
+
+@pytest.mark.parametrize("batch_size", [1, 3, 13])
+def test_apply_over_several_pages_is_the_same_as_one_page(
+    db: TestDatabase, database: Database, monkeypatch: pytest.MonkeyPatch, batch_size: int
+) -> None:
+    ids, _ = _seed(database, db)
+    expected = preview_rescope(SYSTEM, database, scope=REAL_SCOPE)  # 一頁讀完
+    calls = _spy_pages(monkeypatch)
+
+    report = apply_rescope(SYSTEM, database, scope=REAL_SCOPE, batch_size=batch_size)
+
+    _assert_paged(calls, list(ids.values()), batch_size, lock=True)
+    assert report.applied is True
+    assert report.audit_event_id is not None
+    assert dataclasses.replace(report, applied=False, audit_event_id=None) == expected
+    flags = _flags(db)
+    for name, (_, _, kept) in CASES.items():
+        assert flags[ids[name]] == (kept, True), name
+    assert [row[5] for row in _audits(db)] == [{"to_out_of_scope": len(FLAGGED), "to_in_scope": 0}]
+
+    # 反方向也分頁：放寬回舊設定，標掉的每一篇都改回來、一篇不多。
+    calls.clear()
+    back = apply_rescope(SYSTEM, database, scope=OLD_SCOPE, batch_size=batch_size)
+
+    _assert_paged(calls, list(ids.values()), batch_size, lock=True)
+    assert back.to_out_of_scope == []
+    assert sorted(c.paper_id for c in back.to_in_scope) == sorted(ids[name] for name in FLAGGED)
+    assert set(_flags(db).values()) == {(True, True)}
+    assert [row[5] for row in _audits(db)] == [
+        {"to_out_of_scope": len(FLAGGED), "to_in_scope": 0},
+        {"to_out_of_scope": 0, "to_in_scope": len(FLAGGED)},
+    ]
+
+
+@pytest.mark.parametrize("batch_size", [0, -1, True])
+def test_batch_size_must_be_a_positive_integer(
+    db: TestDatabase, database: Database, batch_size: int
+) -> None:
+    _paper(database, 1, JAIS, "10.17705/1cais.1")
+    before = _paper_table(db)
+
+    with pytest.raises(ValueError, match="batch_size 要是正整數"):
+        preview_rescope(SYSTEM, database, scope=REAL_SCOPE, batch_size=batch_size)
+    with pytest.raises(ValueError, match="batch_size 要是正整數"):
+        apply_rescope(SYSTEM, database, scope=REAL_SCOPE, batch_size=batch_size)
+
+    assert _paper_table(db) == before
+    assert _audits(db) == []
+
+
+# --- 套用期間成員加文獻庫不用等（Gemini PR177-test 2、ADR-0065）------------------------------
+
+
+@pytest.mark.parametrize("pause_at", ["update_papers_out_of_scope", "create_audit_event"])
+def test_a_member_adds_the_paper_to_a_library_while_apply_rescope_holds_it(
+    db: TestDatabase, database: Database, monkeypatch: pytest.MonkeyPatch, pause_at: str
+) -> None:
+    """套用讀完（論文列已用 `FOR NO KEY UPDATE` 鎖住）、還沒 commit 時，另一條連線把那一篇加進成員的
+    文獻庫。停在兩個地方各一次：改 `in_scope` 之前，以及改完、寫稽核之前（UPDATE 本身拿的鎖也不能擋
+    外鍵檢查）。外鍵檢查拿的 `FOR KEY SHARE` 和它不衝突，不等鎖就完成。判斷「沒被擋」用那條連線
+    自己的 `lock_timeout`（1 秒）：被擋就丟「拿不到鎖」的錯、測試失敗；不是固定等幾秒。另外用
+    `FOR UPDATE NOWAIT` 確認套用那時真的鎖著這一篇（不然「沒被擋」證明不了什麼）。"""
+    # JAIS 名下、DOI 是 AIS 別本期刊的：照正式前綴會被標掉。
+    paper_id = _paper(database, 1, JAIS, "10.17705/1cais.1")
+    member = allow_member(
+        SYSTEM, database, email="rescope.library@example.org", display_name="測試乙"
+    )
+    viewer = MemberViewer(member_id=member.member_id, is_admin=False)
+    entered, release = _pause_before(monkeypatch, pause_at)
+    other = Database(db.app_url, connect_timeout=5, pool_size=1)
+    rescope = _Background(lambda: apply_rescope(SYSTEM, database, scope=REAL_SCOPE))
+    rescope.start()
+    try:
+        assert entered.wait(30)
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            execute(db, "SELECT id FROM paper WHERE id = %s FOR UPDATE NOWAIT", paper_id)
+
+        with other.transaction() as connection:
+            connection.execute(text("SET LOCAL lock_timeout = '1s'"))
+            item = create_library_item(
+                connection,
+                viewer,
+                owner_id=member.member_id,
+                paper_id=paper_id,
+                added_via=AddedVia.MANUAL,
+            )
+
+        assert item is not None
+        # 文獻庫那一筆已經 commit；套用還停著、沒有 commit。
+        assert rescope.is_alive()
+        assert execute(db, "SELECT owner_id, paper_id FROM library_item") == [
+            (member.member_id, paper_id)
+        ]
+        assert execute(db, "SELECT in_scope FROM paper") == [(True,)]
+    finally:
+        release.set()
+        rescope.join()
+
+    assert rescope.error is None, rescope.error
+    assert [c.paper_id for c in rescope.result.to_out_of_scope] == [paper_id]
+    assert execute(db, "SELECT in_scope, lab_visible FROM paper") == [(False, True)]
+    assert execute(db, "SELECT owner_id, paper_id FROM library_item") == [
+        (member.member_id, paper_id)
+    ]
+
+
+# --- 指令的四條失敗路徑（Gemini PR177-test 3）--------------------------------------------------
+
+# 編的連線字串（主機用保留的 .invalid 網域、密碼是假的）：未知例外的訊息裡帶著它。
+FAKE_CONNECTION = "postgresql://someone:not-a-real-password@db.invalid/radar"
+
+
+def _use_the_test_database(db: TestDatabase, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", db.app_url)
+    monkeypatch.setenv("RADAR_CONFIG_DIR", str(ROOT / "config"))
+
+
+def test_cli_config_error_exits_1_and_writes_nothing(
+    db: TestDatabase, database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 領域設定（config/*.yaml）錯了由指令的總入口先擋（「領域設定錯誤，沒有執行」）；走到這個指令
+    # 自己的「設定錯誤」那一段的是環境變數的設定：少了 DATABASE_URL。
+    _paper(database, 1, JAIS, "10.17705/1cais.1")
+    _use_the_test_database(db, monkeypatch)
+    monkeypatch.delenv("DATABASE_URL")
+    before = _paper_table(db)
+
+    result = _invoke("--apply")
+
+    assert result.exit_code == 1
+    assert result.stderr.splitlines() == [
+        "設定錯誤，沒有重算追蹤範圍：",
+        "- 缺少環境變數 DATABASE_URL",
+    ]
+    assert _paper_table(db) == before
+    assert _audits(db) == []
+
+
+def test_cli_apply_while_a_weekly_update_is_fetching_exits_1(
+    db: TestDatabase, database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _paper(database, 1, JAIS, "10.17705/1cais.1")
+    weekly_update(SYSTEM, database, FakeJobQueue().enqueue)
+    [(run_id,)] = execute(db, "SELECT id FROM weekly_run")
+    _use_the_test_database(db, monkeypatch)
+    before = _paper_table(db)
+
+    result = _invoke("--apply")
+
+    assert result.exit_code == 1
+    assert result.stderr.splitlines() == [
+        f"每週更新正在進行（weekly_run {run_id}），等它發佈或失敗後再跑 radar rescope --apply"
+    ]
+    assert _paper_table(db) == before
+    assert _audits(db) == []
+
+
+def test_cli_apply_when_the_write_lock_is_lost_exits_1(
+    db: TestDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_the_test_database(db, monkeypatch)
+
+    def lose_the_lock(*args: Any, **kwargs: Any) -> Any:
+        raise AdvisoryLockLostError("OperationalError")
+
+    monkeypatch.setattr(cli, "apply_rescope", lose_the_lock)
+
+    result = _invoke("--apply")
+
+    assert result.exit_code == 1
+    assert result.stderr.splitlines() == [
+        "寫入鎖已經不在了（OperationalError），這次作業中止；已經 commit 的交易不受影響"
+        "；直接重跑 radar rescope --apply 即可"
+    ]
+
+
+@pytest.mark.parametrize("args", [(), ("--apply",)])
+def test_cli_unknown_error_exits_1_without_the_connection_string(
+    db: TestDatabase, monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...]
+) -> None:
+    _use_the_test_database(db, monkeypatch)
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(f"could not connect to {FAKE_CONNECTION}")
+
+    monkeypatch.setattr(cli, "preview_rescope", fail)
+    monkeypatch.setattr(cli, "apply_rescope", fail)
+
+    result = _invoke(*args)
+
+    assert result.exit_code == 1
+    assert result.stderr.splitlines() == ["重算追蹤範圍失敗（RuntimeError）；細節見日誌"]
+    logged = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    assert [
+        (entry["event"], entry["error_type"]) for entry in logged if entry["level"] == "error"
+    ] == [("重算追蹤範圍失敗", "RuntimeError")]
+    everything = result.stdout + result.stderr
+    assert FAKE_CONNECTION not in everything
+    assert "not-a-real-password" not in everything
+    assert "db.invalid" not in everything
