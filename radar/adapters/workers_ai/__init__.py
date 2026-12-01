@@ -143,6 +143,11 @@ class WorkersAiEmbeddingProvider:
     def dimensions(self) -> int:
         return self._dimensions
 
+    @property
+    def query_instruction(self) -> str | None:
+        """建立時帶入的指示文字（`embed_query` 送的 `instruction`；None＝不帶）。只讀。"""
+        return self._query_instruction
+
     def close(self) -> None:
         self._client.close()
 

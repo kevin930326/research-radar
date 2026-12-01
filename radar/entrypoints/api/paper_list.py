@@ -162,6 +162,12 @@ class _ProviderNotConfigured:
     def model_id(self) -> str:
         return self._model_id
 
+    @property
+    def query_instruction(self) -> str | None:
+        """不帶指示文字（正式程式的 provider 一律明確宣告：
+        `tests/arch/test_embedding_provider_instruction.py`）。"""
+        return None
+
     def embed_documents(self, texts: Sequence[CloudSafeText]) -> list[list[float]]:
         raise RuntimeError("api 沒有設定 Cloudflare 金鑰，不能向量化")
 

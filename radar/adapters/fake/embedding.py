@@ -6,6 +6,8 @@
 - 和真的 adapter 一樣一次最多 32 段（`MAX_BATCH_SIZE`），超過丟 `ValueError`：服務沒切批，
   測試就會發現。
 - 每次呼叫記在 `document_calls`、`query_calls`。
+- `query_instruction`：建立時給的指示文字（預設 None），只是報出來給服務核對（和真的 adapter
+  一樣是唯讀屬性）；不影響回的向量。
 - 不呼叫 `current_attempt_hooks()`（不回報每次嘗試）：服務把整次呼叫當成一次嘗試記帳。要測每次
   嘗試的記帳，用真的 adapter 配 `httpx2.MockTransport`，或在子類別裡自己呼叫。
 真正的 Workers AI adapter 是 `radar.adapters.workers_ai`（Story 2.8）。
@@ -27,17 +29,28 @@ _QUERY = "query"
 class FakeEmbeddingProvider:
     """固定向量的替身。`dimensions` 是向量維度。"""
 
-    def __init__(self, dimensions: int = 8, model_id: str = "fake-embedding") -> None:
+    def __init__(
+        self,
+        dimensions: int = 8,
+        model_id: str = "fake-embedding",
+        *,
+        query_instruction: str | None = None,
+    ) -> None:
         if dimensions < 1:
             raise ValueError("dimensions 至少是 1")
         self._dimensions = dimensions
         self._model_id = model_id
+        self._query_instruction = query_instruction
         self.document_calls: list[tuple[CloudSafeText, ...]] = []
         self.query_calls: list[CloudSafeText] = []
 
     @property
     def model_id(self) -> str:
         return self._model_id
+
+    @property
+    def query_instruction(self) -> str | None:
+        return self._query_instruction
 
     def embed_documents(self, texts: Sequence[CloudSafeText]) -> list[list[float]]:
         checked = check_cloud_safe_texts(texts)

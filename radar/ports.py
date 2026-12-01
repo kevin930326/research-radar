@@ -129,6 +129,13 @@ class EmbeddingProvider(Protocol):
     等額度鎖逾時的 `LockWaitTimeoutError`）原樣丟出、不送、不再重試；嘗試前就停下（總時限已到）時
     呼叫 `after(sent=False)`。不回報的實作（替身），服務把整次呼叫當成一次嘗試記帳。
     `embed_documents` 回的向量裡轉成 halfvec 後全是 0 的那幾筆照樣回傳，由服務逐篇判斷。
+
+    查詢的指示文字在建立時帶入：實作用唯讀屬性 `query_instruction`（`str | None`）報出
+    `embed_query` 實際會帶的指示文字（None＝不帶）。服務送查詢前核對它和設定的
+    `query_instruction` 一樣，不一樣就不送（`services/embeddings.embed_search_query`，epic-4c PR A
+    審查 H1）。這個屬性**不列成這個 Protocol 的成員**：既有的測試替身與 api 的
+    `_ProviderNotConfigured` 沒有它，列成成員會讓型別檢查擋下它們；沒有這個屬性的實作，服務當成
+    不帶指示文字（設定有指示文字時就對不上、不送）。真的 adapter 與 `FakeEmbeddingProvider` 都有。
     """
 
     @property

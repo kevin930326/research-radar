@@ -17,6 +17,14 @@
 - DOI（`relevant_doi`、`similar` 的 `query`）一律用 `identifiers.normalize_doi` 正規化，看不懂就
   不收。
 - `note` 最多 500 個字；空的＝沒有。
+- **分組標記**（題組分兩半，epic-4c PR A、ADR-0066）：寫在 `note` 裡。`note` 用空白或分號（半形
+  `;`、全形 `；`）切成幾段，以 `split=` 開頭的那一段就是分組標記，只能是 `split=tune`（調整用）或
+  `split=holdout`（保留用），小寫、完全相同；其餘的字照舊是備註。`note` 沿用原本的匯入規則：控制
+  字元（含定位字元、換行）整格不收，所以題目檔裡能當分隔的空白只有一般空白與全形空白；整格去掉頭尾
+  空白後存（標記不從備註拿掉）。沒有標記＝沒分組。值不認得（`split=test`、`split=`、`split=Tune`、`Split=tune`）、同一格兩個標記、或看得出
+  想寫標記卻寫歪了（`split = tune`、`備註split=tune`：`split` 後面接 `=`／`＝`、卻不是獨立的一段）
+  都不收，不會默默當成沒分組。同一題（`set`＋`query_id`）每一列的標記要一樣（都沒標也算一樣），
+  不一樣整份不收，問題訊息列出題號與各列的標記（不印 `query`）。
 - 同一題（`set`＋`query_id`）每一列的 `query` 要一樣；同一題同一篇正解寫兩列（正規化後相同）不收；
   `similar` 的正解不能是起點自己；每題的正解最多 5 篇（FR-26：標太多會讓命中變得太容易）。每列都有
   一篇正解，所以驗完的題目一定至少 1 篇；匯入時 DOI 對不到論文的正解跳過，跳到一篇都不剩的題目整題
@@ -39,10 +47,19 @@
 一個分數；每題每組都印名次、命中（0／1）與倒數名次。
 `similar` 題組只有向量腿（找相似論文只用向量），只報 `vector`。「找不到相關的論文」的題數＝那一組
 一篇結果都沒有的題數（成員看到的就是「找不到相關的論文」）。
+
+**一次比多組設定**（`--variant`，epic-4c PR A、ADR-0066）：`parse_eval_variants` 把每組
+`鍵=值;鍵=值` 照對照表 `EVAL_VARIANT_KEYS`（鍵 → 改哪一份設定的哪個欄位、值怎麼讀）套到
+`EmbeddingConfig`／`RetrievalConfig`，再用 `model_validate` 整份重新驗；不收的情況一次列出（第幾組、
+哪個鍵）。`eval_run_settings_json` 是存進 `eval_run.settings` 的內容（這組實際生效的全部可覆蓋
+設定）。
+`render_search_eval_comparison` 印報告：只有一組、沒有覆蓋、沒有分半時就是 `render_search_eval`
+（和以前一模一樣），否則每組一段、兩組以上加並排表。
 """
 
 import csv
 import io
+import re
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -50,12 +67,21 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from fractions import Fraction
+from types import MappingProxyType
 from typing import Final
 
+from pydantic import ValidationError
+
+from radar.domain.embeddings import EmbeddingConfig
 from radar.domain.fingerprints import named_lock_key
 from radar.domain.identifiers import InvalidIdentifierError, normalize_doi
 from radar.domain.member_text_characters import is_rejected_character
-from radar.domain.retrieval import InvalidSearchQueryError, RetrievalHit, clean_search_query
+from radar.domain.retrieval import (
+    InvalidSearchQueryError,
+    RetrievalConfig,
+    RetrievalHit,
+    clean_search_query,
+)
 
 # 題目檔的上限：大小（位元組）、資料列數（不含欄位名稱與空列）。
 MAX_FILE_BYTES: Final = 1_000_000
@@ -88,6 +114,19 @@ class EvalQuerySet(StrEnum):
 
     SEARCH = "search"  # 搜尋：`query` 是一句查詢（FR-26）
     SIMILAR = "similar"  # 找相似論文：`query` 是起點論文的 DOI（FR-27）
+
+
+class EvalSplit(StrEnum):
+    """題目屬於題組的哪一半（題目檔 `note` 裡的分組標記；沒標是 None＝沒分組）。"""
+
+    TUNE = "tune"  # 調整用：拿來試設定、挑最好的那組
+    HOLDOUT = "holdout"  # 保留用：挑好之後才跑一次，確認不是只對調整用的題目好
+
+
+SPLIT_LABELS: Final[Mapping[EvalSplit, str]] = {
+    EvalSplit.TUNE: "調整用（tune）",
+    EvalSplit.HOLDOUT: "保留用（holdout）",
+}
 
 
 class EvalRunKind(StrEnum):
@@ -135,7 +174,7 @@ class EvalRelevant:
 @dataclass(frozen=True, slots=True)
 class EvalQuestion:
     """一題：哪一組、Kevin 取的編號、查詢（`search` 是驗過的查詢字串，`similar` 是正規化後的 DOI）、
-    正解（1～`MAX_RELEVANT_PER_QUERY` 篇，DOI 不重複）。
+    正解（1～`MAX_RELEVANT_PER_QUERY` 篇，DOI 不重複）、分組（None＝沒分組）。
 
     Raises:
         ValueError: 正解是 0 篇或超過上限、DOI 重複，或 `similar` 的正解是起點自己。
@@ -145,9 +184,12 @@ class EvalQuestion:
     query_id: str
     query: str
     relevant: tuple[EvalRelevant, ...]
+    split: EvalSplit | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "query_set", EvalQuerySet(self.query_set))
+        if self.split is not None:
+            object.__setattr__(self, "split", EvalSplit(self.split))
         dois = [item.doi for item in self.relevant]
         if not 1 <= len(dois) <= MAX_RELEVANT_PER_QUERY:
             raise ValueError(f"每題的正解要是 1～{MAX_RELEVANT_PER_QUERY} 篇")
@@ -215,6 +257,63 @@ def _column_list() -> str:
     return "、".join([*REQUIRED_COLUMNS, *(f"{name}（選填）" for name in OPTIONAL_COLUMNS)])
 
 
+# --- 分組標記（寫在 note 裡） -------------------------------------------------------------------
+
+SPLIT_MARKER: Final = "split="
+# note 切段：空白、半形分號、全形分號。
+_NOTE_SEPARATORS: Final = re.compile(r"[\s;；]+")
+# 看得出「想寫分組標記」的地方（不分大小寫、`=` 前可以有空白、全形 `＝` 也算）：數到的個數要和
+# 真的切出來的標記段數一樣，不一樣就是寫歪了（例如 `split = tune`、`備註split=tune`）。
+_SPLIT_INTENT: Final = re.compile(r"split\s*[=＝]", re.IGNORECASE)
+
+
+class SplitMarkerProblem(StrEnum):
+    """分組標記為什麼不收。"""
+
+    UNKNOWN_VALUE = "split_unknown_value"  # 值不是 tune／holdout（含大小寫不同、空的）
+    TWICE = "split_twice"  # 同一格兩個標記
+    MALFORMED = "split_malformed"  # 想寫標記但不是獨立的一段（`split = tune`、`備註split=tune`）
+
+
+SPLIT_PROBLEM_LABELS: Final[Mapping[SplitMarkerProblem, str]] = {
+    SplitMarkerProblem.UNKNOWN_VALUE: "值不認得",
+    SplitMarkerProblem.TWICE: "同一格寫了兩個",
+    SplitMarkerProblem.MALFORMED: "寫法不對（要和其他字用空白或分號隔開、中間不能有空白）",
+}
+
+
+class SplitMarkerError(ValueError):
+    """note 裡的分組標記不收。訊息只有原因代號，不含 note 的內容。"""
+
+    def __init__(self, problem: SplitMarkerProblem) -> None:
+        self.problem = problem
+        super().__init__(problem.value)
+
+
+def parse_split_marker(note: str) -> EvalSplit | None:
+    """從 note 讀出分組標記（規則見模組說明）；沒有標記回 None。
+
+    Raises:
+        SplitMarkerError: 值不認得、同一格兩個、或寫歪了。
+    """
+    markers = [
+        token
+        for token in _NOTE_SEPARATORS.split(note)
+        if token.casefold().startswith(("split=", "split＝"))
+    ]
+    if len(markers) > 1:
+        raise SplitMarkerError(SplitMarkerProblem.TWICE)
+    if len(_SPLIT_INTENT.findall(note)) != len(markers):
+        raise SplitMarkerError(SplitMarkerProblem.MALFORMED)
+    if not markers:
+        return None
+    (marker,) = markers
+    value = marker.removeprefix(SPLIT_MARKER)
+    if not marker.startswith(SPLIT_MARKER) or value not in {item.value for item in EvalSplit}:
+        raise SplitMarkerError(SplitMarkerProblem.UNKNOWN_VALUE)
+    return EvalSplit(value)
+
+
 @dataclass
 class _Draft:
     query_set: EvalQuerySet
@@ -222,11 +321,13 @@ class _Draft:
     query: str
     first_line: int
     relevant: list[EvalRelevant] = field(default_factory=list)
+    # 每一列的分組標記（列號 → 標記；沒標是 None），同一題要一樣。
+    splits: dict[int, EvalSplit | None] = field(default_factory=dict)
 
 
 def _parse_row(
     line: int, cells: Mapping[str, str], *, query_max_length: int
-) -> tuple[EvalQuerySet, str, str, EvalRelevant] | list[str]:
+) -> tuple[EvalQuerySet, str, str, EvalRelevant, EvalSplit | None] | list[str]:
     problems: list[str] = []
     # 欄位先看原始的格子有沒有控制字元，再去空白、正規化（PR C 審查 M8：前後的定位字元不能被
     # strip 或 DOI 的正規化默默吃掉）。`search` 的 query 由 `clean_search_query` 先看原始的字。
@@ -277,14 +378,23 @@ def _parse_row(
 
     raw_note = cells.get("note", "")
     note = raw_note.strip()
+    split: EvalSplit | None = None
     if _has_rejected_character(raw_note):
         problems.append(f"第 {line} 列：note 有控制字元或看不見的格式字元")
     elif len(note) > NOTE_MAX_LENGTH:
         problems.append(f"第 {line} 列：note 超過 {NOTE_MAX_LENGTH} 個字")
+    else:
+        try:
+            split = parse_split_marker(note)
+        except SplitMarkerError as exc:
+            problems.append(
+                f"第 {line} 列：note 裡的分組標記不收（{SPLIT_PROBLEM_LABELS[exc.problem]}；"
+                "只收 split=tune 或 split=holdout）"
+            )
 
     if problems or query_set is None:
         return problems
-    return query_set, query_id, query, EvalRelevant(doi=doi, note=note or None, line=line)
+    return query_set, query_id, query, EvalRelevant(doi=doi, note=note or None, line=line), split
 
 
 def parse_eval_queries_csv(data: bytes, *, query_max_length: int) -> ParsedEvalQueries:
@@ -329,7 +439,7 @@ def parse_eval_queries_csv(data: bytes, *, query_max_length: int) -> ParsedEvalQ
             if isinstance(parsed, list):
                 problems += parsed
                 continue
-            query_set, query_id, query, relevant = parsed
+            query_set, query_id, query, relevant, split = parsed
             key = (query_set, query_id)
             draft = drafts.get(key)
             if draft is None:
@@ -348,6 +458,7 @@ def parse_eval_queries_csv(data: bytes, *, query_max_length: int) -> ParsedEvalQ
                 problems.append(f"第 {line} 列：找相似論文的正解不能是起點自己")
                 continue
             draft.relevant.append(relevant)
+            draft.splits[line] = split
     except csv.Error:
         problems.append(f"第 {reader.line_num} 列：CSV 格式不對（例如引號沒有成對）")
 
@@ -358,16 +469,42 @@ def parse_eval_queries_csv(data: bytes, *, query_max_length: int) -> ParsedEvalQ
                 f"第 {draft.first_line} 列起的那一題有 {len(draft.relevant)} 篇正解"
                 f"（第 {lines} 列），最多 {MAX_RELEVANT_PER_QUERY} 篇"
             )
+        if len(set(draft.splits.values())) > 1:
+            problems.append(_split_mismatch(draft))
     if not problems and not drafts:
         problems.append("題目檔沒有任何題目")
     if problems:
         raise EvalQueriesFileError(problems)
     return ParsedEvalQueries(
         questions=tuple(
-            EvalQuestion(d.query_set, d.query_id, d.query, tuple(d.relevant))
+            EvalQuestion(
+                d.query_set,
+                d.query_id,
+                d.query,
+                tuple(d.relevant),
+                split=next(iter(d.splits.values()), None),
+            )
             for d in drafts.values()
         ),
         blank_lines=blank_lines,
+    )
+
+
+def _split_mismatch(draft: _Draft) -> str:
+    """同一題各列的分組標記不一樣：列出題號（不印 query）與每種標記在哪幾列。query_id 前面已經
+    擋過控制字元與看不見的格式字元。"""
+    by_split: dict[EvalSplit | None, list[int]] = {}
+    for line, split in draft.splits.items():
+        by_split.setdefault(split, []).append(line)
+    parts = [
+        f"{'沒標' if split is None else SPLIT_MARKER + split.value}在第 "
+        + "、".join(str(line) for line in lines)
+        + " 列"
+        for split, lines in by_split.items()
+    ]
+    return (
+        f"第 {draft.first_line} 列起的那一題（{draft.query_set.value} {draft.query_id}）"
+        f"各列的分組標記不一樣：{'；'.join(parts)}"
     )
 
 
@@ -451,7 +588,13 @@ def plan_eval_import(
             )
             continue
         kept.append(
-            EvalQuestion(question.query_set, question.query_id, question.query, tuple(relevant))
+            EvalQuestion(
+                question.query_set,
+                question.query_id,
+                question.query,
+                tuple(relevant),
+                split=question.split,
+            )
         )
     return tuple(kept), tuple(skips)
 
@@ -489,6 +632,250 @@ def parse_min_similarities(values: Sequence[str]) -> tuple[Decimal, ...]:
             raise ValueError("--min-similarity 要在 0（含）到 1（不含）之間")
         parsed.add(value.normalize() if value != 0 else Decimal(0))
     return tuple(sorted(parsed))
+
+
+# --- 一次比多組設定（`--variant`，epic-4c PR A、ADR-0066） --------------------------------------
+
+# `--variant` 最多給幾組。
+MAX_EVAL_VARIANTS: Final = 8
+# `eval_run.settings` 的格式版本（加鍵不用升版：`values` 本來就列出全部的鍵；改了既有鍵的意思
+# 才升）。
+SETTINGS_FORMAT_VERSION: Final = 1
+# `query_instruction=none`：不帶指示文字。
+VARIANT_NONE: Final = "none"
+# 報告裡指示文字最多顯示幾個字（存的值不截）。
+VARIANT_VALUE_SHOWN: Final = 40
+
+
+class EvalVariantTarget(StrEnum):
+    """一個可覆蓋的鍵改的是哪一份設定。"""
+
+    EMBEDDING = "embedding"  # `config/embeddings.yaml`（`EmbeddingConfig`）
+    RETRIEVAL = "retrieval"  # `config/retrieval.yaml`（`RetrievalConfig`）
+
+
+_TARGET_FILES: Final[Mapping[EvalVariantTarget, str]] = {
+    EvalVariantTarget.EMBEDDING: "config/embeddings.yaml",
+    EvalVariantTarget.RETRIEVAL: "config/retrieval.yaml",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class EvalVariantKey:
+    """對照表的一列：這個鍵改哪一份設定的哪個欄位、值的文字怎麼讀（`parse`：不收丟 `ValueError`，
+    訊息不含原值）。讀完之後整份設定再用 `model_validate` 重新驗一次（長度、範圍等規則只寫在設定
+    的模型裡，這裡不另寫一份）。"""
+
+    target: EvalVariantTarget
+    field: str
+    parse: Callable[[str], object]
+
+
+def _parse_query_instruction(raw: str) -> str | None:
+    if raw == VARIANT_NONE:
+        return None
+    if raw.casefold() == VARIANT_NONE:
+        raise ValueError("不帶指示文字要寫小寫的 none")
+    if any(is_rejected_character(char) for char in raw):
+        raise ValueError("有控制字元或看不見的格式字元")
+    return raw
+
+
+# 可覆蓋的鍵 → 怎麼讀、改哪一份設定的哪個欄位（純資料；加鍵＝在這裡加一列）。改了會換查詢向量的
+# 只有指示文字：評估服務照「實際送出的指示文字」決定要不要多轉一次向量，其他鍵一律重用。
+EVAL_VARIANT_KEYS: Final[Mapping[str, EvalVariantKey]] = MappingProxyType(
+    {
+        "query_instruction": EvalVariantKey(
+            EvalVariantTarget.EMBEDDING, "query_instruction", _parse_query_instruction
+        ),
+    }
+)
+
+
+class EvalVariantError(ValueError):
+    """`--variant` 不收：`problems` 是每個問題（第幾組、哪個鍵與原因）。"""
+
+    def __init__(self, problems: Sequence[str]) -> None:
+        self.problems = tuple(problems)
+        super().__init__(f"--variant 有 {len(self.problems)} 個問題")
+
+
+@dataclass(frozen=True, slots=True)
+class EvalVariant:
+    """一組設定：第幾組（1 起）、這組覆蓋了哪些鍵（照給的順序）、套用後的兩份設定（已重新驗過）。"""
+
+    number: int
+    overrides: tuple[tuple[str, object], ...]
+    embedding: EmbeddingConfig
+    retrieval: RetrievalConfig
+
+    def effective(self) -> dict[str, object]:
+        """這組實際生效的全部可覆蓋設定（對照表的每個鍵，不只有覆蓋的）：驗證後的原始值（`Decimal`
+        照原樣），比較兩組是不是一樣用這個（審查 M5：`0.5` 和 `0.50` 是同一個值）。"""
+        return {key: _current(self, spec) for key, spec in EVAL_VARIANT_KEYS.items()}
+
+    def values(self) -> dict[str, object]:
+        """`effective()` 轉成存 JSON 用的值（`Decimal` 存字串）；只在寫入時轉。"""
+        return {key: _json_value(value) for key, value in self.effective().items()}
+
+
+def _current(variant: EvalVariant, spec: EvalVariantKey) -> object:
+    source = variant.embedding if spec.target is EvalVariantTarget.EMBEDDING else variant.retrieval
+    return getattr(source, spec.field)
+
+
+def _json_value(value: object) -> object:
+    """設定值 → 存進 JSON 的值（`Decimal` 存字串，不用浮點數）。"""
+    return str(value) if isinstance(value, Decimal) else value
+
+
+def _shown_key(key: str) -> str:
+    # 不認得的鍵是使用者打的字：只顯示前 40 個字，`repr` 把控制字元轉成跳脫碼。
+    return repr(key[:VARIANT_VALUE_SHOWN])
+
+
+def _parse_variant_text(number: int, raw: str) -> tuple[list[tuple[str, object]], list[str]]:
+    problems: list[str] = []
+    overrides: list[tuple[str, object]] = []
+    if not raw.strip():
+        return overrides, [f"第 {number} 組是空的"]
+    seen: set[str] = set()
+    for index, part in enumerate(raw.split(";"), start=1):
+        if not part.strip():
+            problems.append(f"第 {number} 組：第 {index} 段是空的（多了分號？）")
+            continue
+        raw_key, equals, raw_value = part.partition("=")
+        key = raw_key.strip()
+        if not equals:
+            problems.append(f"第 {number} 組：第 {index} 段不是「鍵=值」")
+            continue
+        spec = EVAL_VARIANT_KEYS.get(key)
+        if spec is None:
+            known = "、".join(EVAL_VARIANT_KEYS)
+            problems.append(f"第 {number} 組：不認得的鍵 {_shown_key(key)}（只收 {known}）")
+            continue
+        if key in seen:
+            problems.append(f"第 {number} 組：{key} 寫了兩次")
+            continue
+        seen.add(key)
+        # 控制字元與看不見的格式字元先看原始的字，再去頭尾空白、判讀 none（審查 M1：`詞\t`、
+        # `none\n` 的定位字元、換行不能被 strip 默默吃掉）。鍵名前後的也一樣不收。
+        if any(is_rejected_character(char) for char in raw_key):
+            problems.append(f"第 {number} 組：{key} 的鍵名前後有控制字元或看不見的格式字元")
+            continue
+        if any(is_rejected_character(char) for char in raw_value):
+            problems.append(f"第 {number} 組：{key} 不收（有控制字元或看不見的格式字元）")
+            continue
+        try:
+            overrides.append((key, spec.parse(raw_value.strip())))
+        except ValueError as exc:
+            problems.append(f"第 {number} 組：{key} 不收（{exc}）")
+    return overrides, problems
+
+
+def apply_eval_variant(
+    number: int,
+    overrides: Sequence[tuple[str, object]],
+    *,
+    embedding: EmbeddingConfig,
+    retrieval: RetrievalConfig,
+) -> EvalVariant:
+    """把一組覆蓋值套到兩份設定上，整份用 `model_validate` 重新驗（照 `services/evaluation` 換相似度
+    下限的做法，不繞過設定的規則）。沒覆蓋到的那一份原樣沿用。
+
+    Raises:
+        EvalVariantError: 套用後的設定不符合規則（訊息有組別、鍵與 pydantic 的錯誤種類，不含值）。
+    """
+    values: dict[EvalVariantTarget, dict[str, object]] = {}
+    fields: dict[tuple[EvalVariantTarget, str], str] = {}
+    for key, value in overrides:
+        spec = EVAL_VARIANT_KEYS[key]
+        if spec.target not in values:
+            source = embedding if spec.target is EvalVariantTarget.EMBEDDING else retrieval
+            values[spec.target] = source.model_dump()
+        values[spec.target][spec.field] = value
+        fields[(spec.target, spec.field)] = key
+    problems: list[str] = []
+    checked: dict[EvalVariantTarget, EmbeddingConfig | RetrievalConfig] = {}
+    for target, dumped in values.items():
+        model = EmbeddingConfig if target is EvalVariantTarget.EMBEDDING else RetrievalConfig
+        try:
+            checked[target] = model.model_validate(dumped)
+        except ValidationError as exc:
+            for error in exc.errors(include_input=False, include_url=False):
+                loc = error["loc"][0] if error["loc"] else ""
+                key = fields.get((target, str(loc)), str(loc) or target.value)
+                problems.append(
+                    f"第 {number} 組：{key} 不收（不符合 {_TARGET_FILES[target]} 的規則："
+                    f"{error['type']}）"
+                )
+    if problems:
+        raise EvalVariantError(problems)
+    new_embedding = checked.get(EvalVariantTarget.EMBEDDING, embedding)
+    new_retrieval = checked.get(EvalVariantTarget.RETRIEVAL, retrieval)
+    assert isinstance(new_embedding, EmbeddingConfig)
+    assert isinstance(new_retrieval, RetrievalConfig)
+    return EvalVariant(number, tuple(overrides), new_embedding, new_retrieval)
+
+
+def parse_eval_variants(
+    texts: Sequence[str], *, embedding: EmbeddingConfig, retrieval: RetrievalConfig
+) -> tuple[EvalVariant, ...]:
+    """`--variant` 的值（每個是一組：`鍵=值;鍵=值`）→ 每組套用後的設定。沒給＝一組、沒有覆蓋
+    （和以前一樣）。不收：組數超過 `MAX_EVAL_VARIANTS`、空的組、空的一段、不是「鍵=值」、不認得的
+    鍵、同一組同一鍵兩次、值不收、套用後設定不合規則、兩組實際生效的設定完全一樣。全部的問題一次
+    列出。
+
+    Raises:
+        EvalVariantError: 有任何一個問題。
+    """
+    if not texts:
+        return (apply_eval_variant(1, (), embedding=embedding, retrieval=retrieval),)
+    problems: list[str] = []
+    too_many = len(texts) > MAX_EVAL_VARIANTS
+    if too_many:
+        problems.append(f"--variant 最多給 {MAX_EVAL_VARIANTS} 組（給了 {len(texts)} 組）")
+    variants: list[EvalVariant] = []
+    for number, raw in enumerate(texts, start=1):
+        overrides, found = _parse_variant_text(number, raw)
+        problems += found
+        if not overrides:
+            continue
+        # 有一段寫錯時，其他讀得懂的鍵照樣套用、整份重新驗，問題一次列齊（審查 M2）。
+        try:
+            variant = apply_eval_variant(
+                number, overrides, embedding=embedding, retrieval=retrieval
+            )
+        except EvalVariantError as exc:
+            problems += exc.problems
+            continue
+        if not found:
+            variants.append(variant)
+    # 兩組一樣：用驗證後的原始值比（審查 M5），不用存 JSON 的字串。組數超過上限時不比（要拿掉哪幾組
+    # 還沒定，比了只是多一堆訊息）。
+    if not too_many:
+        for index, variant in enumerate(variants):
+            settings = variant.effective()
+            earlier = next(
+                (other for other in variants[:index] if other.effective() == settings), None
+            )
+            if earlier is not None:
+                problems.append(f"第 {variant.number} 組和第 {earlier.number} 組實際的設定完全一樣")
+    if problems:
+        raise EvalVariantError(problems)
+    return tuple(variants)
+
+
+def eval_run_settings_json(variant: EvalVariant, *, variant_count: int) -> dict[str, object]:
+    """存進 `eval_run.settings` 的內容：格式版本、第幾組、共幾組、這組覆蓋了哪些鍵、實際生效的全部
+    可覆蓋設定（`values`，對照表的每個鍵都有）。"""
+    return {
+        "format_version": SETTINGS_FORMAT_VERSION,
+        "variant": variant.number,
+        "variant_count": variant_count,
+        "overridden": [key for key, _value in variant.overrides],
+        "values": variant.values(),
+    }
 
 
 # --- 命中率與 MRR -----------------------------------------------------------------------------
@@ -777,6 +1164,125 @@ def render_search_eval(report: SearchEvalReport, *, label: Callable[[str], str] 
     return lines
 
 
+@dataclass(frozen=True, slots=True)
+class EvalVariantRun:
+    """一組設定跑出來的結果（一組一筆 `eval_run`）。"""
+
+    variant: EvalVariant
+    report: SearchEvalReport
+
+
+@dataclass(frozen=True, slots=True)
+class SearchEvalComparison:
+    """`radar eval search` 一次的全部結果（可能有多組設定）。
+
+    - `runs`：每組一個（照 `--variant` 的順序）。
+    - `split`：這次只跑哪一半（None＝全部題目）；`split_questions` 是資料庫裡這一半有幾題（選中
+      的，還沒扣跳過的），`unsplit_questions` 是沒分組、這次沒算的題數（跑全部時兩個都是 0）。
+      實際跑了幾題是 `ran_questions`（各組一樣，扣掉跳過的）。
+    - `query_embeddings`：這次要轉幾次查詢向量＝`search_questions`（要跑的 `search` 題數）×
+      `instructions`（各組不同的指示文字有幾種）。開始跑之前就算好（日誌也記）。
+    """
+
+    runs: tuple[EvalVariantRun, ...]
+    split: EvalSplit | None
+    split_questions: int
+    unsplit_questions: int
+    search_questions: int
+    instructions: int
+
+    @property
+    def query_embeddings(self) -> int:
+        return self.search_questions * self.instructions
+
+    @property
+    def ran_questions(self) -> int:
+        """實際跑了幾題（扣掉起點或正解對不到而跳過的；各組都一樣）。"""
+        return self.runs[0].report.query_count
+
+    @property
+    def plain(self) -> bool:
+        """只有一組、沒有覆蓋、沒有分半：報告和以前一模一樣。"""
+        return len(self.runs) == 1 and not self.runs[0].variant.overrides and self.split is None
+
+
+def _variant_value_text(value: object, label: Callable[[str], str]) -> str:
+    if value is None:
+        return VARIANT_NONE
+    text = str(value)
+    if len(text) > VARIANT_VALUE_SHOWN:
+        return f"{label(text[:VARIANT_VALUE_SHOWN])}…（共 {len(text)} 字）"
+    return label(text)
+
+
+def variant_heading(variant: EvalVariant, *, label: Callable[[str], str] = str) -> str:
+    """「第 N 組：鍵=值、…」（只列覆蓋的鍵；指示文字很長時截短顯示，存的值不截）。"""
+    if not variant.overrides:
+        return f"第 {variant.number} 組：沒有覆蓋（用設定檔的值）"
+    parts = "、".join(
+        f"{key}={_variant_value_text(value, label)}" for key, value in variant.overrides
+    )
+    return f"第 {variant.number} 組：{parts}"
+
+
+def render_search_eval_comparison(
+    comparison: SearchEvalComparison, *, label: Callable[[str], str] = str
+) -> list[str]:
+    """`radar eval search` 印給 Kevin 看的報告。只有一組、沒有覆蓋、沒有分半時就是
+    `render_search_eval`（和以前一模一樣）；否則開頭印這次跑哪一半與查詢向量的次數，每組一段
+    （「第 N 組：…」接那一組的報告），兩組以上最後印並排表（`label` 同 `render_search_eval`）。"""
+    if comparison.plain:
+        return render_search_eval(comparison.runs[0].report, label=label)
+    lines: list[str] = []
+    if comparison.split is not None:
+        lines.append(
+            f"這次只跑{SPLIT_LABELS[comparison.split]}那一半："
+            f"{comparison.split_questions} 題（{SPLIT_MARKER}{comparison.split.value}）"
+        )
+        # 選中的題有幾題跳過（起點或正解對不到）時，另外寫實際跑了幾題，不讓上一行的題數高報
+        # （審查 M3）；都跑了時上一行的題數就是實際跑的。
+        skipped = comparison.split_questions - comparison.ran_questions
+        if skipped:
+            lines.append(
+                f"實際跑 {comparison.ran_questions} 題（選中 {comparison.split_questions} 題，"
+                f"{skipped} 題跳過，原因見各組報告的「跳過的」）"
+            )
+        # 沒分組的題數一律印（0 題也印），看得出有沒有題目漏標。
+        lines.append(f"有 {comparison.unsplit_questions} 題沒分組，這次沒算")
+    lines.append(
+        f"查詢向量：{comparison.query_embeddings} 次（search 題 {comparison.search_questions} 題"
+        f" × 不同的指示文字 {comparison.instructions} 種）"
+    )
+    if len(comparison.runs) > 1:
+        lines.append(f"比較 {len(comparison.runs)} 組設定")
+    for run in comparison.runs:
+        lines += ["", variant_heading(run.variant, label=label)]
+        lines += render_search_eval(run.report, label=label)
+    if len(comparison.runs) > 1:
+        lines += ["", *_side_by_side(comparison.runs)]
+    return lines
+
+
+def _side_by_side(runs: Sequence[EvalVariantRun]) -> list[str]:
+    """並排表：每個下限 × 每組題目 × 每組排名一行，一行裡各組的命中率與 MRR 並排。"""
+    lines = ["== 並排比較（每格：命中率，MRR） =="]
+    first = runs[0].report
+    for index, floor in enumerate(first.floors):
+        lines.append(f"相似度下限 {floor.min_similarity}：")
+        for set_index, result in enumerate(floor.sets):
+            for leg in result.legs:
+                cells = []
+                for run in runs:
+                    other = run.report.floors[index].sets[set_index]
+                    summary = other.summary(leg)
+                    cells.append(
+                        f"第 {run.variant.number} 組 {summary.hits}/{summary.questions}"
+                        f"（{_percent(summary.hit_rate)}），{float(summary.mrr):.3f}"
+                    )
+                lines.append(f"  {result.query_set.value} {LEG_LABELS[leg]}：{'｜'.join(cells)}")
+    return lines
+
+
 def render_eval_skips(skips: Sequence[EvalSkip], *, label: Callable[[str], str] = str) -> list[str]:
     """跳過的正解與題目，一筆一行（`label` 同 `render_search_eval`）。"""
     return [_skip_line(skip, label) for skip in skips]
@@ -790,13 +1296,15 @@ def _skip_line(skip: EvalSkip, show: Callable[[str], str]) -> str:
 
 @dataclass(frozen=True, slots=True)
 class EvalImportResult:
-    """匯入的結果：存了幾題、幾篇正解（各組）、拿掉了幾題舊的、跳過的、空列數。"""
+    """匯入的結果：存了幾題、幾篇正解（各組）、拿掉了幾題舊的、跳過的、空列數、各半存了幾題
+    （`splits`：只列有標記的；沒有任何標記時是空的）。"""
 
     imported: Mapping[EvalQuerySet, int]
     relevant: int
     replaced: int
     skips: tuple[EvalSkip, ...]
     blank_lines: int
+    splits: Mapping[EvalSplit, int] = field(default_factory=dict)
 
 
 def render_eval_import(result: EvalImportResult, *, label: Callable[[str], str] = str) -> list[str]:
@@ -808,6 +1316,13 @@ def render_eval_import(result: EvalImportResult, *, label: Callable[[str], str] 
         f"已匯入評估題目：{counts}，正解共 {result.relevant} 篇"
         f"（整份取代原本的 {result.replaced} 題）"
     ]
+    if any(result.splits.values()):
+        # 有分組標記時才多一行（沒有標記時輸出和以前一樣）。
+        unsplit = sum(result.imported.values()) - sum(result.splits.values())
+        halves = "、".join(
+            f"{SPLIT_MARKER}{split.value} {result.splits.get(split, 0)} 題" for split in EvalSplit
+        )
+        lines.append(f"分組：{halves}、沒分組 {unsplit} 題")
     if result.blank_lines:
         lines.append(f"跳過空列 {result.blank_lines} 列")
     if result.skips:

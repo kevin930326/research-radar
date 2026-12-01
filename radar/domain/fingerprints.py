@@ -403,12 +403,30 @@ def session_token_sha256(token: str) -> bytes:
     return hashlib.sha256(token.encode("ascii")).digest()
 
 
-def query_vector_seal(salt: bytes, text: str, model_id: str, vector: Sequence[float]) -> bytes:
-    """查詢向量的封條：以 `salt` 為鍵，對（查詢字、模型、向量）算 HMAC-SHA256（每段前面加長度，
-    向量照 IEEE 754 雙精度大端序）。`salt` 由呼叫端保管、不存不印。"""
+def query_vector_seal(
+    salt: bytes,
+    text: str,
+    model_id: str,
+    vector: Sequence[float],
+    *,
+    instruction: str | None,
+) -> bytes:
+    """查詢向量的封條：以 `salt` 為鍵，對（查詢字、模型、指示文字、向量）算 HMAC-SHA256。查詢字、
+    模型前面加長度；指示文字先一個位元組標有沒有（`0`＝沒帶，`1`＝有，後面接長度與內容）；向量先加
+    個數，再照 IEEE 754 雙精度大端序。每段都分得開，換掉任何一段（含「沒帶」換成「有帶」）封條都
+    不同。`instruction` 必填（可以是 None）：漏帶在型別檢查與執行時都會失敗（epic-4c PR A）。
+    `salt` 由呼叫端保管、不存不印。"""
     mac = hmac.new(salt, digestmod=hashlib.sha256)
     for part in (text.encode("utf-8"), model_id.encode("utf-8")):
         mac.update(len(part).to_bytes(8, "big"))
         mac.update(part)
+    if instruction is None:
+        mac.update(b"\x00")
+    else:
+        encoded = instruction.encode("utf-8")
+        mac.update(b"\x01")
+        mac.update(len(encoded).to_bytes(8, "big"))
+        mac.update(encoded)
+    mac.update(len(vector).to_bytes(8, "big"))
     mac.update(struct.pack(f">{len(vector)}d", *vector))
     return mac.digest()

@@ -11,13 +11,18 @@
     `statement_timeout` 限制。
   - 一題都匯不進去（DOI 全部對不到）時丟 `EvalImportNothingKeptError`（帶跳過的原因）、交易退回，
     **原本的題目不動**（審查 H4：例如匯到錯的環境時不會把舊題組清空）。
-- `run_search_eval`：讀全部題目 → DOI 換成論文 ID（這時才對不到的照樣跳過並印出）→ 每題跑
-  `services/retrieval.retrieve`（唯一入口；`tracked` 範圍、`actor`（系統的 viewer）的可見範圍；`k`
-  給到 `max_results`，拿到融合後的全部結果）→ 每個相似度下限、每組排名算命中名次 → 存一筆
-  `eval_run`。
-  - **同一題的全部下限在同一個唯讀、REPEATABLE READ 交易裡跑**（`retrieve(connection=…)`，審查
-    H2）：查詢向量在交易外先算好，交易裡只讀；量測中途有寫入時，同一題各個下限的數字仍出自同一份
-    資料，差異只來自下限。不同題之間可能讀到不同的資料（快照換了會標 `snapshot_changed`）。
+- 題目的分組（`eval_query.split`）跟著題目檔一起整份取代；匯入結果多帶各半的題數。
+- `run_search_eval_variants`：讀題目（給了 `split` 只留那一半；一題都沒有丟
+  `EvalSplitEmptyError`，沒分組的題數印在報告）→ DOI 換成論文 ID（這時才對不到的照樣跳過並印出）→
+  每題跑 `services/retrieval.retrieve`（唯一入口；`tracked` 範圍、`actor`（系統的 viewer）的可見
+  範圍；`k` 給到 `max_results`，拿到融合後的全部結果）→ 每組設定（`--variant`，epic-4c PR A、
+  ADR-0066）× 每個相似度下限 × 每組排名算命中名次 → **一組一筆 `eval_run`**（`results` 的格式和
+  單組一樣；`settings` 記這組實際生效的全部可覆蓋設定、`query_split` 記跑了哪一半），各組在同一個
+  交易寫入。`run_search_eval` 是只有一組、沒有覆蓋、跑全部題目的單組版。
+  - **同一題的全部組 × 全部下限在同一個唯讀、REPEATABLE READ 交易裡跑**（`retrieve(connection=…)`，
+    審查 H2）：查詢向量在交易外先算好，交易裡只讀；量測中途有寫入時，同一題各組各個下限的數字仍
+    出自同一份資料，差異只來自設定。不同題之間可能讀到不同的資料（快照換了會標
+    `snapshot_changed`）。
   - 為什麼用系統的 viewer（不是管理者）：`radar eval` 是主機上的維運指令、不登入，沒有管理者的
     session。`tracked` 的候選對任何成員都一樣（`counted_paper`），差別只在找相似論文的起點，所以
     起點也要在 `tracked` 範圍裡（`repo/papers.find_counted_paper_ids`），不在就整題跳過（審查 M1）。
@@ -26,9 +31,15 @@
     分母**，命中率的算法不變（Kevin 2026-11-28 選甲，K9）。
   - 可以跑的題目是 0 題（全部跳過）時丟 `EvalNothingToRunError`（帶跳過的原因），不存 `eval_run`
     （審查 M3）；中文搜尋題少於 `MIN_CJK_SEARCH_QUESTIONS` 題時照跑、報告印警告。
-  - `search` 題：每題的查詢向量只算一次（`embed_retrieval_query`，記帳、額度和搜尋一樣），多個下限
-    都用同一個向量重跑 `retrieve`（`query_vector`），所以 Workers AI 的用量是「題數」次，和下限的
-    個數無關。
+  - `search` 題：**一題、同一段實際送出的指示文字只轉一次查詢向量**（`embed_retrieval_query`，記帳、
+    額度和搜尋一樣），各組與各個下限都用同一個向量重跑 `retrieve`（`query_vector`）。只有指示文字
+    不同的組才多轉（不得不：指示文字不同，向量就不同）；其他設定不同的組一律重用。所以 Workers AI
+    的用量是「`search` 題數 × 各組不同的指示文字有幾種」次，和下限的個數、其他設定無關。每組用自己
+    的 `setup`（CLI 依每段不同的指示文字各建一個 provider，指示文字在 adapter 建立時帶入）；
+    `retrieve` 核對向量的指示文字和這組的設定一樣（封條也把指示文字算進去）。每組 provider 的模型
+    （`model_id`）與建立時帶的指示文字（唯讀屬性 `query_instruction`）要和這組的設定一樣，讀題目
+    之前先全部核對，不同就丟 `EmbeddingModelMismatchError`、一題都不送（審查 H1、Gemini sec 低1；
+    `embed_search_query` 送出前也再核對）。
   - `similar` 題：起點 DOI 換成論文 ID 後用 `retrieve(paper_id=…)`（只有向量腿、用存好的向量、不呼叫
     Workers AI、不用額度）。起點被排除或看不到：整題跳過。
   - 額度用完或連不上：丟出原本的錯（不降級、不存半套的 `eval_run`）。
@@ -54,11 +65,17 @@ from radar.domain.evaluation import (
     EvalSetResult,
     EvalSkip,
     EvalSkipReason,
+    EvalSplit,
     EvalUntrackedRelevant,
+    EvalVariant,
+    EvalVariantRun,
     ParsedEvalQueries,
+    SearchEvalComparison,
     SearchEvalReport,
+    apply_eval_variant,
     eval_doi_targets,
     eval_results_json,
+    eval_run_settings_json,
     plan_eval_import,
     question_outcome,
 )
@@ -80,6 +97,7 @@ from radar.repo.evaluation import (
     list_eval_queries,
 )
 from radar.repo.papers import find_counted_paper_ids, find_paper_ids_by_dois
+from radar.services.embeddings import EmbeddingModelMismatchError, provider_query_instruction
 from radar.services.retrieval import (
     RetrievalSetup,
     SearchQueryVector,
@@ -103,6 +121,15 @@ class EvalImportNothingKeptError(LookupError):
     def __init__(self, skips: Sequence[EvalSkip]) -> None:
         self.skips = tuple(skips)
         super().__init__("沒有任何一題可以匯入")
+
+
+class EvalSplitEmptyError(LookupError):
+    """給了 `--split`，但資料庫裡這一半一題都沒有；沒有存 `eval_run`。`unsplit` 是沒分組的題數。"""
+
+    def __init__(self, split: EvalSplit, unsplit: int) -> None:
+        self.split = split
+        self.unsplit = unsplit
+        super().__init__("這一半沒有題目")
 
 
 class EvalNothingToRunError(LookupError):
@@ -136,12 +163,18 @@ def import_eval_queries(
         query_set: sum(1 for question in kept if question.query_set is query_set)
         for query_set in EvalQuerySet
     }
+    splits = {
+        split: count
+        for split in EvalSplit
+        if (count := sum(1 for question in kept if question.split is split))
+    }
     log.info(
         "評估題目已匯入",
         search=imported[EvalQuerySet.SEARCH],
         similar=imported[EvalQuerySet.SIMILAR],
         skipped=len(skips),
         replaced=replaced,
+        **{f"split_{split.value}": count for split, count in splits.items()},
     )
     return EvalImportResult(
         imported=imported,
@@ -149,7 +182,18 @@ def import_eval_queries(
         replaced=replaced,
         skips=skips,
         blank_lines=parsed.blank_lines,
+        splits=splits,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class EvalVariantSetup:
+    """一組設定（`domain/evaluation.EvalVariant`）和照它組好的 `RetrievalSetup`：`setup.embedding`、
+    `setup.retrieval` 要就是這組套用後的設定，`setup.provider` 要是用這組的 `embedding` 建的（指示
+    文字在 adapter 建立時帶入）。"""
+
+    variant: EvalVariant
+    setup: RetrievalSetup
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,11 +204,27 @@ class _Prepared:
     anchor_id: uuid.UUID | None
 
 
-def _prepare(actor: SystemViewer, database: Database) -> tuple[list[_Prepared], list[EvalSkip]]:
+@dataclass(frozen=True, slots=True)
+class _Chosen:
+    """這次要跑的題目（已經照 `split` 篩過）與分半的題數。"""
+
+    prepared: list[_Prepared]
+    skips: list[EvalSkip]
+    split_questions: int
+    unsplit_questions: int
+
+
+def _prepare(actor: SystemViewer, database: Database, split: EvalSplit | None) -> _Chosen:
     with database.read_only_snapshot_transaction() as connection:
         questions = list_eval_queries(actor, connection)
         if not questions:
             raise EvalQueriesMissingError()
+        unsplit = 0
+        if split is not None:
+            unsplit = sum(1 for question in questions if question.split is None)
+            questions = [question for question in questions if question.split is split]
+            if not questions:
+                raise EvalSplitEmptyError(split, unsplit)
         found = find_paper_ids_by_dois(actor, connection, eval_doi_targets(questions))
     prepared: list[_Prepared] = []
     skips: list[EvalSkip] = []
@@ -204,7 +264,12 @@ def _prepare(actor: SystemViewer, database: Database) -> tuple[list[_Prepared], 
             )
             continue
         prepared.append(_Prepared(question, frozenset(relevant_dois), relevant_dois, anchor_id))
-    return prepared, skips
+    return _Chosen(
+        prepared,
+        skips,
+        split_questions=len(questions) if split is not None else 0,
+        unsplit_questions=unsplit,
+    )
 
 
 def _setup_for(setup: RetrievalSetup, min_similarity: Decimal) -> RetrievalSetup:
@@ -221,13 +286,39 @@ def run_search_eval(
     *,
     min_similarities: Sequence[Decimal],
 ) -> SearchEvalReport:
-    """跑全部的評估題目、存一筆 `eval_run`，回這次的結果（見模組說明）。`min_similarities` 是要比的
-    相似度下限（至少一個；由小到大、不重複，`domain/evaluation.parse_min_similarities` 產生）。
+    """只有一組、沒有覆蓋、跑全部題目（以前的 `radar eval search`）：`run_search_eval_variants` 的
+    單組版，回那一組的結果（存一筆 `eval_run`）。例外同 `run_search_eval_variants`。"""
+    variant = apply_eval_variant(1, (), embedding=setup.embedding, retrieval=setup.retrieval)
+    comparison = run_search_eval_variants(
+        actor,
+        database,
+        [EvalVariantSetup(variant, setup)],
+        min_similarities=min_similarities,
+    )
+    return comparison.runs[0].report
+
+
+def run_search_eval_variants(
+    actor: SystemViewer,
+    database: Database,
+    variants: Sequence[EvalVariantSetup],
+    *,
+    min_similarities: Sequence[Decimal],
+    split: EvalSplit | None = None,
+) -> SearchEvalComparison:
+    """跑評估題目（`split` 給了只跑那一半）、每組設定存一筆 `eval_run`（同一個交易），回全部的
+    結果（見模組說明）。`variants` 是要比的各組（至少一組，第幾組照順序 1 起）；`min_similarities`
+    是要比的相似度下限（至少一個；由小到大、不重複，`domain/evaluation.parse_min_similarities`
+    產生），每組都跑每個下限。
 
     Raises:
         TypeError: `actor` 不是 `SystemViewer`。
-        ValueError: `min_similarities` 是空的、有重複，或有不合法的值。
+        ValueError: `min_similarities` 是空的、有重複，或有不合法的值；`variants` 是空的、編號不是
+            1、2、3…、組的設定和它的 `setup` 對不上，或各組的向量模型不同。
+        EmbeddingModelMismatchError: 某一組的 provider 的模型或建立時帶的指示文字和這組的設定不同
+            （還沒讀題目、沒送任何查詢）。
         EvalQueriesMissingError: 還沒有任何評估題目。
+        EvalSplitEmptyError: 給了 `split`，但這一半一題都沒有。
         EvalNothingToRunError: 有題目但一題都跑不了（沒有存 `eval_run`）。
         SearchQuotaExhaustedError: Workers AI 今天的額度用完了（沒有存 `eval_run`）。
         SearchEmbeddingUnavailableError: 查詢沒能轉成向量（沒有存 `eval_run`）。
@@ -237,13 +328,37 @@ def run_search_eval(
     floors = tuple(min_similarities)
     if not floors or len(set(floors)) != len(floors):
         raise ValueError("min_similarities 要至少一個、不重複")
-    setups = {floor: _setup_for(setup, floor) for floor in floors}
-    started_at = setup.clock()
-    prepared, skips = _prepare(actor, database)
-    log.info("評估：開始", questions=len(prepared), floors=[str(floor) for floor in floors])
+    chosen_variants = tuple(variants)
+    _check_variants(chosen_variants)
+    split = None if split is None else EvalSplit(split)
+    # 每組 × 每個下限的設定（照 `RetrievalConfig` 的規則重新驗）。
+    setups = {
+        (index, floor): _setup_for(item.setup, floor)
+        for index, item in enumerate(chosen_variants)
+        for floor in floors
+    }
+    # 每段不同的指示文字（照組的順序）→ 用哪一組的設定轉查詢向量（那一組的 provider 帶著這段
+    # 指示文字）。只有指示文字不同才多轉；其他設定不同的組重用同一個向量。
+    embedders: dict[str | None, RetrievalSetup] = {}
+    for entry in chosen_variants:
+        embedders.setdefault(entry.setup.embedding.query_instruction, entry.setup)
+    started_at = chosen_variants[0].setup.clock()
+    chosen = _prepare(actor, database, split)
+    prepared, skips = chosen.prepared, chosen.skips
+    search_questions = sum(1 for item in prepared if item.question.query_set is EvalQuerySet.SEARCH)
+    log.info(
+        "評估：開始",
+        questions=len(prepared),
+        floors=[str(floor) for floor in floors],
+        variants=len(chosen_variants),
+        split=None if split is None else split.value,
+        # 這次要轉幾次查詢向量（search 題數 × 不同的指示文字數）：Workers AI 的用量。
+        planned_query_embeddings=search_questions * len(embedders),
+    )
 
-    outcomes: dict[Decimal, dict[EvalQuerySet, list[EvalQuestionOutcome]]] = {
-        floor: {query_set: [] for query_set in EvalQuerySet} for floor in floors
+    keys = list(setups)
+    outcomes: dict[tuple[int, Decimal], dict[EvalQuerySet, list[EvalQuestionOutcome]]] = {
+        key: {query_set: [] for query_set in EvalQuerySet} for key in keys
     }
     snapshots: list[Snapshot | None] = []
     filters = PaperListFilters()  # 預設的範圍就是 tracked，其他條件不限
@@ -253,20 +368,24 @@ def run_search_eval(
     for item in prepared:
         question = item.question
         legs = SET_LEGS[question.query_set]
-        vector = None
+        vectors: dict[str | None, SearchQueryVector] | None = None
         if question.query_set is EvalQuerySet.SEARCH:
-            # 查詢向量只算一次（交易外），每個下限共用（不重複用 Workers AI 的額度）。
-            vector = embed_retrieval_query(actor, database, setup, question.query)
+            # 查詢向量在交易外先算好：每段不同的指示文字只轉一次，各組與各個下限共用（不重複用
+            # Workers AI 的額度）。
+            vectors = {
+                instruction: embed_retrieval_query(actor, database, embedder, question.query)
+                for instruction, embedder in embedders.items()
+            }
         try:
-            ran_floors = _run_floors(actor, database, setups, floors, item, vector, filters)
+            ran_question = _run_question(actor, database, setups, keys, item, vectors, filters)
         except RetrievalAnchorNotFoundError:
-            ran_floors = EvalSkipReason.ANCHOR_UNAVAILABLE
-        if isinstance(ran_floors, EvalSkipReason):
+            ran_question = EvalSkipReason.ANCHOR_UNAVAILABLE
+        if isinstance(ran_question, EvalSkipReason):
             skips.append(
-                EvalSkip(question.query_set, question.query_id, question.query, ran_floors)
+                EvalSkip(question.query_set, question.query_id, question.query, ran_question)
             )
             continue
-        pages, untracked_ids = ran_floors
+        pages, untracked_ids = ran_question
         # 不在 tracked 範圍的正解只印警告，照樣算進分母（K9，見模組說明）。
         untracked += [
             EvalUntrackedRelevant(question.query_set, question.query_id, item.relevant_dois[pid])
@@ -278,10 +397,11 @@ def run_search_eval(
             and query_log_facts(question.query)["query_has_cjk"]
         ):
             cjk_search += 1
-        for floor, page in zip(floors, pages, strict=True):
-            snapshots.append(page.snapshot)
-            outcomes[floor][question.query_set].append(
-                question_outcome(question.query_id, page.hits, item.relevant_ids, legs)
+        # 同一題的全部組與下限在同一個交易裡讀，快照一定相同，記一次就好。
+        snapshots.append(pages[keys[0]].snapshot)
+        for key in keys:
+            outcomes[key][question.query_set].append(
+                question_outcome(question.query_id, pages[key].hits, item.relevant_ids, legs)
             )
     if ran == 0:
         log.info("評估：沒有可以跑的題目", skipped=len(skips))
@@ -289,104 +409,154 @@ def run_search_eval(
 
     first = snapshots[0] if snapshots else None
     snapshot_changed = len({None if s is None else s.id for s in snapshots}) > 1
-    floor_results = tuple(
-        EvalFloorResult(
-            min_similarity=floor,
-            sets=tuple(
-                EvalSetResult(query_set, tuple(outcomes[floor][query_set]))
-                for query_set in EvalQuerySet
-                if outcomes[floor][query_set]
-            ),
-        )
-        for floor in floors
-    )
-    # 跑了哪幾組題目：資料庫裡有題目的組（整題跳過的也算，紀錄看得出那一組這次沒有可跑的題）。
+    # 跑了哪幾組題目：這次要跑的題目裡有的組（整題跳過的也算，紀錄看得出那一組這次沒有可跑的題）。
     present = {item.question.query_set for item in prepared} | {s.query_set for s in skips}
     query_sets = [query_set for query_set in EvalQuerySet if query_set in present]
-    finished_at = setup.clock()
-    draft = SearchEvalReport(
-        eval_run_id=uuid.UUID(int=0),
-        model_id=setup.embedding.model_id,
-        snapshot_id=None if first is None else first.id,
-        snapshot_number=None if first is None else first.number,
-        snapshot_changed=snapshot_changed,
-        query_count=ran,
-        cjk_search_questions=cjk_search,
-        floors=floor_results,
-        skips=tuple(skips),
-        started_at=started_at,
-        finished_at=finished_at,
-        untracked_relevant=tuple(untracked),
-    )
-    with database.transaction() as connection:
-        run_id = create_eval_run(
-            connection,
-            kind=EvalRunKind.SEARCH,
-            query_sets=query_sets,
-            min_similarities=floors,
-            embedding_model_id=setup.embedding.model_id,
-            snapshot_id=draft.snapshot_id,
+    finished_at = chosen_variants[0].setup.clock()
+    drafts = [
+        SearchEvalReport(
+            eval_run_id=uuid.UUID(int=0),
+            model_id=item.setup.embedding.model_id,
+            snapshot_id=None if first is None else first.id,
+            snapshot_number=None if first is None else first.number,
+            snapshot_changed=snapshot_changed,
             query_count=ran,
-            results=eval_results_json(draft),
+            cjk_search_questions=cjk_search,
+            floors=tuple(
+                EvalFloorResult(
+                    min_similarity=floor,
+                    sets=tuple(
+                        EvalSetResult(query_set, tuple(outcomes[(index, floor)][query_set]))
+                        for query_set in EvalQuerySet
+                        if outcomes[(index, floor)][query_set]
+                    ),
+                )
+                for floor in floors
+            ),
+            skips=tuple(skips),
             started_at=started_at,
             finished_at=finished_at,
+            untracked_relevant=tuple(untracked),
         )
+        for index, item in enumerate(chosen_variants)
+    ]
+    # 各組一筆 `eval_run`，同一個交易寫入（要嘛全部存、要嘛都沒存）。
+    with database.transaction() as connection:
+        run_ids = [
+            create_eval_run(
+                connection,
+                kind=EvalRunKind.SEARCH,
+                query_sets=query_sets,
+                min_similarities=floors,
+                embedding_model_id=draft.model_id,
+                snapshot_id=draft.snapshot_id,
+                query_count=ran,
+                results=eval_results_json(draft),
+                settings=eval_run_settings_json(item.variant, variant_count=len(chosen_variants)),
+                query_split=split,
+                started_at=started_at,
+                finished_at=finished_at,
+            )
+            for draft, item in zip(drafts, chosen_variants, strict=True)
+        ]
     log.info(
         "評估：結束",
-        eval_run_id=str(run_id),
+        eval_run_ids=[str(run_id) for run_id in run_ids],
         questions=ran,
         skipped=len(skips),
         untracked_relevant=len(untracked),
     )
-    return replace(draft, eval_run_id=run_id)
+    return SearchEvalComparison(
+        runs=tuple(
+            EvalVariantRun(item.variant, replace(draft, eval_run_id=run_id))
+            for item, draft, run_id in zip(chosen_variants, drafts, run_ids, strict=True)
+        ),
+        split=split,
+        split_questions=chosen.split_questions,
+        unsplit_questions=chosen.unsplit_questions,
+        search_questions=search_questions,
+        instructions=len(embedders),
+    )
 
 
-def _run_floors(
+def _check_variants(variants: Sequence[EvalVariantSetup]) -> None:
+    """各組要編號 1、2、3…，`setup` 用的就是這組套用後的設定，向量模型都一樣（比的是同一個模型的
+    不同設定；`retrieve` 只比 `setup.embedding.model_id` 的向量）。
+
+    每組 provider 的模型（`model_id`）與建立時帶的指示文字也要和這組的設定一樣（審查 H1；模型是
+    Gemini 審查 sec 低1）：這裡在讀題目、送任何查詢之前先全部核對一次，任何一組對不上就丟
+    `EmbeddingModelMismatchError`（一次都不送、不記帳；不會第 1 組送完才發現第 2 組接錯）；
+    `services/embeddings.embed_search_query` 送出前還會再核對一次。"""
+    if not variants:
+        raise ValueError("variants 要至少一組")
+    if [item.variant.number for item in variants] != list(range(1, len(variants) + 1)):
+        raise ValueError("variants 的編號要是 1、2、3…")
+    for item in variants:
+        if item.setup.embedding != item.variant.embedding:
+            raise ValueError(f"第 {item.variant.number} 組的 embedding 設定和 setup 對不上")
+        if item.setup.retrieval != item.variant.retrieval:
+            raise ValueError(f"第 {item.variant.number} 組的 retrieval 設定和 setup 對不上")
+    if len({item.setup.embedding.model_id for item in variants}) != 1:
+        raise ValueError("各組的向量模型要一樣")
+    for item in variants:
+        if item.setup.provider.model_id != item.setup.embedding.model_id:
+            raise EmbeddingModelMismatchError(
+                f"第 {item.variant.number} 組的 provider 的模型和這組的 model_id 不同"
+            )
+        instruction = item.setup.embedding.query_instruction
+        if provider_query_instruction(item.setup.provider) != instruction:
+            raise EmbeddingModelMismatchError(
+                f"第 {item.variant.number} 組的 provider 帶的指示文字和這組的"
+                " query_instruction 不同"
+            )
+
+
+def _run_question(
     actor: SystemViewer,
     database: Database,
-    setups: dict[Decimal, RetrievalSetup],
-    floors: Sequence[Decimal],
+    setups: dict[tuple[int, Decimal], RetrievalSetup],
+    keys: Sequence[tuple[int, Decimal]],
     item: _Prepared,
-    vector: SearchQueryVector | None,
+    vectors: dict[str | None, SearchQueryVector] | None,
     filters: PaperListFilters,
-) -> tuple[list[RetrievalPage], frozenset[uuid.UUID]] | EvalSkipReason:
-    """一題的全部下限在同一個唯讀、REPEATABLE READ 交易裡跑（見模組說明）；回（每個下限的結果, 不在
-    `tracked` 範圍的正解 ID）。起點不在 `tracked` 範圍時回跳過的原因。
+) -> tuple[dict[tuple[int, Decimal], RetrievalPage], frozenset[uuid.UUID]] | EvalSkipReason:
+    """一題的全部組 × 全部下限在同一個唯讀、REPEATABLE READ 交易裡跑（見模組說明）；回（每組每個
+    下限的結果, 不在 `tracked` 範圍的正解 ID）。起點不在 `tracked` 範圍時回跳過的原因。
 
     Raises:
         RetrievalAnchorNotFoundError: 找相似論文的起點被排除或看不到。
     """
+    pages: dict[tuple[int, Decimal], RetrievalPage] = {}
     with database.read_only_snapshot_transaction() as connection:
-        if vector is not None:
-            pages = [
-                retrieve(
+        if vectors is not None:
+            for key in keys:
+                setup = setups[key]
+                pages[key] = retrieve(
                     actor,
                     database,
-                    setups[floor],
+                    setup,
                     query=item.question.query,
-                    query_vector=vector,
+                    # 這組實際送出的指示文字轉的那一個（`retrieve` 也會核對）。
+                    query_vector=vectors[setup.embedding.query_instruction],
                     scope=RetrievalScope.TRACKED,
                     filters=filters,
-                    k=setups[floor].retrieval.max_results,
+                    k=setup.retrieval.max_results,
                     connection=connection,
                 )
-                for floor in floors
-            ]
         else:
             assert item.anchor_id is not None
-            pages = [
-                retrieve(
+            for key in keys:
+                setup = setups[key]
+                pages[key] = retrieve(
                     actor,
                     database,
-                    setups[floor],
+                    setup,
                     paper_id=item.anchor_id,
                     scope=RetrievalScope.TRACKED,
                     filters=filters,
-                    k=setups[floor].retrieval.max_results,
+                    k=setup.retrieval.max_results,
                     connection=connection,
                 )
-                for floor in floors
-            ]
             # 起點也要在 tracked 範圍（候選本來就只有 tracked 的論文；審查 M1）。
             if item.anchor_id not in find_counted_paper_ids(actor, connection, [item.anchor_id]):
                 return EvalSkipReason.ANCHOR_NOT_TRACKED

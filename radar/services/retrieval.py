@@ -27,13 +27,15 @@
 - **同一句查詢、不同的設定重跑（評估用，Story 4.4）**：`embed_retrieval_query` 先把查詢驗過、
   轉成向量（記帳與額度和搜尋同一條路），回 `SearchQueryVector`；之後把它當 `query_vector` 和同一
   句 `query` 一起交給 `retrieve`，就不再呼叫 provider（例如 `radar eval search` 用多個相似度下限
-  重跑同一題時，查詢向量只算一次）。`query_vector` 要和這次的 `query`（驗過的字）與
-  `setup.embedding.model_id` 對得上，對不上就丟錯；沒給時行為和原本一樣。
+  重跑同一題時，查詢向量只算一次）。`query_vector` 要和這次的 `query`（驗過的字）、
+  `setup.embedding.model_id` 與 `setup.embedding.query_instruction`（實際送出的指示文字，epic-4c
+  PR A）都對得上，對不上就丟錯；沒給時行為和原本一樣。指示文字也要對：同一句查詢帶不同的指示文字
+  轉出來的向量不同，`radar eval search` 一次比多組指示文字時，用 A 的向量跑 B 的設定會量錯。
   - **只收這個模組算出來的向量**（PR C 審查 H1）：`embed_retrieval_query` 產生物件時用行程內的
-    亂數（`_SEAL_SALT`，只在這個模組）對「查詢字、模型、向量」算一個 HMAC 封條（`seal`）；`retrieve`
-    重算比對，對不上（呼叫端自己建的、`dataclasses.replace` 換過向量的）一律丟錯。所以重用的向量
-    一定是這個行程裡、經過驗字、外送檢查與記帳算出來的。API 不傳這個參數（架構測試
-    `tests/arch/test_query_vector_reuse.py`：只有 `services/evaluation.py` 傳）。
+    亂數（`_SEAL_SALT`，只在這個模組）對「查詢字、模型、指示文字、向量」算一個 HMAC 封條
+    （`seal`）；`retrieve` 重算比對，對不上（呼叫端自己建的、`dataclasses.replace` 換過向量的）一律
+    丟錯。所以重用的向量一定是這個行程裡、經過驗字、外送檢查與記帳算出來的。API 不傳這個參數
+    （架構測試 `tests/arch/test_query_vector_reuse.py`：只有 `services/evaluation.py` 傳）。
 - **呼叫端開好的唯讀交易（評估用，PR C 審查 H2）**：`connection` 給了就在那個交易裡讀（呼叫端要用
   `Database.read_only_snapshot_transaction()` 開），不另開交易；同一題的多個相似度下限因此讀同一份
   資料。給 `connection` 的搜尋一定要同時給 `query_vector`（交易裡不呼叫 provider）。
@@ -96,20 +98,23 @@ class RetrievalSetup:
 _SEAL_SALT: Final = secrets.token_bytes(32)
 
 
-def _seal(text: str, model_id: str, vector: Sequence[float]) -> bytes:
-    return query_vector_seal(_SEAL_SALT, text, model_id, vector)
+def _seal(text: str, model_id: str, instruction: str | None, vector: Sequence[float]) -> bytes:
+    return query_vector_seal(_SEAL_SALT, text, model_id, vector, instruction=instruction)
 
 
 @dataclass(frozen=True, slots=True)
 class SearchQueryVector:
-    """驗過的查詢字串（去掉頭尾空白）與它的查詢向量（`model_id` 這個模型的）。只由
-    `embed_retrieval_query` 產生（帶封條 `seal`）；交給 `retrieve(query_vector=…)` 重用，不再呼叫
-    provider。自己建的物件封條對不上，`retrieve` 不收。"""
+    """驗過的查詢字串（去掉頭尾空白）與它的查詢向量（`model_id` 這個模型、帶 `instruction` 這段
+    指示文字轉的；None＝沒帶指示文字）。只由 `embed_retrieval_query` 產生（帶封條 `seal`）；交給
+    `retrieve(query_vector=…)` 重用，不再呼叫 provider。自己建的物件封條對不上，`retrieve` 不收。"""
 
     text: str
     model_id: str
     vector: tuple[float, ...]
     seal: bytes = field(repr=False)
+    # 放在最後、有預設值：既有的呼叫（含測試故意自己建的假物件）不用改；封條把它算進去，
+    # 預設的 None 對不上真的封條。
+    instruction: str | None = None
 
 
 def embed_retrieval_query(
@@ -122,14 +127,21 @@ def embed_retrieval_query(
         InvalidSearchQueryError: 查詢字串不收（不呼叫 provider）。
         SearchQuotaExhaustedError: Workers AI 今天的額度用完了。
         SearchEmbeddingUnavailableError: 查詢沒能轉成向量（連不上等）。
-        EmbeddingModelMismatchError: provider 的模型和設定不同。
+        EmbeddingModelMismatchError: provider 的模型或指示文字和設定不同（沒送、沒記帳）。
     """
     text = clean_search_query(query, max_length=setup.retrieval.query_max_length)
     log.info("檢索：查詢向量", **query_log_facts(text))
     values = tuple(float(v) for v in _embed_cleaned_query(viewer, database, setup, text))
     model_id = setup.embedding.model_id
+    # `embed_search_query` 送出前已核對 provider 建立時帶的指示文字＝`setup.embedding` 的（不同就
+    # 丟錯、不送；審查 H1），記帳也照它估 token，所以這就是實際送出的指示文字。
+    instruction = setup.embedding.query_instruction
     return SearchQueryVector(
-        text=text, model_id=model_id, vector=values, seal=_seal(text, model_id, values)
+        text=text,
+        model_id=model_id,
+        instruction=instruction,
+        vector=values,
+        seal=_seal(text, model_id, instruction, values),
     )
 
 
@@ -196,8 +208,8 @@ def retrieve(
 
     Raises:
         ValueError: `query` 與 `paper_id` 不是剛好給一個、給了 `query_vector` 卻沒有 `query`
-            （或它和 `query`、設定的模型對不上，或不是 `embed_retrieval_query` 算出來的）、給了
-            `connection` 的搜尋沒有 `query_vector`、`k` 不是正整數或超過
+            （或它和 `query`、設定的模型或指示文字對不上，或不是 `embed_retrieval_query` 算出來
+            的）、給了 `connection` 的搜尋沒有 `query_vector`、`k` 不是正整數或超過
             `RetrievalConfig.max_results`、`offset` 不是非負整數，或 `filters.scope` 和 `scope`
             對不上。
         TypeError: `scope` 是 `demo` 但 `viewer` 不是 `PublicViewer`。
@@ -205,7 +217,8 @@ def retrieve(
         RetrievalAnchorNotFoundError: 找相似論文的起點不存在、看不到或被排除。
         SearchQuotaExhaustedError: Workers AI 今天的額度用完了。
         SearchEmbeddingUnavailableError: 查詢沒能轉成向量（連不上等）。
-        EmbeddingModelMismatchError: provider 的模型和設定不同。
+        EmbeddingModelMismatchError: provider 的模型或建立時帶的指示文字和設定不同（傳 `query`、
+            沒給 `query_vector` 時；沒送任何請求、沒占額度、沒記帳）。
     """
     config = setup.retrieval
     scope = RetrievalScope(scope)
@@ -279,14 +292,21 @@ def _search(
         vector = _embed_cleaned_query(viewer, database, setup, text)
     else:
         # 重用先算好的查詢向量（不呼叫 provider、不記帳）：要是這個模組算的（封條對得上）、
-        # 同一句查詢、同一個模型的。
+        # 同一句查詢、同一個模型、同一段指示文字的。
         if not isinstance(query_vector, SearchQueryVector) or not hmac.compare_digest(
             query_vector.seal,
-            _seal(query_vector.text, query_vector.model_id, query_vector.vector),
+            _seal(
+                query_vector.text,
+                query_vector.model_id,
+                query_vector.instruction,
+                query_vector.vector,
+            ),
         ):
             raise ValueError("query_vector 不是 embed_retrieval_query 算出來的")
         if query_vector.text != text or query_vector.model_id != setup.embedding.model_id:
             raise ValueError("query_vector 和這次的 query 或設定的模型對不上")
+        if query_vector.instruction != setup.embedding.query_instruction:
+            raise ValueError("query_vector 和這次設定的指示文字（query_instruction）對不上")
         vector = query_vector.vector
     with _reading(database, connection) as reading:
         snapshot = find_latest_published_snapshot(SystemViewer(), reading)
