@@ -1194,6 +1194,8 @@ def _spy_pages(
         limit: int,
         lock: bool = False,
     ) -> Any:
+        # 分頁壞成不往下讀時讓測試失敗，而不是一直讀下去（13 篇每頁 1 篇是 14 次）。
+        assert len(calls) < 50, "讀太多頁：分頁沒有往下走"
         page = original(viewer, connection, after_id=after_id, limit=limit, lock=lock)
         calls.append((after_id, limit, lock, [facts.paper_id for facts in page]))
         return page
@@ -1293,20 +1295,22 @@ def test_batch_size_must_be_a_positive_integer(
 # --- 套用期間成員加文獻庫不用等（Gemini PR177-test 2、ADR-0065）------------------------------
 
 
+@pytest.mark.parametrize("pause_at", ["update_papers_out_of_scope", "create_audit_event"])
 def test_a_member_adds_the_paper_to_a_library_while_apply_rescope_holds_it(
-    db: TestDatabase, database: Database, monkeypatch: pytest.MonkeyPatch
+    db: TestDatabase, database: Database, monkeypatch: pytest.MonkeyPatch, pause_at: str
 ) -> None:
     """套用讀完（論文列已用 `FOR NO KEY UPDATE` 鎖住）、還沒 commit 時，另一條連線把那一篇加進成員的
-    文獻庫：外鍵檢查拿的 `FOR KEY SHARE` 和它不衝突，不等鎖就完成。判斷「沒被擋」用那條連線自己的
-    `lock_timeout`（1 秒）：被擋就丟「拿不到鎖」的錯、測試失敗；不是固定等幾秒。另外用 `FOR UPDATE
-    NOWAIT` 確認套用那時真的鎖著這一篇（不然「沒被擋」證明不了什麼）。"""
+    文獻庫。停在兩個地方各一次：改 `in_scope` 之前，以及改完、寫稽核之前（UPDATE 本身拿的鎖也不能擋
+    外鍵檢查）。外鍵檢查拿的 `FOR KEY SHARE` 和它不衝突，不等鎖就完成。判斷「沒被擋」用那條連線
+    自己的 `lock_timeout`（1 秒）：被擋就丟「拿不到鎖」的錯、測試失敗；不是固定等幾秒。另外用
+    `FOR UPDATE NOWAIT` 確認套用那時真的鎖著這一篇（不然「沒被擋」證明不了什麼）。"""
     # JAIS 名下、DOI 是 AIS 別本期刊的：照正式前綴會被標掉。
     paper_id = _paper(database, 1, JAIS, "10.17705/1cais.1")
     member = allow_member(
         SYSTEM, database, email="rescope.library@example.org", display_name="測試乙"
     )
     viewer = MemberViewer(member_id=member.member_id, is_admin=False)
-    entered, release = _pause_before(monkeypatch, "update_papers_out_of_scope")
+    entered, release = _pause_before(monkeypatch, pause_at)
     other = Database(db.app_url, connect_timeout=5, pool_size=1)
     rescope = _Background(lambda: apply_rescope(SYSTEM, database, scope=REAL_SCOPE))
     rescope.start()
