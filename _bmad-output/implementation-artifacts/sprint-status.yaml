@@ -189,6 +189,8 @@ actual_hours:
   - {round: epic-3o, stories: "前端小修：409 清草稿、手機篩選底部列蓋住焦點（PR 168、169，不是 Story）", estimate_h: null, elapsed_h: 1.5, kevin_h_low: 0.15, kevin_h_high: 0.2, rough: true}
   - {round: epic-4b, stories: "後端小修六件（PR 170～175，不是 Story）", estimate_h: null, elapsed_h: 3, kevin_h_low: 0.15, kevin_h_high: 0.2, rough: true}
   - {round: "epic-4d＋epic-4d2", stories: "DOI 不符合期刊前綴的論文標成不算數、radar rescope 試跑／套用（PR 177，不是 Story）", estimate_h: null, elapsed_h: 3.5, kevin_h_low: 0.5, kevin_h_high: 0.7, rough: true}
+  - {round: epic-3p, stories: "前端小修：409 後焦點、手機篩選外框與手指點完也捲、偶發失敗的測試、minimatch 警告（PR 179～182，不是 Story）", estimate_h: null, elapsed_h: 2.5, kevin_h_low: 0.15, kevin_h_high: 0.2, rough: true}
+  - {round: epic-4e, stories: "後端小修：查詢向量收到 200 但內容不能用記成 unreachable（PR 183，不是 Story；另一件照規則停下沒開 PR）", estimate_h: null, elapsed_h: 3, kevin_h_low: 0.1, kevin_h_high: 0.1, rough: true}
 
 generated: 11-14-2026 03:46
 last_updated: 11-17-2026 03:10
