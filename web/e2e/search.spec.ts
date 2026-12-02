@@ -716,21 +716,29 @@ test.describe("search: filters", () => {
 });
 
 test.describe("search: page shape", () => {
-  test("there is no search box, no example queries and no title-only sentence", async ({ page }) => {
-    // 驗收條件第一段第一條（epics.md 3.14、AR-67 的「找論文（3）」那一列）：Epic 3 的找論文沒有搜尋框、例句、
-    // 「沒有摘要的論文只比對標題…」那一句與「依相關度排序」（審查 A-2）。字不寫在測試裡（AD-21），改驗結構：
-    // 沒有任何輸入框；「找到 N 篇」那一行只有這一句（EXPERIENCE 那一句接在它後面）；右邊是「依年份排序」。
+  test("without a query: one search box, examples only at the start, no title-only sentence, sorted by year", async ({ page }) => {
+    // Story 4.2 起有搜尋框（原本這一條驗 Epic 3 的「沒有搜尋框」，epics.md 3.14、AR-67；Kevin 2026-12-02 准改成現在的樣子）。
+    // 沒有搜尋的字（從條件進來）時：只有一個輸入框（搜尋框）、一個搜尋表單；「找到 N 篇」那一行只有這一句，
+    // 「沒有摘要的論文只比對標題…」不出現；右邊是「依年份排序」；沒有例句（例句只在還沒搜尋、沒有任何條件時）。
     await openSearch(page, "?topic=e_commerce");
     const total = expectedTotal("topic=e_commerce");
     await expect(rows(page)).toHaveCount(total);
-    await expect(page.getByRole("searchbox")).toHaveCount(0);
-    await expect(page.getByRole("textbox")).toHaveCount(0);
-    await expect(page.locator("main form")).toHaveCount(0);
+    await expect(page.getByRole("textbox")).toHaveCount(1);
+    await expect(page.getByRole("textbox")).toHaveAttribute("placeholder", text("search:search.box.placeholder"));
+    await expect(page.locator("main form")).toHaveCount(1);
+    await expect(page.locator("main").getByRole("search")).toHaveCount(1);
+    await expect(page.locator("[data-search-examples]")).toHaveCount(0);
+    await expect(page.locator("[data-title-only]")).toHaveCount(0);
     await expect(page.locator("main").getByRole("heading", { level: 2 })).toHaveText(foundText(total));
     await expect(page.locator("main").getByText(text("search:search.results.byYear"), { exact: true })).toBeVisible();
-    // 起始狀態沒有例句：只有標題、「看全部 N 篇」與論文列的連結；按鈕只有論文列的「加入我的文獻庫」（Story 3.17）
-    // 與已加入那幾列的「移出」（第二版，EXPERIENCE.md「Kevin 的決定」第 87 項）。
+    // 起始狀態（還沒搜尋）：搜尋框下面三個例句（在「本週新增」那一塊外面）；那一塊照舊只有標題、「看全部 N 篇」與論文列的連結，
+    // 按鈕只有論文列的「加入我的文獻庫」（Story 3.17）與已加入那幾列的「移出」（第二版，EXPERIENCE.md「Kevin 的決定」第 87 項）。
     await openSearch(page);
+    await expect(page.locator("[data-search-example]")).toHaveText([
+      text("search:search.example.trust"),
+      text("search:search.example.erp"),
+      text("search:search.example.supplyChain"),
+    ]);
     const start = page.locator("[data-state='start']");
     await expect(rows(page)).toHaveCount(START_ROWS);
     // 按鈕從假資料算（E1，Kevin 2026-11-20）：起始的 3 篇，不在我的文獻庫的各一個「加入我的文獻庫」、在的各一個「移出」，照列的順序。
@@ -743,7 +751,7 @@ test.describe("search: page shape", () => {
     );
     const rowLinks = await start.locator("[data-paper-row]").getByRole("link").count();
     await expect(start.getByRole("link")).toHaveCount(rowLinks + 1);
-    await expect(page.getByRole("textbox")).toHaveCount(0);
+    await expect(page.getByRole("textbox")).toHaveCount(1);
   });
 
   test("phone: 'open full text' stays at the right end of the row before and after adding to my library", async ({ page }) => {

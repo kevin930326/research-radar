@@ -22,6 +22,10 @@
 // Story 3.12 加上回報錯誤的端點（POST /api/v1/papers/{id}/summary-reports）：中文重點是 ready、欄位是四欄之一、說明去掉前後空白
 // 後有字而且最多 100 個 code point 才收（否則 422）；送來的 zh_summary_id 不是那一篇現在的那一筆就 409 summary_changed（ADR-0064）；
 // 收下後那一篇的 reported_fields 多這一欄（照四欄的順序），回中文重點區塊，之後的論文頁也照這個回。寫入同樣要帶預期成員。
+// Story 4.2 加上搜尋（清單的 q）：查詢字去掉頭尾空白後是空的、超過 500 字（config/retrieval.yaml 的 query_max_length）、
+// 有控制字元 → 422 request_invalid（同後端 clean_search_query 的簡化版）；其他照「標題（不分大小寫）含查詢字的每一個詞」篩，
+// 再套範圍與篩選；順序是假清單本來的順序（當作相關度，測試資料可以預期）。state.search 改成 quota／unavailable
+// 時，帶 q 的請求回 503 search_quota_exhausted／search_embedding_unavailable（額度用完、向量服務連不上）。
 // 其他 /api/ 路徑不處理（交給後面的 route 或預設行為）。
 import type { Page, Route } from "@playwright/test";
 
@@ -79,6 +83,28 @@ export const LIST_FIXTURES = listFixtures as unknown as ListFixtures;
 /** 追蹤範圍的第一年（同 config/journals.yaml 的 start_year）：更早的年份後端回 422。 */
 const START_YEAR = 2016;
 
+/** 搜尋的查詢字最多幾個字（同 config/retrieval.yaml 的 query_max_length）。 */
+export const QUERY_MAX_LENGTH = 500;
+
+/**
+ * 搜尋（q）的簡化版：不收的查詢字是 null（422）；收的話回「標題要含的詞」（小寫、以空白切開）。
+ * 沒有 q 是空陣列（不篩）。
+ */
+function queryWords(query: URLSearchParams): string[] | null {
+  const raw = query.get("q");
+  if (raw === null) return [];
+  // 控制字元（C0、DEL、C1）不收。
+  if ([...raw].some((char) => {
+    const code = char.codePointAt(0)!;
+    return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+  })) {
+    return null;
+  }
+  const text = raw.trim();
+  if (text === "" || [...text].length > QUERY_MAX_LENGTH) return null;
+  return text.toLowerCase().split(/\s+/);
+}
+
 /**
  * 依網址參數篩選假清單（後端的簡化版，ADR-0050）：期刊、年份多選是「或」，主題、方法預設「或」、*_match=all 時「且」（Story 3.20；unclassified 是沒有主題），
  * 範圍 lab／personal 只留標了的列；依年份新到舊。年份早於追蹤範圍、不認得的期刊／主題／方法代號是 null（422，
@@ -105,9 +131,12 @@ export function filterListRows(
   if (!known(names.journals, journals) || !known(names.topics, topics, ["unclassified"]) || !known(names.methods, methods)) {
     return null;
   }
+  const words = queryWords(query);
+  if (words === null) return null;
   return rows
     .filter(
       (entry) =>
+        words.every((word) => entry.row.title.toLowerCase().includes(word)) &&
         (journals.length === 0 || journals.includes(entry.row.journal ?? "")) &&
         (years.length === 0 || years.includes(entry.row.publication_year ?? 0)) &&
         (topics.length === 0 ||
@@ -118,7 +147,8 @@ export function filterListRows(
         (query.get("this_week") !== "true" || entry.this_week) &&
         (scope === "tracked" || (scope === "lab" ? entry.lab : (library?.includes(entry.row.id) ?? entry.personal))),
     )
-    .sort((a, b) => (b.row.publication_year ?? 0) - (a.row.publication_year ?? 0));
+    // 搜尋（q）時照相關度排：假清單的順序當作相關度的順序（不改）；沒有 q 照舊依年份新到舊。
+    .sort((a, b) => (query.has("q") ? 0 : (b.row.publication_year ?? 0) - (a.row.publication_year ?? 0)));
 }
 
 /** 論文頁假資料的一篇換成論文列（加入我的文獻庫時用；論文頁的論文不一定在假清單裡）。 */
@@ -245,6 +275,8 @@ export interface ApiMockState {
   list: "ok" | "failed" | "expired";
   /** 找論文：設了就等它 resolve 才回清單（看載入中的骨架、「載入中…」）。 */
   listGate: Promise<void> | null;
+  /** 搜尋（清單帶 q 的請求）：成功／今天的額度用完（503 search_quota_exhausted）／向量服務連不上（503 search_embedding_unavailable）。 */
+  search: "ok" | "quota" | "unavailable";
   /** client-config 回的設定（預設是 fixtures/paper-list.json 的；測試可以換一頁幾篇）。 */
   clientConfig: ClientConfig;
   /** 找論文的假清單（預設是 fixtures/paper-list.json 的每一列；測試可以換成別的）。 */
@@ -335,6 +367,7 @@ export function createApiState(): ApiMockState {
     displayNames: "ok",
     list: "ok",
     listGate: null,
+    search: "ok",
     clientConfig: LIST_FIXTURES.clientConfig,
     listRows: LIST_FIXTURES.rows,
     libraries: {
@@ -392,6 +425,7 @@ const TITLES: Record<number, string> = {
   409: "Conflict",
   422: "Unprocessable Entity",
   500: "Internal Server Error",
+  503: "Service Unavailable",
 };
 const ERROR_CODES: Record<number, string> = { 401: "not_authenticated", 404: "not_found", 500: "internal_error" };
 
@@ -551,6 +585,8 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       if (mismatch !== null) return problem(route, ...mismatch);
       if (state.list === "failed") return problem(route, 500, "internal_error");
       if (answer === null) return problem(route, 422, "request_invalid");
+      if (url.searchParams.has("q") && state.search === "quota") return problem(route, 503, "search_quota_exhausted");
+      if (url.searchParams.has("q") && state.search === "unavailable") return problem(route, 503, "search_embedding_unavailable");
       return json(route, answer);
     }
     if (method === "GET" && path === "/api/v1/library") {

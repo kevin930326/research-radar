@@ -3,6 +3,18 @@
     "page": {
       "title": "找論文"
     },
+    "box": {
+      "placeholder": "用一句話描述想找的論文",
+      "label": "搜尋論文",
+      "clear": "清除文字",
+      "submit": "搜尋"
+    },
+    "example": {
+      "label": "例如",
+      "trust": "平台上的信任",
+      "erp": "ERP 導入失敗的原因",
+      "supplyChain": "AI 對供應鏈決策的影響"
+    },
     "scope": {
       "tracked": "所有追蹤期刊",
       "lab": "實驗室文獻庫",
@@ -50,7 +62,10 @@
       "shown": "已顯示 {{shown}}／{{total}}",
       "more": "再載入 {{count}} 篇",
       "loadingMore": "載入中…",
-      "loading": "載入中"
+      "loading": "載入中",
+      "titleOnly": "沒有摘要的論文只比對標題，可能排在後面或找不到",
+      "byRelevance": "依相關度排序",
+      "searching": "搜尋中"
     },
     "empty": {
       "noMatch": "沒有符合的論文",
@@ -70,6 +85,11 @@
       "addLabel": "加入我的文獻庫：{{title}}",
       "remove": "移出",
       "removeLabel": "移出我的文獻庫：{{title}}"
+    },
+    "none": {
+      "message": "找不到相關的論文",
+      "hint": "換個說法、改用英文，或放寬期刊與年份",
+      "titleOnly": "沒有摘要的論文只比對標題。"
     }
   }
 }

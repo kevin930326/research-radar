@@ -253,3 +253,40 @@ describe("AIS core journals", () => {
     expect(AIS_CORE_JOURNALS).toEqual(["misq", "isr", "jmis", "jais", "ejis", "isj", "jit", "jsis", "dss", "im", "io"]);
   });
 });
+
+// Story 4.2：搜尋的一句話（q）寫進網址、和篩選一起送出、「清除篩選」不拿掉它。
+describe("search query in the URL", () => {
+  it("keeps the query trimmed and drops an empty one", () => {
+    expect(validateSearchParams({ q: "  platform trust " }, 2026)).toEqual({ q: "platform trust" });
+    expect(validateSearchParams({ q: "   " }, 2026).q).toBeUndefined();
+    expect(validateSearchParams({ q: "" }, 2026).q).toBeUndefined();
+  });
+
+  it("turns values the router parsed as numbers or booleans back into text and ignores other shapes", () => {
+    // TanStack Router 把 ?q=2020、?q=true 先轉成數字、布林。
+    expect(validateSearchParams({ q: 2020 }, 2026).q).toBe("2020");
+    expect(validateSearchParams({ q: true }, 2026).q).toBe("true");
+    expect(validateSearchParams({ q: ["a"] }, 2026).q).toBeUndefined();
+    expect(validateSearchParams({ q: { a: 1 } }, 2026).q).toBeUndefined();
+    expect(validateSearchParams({ q: null }, 2026).q).toBeUndefined();
+  });
+
+  it("keeps markup-looking text as plain text (the page shows it only as an input value)", () => {
+    expect(validateSearchParams({ q: "<img src=x onerror=alert(1)>" }, 2026).q).toBe("<img src=x onerror=alert(1)>");
+  });
+
+  it("is sent together with the scope and the filters", () => {
+    expect(toApiParams({ q: "trust", scope: "lab", topic: "erp", from: 2025, to: 2026, shown: 40 })).toEqual({
+      q: "trust",
+      scope: "lab",
+      topic: ["erp"],
+      year: [2025, 2026],
+    });
+  });
+
+  it("is not the start state, and clearing the filters keeps it", () => {
+    expect(isStart({ q: "trust" })).toBe(false);
+    expect(clearConditions({ q: "trust", scope: "lab", topic: "erp", this_week: true, shown: 40 })).toEqual({ q: "trust", scope: "lab" });
+    expect(appliedFilterCount({ q: "trust" })).toBe(0);
+  });
+});

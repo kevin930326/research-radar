@@ -48,6 +48,12 @@ const MAX_VALUES = 50;
 
 /** 找論文的網址參數（路由驗證過的）。省略的欄位是「沒有這個條件」。 */
 export interface SearchParams {
+  /**
+   * 搜尋框送出的一句話（Story 4.2；去掉頭尾空白，空的就省略）。和範圍、篩選一起作用；不算「篩選條件」：
+   * 「清除篩選」不拿掉它（設計稿 search.html 的「清除篩選」只清選單與條件標籤，搜尋框的字留著）。
+   * 這是使用者輸入：只當純文字顯示、原樣送給後端驗（不收的字後端回 422），前端不寫進日誌。
+   */
+  q?: string;
   /** 範圍：省略是所有追蹤期刊。 */
   scope?: Exclude<PaperListScope, "tracked">;
   /** 期刊代號，逗號分隔（多選）。 */
@@ -83,6 +89,16 @@ function keyList(value: unknown): string[] {
   return [...new Set(keys)].slice(0, MAX_VALUES);
 }
 
+/**
+ * 網址上的 `q`：路由會把看起來像數字、true／false 的值先轉成數字或布林（`?q=2020`），轉回字串；
+ * 其他型別（陣列、物件、null）不認得。去掉頭尾空白後是空的就省略。
+ */
+function queryValue(value: unknown): string | undefined {
+  const text = typeof value === "string" ? value : typeof value === "number" || typeof value === "boolean" ? String(value) : "";
+  const trimmed = text.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
 function yearValue(value: unknown): number | undefined {
   const year = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
   return Number.isInteger(year) && year >= 1 && year <= 9999 ? year : undefined;
@@ -104,6 +120,7 @@ export function validateSearchParams(search: Record<string, unknown>, currentYea
     from !== undefined && to !== undefined && TRACKING_START_YEAR <= from && from <= to && to <= currentYear;
   const shown = typeof search.shown === "number" && Number.isInteger(search.shown) ? search.shown : undefined;
   return tidyMatch({
+    q: queryValue(search.q),
     scope: scope === "tracked" ? undefined : scope,
     journal: journal.length > 0 ? journal.join(",") : undefined,
     from: hasYears ? from : undefined,
@@ -212,9 +229,9 @@ export function hasConditions(params: SearchParams): boolean {
   );
 }
 
-/** 「還沒有任何條件」（Epic 3 版的「空的：還沒搜尋」）：所有追蹤期刊、沒有任何條件，列本週新增。 */
+/** 「空的：還沒搜尋」：沒有搜尋的字、所有追蹤期刊、沒有任何條件，列三個例句與本週新增。 */
 export function isStart(params: SearchParams): boolean {
-  return params.scope === undefined && !hasConditions(params);
+  return params.q === undefined && params.scope === undefined && !hasConditions(params);
 }
 
 /** 有幾個篩選選單有選（手機「篩選 · N」）：期刊、年份、主題各算一項。 */
@@ -222,9 +239,12 @@ export function appliedFilterCount(params: SearchParams): number {
   return [params.journal, params.from, params.topic].filter((value) => value !== undefined).length;
 }
 
-/** 拿掉期刊、年份、主題與帶進來的條件（方法、本週新增；「清除篩選」）；範圍留著。 */
+/**
+ * 拿掉期刊、年份、主題與帶進來的條件（方法、本週新增；「清除篩選」）；範圍與搜尋的字留著
+ * （設計稿 search.html 的「清除篩選」只清選單與條件標籤，不動搜尋框）。
+ */
 export function clearConditions(params: SearchParams): SearchParams {
-  return { scope: params.scope };
+  return { scope: params.scope, q: params.q };
 }
 
 /** 從…到…的每一年（API 的年份是多值「或」）。 */
@@ -250,6 +270,7 @@ export function toApiParams(params: SearchParams): ListPapersParams {
   if (tidy.method_match === "all") api.method_match = "all";
   if (params.this_week === true) api.this_week = true;
   if (params.scope !== undefined) api.scope = params.scope;
+  if (params.q !== undefined) api.q = params.q;
   return api;
 }
 
