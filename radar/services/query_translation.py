@@ -14,7 +14,9 @@
   （`query_translate_wait_timeout`）、照原文繼續，還沒開始的翻譯工作取消。翻譯那條執行緒自己也
   知道截止時間（閘門的 `deadline`）：排到時已經過了就不碰資料庫、不呼叫；建完 run 要呼叫前過了
   也不呼叫；模型晚於截止才回來，run 記 `query_translate_late`（帳照記）。排不進執行緒池或取結果時
-  出錯也照原文繼續（`query_translate_error`）。行程收工時 `shutdown_translation_pool` 關池。
+  出錯也照原文繼續（`query_translate_error`）。翻譯工作要等搜尋那一邊確認「送出成功」才會碰資料庫、
+  呼叫模型（`_Ticket`：執行緒起不來時工作可能已經排進池子，之後被別的執行緒撿去做；Codex 複查 N2）。
+  行程收工時 `shutdown_translation_pool` 關池，之後再也不收新的翻譯（Codex 複查 N1）。
 - **翻頁不重翻**：行程內的小快取（`_TranslationCache`：最多 `CACHE_MAX_ENTRIES` 筆、每筆存活
   `CACHE_TTL_SECONDS` 秒），鍵是行程內亂數的 HMAC
   （`domain/fingerprints.query_translation_cache_key`），值只有翻譯或失敗代碼，不存查詢原文；
@@ -36,7 +38,6 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -202,12 +203,28 @@ _CACHE: Final = _TranslationCache()
 
 _executor: ThreadPoolExecutor | None = None
 _executor_lock: Final = threading.Lock()
+# 收工了（`shutdown_translation_pool` 在鎖裡設）：之後 `_pool()` 一律丟錯、不再建新池，翻譯專用的
+# provider 才能安心關（Codex 複查 N1）。
+_closed = False
+
+
+class TranslationPoolClosedError(RuntimeError):
+    """行程正在收工，翻譯的執行緒池不再收新工作（搜尋照原文繼續）。"""
+
+    def __init__(self) -> None:
+        super().__init__("翻譯的執行緒池已經關了")
 
 
 def _pool() -> ThreadPoolExecutor:
-    """翻譯用的執行緒池（第一次要翻時才建；關著翻譯的行程永遠不建）。"""
+    """翻譯用的執行緒池（第一次要翻時才建；關著翻譯的行程永遠不建）。
+
+    Raises:
+        TranslationPoolClosedError: 已經收工（`shutdown_translation_pool` 之後）。
+    """
     global _executor
     with _executor_lock:
+        if _closed:
+            raise TranslationPoolClosedError()
         if _executor is None:
             _executor = ThreadPoolExecutor(
                 max_workers=MAX_WORKERS, thread_name_prefix="query-translate"
@@ -216,6 +233,41 @@ def _pool() -> ThreadPoolExecutor:
 
 
 # --- 翻譯 -------------------------------------------------------------------------------------
+
+
+class _Ticket:
+    """一件翻譯工作「送出成功了沒」：`submit` 回來（成功或丟錯）時由搜尋那一邊決定，翻譯工作
+    開始時先等它。`ThreadPoolExecutor.submit` 會先把工作排進佇列、再起執行緒；執行緒起不來時
+    `submit` 丟錯，工作卻留在佇列裡，之後被別的執行緒撿去做。搜尋那一邊這時已經照原文繼續，所以
+    這件工作要放棄、不碰資料庫、不呼叫模型（Codex 複查 N2）。"""
+
+    def __init__(self) -> None:
+        self._decided = threading.Event()
+        self._accepted = False
+
+    def decide(self, *, accepted: bool) -> None:
+        self._accepted = accepted
+        self._decided.set()
+
+    def accepted(self, deadline: float) -> bool:
+        """等搜尋那一邊決定（最多等到截止時間）；回這件工作能不能做。"""
+        decided = self._decided.wait(max(0.0, deadline - time.monotonic()))
+        return decided and self._accepted
+
+
+def _ticketed_job(
+    ticket: _Ticket,
+    database: Database,
+    setup: QueryTranslationSetup,
+    config: RetrievalConfig,
+    query: str,
+    deadline: float,
+) -> QueryTranslation:
+    """執行緒池裡跑的翻譯工作：送出確認成功才翻；沒有（`submit` 丟錯）就放棄，不碰資料庫、不呼叫、
+    不寫「翻譯：結束」（搜尋那一邊已經記了 `query_translate_error`）。"""
+    if not ticket.accepted(deadline):
+        return _make(query, None, ErrorCode.QUERY_TRANSLATE_ERROR)
+    return translate_query(database, setup, config, query, deadline=deadline)
 
 
 def translate_query(
@@ -318,30 +370,49 @@ def translate_alongside[T](
         _log_used(query, translation, cached=False)
         return work(), translation
     deadline = time.monotonic() + float(config.query_translate_timeout_seconds)
-    future: Future[QueryTranslation] | None
+    future: Future[QueryTranslation] | None = None
+    ticket = _Ticket()
     try:
-        future = _pool().submit(translate_query, database, setup, config, query, deadline=deadline)
+        future = _pool().submit(_ticketed_job, ticket, database, setup, config, query, deadline)
     except Exception as exc:
-        # 排不進執行緒池（執行緒起不來、行程正在關）：照原文繼續（Codex 審查 H1）。
+        # 排不進執行緒池（執行緒起不來、行程正在關）：照原文繼續（Codex 審查 H1）。工作可能已經排進
+        # 佇列，由 ticket 叫它放棄（Codex 複查 N2）。
         log.error("翻譯排不進執行緒池，照原文繼續", error_type=type(exc).__name__)
-        future = None
+    finally:
+        ticket.decide(accepted=future is not None)
     value = work()
     if future is None:
         translation = _make(query, None, ErrorCode.QUERY_TRANSLATE_ERROR)
     else:
-        try:
-            translation = future.result(timeout=max(0.0, deadline - time.monotonic()))
-        except FutureTimeoutError:
-            # 還沒開始的就取消（不再借資料庫連線；Codex 審查 M3）；已經開始的照樣做完、自己記帳。
-            future.cancel()
-            translation = _make(query, None, ErrorCode.QUERY_TRANSLATE_WAIT_TIMEOUT)
-        except Exception as exc:
-            # 取結果時的其他錯（被取消、翻譯那邊非預期地丟錯）：照原文繼續（Codex 審查 H1）。
-            log.error("拿翻譯結果時出了非預期的錯，照原文繼續", error_type=type(exc).__name__)
-            translation = _make(query, None, ErrorCode.QUERY_TRANSLATE_ERROR)
+        translation = _wait_for(future, query, deadline)
     _CACHE.put(query, translation)
     _log_used(query, translation, cached=False)
     return value, translation
+
+
+def _wait_for(future: Future[QueryTranslation], query: str, deadline: float) -> QueryTranslation:
+    """最多等到截止時間拿翻譯結果。`Future.result` 等不到與工作自己丟的內建 `TimeoutError` 是同一個
+    例外類別，要分開：工作做完、而且丟出的就是它自己的例外，才算工作出錯（`query_translate_error`），
+    其他才是等不到（Codex 複查 N3）。"""
+    try:
+        return future.result(timeout=max(0.0, deadline - time.monotonic()))
+    except TimeoutError as exc:
+        if not _raised_by_job(future, exc):
+            # 還沒開始的就取消（不再借資料庫連線；Codex 審查 M3）；已經開始的照樣做完、自己記帳。
+            future.cancel()
+            return _make(query, None, ErrorCode.QUERY_TRANSLATE_WAIT_TIMEOUT)
+        error: Exception = exc
+    except Exception as exc:
+        error = exc
+    # 取結果時的其他錯（被取消、翻譯那邊非預期地丟錯，含它自己的 `TimeoutError`）：照原文繼續
+    # （Codex 審查 H1）。
+    log.error("拿翻譯結果時出了非預期的錯，照原文繼續", error_type=type(error).__name__)
+    return _make(query, None, ErrorCode.QUERY_TRANSLATE_ERROR)
+
+
+def _raised_by_job(future: Future[QueryTranslation], error: TimeoutError) -> bool:
+    """`error` 是不是工作自己丟的（工作已做完、沒被取消，而且它的例外就是這一個）。"""
+    return future.done() and not future.cancelled() and future.exception(timeout=0) is error
 
 
 def _log_used(query: str, translation: QueryTranslation, *, cached: bool) -> None:
@@ -355,10 +426,12 @@ def _log_used(query: str, translation: QueryTranslation, *, cached: bool) -> Non
 
 def shutdown_translation_pool() -> None:
     """行程收工時關翻譯的執行緒池（api 的啟停流程呼叫；Codex 審查 M4）：還沒開始的工作取消、正在
-    做的（呼叫模型、記帳）等它做完。沒建過池就什麼都不做。之後再要翻會建新的池（正常收工時已經
-    不收新請求，不會發生）。"""
-    global _executor
+    做的（呼叫模型、記帳）等它做完。先在鎖裡標「已經收工」，之後（包括收尾期間還在跑的請求）一律
+    不再建新池、不再收新的翻譯，搜尋照原文繼續（`query_translate_error`）；所以這個函式回來之後，
+    不會再有翻譯工作用到翻譯專用的 provider（Codex 複查 N1）。沒建過池就只標記。"""
+    global _executor, _closed
     with _executor_lock:
+        _closed = True
         pool, _executor = _executor, None
     if pool is not None:
         pool.shutdown(wait=True, cancel_futures=True)

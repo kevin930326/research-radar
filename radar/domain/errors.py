@@ -138,6 +138,9 @@ class ErrorCode(StrEnum):
     QUERY_TRANSLATE_ERROR = "query_translate_error"
     # 翻譯成功，但英文翻譯沒能轉成向量（額度用完、連不上）：向量腿退回用原文的向量
     QUERY_TRANSLATE_ENGLISH_VECTOR_UNAVAILABLE = "query_translate_english_vector_unavailable"
+    # `vector_query=both` 兩個向量的檢索 SQL 遇到查詢逾時（`statement_timeout`）：在新的交易裡改用
+    # 原文的向量重查一次（Codex 複查 H2'）
+    QUERY_TRANSLATE_BOTH_QUERY_TIMEOUT = "query_translate_both_query_timeout"
 
     # Batch 送出（`radar/services/llm_batches.py`，Story 2.9、ADR-0041）
     # 送出前重建請求，和規劃時記的 run 鍵對不上（摘要、prompt 版本、模型或設定版本變了，或論文

@@ -233,10 +233,18 @@ def _is_cjk(char: str) -> bool:
     )
 
 
+# 半形的濁點、半濁點（`ﾞ`、`ﾟ`）：Unicode 把它們歸成修飾字母（Lm），但單獨出現時只是符號，不算文字
+# （Codex 複查 N5）。
+_HALFWIDTH_SOUND_MARKS: Final = frozenset({0xFF9E, 0xFF9F})
+
+
 def _is_kana_or_hangul(char: str) -> bool:
     """假名或諺文的「文字」：區段裡的標點與符號（例如 `・`、`゠`、半形的 `｡`、`･`）和組合用的濁點
-    不算，只算 Unicode 類別是字母（`L` 開頭，含長音符號 `ー`）的字（Codex 審查 M11）。"""
+    不算，只算 Unicode 類別是字母（`L` 開頭，含長音符號 `ー`）的字（Codex 審查 M11）；半形的濁點、
+    半濁點也不算（Codex 複查 N5）。"""
     code = ord(char)
+    if code in _HALFWIDTH_SOUND_MARKS:
+        return False
     in_block = (
         0x3040 <= code <= 0x30FF  # 平假名、片假名
         or 0x31F0 <= code <= 0x31FF  # 片假名擴充

@@ -49,7 +49,9 @@
   向量、`english` 用英文翻譯轉的向量、`both` 兩個都查（同一條向量腿裡每篇取比較小的距離，
   `repo/retrieval.search_papers` 的 `extra_vector`）。英文向量在翻譯回來之後才轉（額度、記帳和
   原文同一條路；向量腿權重是 0 時不轉）；轉不成（任何一種錯誤）就退回原文的向量（日誌記
-  `query_translate_english_vector_unavailable`）。
+  `query_translate_english_vector_unavailable`）。`both` 兩個向量的 SQL 遇到查詢逾時
+  （`statement_timeout`）時，在新的交易裡改用原文的向量重查一次（日誌記
+  `query_translate_both_query_timeout`；只限自己開交易的搜尋，評估給的交易不重查）。
   翻譯失敗、沒翻或關著：和原本一模一樣（全文腿用原文、只用原文的向量；關著時 `search_papers`
   收到的參數和原本逐欄一樣，不建執行緒、不呼叫模型）。翻譯結果只當查詢字（參數綁定），不回給呼叫端、
   不進日誌。翻譯失敗不丟錯。
@@ -69,6 +71,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from typing import Final, Literal, overload
 
 import structlog
@@ -388,6 +391,10 @@ def _search(
                 vector = english
             elif config.vector_query is VectorQuery.BOTH:
                 extra_vector = english
+    if extra_vector is not None and connection is None:
+        return _search_two_vectors(
+            viewer, database, setup, vector, extra_vector, text_query, scope, filters
+        )
     with _reading(database, connection) as reading:
         snapshot = find_latest_published_snapshot(SystemViewer(), reading)
         current_snapshot_id = None if snapshot is None else snapshot.id
@@ -426,6 +433,77 @@ def _search(
                 text_match=config.text_match,
                 extra_vector=extra_vector,
             )
+    return matches, snapshot
+
+
+def _search_two_vectors(
+    viewer: Viewer,
+    database: Database,
+    setup: RetrievalSetup,
+    vector: Sequence[float],
+    extra_vector: Sequence[float],
+    text_query: str,
+    scope: RetrievalScope,
+    filters: PaperListFilters,
+) -> tuple[list[FusedMatch], Snapshot | None]:
+    """`vector_query=both`、自己開交易（API）的搜尋：兩個向量的 SQL 比原本重，遇到查詢逾時
+    （`statement_timeout`，`Database.is_query_canceled`）就在**新的交易**裡改用原文的向量重查一次
+    （全文腿照樣用英文，＝`vector_query=original` 的結果），記 warning（結果代碼與錯誤類別，
+    不記查詢字；Codex 複查 H2'）。其他錯誤照舊往外丟。快照與排名出自同一個交易（重查時兩個都
+    重讀），可見範圍、範圍、篩選和第一次一樣。重查的參數和沒給 `extra_vector` 時逐欄一樣。
+
+    評估（呼叫端給了交易）不走這裡：那個交易被取消後不能再用，而且量測不該默默換成另一種查法。"""
+    try:
+        return _fused_search(
+            viewer, database, setup, vector, text_query, scope, filters, extra_vector=extra_vector
+        )
+    except Exception as exc:
+        if not Database.is_query_canceled(exc):
+            raise
+        # 例外訊息可能含連線資訊或 SQL，只記類別名稱。
+        log.warning(
+            "檢索：兩個向量的查詢逾時，改用原文的向量重查",
+            outcome=ErrorCode.QUERY_TRANSLATE_BOTH_QUERY_TIMEOUT.value,
+            error_type=type(exc).__name__,
+        )
+    return _fused_search(viewer, database, setup, vector, text_query, scope, filters)
+
+
+def _fused_search(
+    viewer: Viewer,
+    database: Database,
+    setup: RetrievalSetup,
+    vector: Sequence[float],
+    text_query: str,
+    scope: RetrievalScope,
+    filters: PaperListFilters,
+    *,
+    extra_vector: Sequence[float] | None = None,
+) -> tuple[list[FusedMatch], Snapshot | None]:
+    """自己開一個唯讀交易：讀目前已發佈的快照、跑兩條腿＋RRF。`extra_vector` 是 None 時不傳這個參數
+    （和原本的呼叫逐欄一樣）。"""
+    config = setup.retrieval
+    search = (
+        search_papers if extra_vector is None else partial(search_papers, extra_vector=extra_vector)
+    )
+    with _reading(database, None) as reading:
+        snapshot = find_latest_published_snapshot(SystemViewer(), reading)
+        matches = search(
+            viewer,
+            reading,
+            model_id=setup.embedding.model_id,
+            vector=vector,
+            text_query=text_query,
+            scope=scope,
+            filters=filters,
+            current_snapshot_id=None if snapshot is None else snapshot.id,
+            leg_limit=config.leg_limit,
+            rrf_k=config.rrf_k,
+            max_distance=config.vector_max_distance,
+            vector_weight=config.vector_weight,
+            text_weight=config.text_weight,
+            text_match=config.text_match,
+        )
     return matches, snapshot
 
 

@@ -261,6 +261,13 @@ class Database:
         )
 
     @staticmethod
+    def is_query_canceled(error: BaseException) -> bool:
+        """`error` 是不是「這一句查詢被取消」（SQLSTATE 57014 query_canceled：`statement_timeout`
+        到了，或被 `pg_cancel_backend` 取消）。給 services 分辨查詢逾時用（services 不能 import
+        資料庫套件）；丟出時那個交易已經不能再用，要在新的交易裡重來。"""
+        return isinstance(error, DBAPIError) and getattr(error.orig, "sqlstate", None) == "57014"
+
+    @staticmethod
     @contextmanager
     def savepoint(connection: Connection) -> Iterator[None]:
         """在呼叫端開好的交易裡開一個保存點（`SAVEPOINT`）。
