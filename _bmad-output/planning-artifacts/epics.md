@@ -163,7 +163,7 @@ PRD 規定：FR-1～FR-50 中沒有標 Should／Could 的全部是 Must。下面
 - AR-8（AD-5）`in_scope` 入庫時判定；`excluded_reason` 不刪除；所有統計只從 view `counted_paper` 出發；統計查詢只在 `repo/stats.py`、`repo/relations.py`、`repo/keyword_stats.py`；分母只有計數方塊 `total`。
 - AR-9（AD-6）唯一的正規化函式（`normalize_doi` 等，性質測試）；`external_id`（scheme, value_norm）唯一；論文只能經 `upsert_by_external_id`（只收 `ParsedPaper`）或 `create_manual` 建立；`paper.origin` 四種值。
 - AR-10（AD-7、ADR-0015）四張 AI 表頭表（`zh_summary`、`classification`、`research_model`、`merge_judgment`）＋細項表；表頭欄位 `run_id`、`input_kind`、`input_sha256`、`abstract_id`、`lang`、`status`（四種）；部分唯一索引保證一筆 `active`；`paper_abstract.is_current` 只有一筆；`effective_*` view；AI 區塊信封 `state`／`value`／`provenance`，`state` 八個值，判定只在 `repo/ai_blocks.py`；不回預計時間。
-- AR-11（AD-8、ADR-0009）所有 LLM 呼叫只走 `services/llm_gateway.py`：`should_run`、`derivation_run`（`running` 的部分唯一索引＋advisory lock）、固定步驟（外送檢查 → 預算 → prompt → 寫 run → 呼叫 → 寫 `llm_call` → Pydantic → domain 驗證 → 寫入）；拒收與暫時性失敗分開；結果只經 `services/ai_results.py` 寫入（上鎖並核對輸入、prompt 版本、模型）；`radar runs promote`／`retry`；`radar eval` 是唯一例外；工作代碼固定六個＋`embed`；指紋只由 `domain/fingerprints.py` 算；單次輸入 >100,000 tokens 拒絕送出。
+- AR-11（AD-8、ADR-0009）所有 LLM 呼叫只走 `services/llm_gateway.py`：`should_run`、`derivation_run`（`running` 的部分唯一索引＋advisory lock）、固定步驟（外送檢查 → 預算 → prompt → 寫 run → 呼叫 → 寫 `llm_call` → Pydantic → domain 驗證 → 寫入）；拒收與暫時性失敗分開；結果只經 `services/ai_results.py` 寫入（上鎖並核對輸入、prompt 版本、模型）；`radar runs promote`／`retry`；`radar eval` 是唯一例外；工作代碼固定六個＋`embed`；指紋只由 `domain/fingerprints.py` 算；單次輸入 >100,000 tokens 拒絕送出。（2026-12-02 補記：加第七個工作代碼 `query_translate`（中文查詢翻成英文；Kevin 2026-12-01 選 K-C 甲），見 AD-8 的補記與 ADR-0068）
 - AR-12（AD-9）`LlmProvider`／`EmbeddingProvider` 只收 `CloudSafeText`（mypy＋執行期檢查）；`CloudSafeText` 只由 `clear_for_cloud` 建立；`RADAR_PAYWALLED_FULLTEXT_LLM` 預設關，兩種設定都有測試；`is_demo_eligible`、view `demo_full_paper`。
 - AR-13（AD-10）`judgment_event` 四種 `kind`；應用程式角色對 `judgment_event`、`audit_event` 沒有 UPDATE／DELETE（遷移裡設定、有測試）；有效值只由 `effective_*` view 決定。
 - AR-14（AD-11、ADR-0005）檢索只有 `services/retrieval.retrieve(viewer, …, scope, …)`；四個 scope；向量＋英文全文檢索各取前 N 用 RRF 在一條 SQL 內融合；相似度下限；embedding 連不上回固定錯誤代碼、不降級。
@@ -1157,7 +1157,7 @@ So that 任何 AI 產出都查得到怎麼來的，同一份輸入也不會花�
 **Given** `services/llm_gateway.py`
 **When** 跑架構測試
 **Then** `LlmProvider` 只被 `services/llm_gateway.py` 呼叫（AD-8）
-**And** 工作代碼固定是 `zh_summary`、`classify`、`extract_model`、`merge_judge`、`qa_answer`、`eval_judge`；指紋只由 `domain/fingerprints.py` 算
+**And** 工作代碼固定是 `zh_summary`、`classify`、`extract_model`、`merge_judge`、`qa_answer`、`eval_judge`；指紋只由 `domain/fingerprints.py` 算（2026-12-02 補記：加第七個工作代碼 `query_translate`（中文查詢翻成英文；Kevin 2026-12-01 選 K-C 甲），見 AD-8 的補記與 ADR-0068）
 
 **Given** 一篇論文與一個工作
 **When** 呼叫閘門
