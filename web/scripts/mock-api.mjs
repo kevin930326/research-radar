@@ -53,6 +53,9 @@
 //                                                        0 是不改）
 //   http://127.0.0.1:4180/__mock?search=quota            搜尋（清單帶 q）：ok／quota（503 search_quota_exhausted：今天的額度
 //                                                        用完）／unavailable（503 search_embedding_unavailable：向量服務連不上）
+//   http://127.0.0.1:4180/__mock?similar=none            找相似論文（清單帶 similar_to，Story 4.3）：ok（照篩選、不含那一篇）／
+//                                                        none（0 篇：「沒有夠相似的論文」）。那一篇不在論文頁假資料、也不在假清單 → 404；
+//                                                        q 和 similar_to 同時給 → 422
 //   http://127.0.0.1:4180/__mock?searchAll=1             搜尋時每一篇都算找到（設計稿比對用：設計稿的查詢字是中文、假清單的
 //                                                        標題是英文；0 是照標題篩）
 //   http://127.0.0.1:4180/__mock?library=failed          我的文獻庫的清單：ok／failed（「錯誤」）／expired（401）
@@ -173,6 +176,7 @@ const scenario = {
   listTotal: 0,
   listFailAfter: 0,
   search: "ok",
+  similar: "ok",
   searchAll: 0,
   cube: "ok",
   cubeDelay: 0,
@@ -640,6 +644,9 @@ function filterRows(query, member) {
   }
   const words = queryWords(query);
   if (words === null) return null;
+  // 找相似論文（Story 4.3）：後端不收 q 和 similar_to 同時給（422）；結果不含那一篇。
+  const similarTo = query.get("similar_to");
+  if (similarTo !== null && query.has("q")) return null;
   return LIST.rows
     .filter(
       (entry) =>
@@ -652,10 +659,16 @@ function filterRows(query, member) {
           )) &&
         (methods.length === 0 || methods[methodMatch === "all" ? "every" : "some"]((method) => (entry.methods ?? []).includes(method))) &&
         (query.get("this_week") !== "true" || entry.this_week) &&
-        (scope === "tracked" || (scope === "lab" ? entry.lab : libraryIdsOf(member).includes(entry.row.id))),
+        (scope === "tracked" || (scope === "lab" ? entry.lab : libraryIdsOf(member).includes(entry.row.id))) &&
+        entry.row.id !== similarTo,
     )
-    // 搜尋（q）時照相關度排：假清單的順序當作相關度的順序（不改）；沒有 q 照舊依年份新到舊。
-    .sort((a, b) => (query.has("q") ? 0 : (b.row.publication_year ?? 0) - (a.row.publication_year ?? 0)));
+    // 搜尋（q）與找相似論文時照相關度排：假清單的順序當作相關度的順序（不改）；都沒有照舊依年份新到舊。
+    .sort((a, b) => (query.has("q") || similarTo !== null ? 0 : (b.row.publication_year ?? 0) - (a.row.publication_year ?? 0)));
+}
+
+/** 找相似論文的那一篇認不認得（論文頁假資料或假清單裡有）；不認得的後端回 404（Story 4.3）。 */
+function knownSimilarAnchor(id) {
+  return PAPERS.papers[id] !== undefined || LIST.rows.some((entry) => entry.row.id === id);
 }
 
 /** 找論文的清單：篩選、分頁（cursor 是位移「o20」）。 */
@@ -669,8 +682,11 @@ async function paperList(req, res, query) {
   if (outcome === "expired") return problem(res, 401, "not_authenticated");
   if (rejectExpectedMember(req, res, member)) return undefined;
   if (outcome === "failed") return problem(res, 500, "internal_error");
-  const rows = filterRows(query, member);
-  if (rows === null) return problem(res, 422, "request_invalid");
+  const filtered = filterRows(query, member);
+  if (filtered === null) return problem(res, 422, "request_invalid");
+  const similarTo = query.get("similar_to");
+  if (similarTo !== null && !knownSimilarAnchor(similarTo)) return problem(res, 404, "not_found");
+  const rows = similarTo !== null && scenario.similar === "none" ? [] : filtered;
   if (query.has("q") && scenario.search === "quota") return problem(res, 503, "search_quota_exhausted");
   if (query.has("q") && scenario.search === "unavailable") return problem(res, 503, "search_embedding_unavailable");
   const size = LIST.clientConfig.paper_list_page_size;
@@ -706,6 +722,9 @@ function searchIndex() {
     { label: "query-quota", url: `${base}/__mock?search=quota`, note: "先打開這個，再搜尋：額度用完（503，畫面是錯誤）；ok 是回來" },
     { label: "query-down", url: `${base}/__mock?search=unavailable`, note: "先打開這個，再搜尋：向量服務連不上（503，畫面是錯誤）" },
     { label: "query-all", url: `${base}/__mock?searchAll=1`, note: "先打開這個，再搜尋：每一篇都算找到（設計稿比對用）；0 是照標題篩" },
+    { label: "similar", url: `${base}/search?similar_to=38000000-0000-4000-8000-000000000001`, note: "找相似論文：相似的條件標籤、不含那一篇、依相關度排序（Story 4.3）" },
+    { label: "similar-none", url: `${base}/__mock?similar=none`, note: "先打開這個，再打開上一個網址：沒有夠相似的論文；ok 是回來" },
+    { label: "similar-missing", url: `${base}/search?similar_to=38000000-0000-4000-8000-000000000090`, note: "找相似論文的那一篇看不到或不存在（404）：找不到這一頁" },
   ];
 }
 
@@ -840,7 +859,7 @@ function paperIndex() {
 }
 
 function control(res, query) {
-  for (const key of ["login", "logout", "names", "list", "search", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote"]) {
+  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote"]) {
     if (query.has(key)) scenario[key] = query.get(key);
   }
   for (const key of ["searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay"]) {

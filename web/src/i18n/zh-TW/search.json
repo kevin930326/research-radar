@@ -51,7 +51,8 @@
     },
     "condition": {
       "thisWeek": "本週新增",
-      "named": "{{label}}：{{value}}"
+      "named": "{{label}}：{{value}}",
+      "similar": "相似：{{title}}"
     },
     "start": {
       "seeAll": "看全部 {{count}} 篇"
@@ -90,6 +91,9 @@
       "message": "找不到相關的論文",
       "hint": "換個說法、改用英文，或放寬期刊與年份",
       "titleOnly": "沒有摘要的論文只比對標題。"
+    },
+    "similar": {
+      "none": "沒有夠相似的論文"
     }
   }
 }

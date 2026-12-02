@@ -25,7 +25,7 @@ import type { ReadAs } from "../datasource/types";
 import { classificationFixesQuery, useSendClassificationFix } from "./classification-fix";
 import { useSendSummaryReport } from "./summary-report";
 import { libraryShown, useFollowMemberChange, useLibraryChange } from "./library-change";
-import { displayNamesQuery, hasHeldRows, paperKey, paperSource } from "./paper-queries";
+import { displayNamesQuery, hasHeldRows, paperQuery, paperSource } from "./paper-queries";
 import { PAGE_FRAME_CLASS, PlainMain, rootRoute } from "./root";
 import {
   FIRST_PAGE,
@@ -541,10 +541,6 @@ function devRoutes() {
   ] as const;
 }
 
-// 讀取帶這一頁認定的成員當預期成員（ADR-0055）；讀到的結果記下是用誰讀的（readAs）。鍵最後一段是這一位（審查 fix2 N1）。
-const paperQuery = (paperId: string, memberId: string) =>
-  queryOptions({ queryKey: paperKey(paperId, memberId), queryFn: () => paperSource().paper(paperId, memberId), retry: false });
-
 /**
  * 論文頁＋顯示名稱：顯示名稱沒讀到時只有分類那一行顯示訊息條；按「重試」回 401 時照登入過期處理。
  * `readAs`：這份論文頁資料是用誰的身分讀的（loader 記下的），加入／移出帶它（ADR-0055）。
@@ -576,6 +572,7 @@ function PaperWithNames({ page, readAs }: { page: PaperPageData; readAs: ReadAs 
       names={names.data?.kind === "found" ? names.data.names : null}
       onRetryNames={() => void names.refetch({ cancelRefetch: false })}
       library={library}
+      findSimilar
     />
   );
 }

@@ -61,6 +61,13 @@ export function paperKey(paperId: string, memberId?: string): QueryKey {
   return ["papers", paperId, ...memberKey(memberId)];
 }
 
+/**
+ * 論文頁的一篇（Story 3.8）。讀取帶這一頁認定的成員當預期成員（ADR-0055）；讀到的結果記下是用誰讀的（readAs）。
+ * 鍵最後一段是這一位（審查 fix2 N1）。找論文的相似標籤（Story 4.3）也用它拿那一篇的標題：從論文頁按過來時快取裡已經有。
+ */
+export const paperQuery = (paperId: string, memberId: string) =>
+  queryOptions({ queryKey: paperKey(paperId, memberId), queryFn: () => paperSource().paper(paperId, memberId), retry: false });
+
 /** 篩選條件的鍵：排好順序的字串（物件當鍵時 TanStack 會做部分比對，不同條件可能被當成同一組）。 */
 export function filtersKey(filters: PaperListFilters): string {
   return JSON.stringify(Object.entries(filters).sort(([a], [b]) => a.localeCompare(b)));

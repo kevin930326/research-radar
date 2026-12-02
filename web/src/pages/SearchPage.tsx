@@ -10,13 +10,23 @@ import { FilterMenus } from "../components/search/FilterMenus";
 import { MobileFilters } from "../components/search/MobileFilters";
 import { PaperRowList, SkeletonRows } from "../components/search/PaperRows";
 import { SearchBox } from "../components/search/SearchBox";
-import { AnyMatchLink, ConditionTag, ErrorBar, More } from "../components/search/ListParts";
+import { AnyMatchLink, ConditionTag, ErrorBar, More, SimilarTag } from "../components/search/ListParts";
 import { NoticeIcon } from "../components/search/parts";
+import { NotFound } from "../components/states/NotFound";
 import type { PaperList } from "../datasource/types";
 import type { SnapshotRef } from "../generated/model";
 import { RowsReadAs } from "../routes/library-change";
-import { clientConfigQuery, displayNamesQuery, filtersKey, hasHeldRows, libraryCountQuery, paperListKey, paperListQuery } from "../routes/paper-queries";
-import { formatCount, splitTemplate } from "./paper-format";
+import {
+  clientConfigQuery,
+  displayNamesQuery,
+  filtersKey,
+  hasHeldRows,
+  libraryCountQuery,
+  paperListKey,
+  paperListQuery,
+  paperQuery,
+} from "../routes/paper-queries";
+import { formatCount, isPaperId, splitTemplate } from "./paper-format";
 import {
   START_ROWS,
   anyMatch,
@@ -30,6 +40,7 @@ import {
   hasStaleMatch,
   knownOnly,
   selectedKeys,
+  similarTagTitle,
   tidyMatchKnown,
   toApiParams,
   type SearchParams,
@@ -47,6 +58,13 @@ import {
 // - 篩選寫進網址、選了立刻套用（AD-21）；「再載入」只把網址的「目前顯示幾篇」加一頁，資料來源層接著讀下一頁。
 // - 從論文頁的方法標籤帶進來的方法、「看全部」帶進來的本週新增：可以移除的條件標籤（EXPERIENCE.md 畫面 8 第 2 點、畫面 12 第 6 點）。
 // - 網址上不認得的期刊、主題、方法代號不送出（後端會回 422）：等顯示名稱讀到、拿掉不認得的再查清單。
+// - 找相似論文（Story 4.3）：網址帶 similar_to（論文頁的「找相似論文」）。搜尋框是空的，篩選那一排多一個可以移除的條件標籤
+//   「相似：〈論文標題〉」（設計稿 search.html「相似沒結果」），右邊「依相關度排序」（Kevin 2026-12-02 決定第 8 點）；篩選與範圍一起作用。
+//   標題用論文頁的讀取（paperQuery，從論文頁按過來時快取裡已經有；整頁只讀這一篇，不是每一列多讀一次），讀到之前標籤不畫、清單是骨架。
+//   0 篇：「沒有夠相似的論文」。那一篇看不到或不存在（論文頁或清單回 404）、網址上的 ID 不是 UUID：全站共用的「找不到這一頁」
+//   （State Patterns「全站共用」的「找不到這一頁」「沒有權限」，論文頁同一個畫面）。在這一頁打字送出時拿掉相似的標籤（後端不收 q
+//   和 similar_to 同時給；EXPERIENCE 沒寫，列給 Kevin）；「清除篩選」也拿掉它。「找到 N 篇」後面不接「沒有摘要的論文只比對標題…」
+//   （設計稿沒有相似有結果的狀態，列給 Kevin）。
 // - 載入中：6 列骨架，搜尋框與篩選列照樣可以改；錯誤（含搜尋額度用完、向量服務連不上兩種 503 與查詢字不收的 422）：
 //   訊息條「沒有載入成功」＋「重新整理」（Kevin 2026-12-02 決定第 9 點），打的字與條件留著；沒有 q、篩到 0 篇：「沒有符合的論文」＋「清除篩選」。
 // - 任何一個 API 回 401：照登入過期處理（由路由清快取、回登入頁）。
@@ -113,13 +131,23 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
   const hasKeys = [addressParams.journal, addressParams.topic, addressParams.method].some((value) => value !== undefined);
   const known = namesData !== null ? knownOnly(addressParams, namesData) : hasKeys ? null : addressParams;
   const params = known ?? addressParams;
+  // 找相似論文的那一篇（Story 4.3）：ID 不是 UUID 時不送任何請求，直接是「找不到這一頁」。
+  const similarId = params.similar_to;
+  const similarValid = similarId !== undefined && isPaperId(similarId);
+  const anchor = useQuery({
+    ...paperQuery(similarId ?? "", memberId),
+    enabled: similarValid && !paused,
+    // 從論文頁按過來時快取裡的那一份還新：不重讀（和清單一樣 5 分鐘）。
+    staleTime: 5 * 60 * 1000,
+  });
+  const anchorTitle = similarValid && anchor.data?.kind === "found" ? anchor.data.page.paper.title : null;
   const start = isStart(params);
   const filters = toApiParams(start ? { this_week: true } : params);
   const limit = pageSize === null ? null : start ? START_ROWS : Math.max(params.shown ?? pageSize, pageSize);
   const key = filtersKey(filters);
   const list = useQuery({
     ...paperListQuery(queryClient, filters, limit ?? 0, memberId),
-    enabled: limit !== null && known !== null && !paused,
+    enabled: limit !== null && known !== null && !paused && (similarId === undefined || similarValid),
     // 「再載入」（同一組條件、多要一頁）時，新的一頁來之前先留著已經顯示的論文；換條件時不留（顯示骨架）。
     placeholderData: (previous, previousQuery) => (previousQuery?.queryKey[1] === key ? previous : undefined),
   });
@@ -140,7 +168,14 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
   // 同時符合查到 0 篇：主題與方法都改回任一個、其他條件不變時有幾篇（「改看符合任一個的 N 篇」；Story 3.20）。
   // 向 API 再查一次、只用 total（讀一頁；同一組條件之前讀過就接著用那一份，不再打 API）。查失敗、登入過期、換了人
   // 都只是不顯示這個連結，不另外報錯（清單本身的查詢照常處理那幾種情況）。
-  const allZero = !start && !personalZero && found !== null && found.total === 0 && params.q === undefined && hasAllMatch(params);
+  const allZero =
+    !start &&
+    !personalZero &&
+    found !== null &&
+    found.total === 0 &&
+    params.q === undefined &&
+    params.similar_to === undefined &&
+    hasAllMatch(params);
   const anyList = useQuery({
     ...paperListQuery(queryClient, toApiParams(anyMatch(params)), 1, memberId),
     enabled: allZero && known !== null && !paused,
@@ -148,7 +183,7 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
   const anyCount = allZero && anyList.data?.kind === "found" ? anyList.data.list.total : null;
   // N 查完了（拿到或失敗）：e2e 用 data-any-match-checked 等它，才確認得了「沒有連結」不是還沒查完（審查 B 的 F5）。
   const anyChecked = allZero && anyList.status !== "pending";
-  const queries = personalZero ? [config, names, list, libraryCount] : [config, names, list];
+  const queries = [config, names, list, ...(personalZero ? [libraryCount] : []), ...(similarValid ? [anchor] : [])];
 
   // 直接打開（重新整理）網址時最多讀 MAX_SHOWN 篇（paperListQuery）：網址的 shown 比讀到的多、後面還有的時候，
   // 把 shown 對齊成讀到的篇數。不對齊的話 shown 剛好是 MAX_SHOWN＋一頁時，「再載入」算出來的篇數就是現在的 shown，
@@ -178,7 +213,7 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
     onUpdate((current) => (current.shown !== undefined && current.shown > capped ? { ...current, shown: capped } : current));
   }, [capped, key, limit, onUpdate]);
 
-  const signedOut = [config.data, names.data, list.data, libraryCount.data].some((data) => data?.kind === "signedOut");
+  const signedOut = [config.data, names.data, list.data, libraryCount.data, anchor.data].some((data) => data?.kind === "signedOut");
   // 只通知一次：換到登入頁的途中這一頁還會再畫幾次（onSignedOut 每次都是新的函式），
   // 再通知一次會用登入頁自己的網址當 next，回不到這一頁。
   const notified = useRef(false);
@@ -195,6 +230,7 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
     [
       ["list", list],
       ["count", libraryCount],
+      ["anchor", anchor],
     ] as const
   )
     .filter(([, query]) => query.data?.kind === "memberChanged")
@@ -234,6 +270,14 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
   if (signedOut) {
     return null;
   }
+  // 找相似論文的那一篇看不到、不存在（論文頁或清單回 404）或網址上的不是論文 ID：全站共用的「找不到這一頁」（h1 是它）。
+  if (
+    (similarId !== undefined && !similarValid) ||
+    (similarValid && anchor.data?.kind === "notFound") ||
+    (similarId !== undefined && list.data?.kind === "notFound")
+  ) {
+    return <NotFound />;
+  }
 
   // 帶進來的條件標籤：本週新增、方法（一個方法一個標籤）。按 × 之後標籤不見，焦點移到篩選（審查 S2-3）。
   const removeCondition = (change: (current: SearchParams) => SearchParams) => () => {
@@ -242,6 +286,13 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
   };
   const conditionTags = (
     <>
+      {/* 標題讀到前不畫（同方法標籤）。標題是資料庫的文字：只當純文字。 */}
+      {anchorTitle === null ? null : (
+        <SimilarTag
+          label={t("search.condition.similar", { title: similarTagTitle(anchorTitle) })}
+          onRemove={removeCondition((current) => ({ ...current, similar_to: undefined }))}
+        />
+      )}
       {params.this_week === true ? (
         <ConditionTag
           kind="this_week"
@@ -284,7 +335,7 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
         }}
       />
     );
-  } else if (found === null || limit === null) {
+  } else if (found === null || limit === null || (similarId !== undefined && anchorTitle === null)) {
     body = <SkeletonRows label={params.q === undefined ? t("search.results.loading") : t("search.results.searching")} />;
   } else if (start) {
     body = <StartBlock list={found} names={state.names} />;
@@ -302,6 +353,8 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
       ) : (
         <ZeroBar clear={null} />
       );
+  } else if (found.total === 0 && params.similar_to !== undefined) {
+    body = <SimilarNoneBar />;
   } else if (found.total === 0 && params.q !== undefined) {
     body = <NoneBar />;
   } else if (found.total === 0) {
@@ -313,7 +366,12 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
     const loadingMore = list.isPlaceholderData && list.fetchStatus !== "idle";
     body = (
       <>
-        <CountLine total={found.total} thisWeek={params.this_week === true} searching={params.q !== undefined} />
+        <CountLine
+          total={found.total}
+          thisWeek={params.this_week === true}
+          searching={params.q !== undefined}
+          relevance={params.q !== undefined || params.similar_to !== undefined}
+        />
         <PaperRowList rows={rows} names={state.names} />
         {/* 還有沒顯示的（後端說還有下一頁，或已經讀到的比顯示的多）才放「再載入」；total 比較大但沒有下一頁時不放，免得按了沒反應。 */}
         {rows.length < found.total &&
@@ -338,7 +396,12 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
       <h1 data-page-heading tabIndex={-1} className="mt-[14px] font-title-zh text-page-title-zh text-text-primary split:mt-[18px]">
         {t("search.page.title")}
       </h1>
-      <SearchBox query={params.q} examples={start} onSearch={(q) => state.update((current) => ({ ...current, q }))} />
+      <SearchBox
+        query={params.q}
+        examples={start}
+        // 打字送出時拿掉相似的標籤（後端不收 q 和 similar_to 同時給）；空著送出不動它。
+        onSearch={(q) => state.update((current) => ({ ...current, q, similar_to: q === undefined ? current.similar_to : undefined }))}
+      />
       <div className="mt-4 split:mt-[22px] split:flex split:flex-wrap split:items-center split:gap-x-[28px] split:gap-y-3">
         <ScopeSwitch params={params} onChange={(scope) => state.update((current) => ({ ...current, scope }))} />
         <span aria-hidden="true" className="hidden h-[18px] w-px bg-border split:block" />
@@ -413,9 +476,10 @@ function ClearLink({ params, className }: { params: SearchParams; className: str
 /**
  * 「找到 N 篇」（從「看全部」進來時前面接「本週新增 ·」），右邊「依年份排序」；搜尋時「找到 N 篇」後面接
  * 「沒有摘要的論文只比對標題…」（手機換到下一行），右邊「依相關度排序」（右邊那句手機不顯示，設計稿）。
+ * 找相似論文（`relevance` 但不是 `searching`）：右邊「依相關度排序」（Kevin 2026-12-02 決定第 8 點），後面不接那一句。
  * 「找到 N 篇」這一段是 h2（樣子不變）：論文標題是 h3，h1 下面不跳一層（審查 S2-15）。
  */
-function CountLine({ total, thisWeek, searching }: { total: number; thisWeek: boolean; searching: boolean }) {
+function CountLine({ total, thisWeek, searching, relevance }: { total: number; thisWeek: boolean; searching: boolean; relevance: boolean }) {
   const { t } = useTranslation("search");
   const heading = (
     <h2 className={searching ? "inline" : undefined}>
@@ -448,7 +512,7 @@ function CountLine({ total, thisWeek, searching }: { total: number; thisWeek: bo
       )}
       <span className="hidden shrink-0 split:inline">
         <span className="font-mono text-s13 tracking-006 text-text-secondary">
-          {searching ? t("search.results.byRelevance") : t("search.results.byYear")}
+          {relevance ? t("search.results.byRelevance") : t("search.results.byYear")}
         </span>
       </span>
     </div>
@@ -532,6 +596,19 @@ function NoneBar() {
         <p className="mt-[14px] text-s15 leading-190 text-pretty text-text-secondary">{t("search.none.hint")}</p>
         <p className="mt-[10px] text-s13 leading-170 text-text-tertiary">{t("search.none.titleOnly")}</p>
       </div>
+    </div>
+  );
+}
+
+/** 找相似論文沒有結果（State Patterns「12. 找論文」的「沒有依據：找相似論文沒有結果」；設計稿 search.html「相似沒結果」）。 */
+function SimilarNoneBar() {
+  const { t } = useTranslation("search");
+  return (
+    <div role="status" data-state="similar-none" className="mt-[36px] flex max-w-reading-width items-start gap-[14px] split:mt-12">
+      <span className="flex text-text-secondary">
+        <NoticeIcon className="mt-[7px]" />
+      </span>
+      <p className="text-s17 leading-170 text-text-primary">{t("search.similar.none")}</p>
     </div>
   );
 }

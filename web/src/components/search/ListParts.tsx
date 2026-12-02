@@ -8,7 +8,10 @@ import type { ClearTarget } from "./FilterMenus";
 import { focusHeading } from "./filters";
 import { CrossIcon, NoticeIcon } from "./parts";
 
-/** 從連結帶進來的條件（「本週新增」、論文頁的方法）：暖白底的標籤，右邊「×」移除。 */
+/**
+ * 從連結帶進來的條件（「本週新增」、論文頁的方法）：暖白底的標籤，右邊「×」移除（設計稿 search-no-box.html）。
+ * 找相似論文帶進來的「相似：〈論文標題〉」（Story 4.3）是 SimilarTag。
+ */
 export function ConditionTag({ kind, label, onRemove }: { kind: "this_week" | "method"; label: string; onRemove: () => void }) {
   const { t } = useTranslation("search");
   return (
@@ -23,6 +26,32 @@ export function ConditionTag({ kind, label, onRemove }: { kind: "this_week" | "m
         aria-label={t("search.filter.removeCondition")}
         onClick={onRemove}
         className="-my-[9px] -mr-[9px] -ml-[5px] inline-flex size-tap-target cursor-pointer items-center justify-center rounded-full bg-transparent p-[0px] text-on-button"
+      >
+        <CrossIcon size={9} />
+      </button>
+    </span>
+  );
+}
+
+/**
+ * 找相似論文帶進來的「相似：〈論文標題〉」（Story 4.3）：照設計稿 search.html「相似沒結果」的標籤：高 32、透明底、1px 框、
+ * 13px 暖白字、左內距 14；右邊「×」是次要字色（滑過變暖白）、看得到的圓 26px、離右框 4px。
+ * 標題由呼叫端先截短（similarTagTitle）；窄到放不下時這裡再用「…」截掉，不撐出橫向捲動。
+ * 做法：框畫在裝字的那一層（右內距 34 留給「×」），「×」疊在框的右端（按鈕 44px，ADR-0037；左右負外距抵掉，不佔寬度）。
+ * 字直接在畫框的那一層，量起來的左邊位置與寬度就是整個標籤（和設計稿同一種量法）。
+ */
+export function SimilarTag({ label, onRemove }: { label: string; onRemove: () => void }) {
+  const { t } = useTranslation("search");
+  return (
+    <span data-condition="similar" className="inline-flex max-w-full items-center">
+      <span className="block h-8 min-w-[0px] truncate rounded-full border border-border bg-transparent py-[6px] pr-[34px] pl-[14px] text-s13 leading-normal tracking-004 text-text-primary">
+        {label}
+      </span>
+      <button
+        type="button"
+        aria-label={t("search.filter.removeCondition")}
+        onClick={onRemove}
+        className="-my-[9px] -mr-[4px] -ml-[40px] inline-flex size-tap-target shrink-0 cursor-pointer items-center justify-center rounded-full bg-transparent p-[0px] text-text-secondary transition-[color] duration-200 hover:text-text-primary"
       >
         <CrossIcon size={9} />
       </button>
