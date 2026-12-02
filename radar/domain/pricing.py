@@ -119,7 +119,7 @@ class ModelsConfig(BaseModel):
             )
         missing = sorted(task.value for task in set(LlmTask) - set(self.tasks))
         if missing:
-            raise ValueError("tasks 要列出全部六個工作，缺：" + "、".join(missing))
+            raise ValueError("tasks 要列出全部工作，缺：" + "、".join(missing))
         for task, choice in self.tasks.items():
             if choice.model not in self.models:
                 raise ValueError(f"tasks.{task.value}.model 沒有在 models 列出價格")

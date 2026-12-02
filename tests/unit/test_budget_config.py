@@ -36,8 +36,12 @@ def test_real_config_matches_nfr_3() -> None:
     assert config.workspace_limit_usd == Decimal("70")
     assert config.monthly_breaker_usd == Decimal("50")
     assert set(config.task_budgets_usd) == set(LlmTask)
-    # 文件沒有寫各功能的數字：全部留 null（只受熔斷線管），不猜。
-    assert all(config.task_budget(task) is None for task in LlmTask)
+    # query_translate 每月 1 美元（Kevin 2026-12-01 選 K-C 甲）；
+    # 其他工作文件沒有寫數字：留 null（只受熔斷線管），不猜。
+    assert config.task_budget(LlmTask.QUERY_TRANSLATE) == Decimal("1")
+    assert all(
+        config.task_budget(task) is None for task in LlmTask if task is not LlmTask.QUERY_TRANSLATE
+    )
 
 
 def test_real_models_config_keeps_overspend_bound_of_adr_0031() -> None:

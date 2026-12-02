@@ -15,7 +15,7 @@ monthly_breaker_usd: "50"
 
 # 各功能（工作代碼）的每月預算：某個工作本月花費到達它的預算，只擋那個工作。
 # null＝這個工作沒有個別上限，只受熔斷線管。PRD 與 ADR 都沒有寫各功能的數字，
-# 數字待 Kevin 定，定了只改這份。六個工作都要列出來。
+# 數字待 Kevin 定，定了只改這份。七個工作都要列出來。
 task_budgets_usd:
   zh_summary: null
   classify: null
@@ -23,3 +23,5 @@ task_budgets_usd:
   merge_judge: null
   qa_answer: null
   eval_judge: null
+  # 中文查詢翻成英文：每月 1 美元（Kevin 2026-12-01 選 K-C 甲）。
+  query_translate: "1"

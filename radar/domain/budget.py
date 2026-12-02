@@ -117,8 +117,8 @@ class BudgetConfig(BaseModel):
 class BudgetStatus:
     """某個月份的預算狀態（由帳本與 Batch 預留加總算出，不存）。
 
-    - `by_task`：六個工作都在，沒花的是 0；`total_usd`：`by_task` 的合計（只有帳本）。
-    - `reserved_by_task`：六個工作都在，尚未結束的 Batch 預留（沒有的是 0）；`reserved_usd`：合計。
+    - `by_task`：每個工作都在，沒花的是 0；`total_usd`：`by_task` 的合計（只有帳本）。
+    - `reserved_by_task`：每個工作都在，尚未結束的 Batch 預留（沒有的是 0）；`reserved_usd`：合計。
     - 判定（熔斷、功能預算、可不可以呼叫、離熔斷線）一律用「帳本＋預留」（ADR-0041）。
     """
 

@@ -1,6 +1,10 @@
 """AI 產出與 LLM 閘門的 domain 形狀（AD-7、AD-8、ADR-0009、ADR-0015、Story 2.2）。
 
-- 工作代碼只有六個（`LlmTask`）；要加新的工作要改架構文件的 AD-8（架構測試守著）。
+- 工作代碼固定在 `LlmTask`；要加新的工作要改架構文件的 AD-8（架構測試守著）。2026-12-02 加了
+  `query_translate`（Kevin 2026-12-01 選 K-C 甲；不屬於論文、不寫 AI 結果表）。
+- 不屬於任何一篇論文的工作（`PAPERLESS_TASKS`）的 `derivation_run` 可以沒有 `paper_id`（遷移
+  0027）：用 `NewPaperlessRun` 建，不走 `RunKey`（沒有對象，不問 `should_run`、不拿 advisory
+  lock）。
 - 會產生「表頭」的工作對應到哪一張表頭表（`HEADER_TABLES`）。2.2 只建表頭欄位；2.4 加了
   中文重點的四欄內容（`ZhSummaryContent`），2.5 加了分類的標籤（`ClassificationContent`），
   2.6 加了研究模型的內容（`ResearchModelContent`：表頭的論文層級欄位、構面、假設）；
@@ -42,6 +46,9 @@ class LlmTask(StrEnum):
     MERGE_JUDGE = "merge_judge"
     QA_ANSWER = "qa_answer"
     EVAL_JUDGE = "eval_judge"
+    # 中文查詢先翻成英文（epic-4g，Kevin 2026-12-01 選 K-C 甲）：不屬於論文、不寫 AI 結果表，
+    # 結果只回給呼叫端。
+    QUERY_TRANSLATE = "query_translate"
 
 
 class InputKind(StrEnum):
@@ -84,6 +91,16 @@ class CallMode(StrEnum):
     BATCH = "batch"
 
 
+# 不屬於任何一篇論文的工作（遷移 0027）：`derivation_run.paper_id` 只有這些工作可以是空的
+# （`query_translate` 一定是空的；`qa_answer` 一題查很多篇，Epic 5 可以不帶論文）。和遷移 0027、
+# `repo/llm_ledger.py` 的 CHECK 是同一份清單。
+PAPERLESS_TASKS: Final[frozenset[LlmTask]] = frozenset({LlmTask.QUERY_TRANSLATE, LlmTask.QA_ANSWER})
+# 不屬於論文的 run 記的 `input_kind`：使用者打的查詢字（遷移 0027）。刻意不放進 `InputKind`：
+# `InputKind` 是表頭與 API 來歷（`openapi.json`）的型別，不屬於論文的 run 不寫表頭、不出現在 API。
+# 資料庫 CHECK：只有沒有 `paper_id` 的列能記 `query`，所以讀回 `DerivationRun` 的列不會是它。
+PAPERLESS_INPUT_KIND: Final = "query"
+
+
 # 會產生表頭的工作 → 表頭表（ADR-0015）。`merge_judge` 的 `merge_judgment` 在 Epic 10。
 HEADER_TABLES: Final[Mapping[LlmTask, str]] = MappingProxyType(
     {
@@ -124,6 +141,35 @@ class NewDerivationRun:
     call_mode: CallMode
     eval_run_id: uuid.UUID | None
     abstract_source: AbstractSource | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NewPaperlessRun:
+    """要新增的一筆不屬於論文的 `derivation_run`（`paper_id` 是空的；狀態一定是 `running`）。
+
+    只給 `PAPERLESS_TASKS` 的工作；論文的工作照舊用 `NewDerivationRun`（`RunKey` 的 `paper_id`
+    必填）。沒有對象，所以沒有 `RunKey`：不問 `should_run`、不拿 advisory lock，也不受
+    `uq_derivation_run_running` 限制（`paper_id` 是 NULL，部分唯一索引不把兩個 NULL 當成相同）。
+    `input_kind` 一律記 `PAPERLESS_INPUT_KIND`（`query`），不由呼叫端給。
+
+    Raises:
+        ValueError: 工作不在 `PAPERLESS_TASKS`。
+    """
+
+    task: LlmTask
+    prompt_version: int
+    prompt_sha256: str
+    model: str
+    input_sha256: str
+    params: Mapping[str, object]
+    code_version: str
+    call_mode: CallMode
+    eval_run_id: uuid.UUID | None
+
+    def __post_init__(self) -> None:
+        task = LlmTask(self.task)
+        if task not in PAPERLESS_TASKS:
+            raise ValueError(f"{task.value} 屬於論文，要用 NewDerivationRun 帶 paper_id")
 
 
 @dataclass(frozen=True, slots=True)

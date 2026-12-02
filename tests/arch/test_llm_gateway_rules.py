@@ -25,7 +25,15 @@ RADAR = ROOT / "radar"
 GATEWAY = "radar/services/llm_gateway.py"
 FINGERPRINTS = "radar/domain/fingerprints.py"
 TASK_CODES = frozenset(
-    {"zh_summary", "classify", "extract_model", "merge_judge", "qa_answer", "eval_judge"}
+    {
+        "zh_summary",
+        "classify",
+        "extract_model",
+        "merge_judge",
+        "qa_answer",
+        "eval_judge",
+        "query_translate",
+    }
 )
 # 現有用到 hashlib 的模組（各自的理由寫在模組說明）；新的雜湊放 fingerprints.py。
 HASHLIB_ALLOWED = frozenset(
