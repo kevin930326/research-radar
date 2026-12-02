@@ -189,6 +189,7 @@ flowchart TD
   - 模型 ID 寫在 `config/models.yaml`（一種工作一個設定）；思考設定、effort、長度上限寫在 prompt 檔的設定區，屬於 prompt 版本的一部分。模板或設定區改了卻沒升版，測試失敗。
   - 模型拒答與長度截斷是各自的錯誤型別。所有呼叫都不給工具。單次輸入預估（含系統提示與快取的部分）超過 100,000 tokens 時拒絕送出，該工作設定明確允許者除外。
   - 工作代碼固定為：`zh_summary`、`classify`、`extract_model`、`merge_judge`、`qa_answer`、`eval_judge`。新增工作代碼要改這一條。向量化不經閘門，代碼是 `embed`（AD-12）。
+    **2026-12-02 補記**（Kevin 2026-12-01 選 K-C 甲）：新增工作代碼 `query_translate`（中文查詢先翻成英文再檢索）。它不屬於任何一篇論文、不寫 AI 結果表，結果只回給呼叫端；它的 `derivation_run` 沒有 `paper_id`（遷移 0027：只有不屬於論文的工作 `query_translate`、`qa_answer` 可以沒有 `paper_id`），照樣經閘門、記帳、受預算熔斷管。細節見 ADR-0068。上一句的六個工作代碼原文保留。
 
 ### AD-9 — 送到雲端的內容必須先放行
 
