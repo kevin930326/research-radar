@@ -45,6 +45,7 @@ from radar.repo.llm_ledger import (
     find_running_call_mode,
     find_running_derivation_run_id,
     update_derivation_run_failed_or_pending,
+    update_derivation_run_resumed,
     update_derivation_run_succeeded,
 )
 from radar.services.budget import BudgetGuard, get_budget_status
@@ -125,6 +126,17 @@ def _paperless_ledger(
     return run_id
 
 
+def _save_output(db: TestDatabase, run_id: uuid.UUID) -> None:
+    """給還在跑的 run 一筆存下輸出的 `llm_call`（模型回了、結果還沒寫進去就中斷的情形）。"""
+    execute(
+        db,
+        "INSERT INTO llm_call (run_id, input_tokens, output_tokens, cache_creation_input_tokens,"
+        " cache_read_input_tokens, cost_usd, price_tier, is_batch, output_text)"
+        " VALUES (%s, 0, 0, 0, 0, 0.0001, 'standard', false, 'x')",
+        run_id,
+    )
+
+
 # --- 寫入 ------------------------------------------------------------------------------------
 
 
@@ -188,6 +200,21 @@ def test_paperless_run_can_finish_and_keep_saved_output_rules(
     assert execute(
         db, "SELECT status, failure_reason FROM derivation_run WHERE id = %s", failed
     ) == [("failed", ErrorCode.LLM_TIMEOUT.value)]
+
+
+def test_paperless_run_with_saved_output_fails_as_pending(
+    db: TestDatabase, database: Database
+) -> None:
+    # 已經存下模型輸出的：沒有論文也照「有輸出就記 `llm_result_pending`」的規則，不記原本的原因。
+    run_id = _paperless_run(database)
+    _save_output(db, run_id)
+
+    with database.transaction() as connection:
+        assert update_derivation_run_failed_or_pending(connection, run_id, ErrorCode.LLM_TIMEOUT)
+
+    assert execute(
+        db, "SELECT status, failure_reason FROM derivation_run WHERE id = %s", run_id
+    ) == [("failed", ErrorCode.LLM_RESULT_PENDING.value)]
 
 
 # --- 預算 ------------------------------------------------------------------------------------
@@ -299,6 +326,18 @@ def test_batch_reservation_queries_with_paperless_runs(
 ) -> None:
     _paperless_ledger(db, database, LlmTask.QUERY_TRANSLATE, "0.4", NOW)
     _paperless_run(database)  # 沒有帳、沒有批次的 running：不算預留
+    # 排在前面、還在排隊的批次（先建、`created_at` 再往前一小時），放兩筆沒有論文的預留。
+    ahead_qa = _paperless_run(database, LlmTask.QA_ANSWER)
+    ahead_translate = _paperless_run(database)
+    with database.transaction() as connection:
+        earlier = create_batch_submission(connection, None)
+        create_batch_item(connection, earlier, ahead_qa, None, Decimal(5))
+        create_batch_item(connection, earlier, ahead_translate, None, Decimal("0.7"))
+    execute(
+        db,
+        "UPDATE batch_submission SET created_at = created_at - interval '1 hour' WHERE id = %s",
+        earlier,
+    )
     paperless_in_batch = _paperless_run(database, LlmTask.QA_ANSWER)
     (paper_run,) = execute(
         db,
@@ -322,10 +361,18 @@ def test_batch_reservation_queries_with_paperless_runs(
         )
         own, ahead = list_batch_reservations_ahead_by_task(SYSTEM, connection, submission)
 
+    assert execute(
+        db, "SELECT status FROM batch_submission WHERE id IN (%s, %s)", earlier, submission
+    ) == [("queued",), ("queued",)]
     assert spent == {LlmTask.QUERY_TRANSLATE: Decimal("0.4")}
-    assert reserved == {LlmTask.QA_ANSWER: Decimal(2), LlmTask.ZH_SUMMARY: Decimal(3)}
+    assert reserved == {
+        LlmTask.QA_ANSWER: Decimal(7),
+        LlmTask.QUERY_TRANSLATE: Decimal("0.7"),
+        LlmTask.ZH_SUMMARY: Decimal(3),
+    }
     assert own == {LlmTask.QA_ANSWER: Decimal(2), LlmTask.ZH_SUMMARY: Decimal(3)}
-    assert ahead == {}
+    # 前面那批的預留全是沒有論文的 run，一筆都不能漏。
+    assert ahead == {LlmTask.QA_ANSWER: Decimal(5), LlmTask.QUERY_TRANSLATE: Decimal("0.7")}
 
 
 # --- 以論文為鍵的地方 -------------------------------------------------------------------------
@@ -353,6 +400,32 @@ def test_paper_keyed_reads_do_not_see_paperless_runs(
         # 依 id 讀只回有論文的 run（`DerivationRun.key.paper_id` 一定有值）。
         assert find_derivation_run(SYSTEM, connection, run_id, for_update=False) is None
         assert find_derivation_run(SYSTEM, connection, pending, for_update=True) is None
+        # 接續的更新也用同一組鍵比對：對不到沒有論文的 `llm_result_pending`，不改回 running。
+        assert update_derivation_run_resumed(connection, key, None) is None
+
+    assert execute(
+        db, "SELECT status, failure_reason FROM derivation_run WHERE id = %s", pending
+    ) == [("failed", ErrorCode.LLM_RESULT_PENDING.value)]
+
+
+def test_sweep_marks_stale_paperless_run_with_saved_output_pending(
+    db: TestDatabase, database: Database
+) -> None:
+    # 逾時但已經存下輸出的：沒有論文也記 `llm_result_pending`，不記 `llm_run_expired`。
+    stale = _paperless_run(database)
+    _save_output(db, stale)
+    execute(
+        db,
+        "UPDATE derivation_run SET updated_at = now() - interval '2 hours' WHERE id = %s",
+        stale,
+    )
+
+    expired = expire_stale_runs(SYSTEM, database, timedelta(minutes=30))
+
+    assert expired == 1
+    assert execute(db, "SELECT id, status, failure_reason FROM derivation_run") == [
+        (stale, "failed", ErrorCode.LLM_RESULT_PENDING.value)
+    ]
 
 
 def test_sweep_expires_stale_paperless_runs(db: TestDatabase, database: Database) -> None:
