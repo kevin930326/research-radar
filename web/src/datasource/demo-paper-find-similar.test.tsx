@@ -1,7 +1,7 @@
 // 示範站的論文頁沒有「找相似論文」（Story 4.3：需要後端；EXPERIENCE.md 畫面 8「有完整內容」：沒有找相似論文；
 // State Patterns「全站共用」的「示範站的後端功能」：不存在，不顯示入口）。
-// 為什麼另外寫一個檔：設計稿比對的 expect-missing/paper.txt 拿掉了「找相似論文」（成員版現在有了），demo-paper.test.tsx 拿那份清單
-// 當「示範站不得出現」的字，所以那條防線少了「找相似論文」。那個既有測試不動，這裡另外明確斷言（同 3.11、3.12 的
+// 為什麼另外寫一個檔：demo-paper.test.tsx 拿設計稿比對的 expect-missing/paper.txt 當「示範站不得出現」的字；之後清單拿掉
+// 「找相似論文」（成員版現在有了）時，那道防線會少這一項，所以這裡先明確斷言。那個既有測試不動（同 3.11、3.12 的
 // demo-paper-classification-fix.test.tsx、demo-paper-summary-report.test.tsx）。元件的記號（data-find-similar）也一併斷言。
 // 放在 datasource/ 底下：要直接呼叫 static 的讀檔函式（同 demo-paper.test.tsx，ADR-0010 第 1 點）。
 import "../i18n";

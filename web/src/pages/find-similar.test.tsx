@@ -137,6 +137,15 @@ describe("the title on the similar tag", () => {
     expect(similarTagTitle("aaaa bbbbbbbbbbbbbbbbbbbb", 12)).toBe("aaaa bbbbbbb…");
   });
 
+  it("drops full-width trailing punctuation too", () => {
+    // 中文標題截在全形標點後面時，標點不留在「…」前面（審查 O6）。不寫死中文：字用碼位拼。
+    const pair = String.fromCodePoint(0x5e73, 0x53f0);
+    // ，。：；、
+    for (const mark of [0xff0c, 0x3002, 0xff1a, 0xff1b, 0x3001].map((code) => String.fromCodePoint(code))) {
+      expect(similarTagTitle(`${pair}${pair}${mark}${pair}${pair}`, 10), mark).toBe(`${pair}${pair}…`);
+    }
+  });
+
   it("counts Chinese characters as two and cuts them without spaces", () => {
     // 兩個中文字（不寫死中文：程式裡的中文只放 i18n）。
     const pair = String.fromCodePoint(0x5e73, 0x53f0);

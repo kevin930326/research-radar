@@ -223,12 +223,13 @@ const papers: PaperSource = {
       if (memberChanged(response)) {
         return { kind: "memberChanged" };
       }
-      // 找相似論文的那一篇不存在、看不到或被排除（Story 4.3；只有帶 similar_to 時後端會回 404）。
-      if (response.status === 404) {
+      // 找相似論文的那一篇不存在、看不到或被排除（Story 4.3）：只有這次帶 similar_to 才當 notFound。
+      // 沒帶 similar_to 的 404（後端不會這樣回）照其他錯誤丟出例外，畫面是「沒有載入成功」，不會停在骨架（審查 O1）。
+      if (response.status === 404 && filters.similar_to != null) {
         return { kind: "notFound" };
       }
       if (response.status !== 200) {
-        // 422（條件不合法，ADR-0047）與其他錯誤：畫面顯示「錯誤」。
+        // 422（條件不合法，ADR-0047）、沒帶 similar_to 的 404 與其他錯誤：畫面顯示「錯誤」。
         throw new Error(`GET ${API_BASE}/papers: HTTP ${response.status}`);
       }
       const page = response.data;

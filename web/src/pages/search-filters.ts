@@ -298,7 +298,8 @@ export const SIMILAR_TITLE_WIDTH = 56;
 
 /**
  * 相似標籤上的論文標題（Story 4.3）：超過 SIMILAR_TITLE_WIDTH 就截斷、後面加「…」（設計稿「相似沒結果」的寫法）。
- * 英文在最後一個空白截，不截在字中間；中文（沒有空白）直接截。截完去掉尾巴的空白與標點。
+ * 截點剛好不是空白時，退回到截點前最後一個空白；那個空白落在前一半以內、或根本沒有空白（例如中文）時就直接截在截點，
+ * 所以很長的英文字也可能截在字中間。截完去掉尾巴的空白與半形、全形標點（，。：；、）。
  * 標題是資料庫的文字：這裡只截字，畫面只當純文字顯示。
  */
 export function similarTagTitle(title: string, maxWidth: number = SIMILAR_TITLE_WIDTH): string {
@@ -318,7 +319,7 @@ export function similarTagTitle(title: string, maxWidth: number = SIMILAR_TITLE_
     const space = head.lastIndexOf(" ");
     if (space > head.length / 2) head = head.slice(0, space);
   }
-  return `${head.replace(/[\s,.;:–—-]+$/u, "")}…`;
+  return `${head.replace(/[\s,.;:–—\-，。：；、]+$/u, "")}…`;
 }
 
 /** 年份選單的選項：不限、今年、近 3 年、近 5 年、自訂（設計稿 search-no-box.html 的年份選單）。 */

@@ -232,6 +232,78 @@ test.describe("find similar papers", () => {
     expect(apiMock.requests.filter((request) => request.path.startsWith("/api/v1/papers"))).toEqual([]);
   });
 
+  test("only the paper is not found (404) while the list is fine: the shared not found", async ({ page, apiMock }) => {
+    // 只有讀那一篇回 404，清單照替身正常回（審查 O2）。
+    const notFound = text("common:states.notFound.message");
+    await page.route(
+      (url) => url.pathname === `/api/v1/papers/${NORMAL}`,
+      (route) =>
+        route.fulfill({
+          status: 404,
+          contentType: "application/problem+json",
+          body: JSON.stringify({ type: "about:blank", title: "Not Found", status: 404, code: "not_found" }),
+        }),
+    );
+    await openSimilarRaw(page, `similar_to=${NORMAL}`);
+    await expect(page.locator("main h1")).toHaveText(notFound);
+    await expect(page.locator("[data-condition='similar']")).toHaveCount(0);
+    // 清單真的有回 200（不是清單的 404 帶出來的）。
+    await expect.poll(() => listRequests(apiMock.requests).length).toBeGreaterThan(0);
+  });
+
+  test("reading the paper fails (500) while the list is fine: load failed, and trying again reads the paper again", async ({ page }) => {
+    let failing = true;
+    let reads = 0;
+    await page.route(
+      (url) => url.pathname === `/api/v1/papers/${NORMAL}`,
+      async (route) => {
+        reads += 1;
+        if (!failing) return route.fallback();
+        return route.fulfill({
+          status: 500,
+          contentType: "application/problem+json",
+          body: JSON.stringify({ type: "about:blank", title: "Internal Server Error", status: 500 }),
+        });
+      },
+    );
+    await openSimilar(page, `similar_to=${NORMAL}`);
+    const error = page.getByRole("alert").filter({ hasText: text("common:states.loadFailed.message") });
+    await expect(error).toBeVisible();
+    await expect(page.locator("[data-condition='similar']")).toHaveCount(0);
+    const before = reads;
+    expect(before).toBeGreaterThan(0);
+    failing = false;
+    await error.getByRole("button", { name: text("common:states.loadFailed.action") }).click();
+    await expect.poll(() => reads).toBeGreaterThan(before);
+    await expect(tag(page)).toHaveText(tagText(paperPage("normal").paper.title));
+    await expect(error).toHaveCount(0);
+    await expect(rows(page).first()).toBeVisible();
+  });
+
+  test("a list without similar_to answering 404 (the API does not) is load failed, not a skeleton", async ({ page }) => {
+    // 只有帶 similar_to 的 404 才是「找不到這一頁」；其他 404 照錯誤處理（審查 O1）。
+    let failing = true;
+    await page.route(
+      (url) => url.pathname === "/api/v1/papers" && !url.searchParams.has("similar_to"),
+      (route) =>
+        failing
+          ? route.fulfill({
+              status: 404,
+              contentType: "application/problem+json",
+              body: JSON.stringify({ type: "about:blank", title: "Not Found", status: 404, code: "not_found" }),
+            })
+          : route.fallback(),
+    );
+    await openSimilar(page, "topic=e_commerce");
+    const error = page.getByRole("alert").filter({ hasText: text("common:states.loadFailed.message") });
+    await expect(error).toBeVisible();
+    await expect(error.getByRole("button", { name: text("common:states.loadFailed.action") })).toBeVisible();
+    await expect(page.locator("main h1")).toHaveText(text("search:search.page.title"));
+    failing = false;
+    await error.getByRole("button", { name: text("common:states.loadFailed.action") }).click();
+    await expect(rows(page)).toHaveCount(expectedRows("topic=e_commerce").length);
+  });
+
   test("a manually entered paper has no 'find similar papers' button", async ({ page }) => {
     const manual = paperPage("not-applicable");
     expect(manual.paper.origin).toBe("manual");
@@ -264,8 +336,8 @@ test.describe("find similar papers", () => {
   });
 
   test("the demo site's paper pages have no 'find similar papers'", async ({ page }) => {
-    // expect-missing/paper.txt 拿掉「找相似論文」之後，示範站的既有測試拿那份清單當防線會少這一個，所以這裡另外明確斷言
-    // （既有的 demo-paper.spec.ts 不動；同 3.11、3.12）。
+    // 示範站的既有測試拿 expect-missing/paper.txt 當「示範站不得出現」的防線；之後清單拿掉「找相似論文」時
+    // 那道防線會少這一項，所以這裡先明確斷言（既有的 demo-paper.spec.ts 不動；同 3.11、3.12）。
     expect(DEMO_PAPER_PAGES.length).toBeGreaterThan(0);
     for (const path of DEMO_PAPER_PAGES) {
       await page.goto(`${demo.baseURL}${path}`);
@@ -275,8 +347,7 @@ test.describe("find similar papers", () => {
     }
   });
 
-  test("demo build has no find similar papers", ({ browserName }) => {
-    test.skip(browserName !== "chromium", "build output is checked once");
+  test("demo build has no find similar papers", () => {
     const js = (outDir: string) =>
       readdirSync(`${WEB_ROOT}${outDir}/assets/`)
         .filter((name) => name.endsWith(".js"))
