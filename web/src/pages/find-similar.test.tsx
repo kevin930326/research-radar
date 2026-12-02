@@ -132,7 +132,7 @@ describe("the title on the similar tag", () => {
     expect(similarTagTitle("Short title")).toBe("Short title");
   });
 
-  it("does not cut inside a word and drops trailing punctuation", () => {
+  it("cuts at the last space past the middle, otherwise at the limit, and drops trailing punctuation", () => {
     expect(similarTagTitle("aaaa bbbb, cccc dddd", 12)).toBe("aaaa bbbb…");
     expect(similarTagTitle("aaaa bbbbbbbbbbbbbbbbbbbb", 12)).toBe("aaaa bbbbbbb…");
   });
