@@ -26,6 +26,8 @@
 - Codex 複查二後補的：讀已發佈快照時的查詢逾時照丟、不重查（R1）；重查在第一個交易結束後才開始，
   兩次之間換了已發佈快照時回應的快照與 `this_week` 用重查讀到的、viewer 兩次一樣、personal 範圍與
   排除照樣擋（R2）。
+- Codex 複查三後補的：重查時只靠私人可見性擋住的對照——`lab` 範圍、兩篇都只在別人的文獻庫、只差
+  `lab_visible`，私人的不出現、非私人的出現（T1）。
 
 模型一律是假的（`FakeLlmProvider`／`GatedProvider`），prompt 用 repo 裡真的
 `prompts/query_translate/v1.md`（登記表照正式的）；查詢、翻譯、標題、向量都是測試自己編的。
@@ -1871,3 +1873,87 @@ def test_both_retry_reads_the_new_snapshot_and_keeps_the_viewer_and_visibility(
         offset=0,
     )
     assert ids(theirs) == [theirs_private]
+
+
+# --- Codex 複查三：重查時只靠私人可見性擋住的對照（T1） ------------------------------------------
+
+
+def test_both_retry_hides_other_members_private_paper_by_visibility_alone(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    published: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T1：上一個測試裡別人的私人論文同時不在搜尋者的文獻庫，分不出擋住它的是私人可見性還是
+    `personal` 的文獻庫條件。這裡用 `lab` 範圍（範圍條件不看任何人的文獻庫）：兩篇都只在別人的
+    文獻庫、都不在搜尋者的、都不在追蹤範圍、期刊與向量一樣、標題都有翻譯的字，只差 `lab_visible`——
+
+    - `theirs_private`：上傳的（`import`），`lab_visible` 假＝別人的私人論文。
+    - `theirs_shared`：引用擴展的（`expansion`），`lab_visible` 真（非私人的版本，正面對照）。
+
+    `both` 兩個向量的 SQL 逾時、改用原文的向量重查（降級）後：非私人的那篇出現、私人的那篇不
+    出現；和沒有降級的 `vector_query=original` 同一頁；別人自己搜得到那篇私人論文（不是向量或
+    全文找不到）。`lab` 範圍裡 `lab_visible` 有兩道：範圍條件（`visible_lab_papers`）和可見條件
+    （`visible_papers`）；只拿掉其中一道這裡仍擋得住（另一道單獨擋），兩道都拿掉才會出現。
+    """
+    shared_title = "Made-up platform adoption shared"
+    theirs_private = make_paper(
+        database, db, 1, snapshot_id=None, issn_l=OUTSIDE, origin=PaperOrigin.IMPORT, title=CANARY
+    )
+    theirs_shared = make_paper(
+        database,
+        db,
+        2,
+        snapshot_id=None,
+        issn_l=OUTSIDE,
+        origin=PaperOrigin.EXPANSION,
+        title=shared_title,
+    )
+    for paper in (theirs_private, theirs_shared):
+        put_in_library(database, other.member_id, paper)
+        put_vector(db, paper, QUERY)
+    # 兩篇只差 `lab_visible`（都不在追蹤範圍、都沒有排除、都不在搜尋者的文獻庫）。
+    assert execute(
+        db,
+        "SELECT p.id, p.lab_visible, p.in_scope, p.excluded_reason,"
+        " ARRAY(SELECT li.owner_id FROM library_item AS li WHERE li.paper_id = p.id)"
+        " FROM paper AS p WHERE p.id IN (%s, %s) ORDER BY p.lab_visible",
+        theirs_private,
+        theirs_shared,
+    ) == [
+        (theirs_private, False, False, None, [other.member_id]),
+        (theirs_shared, True, False, None, [other.member_id]),
+    ]
+
+    seen = _both_sql_fails(monkeypatch, STATEMENT_TIMEOUT_SQL)
+    setup = setup_with(
+        QueryVectors({ENGLISH: ENGLISH_VECTOR}),
+        retrieval=_with(ON, vector_query="both"),
+        translation=translation_setup(replies(fake_completion(ENGLISH))),
+    )
+
+    with capture_logs() as logs:
+        page = search(owner, database, setup, scope=RetrievalScope.LAB)
+
+    first, retry = seen
+    assert "extra_vector" in first
+    assert set(retry) == ORIGINAL_KEYWORDS
+    assert retry["scope"] is RetrievalScope.LAB
+    assert outcomes(logs, "檢索：兩個向量的查詢逾時，改用原文的向量重查") == [
+        "query_translate_both_query_timeout"
+    ]
+    assert ids(page) == [theirs_shared]
+    assert theirs_private not in ids(page)
+    assert "canary-5d2a91" not in repr(logs)
+
+    # 對照：沒有降級的 `vector_query=original` 查到同一頁；別人自己的 personal 找得到那篇私人論文。
+    original_setup = setup_with(
+        QueryVectors({ENGLISH: ENGLISH_VECTOR}),
+        retrieval=_with(ON, vector_query="original"),
+        translation=translation_setup(replies(fake_completion(ENGLISH))),
+    )
+    assert search(owner, database, original_setup, scope=RetrievalScope.LAB) == page
+    theirs = search(other, database, original_setup, scope=RetrievalScope.PERSONAL)
+    assert set(ids(theirs)) == {theirs_private, theirs_shared}
