@@ -19,6 +19,7 @@ import radar.entrypoints.api.main as api_main
 from radar.config import load_retrieval_config
 from radar.domain.retrieval import RetrievalConfig
 from radar.entrypoints.bootstrap import MigrationsNotFoundError
+from radar.services import query_translation
 
 ROOT = Path(__file__).resolve().parents[2]
 FAKE_KEY = "sk-ant-FAKE-api-main-key"
@@ -35,6 +36,12 @@ class ClosableProvider:
 
     def close(self) -> None:
         self.closed = True
+
+
+@pytest.fixture(autouse=True)
+def restore_pool_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`main()` 收工時把翻譯的執行緒池標成收工（Codex 複查 N1）；測試結束後還原，不影響別的測試。"""
+    monkeypatch.setattr(query_translation, "_closed", False)
 
 
 def _start(monkeypatch: pytest.MonkeyPatch, *, translate: bool) -> list[Decimal]:
@@ -104,6 +111,8 @@ def test_translation_on_with_a_key_builds_the_provider_with_the_limit(
     output = capsys.readouterr().out
     assert FAKE_KEY not in output
     assert "沒有 Anthropic 金鑰" not in output
+    # 收工之後不再收新的翻譯（Codex 複查 N1）。
+    assert query_translation._closed is True
 
 
 def test_stopping_shuts_the_translation_pool_then_closes_the_provider(

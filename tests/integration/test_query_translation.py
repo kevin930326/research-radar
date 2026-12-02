@@ -19,6 +19,10 @@
   原文（H2）、向量腿權重 0 不轉英文（M8）、關著時原文只轉一次向量且沒有第二個向量（M14）、`both`
   的第二個向量照樣受可見範圍與排除管、全文腿的翻譯只經參數綁定（M15）。翻譯的總時限用正式的預設
   1.5 秒（M16）。
+- Codex 複查一後補的：`both` 兩個向量的 SQL 遇到真的查詢逾時（`statement_timeout`）→ 新的交易裡用
+  原文的向量重查、其他資料庫錯誤照舊丟出（H2'）；拒答、截斷晚到時記自己的代碼、不記晚到（N4）；
+  全文查詢的參數鎖定檢索那一句（N6）；API 失敗翻頁逐頁比狀態碼與整份 JSON（N7）；失敗日誌每組斷言
+  呼叫一次與預期的代碼（N8）。
 
 模型一律是假的（`FakeLlmProvider`／`GatedProvider`），prompt 用 repo 裡真的
 `prompts/query_translate/v1.md`（登記表照正式的）；查詢、翻譯、標題、向量都是測試自己編的。
@@ -35,8 +39,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import event
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import event, text
+from sqlalchemy.exc import DBAPIError, OperationalError
 from structlog.testing import capture_logs
 
 import radar.repo.llm_ledger as llm_ledger
@@ -208,6 +212,8 @@ def executor(monkeypatch: pytest.MonkeyPatch) -> Iterator[ThreadPoolExecutor]:
     """每個測試自己的翻譯執行緒池與空的快取；結束時等執行緒做完（不留背景工作）。"""
     pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="test-translate")
     monkeypatch.setattr(query_translation, "_executor", pool)
+    # 別的測試跑過 api 的 main() 會把池子標成收工（Codex 複查 N1）；這裡每個測試都是還沒收工。
+    monkeypatch.setattr(query_translation, "_closed", False)
     query_translation.clear_translation_cache()
     yield pool
     pool.shutdown(wait=True)
@@ -1347,7 +1353,8 @@ def test_translation_reaches_the_text_leg_only_as_a_bound_parameter(
     text_match: str,
 ) -> None:
     """M15：兩種全文查詢（`all`、`any`）的翻譯都只經參數綁定進資料庫：送出的 SQL 文字裡沒有
-    翻譯，參數裡有。"""
+    翻譯，參數裡有。N6：鎖定實際執行的那一句檢索（有 `text_leg` 的），各自斷言它用的是那種比對方式、
+    綁定的全文查詢字是翻譯（帳本寫入也會綁定模型輸出，不能拿它們湊數）。"""
     statements: list[tuple[str, object]] = []
 
     def record(
@@ -1369,7 +1376,30 @@ def test_translation_reaches_the_text_leg_only_as_a_bound_parameter(
     assert two_papers["by_text"] in ids(page)
     assert statements
     assert all(ENGLISH not in statement for statement, _params in statements)
-    assert any(ENGLISH in repr(params) for _statement, params in statements)
+    [(sql, params)] = [(sql, params) for sql, params in statements if "text_leg" in sql]
+    assert isinstance(params, Mapping)
+    assert params["text_query"] == ENGLISH
+    assert CHINESE not in repr(params)
+    expected, other_match = (
+        ("websearch_to_tsquery", "string_agg")
+        if text_match == "all"
+        else ("string_agg", "websearch")
+    )
+    assert expected in sql
+    assert other_match not in sql
+
+
+def _walk_raw(api: Api) -> list[tuple[int, Any]]:
+    """經 API 翻完一次搜尋的每一頁：（狀態碼, 整份 JSON）。"""
+    pages: list[tuple[int, Any]] = []
+    params: list[tuple[str, str]] = [("q", CHINESE)]
+    while True:
+        response = api.get(params)
+        pages.append((response.status_code, response.json()))
+        cursor = pages[-1][1].get("next_cursor") if response.status_code == 200 else None
+        if cursor is None:
+            return pages
+        params = [("q", CHINESE), ("cursor", cursor)]
 
 
 @pytest.mark.parametrize(
@@ -1383,7 +1413,8 @@ def test_api_pages_after_a_failed_translation_match_off(
     failure: str,
     code: str,
 ) -> None:
-    """M15：API 翻頁時翻譯失敗（逾時、預算）→ 每一頁都和關著時一樣（照原文），只試一次。"""
+    """M15：API 翻頁時翻譯失敗（逾時、預算）→ 每一頁都和關著時一樣（照原文），只試一次。N7：關著時
+    也走一次 API，逐頁比狀態碼與整份 JSON（欄位、分頁資訊、有沒有多出譯文都要一樣）。"""
     for number in range(25):
         paper = make_paper(
             database,
@@ -1410,14 +1441,30 @@ def test_api_pages_after_a_failed_translation_match_off(
             translation=translation_setup(provider),
         ),
     )
+    off = Api(
+        database,
+        PaperSearchSetup(
+            embedding=CONFIG,
+            retrieval=RETRIEVAL,
+            cloud_policy=CloudPolicy(),
+            provider=QueryVectors(),
+            clock=lambda: NOW,
+        ),
+    )
     owner, _token = api.owner
 
     with capture_logs() as logs:
-        pages = api.walk([("q", CHINESE)])
+        pages = _walk_raw(api)
+    plain_pages = _walk_raw(off)
 
+    assert [status for status, _body in pages] == [200, 200]
+    assert pages == plain_pages
+    assert [len(body["items"]) for _status, body in pages] == [20, 5]
     plain = search(owner, database, setup_with(retrieval=RETRIEVAL))
-    assert [len(page["items"]) for page in pages] == [20, 5]
-    assert [uuid.UUID(item["id"]) for page in pages for item in page["items"]] == ids(plain)
+    assert [uuid.UUID(item["id"]) for _status, body in pages for item in body["items"]] == ids(
+        plain
+    )
+    assert all(ENGLISH not in repr(body) for _status, body in pages)
     assert [
         (entry["outcome"], entry["cached"]) for entry in logs if entry["event"] == "檢索：翻譯"
     ] == [
@@ -1430,10 +1477,10 @@ def test_api_pages_after_a_failed_translation_match_off(
 
 
 @pytest.mark.parametrize(
-    "output",
+    ("output", "code"),
     [
-        "平台採用的譯文",  # 驗不過：拉丁字母不夠多
-        f"{ENGLISH} " * 3,  # 驗不過：太長
+        ("平台採用的譯文", "query_translate_not_latin"),  # 驗不過：拉丁字母不夠多
+        (f"{ENGLISH} " * 3, "query_translate_too_long"),  # 驗不過：太長
     ],
     ids=["not-latin", "too-long"],
 )
@@ -1443,15 +1490,190 @@ def test_failure_logs_never_contain_the_query_or_the_model_output(
     owner: MemberViewer,
     two_papers: dict[str, uuid.UUID],
     output: str,
+    code: str,
 ) -> None:
-    """M15：翻譯失敗時，搜尋與翻譯兩邊的日誌同時不含原題與模型回的文字。"""
-    setup = setup_with(translation=translation_setup(replies(fake_completion(output))))
+    """M15：翻譯失敗時，搜尋與翻譯兩邊的日誌同時不含原題與模型回的文字。N8：每組都確認模型真的被
+    呼叫一次、回了測試的文字，而且是預期的拒收代碼（不是預算、排隊逾時等別的失敗）。"""
+    provider = replies(fake_completion(output))
+    setup = setup_with(translation=translation_setup(provider))
 
     with capture_logs() as logs:
         search(owner, database, setup)
 
-    assert outcomes(logs) != ["succeeded"]
+    assert len(provider.requests) == 1
+    assert outcomes(logs) == [code]
+    assert outcomes(logs, "翻譯：結束") == [code]
+    [(_paper, _kind, status, failure, _sha)] = runs(db)
+    assert (status, failure) == ("failed", code)
+    [(output_text, _reason, _raw, _cost)] = calls(db)
+    assert output_text == output
     logged = repr(logs)
     assert CHINESE not in logged
     assert output.strip() not in logged
     assert ENGLISH not in logged
+
+
+# --- Codex 複查一後的修正（H2'、N4） -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reply", "code"),
+    [
+        (fake_completion("no", stop_reason="refusal"), ErrorCode.LLM_REFUSAL),
+        (fake_completion("made-up", stop_reason="max_tokens"), ErrorCode.LLM_TRUNCATED),
+    ],
+    ids=["refusal", "truncated"],
+)
+def test_late_refusal_or_truncation_keeps_its_own_code(
+    db: TestDatabase, database: Database, reply: Completion, code: ErrorCode
+) -> None:
+    """N4（ADR-0068 決定 3 第 8 步）：拒答、截斷本來就是失敗，晚於截止才回來時照樣記自己的代碼
+    （比「晚到」有資訊），不記 `query_translate_late`；帳照記。"""
+    clock = _Clock()
+    fake = replies(reply)
+
+    class LateProvider:
+        def complete(self, request: Any) -> Any:
+            clock.now = 10.0
+            return fake.complete(request)
+
+    result = _paperless(database, LateProvider(), clock)
+
+    assert (result.outcome, result.reason, result.called) == (TextJobOutcome.FAILED, code, True)
+    [(_paper, _kind, status, failure, _sha)] = runs(db)
+    assert (status, failure) == ("failed", code.value)
+    [(_output, reject_reason, _raw, cost)] = calls(db)
+    assert reject_reason == code.value
+    assert cost > 0
+
+
+def _both_sql_fails(
+    monkeypatch: pytest.MonkeyPatch, failing_sql: Sequence[str]
+) -> list[dict[str, Any]]:
+    """`search_papers` 收到 `extra_vector`（`both` 的兩個向量）時，在那個交易裡先跑 `failing_sql`
+    （讓資料庫真的丟錯），沒有就照常查。回每次收到的參數。"""
+    seen: list[dict[str, Any]] = []
+    original = retrieval_repo.search_papers
+
+    def spy(viewer: Any, connection: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs)
+        if "extra_vector" in kwargs:
+            for statement in failing_sql:
+                connection.execute(text(statement))
+        return original(viewer, connection, **kwargs)
+
+    monkeypatch.setattr(retrieval_service, "search_papers", spy)
+    return seen
+
+
+# 只在這個交易裡把 `statement_timeout` 設成 1 毫秒，再跑一句一定超過的查詢：PostgreSQL 真的取消它
+# （SQLSTATE 57014 query_canceled），測試不用等。
+STATEMENT_TIMEOUT_SQL = (
+    "SELECT set_config('statement_timeout', '1ms', true)",
+    "SELECT pg_sleep(30)",
+)
+
+
+def test_both_query_timeout_retries_with_the_original_vector_in_a_new_transaction(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    vector_papers: dict[str, uuid.UUID],
+    published: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H2'：`both` 兩個向量的 SQL 遇到查詢逾時 → 在新的交易裡改用原文的向量重查一次（全文腿照樣用
+    英文），結果、快照和 `vector_query=original` 一模一樣；重查的參數和沒給 `extra_vector` 時逐欄
+    一樣；記 warning（結果代碼與錯誤類別，不記查詢字與譯文）。"""
+    original_setup = setup_with(
+        QueryVectors({ENGLISH: ENGLISH_VECTOR}),
+        retrieval=_with(ON, vector_query="original"),
+        translation=translation_setup(replies(fake_completion(ENGLISH))),
+    )
+    expected = search(owner, database, original_setup)
+    query_translation.clear_translation_cache()
+    seen = _both_sql_fails(monkeypatch, STATEMENT_TIMEOUT_SQL)
+    vectors = QueryVectors({ENGLISH: ENGLISH_VECTOR})
+    setup = setup_with(
+        vectors,
+        retrieval=_with(ON, vector_query="both"),
+        translation=translation_setup(replies(fake_completion(ENGLISH))),
+    )
+
+    with capture_logs() as logs:
+        page = search(owner, database, setup)
+
+    assert page == expected
+    assert ids(page) == [vector_papers["original"], vector_papers["between"]]
+    assert page.snapshot is not None
+    assert page.snapshot.id == published
+    assert vectors.queries == [CHINESE, ENGLISH]
+    first, retry = seen
+    assert list(first["extra_vector"]) == list(ENGLISH_VECTOR)
+    assert set(retry) == ORIGINAL_KEYWORDS
+    assert {key: retry[key] for key in ORIGINAL_KEYWORDS} == {
+        key: first[key] for key in ORIGINAL_KEYWORDS
+    }
+    assert retry["text_query"] == ENGLISH
+    [warned] = [
+        entry for entry in logs if entry["event"] == "檢索：兩個向量的查詢逾時，改用原文的向量重查"
+    ]
+    assert (warned["log_level"], warned["outcome"], warned["error_type"]) == (
+        "warning",
+        "query_translate_both_query_timeout",
+        "OperationalError",
+    )
+    logged = repr(logs)
+    assert CHINESE not in logged
+    assert ENGLISH not in logged
+    assert "statement timeout" not in logged
+
+
+def test_both_other_database_errors_still_raise(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    vector_papers: dict[str, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H2'：只有查詢逾時會改用原文的向量重查；其他資料庫錯誤（這裡是除以零）照舊往外丟、不重查。"""
+    seen = _both_sql_fails(monkeypatch, ("SELECT 1 / 0",))
+    setup = setup_with(
+        QueryVectors({ENGLISH: ENGLISH_VECTOR}),
+        retrieval=_with(ON, vector_query="both"),
+        translation=translation_setup(replies(fake_completion(ENGLISH))),
+    )
+
+    with capture_logs() as logs, pytest.raises(DBAPIError) as caught:
+        search(owner, database, setup)
+
+    assert getattr(caught.value.orig, "sqlstate", None) == "22012"
+    assert len(seen) == 1
+    assert "extra_vector" in seen[0]
+    assert not any(entry["event"].startswith("檢索：兩個向量的查詢逾時") for entry in logs)
+
+
+def test_both_without_extra_vector_never_retries(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    vector_papers: dict[str, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H2'：單向量（沒有 `extra_vector`）的檢索遇到查詢逾時照舊往外丟（原本的行為，一行都沒改）。"""
+    seen: list[dict[str, Any]] = []
+    original = retrieval_repo.search_papers
+
+    def spy(viewer: Any, connection: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs)
+        for statement in STATEMENT_TIMEOUT_SQL:
+            connection.execute(text(statement))
+        return original(viewer, connection, **kwargs)
+
+    monkeypatch.setattr(retrieval_service, "search_papers", spy)
+
+    with pytest.raises(OperationalError) as caught:
+        search(owner, database, setup_with(retrieval=RETRIEVAL))
+
+    assert getattr(caught.value.orig, "sqlstate", None) == "57014"
+    assert len(seen) == 1
