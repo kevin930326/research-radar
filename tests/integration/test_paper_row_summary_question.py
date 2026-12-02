@@ -2,12 +2,19 @@
 
 - 三條路（找論文清單、搜尋 `q` 與找相似論文 `similar_to`、我的文獻庫）的每一列，
   `summary_research_question` 都和**同一篇論文頁 API** 回的 `zh_summary.value.research_question`
-  一樣（論文頁沒有值、或 404 時是 null）。逐一造十種情況：有效一筆、被取代的舊一筆不算、被拒收、
-  還沒產生、被排除但有 active、手填書目、沒有摘要、四欄全空、研究問題是 null 而其他有值、被回報
-  還沒處理（照樣帶文字）。另外直接寫出每一種的預期值，免得兩邊一起錯成 null 也會過。
-- 可見範圍：別人的私人論文不在別人的清單與文獻庫裡，直接讀也讀不到；訪客身分一樣讀不到。
-- 句數：1 篇與 20 篇（一整頁）時三條路執行的 SQL 句數一樣，讀中文重點的只有一句。
-- 日誌不帶這段文字。
+  一樣（論文頁沒有值時是 null；論文頁 404 的只有被排除那一篇）。逐一造十一種情況：有效一筆、被
+  取代的舊一筆不算、被拒收（帶文字）、舊的一輪有效＋新的一輪被拒收（顯示舊的）、還沒產生、被排除
+  但有 active、手填書目、沒有摘要、四欄全空、研究問題是 null 而其他有值、被回報還沒處理（照樣帶
+  文字）。另外直接寫出每一種的預期值與論文頁的狀態，免得兩邊一起錯成 null 也會過。
+- 可見範圍：別人的私人論文不在別人的清單與文獻庫裡，直接讀也讀不到；訪客身分一樣讀不到。訪客讀
+  公開論文（有被回報的欄位）：論文列與 `find_ai_block(PublicViewer())` 一樣。
+- 不合規的資料（研究問題只有不換行空白 U+00A0）：論文列與論文頁同樣經 `ZhSummaryValue` 擋下。
+- 句數：1 篇與 20 篇（一整頁）時四條路執行的 SQL 句數一樣，讀中文重點的只有一句。
+- 日誌不帶這段文字（而且日誌真的有收到東西）。
+
+被拒收的那幾筆要帶文字，資料庫的 CHECK（`rejected` 沒有內容）會擋，所以在這個測試自己的全新資料庫
+裡先拿掉那條 CHECK（測試資料庫每條測試一個，用完就丟）；這樣才證明是「只讀 active」把它擋掉，而不是
+因為它本來就沒有文字。
 
 AI 產出直接用 SQL 造（`test_effective_views.py` 的小工具）；向量是測試自己編的 8 維數字；標題、
 摘要、中文重點、email 都是測試自己編的。模型一律不呼叫。
@@ -20,10 +27,11 @@ import pytest
 from httpx2 import Response
 from structlog.testing import capture_logs
 
+from radar.domain.ai_blocks import AiBlockSettings, AiBlockState, AiProduct, ZhSummaryValue
 from radar.domain.judgments import SummaryField
 from radar.domain.viewer import MemberViewer, PublicViewer
 from radar.entrypoints.api.auth import SESSION_COOKIE
-from radar.repo.ai_blocks import find_summary_research_questions
+from radar.repo.ai_blocks import find_ai_block, find_summary_research_questions
 from radar.repo.db import Database
 from radar.repo.paper_rows import find_paper_rows
 from tests.database import TestDatabase, migrate
@@ -88,13 +96,19 @@ def _ok(
     return body
 
 
-def _page_question(api: Api, paper_id: uuid.UUID, *, other: bool = False) -> str | None:
-    """論文頁 API 現在顯示的研究問題（沒有中文重點內容或 404 時是 None）。"""
+def _page_question(
+    api: Api, paper_id: uuid.UUID, state: AiBlockState | None, *, other: bool = False
+) -> str | None:
+    """論文頁 API 現在顯示的研究問題（沒有中文重點內容時是 None）。`state` 是預期的
+    `zh_summary.state`；None 表示預期論文頁 404（只有被排除的那一篇）。"""
     response = _send(api, f"/api/v1/papers/{paper_id}", other=other)
-    if response.status_code == 404:
+    if state is None:
+        assert response.status_code == 404, response.text
         return None
     assert response.status_code == 200, response.text
-    value = response.json()["zh_summary"]["value"]
+    block = response.json()["zh_summary"]
+    assert block["state"] == state.value
+    value = block["value"]
     return None if value is None else value["research_question"]
 
 
@@ -102,27 +116,49 @@ def _questions(items: list[dict[str, Any]]) -> dict[uuid.UUID, str | None]:
     return {uuid.UUID(item["id"]): item["summary_research_question"] for item in items}
 
 
-# 十種情況：名稱 → 預期的研究問題。
-EXPECTED: dict[str, str | None] = {
-    "ready": "遠距團隊如何採用協作平台？",
-    "superseded": "重新產生後的研究問題",
-    "rejected": None,
-    "not_generated": None,
-    "excluded_with_active": None,
-    "manual_with_active": None,
-    "no_abstract_with_active": None,
-    "all_empty": None,
-    "question_null": None,
-    "reported": "被回報的研究問題",
+# 十一種情況：名稱 → （預期的研究問題, 論文頁的 `zh_summary.state`；None＝論文頁 404）。
+CASES: dict[str, tuple[str | None, AiBlockState | None]] = {
+    "ready": ("遠距團隊如何採用協作平台？", AiBlockState.READY),
+    "superseded": ("重新產生後的研究問題", AiBlockState.READY),
+    "rejected": (None, AiBlockState.PENDING_BATCH),
+    "rejected_after_active": ("上一輪有效的研究問題", AiBlockState.READY),
+    "not_generated": (None, AiBlockState.PENDING_BATCH),
+    "excluded_with_active": (None, None),
+    "manual_with_active": (None, AiBlockState.NOT_APPLICABLE),
+    "no_abstract_with_active": (None, AiBlockState.NO_INPUT),
+    "all_empty": (None, AiBlockState.EMPTY),
+    "question_null": (None, AiBlockState.READY),
+    "reported": ("被回報的研究問題", AiBlockState.READY),
 }
+EXPECTED = {name: question for name, (question, _state) in CASES.items()}
+PAGE_STATE = {name: state for name, (_question, state) in CASES.items()}
 # 清單與搜尋不列被排除的論文（文獻庫照列）。
 LISTED = frozenset(EXPECTED) - {"excluded_with_active"}
 
 
+def _drop_rejected_has_no_content(db: TestDatabase) -> None:
+    """拿掉「`rejected` 沒有內容」的 CHECK（只在這條測試自己的全新資料庫；見模組說明）。"""
+    execute(
+        db,
+        "ALTER TABLE zh_summary"
+        " DROP CONSTRAINT ck_zh_summary_ck_zh_summary_rejected_has_no_content",
+    )
+
+
 def _make_cases(
     database: Database, db: TestDatabase, published: uuid.UUID, owner_id: uuid.UUID
-) -> dict[str, uuid.UUID]:
-    """十篇（標題都有 trust、向量都和查詢很像），都放進甲的文獻庫。"""
+) -> tuple[dict[str, uuid.UUID], tuple[str, ...]]:
+    """十一篇（標題都有 trust、向量都和查詢很像），都放進甲的文獻庫。回（名稱 → 論文 id,
+    寫進資料庫的所有中文重點文字）；後者給日誌的禁詞用。"""
+    _drop_rejected_has_no_content(db)
+    written: list[str] = []
+
+    def put(
+        paper_id: uuid.UUID, summary: dict[str, str | None], status: str = "active"
+    ) -> uuid.UUID:
+        written.extend(value for value in summary.values() if value is not None)
+        return insert_header(db, paper_id, "zh_summary", summary, status=status)
+
     made: dict[str, uuid.UUID] = {}
     for number, name in enumerate(EXPECTED):
         made[name] = make_paper(
@@ -135,11 +171,18 @@ def _make_cases(
         )
         put_vector(db, made[name], near(number))
         put_in_library(database, owner_id, made[name])
-    insert_header(db, made["ready"], "zh_summary", _summary(EXPECTED["ready"]))
-    insert_header(db, made["superseded"], "zh_summary", _summary("舊的研究問題", method="舊方法"))
-    insert_header(db, made["superseded"], "zh_summary", _summary(EXPECTED["superseded"]))
-    insert_header(db, made["rejected"], "zh_summary", status="rejected")
-    insert_header(db, made["excluded_with_active"], "zh_summary", _summary("被排除的研究問題"))
+    put(made["ready"], _summary(EXPECTED["ready"]))
+    put(made["superseded"], _summary("舊的研究問題", method="舊方法"))
+    put(made["superseded"], _summary(EXPECTED["superseded"]))
+    # 被拒收的那一筆帶著文字：只讀 active 才擋得掉。
+    put(made["rejected"], _summary("被拒收的研究問題", method="被拒收的方法"), status="rejected")
+    put(made["rejected_after_active"], _summary(EXPECTED["rejected_after_active"]))
+    put(
+        made["rejected_after_active"],
+        _summary("新一輪被拒收的研究問題", method="新一輪被拒收的方法"),
+        status="rejected",
+    )
+    put(made["excluded_with_active"], _summary("被排除的研究問題"))
     execute(
         db,
         "UPDATE paper SET excluded_reason = 'editorial' WHERE id = %s",
@@ -147,18 +190,16 @@ def _make_cases(
     )
     # 手填書目不經匯入流程，和其他測試一樣直接改 `origin`。
     execute(db, "UPDATE paper SET origin = 'manual' WHERE id = %s", made["manual_with_active"])
-    insert_header(db, made["manual_with_active"], "zh_summary", _summary("手填書目的研究問題"))
-    insert_header(db, made["no_abstract_with_active"], "zh_summary", _summary("沒有摘要的研究問題"))
-    insert_header(db, made["all_empty"], "zh_summary", _summary(None))
-    insert_header(
-        db,
+    put(made["manual_with_active"], _summary("手填書目的研究問題"))
+    put(made["no_abstract_with_active"], _summary("沒有摘要的研究問題"))
+    put(made["all_empty"], _summary(None))
+    put(
         made["question_null"],
-        "zh_summary",
         _summary(None, method="問卷調查", theory="科技接受模型", findings="信任提高採用意願"),
     )
-    reported = insert_header(db, made["reported"], "zh_summary", _summary(EXPECTED["reported"]))
+    reported = put(made["reported"], _summary(EXPECTED["reported"]))
     report(database, reported, SummaryField.RESEARCH_QUESTION)
-    return made
+    return made, tuple(written)
 
 
 def _assert_parity(
@@ -169,29 +210,32 @@ def _assert_parity(
     for paper_id, question in rows.items():
         name = by_id[paper_id]
         assert question == EXPECTED[name], name
-        assert question == _page_question(api, paper_id), name
+        assert question == _page_question(api, paper_id, PAGE_STATE[name]), name
 
 
 def test_every_route_matches_the_paper_page(
     db: TestDatabase, database: Database, published: uuid.UUID
 ) -> None:
     api = Api(database, search_setup(QueryVectors()))
+    similar_api = Api(database, search_setup(NeverCalled()))
     owner, _token = api.owner
-    made = _make_cases(database, db, published, owner.member_id)
+    made, written = _make_cases(database, db, published, owner.member_id)
     # 前提：被回報的那一欄論文頁真的帶著回報標記、照樣顯示文字。
     page = _ok(api, f"/api/v1/papers/{made['reported']}")
     assert page["zh_summary"]["value"]["reported_fields"] == ["research_question"]
-    # 前提：被排除的論文頁是 404（論文頁不顯示中文重點）。
-    assert _send(api, f"/api/v1/papers/{made['excluded_with_active']}").status_code == 404
+    # 前提：每一種情況論文頁的狀態和預期一樣（被排除的是 404）。
+    for name, paper_id in made.items():
+        _page_question(api, paper_id, PAGE_STATE[name])
 
     with capture_logs() as logs:
         listed = _ok(api, "/api/v1/papers", (("scope", "personal"),))
         searched = _ok(api, "/api/v1/papers", (("q", "trust"), ("scope", "personal")))
         library = _ok(api, "/api/v1/library")
-    similar_api = Api(database, search_setup(NeverCalled()))
-    similar = _ok(
-        similar_api, "/api/v1/papers", (("similar_to", str(made["ready"])), ("scope", "personal"))
-    )
+        similar = _ok(
+            similar_api,
+            "/api/v1/papers",
+            (("similar_to", str(made["ready"])), ("scope", "personal")),
+        )
 
     _assert_parity(api, made, _questions(listed["items"]), LISTED)
     _assert_parity(api, made, _questions(searched["items"]), LISTED)
@@ -199,11 +243,12 @@ def test_every_route_matches_the_paper_page(
         api, made, _questions([item["paper"] for item in library["items"]]), frozenset(EXPECTED)
     )
     _assert_parity(similar_api, made, _questions(similar["items"]), LISTED - {"ready"})
-    # 日誌不帶中文重點的文字（只帶 id 這類的東西）。
+    # 日誌真的有收到東西（四個請求各一筆「請求完成」），而且不帶任何寫進資料庫的中文重點文字。
+    assert [entry["event"] for entry in logs].count("請求完成") == 4
     logged = repr(logs)
-    for question in (*EXPECTED.values(), "舊的研究問題", "被排除的研究問題", "手填書目的研究問題"):
-        if question is not None:
-            assert question not in logged
+    assert written
+    for value in written:
+        assert value not in logged, value
 
 
 def test_direct_read_matches_the_paper_page_rule(
@@ -211,7 +256,7 @@ def test_direct_read_matches_the_paper_page_rule(
 ) -> None:
     api = Api(database, search_setup(NeverCalled()))
     owner, _token = api.owner
-    made = _make_cases(database, db, published, owner.member_id)
+    made, _written = _make_cases(database, db, published, owner.member_id)
     missing = uuid.uuid4()
 
     with database.transaction() as connection:
@@ -233,7 +278,7 @@ def test_other_members_private_paper_is_not_read(db: TestDatabase, database: Dat
 
     owner_items = _ok(api, "/api/v1/library")["items"]
     assert _questions([item["paper"] for item in owner_items]) == {hidden: question}
-    assert _page_question(api, hidden) == question
+    assert _page_question(api, hidden, AiBlockState.READY) == question
 
     other_library = _ok(api, "/api/v1/library", other=True)["items"]
     other_lab = _ok(api, "/api/v1/papers", (("scope", "lab"),), other=True)["items"]
@@ -249,15 +294,84 @@ def test_other_members_private_paper_is_not_read(db: TestDatabase, database: Dat
         ) == {hidden: question}
 
 
+# 不換行空白：Python 的 `str.strip()` 當空白，資料庫的 `[:space:]` 不當（模型輸出可能夾帶）。
+NBSP = "\u00a0"
+
+_SETTINGS = AiBlockSettings(
+    prompt_version=1,
+    model="made-up-model",
+    taxonomy_version=None,
+    context_values_version=None,
+    budget_allows=True,
+)
+
+
+def test_public_viewer_reads_the_same_as_the_paper_page(
+    db: TestDatabase, database: Database, published: uuid.UUID
+) -> None:
+    """訪客（示範站產生器的身分）讀公開論文：走過整條路，和 `find_ai_block` 讀到的一樣；被回報的
+    欄位照樣帶文字（訪客讀不到回報標記）。"""
+    paper_id = make_paper(database, db, 1, snapshot_id=published, title="Trust study public")
+    question = "公開論文的研究問題"
+    header = insert_header(db, paper_id, "zh_summary", _summary(question, method="訪談"))
+    report(database, header, SummaryField.RESEARCH_QUESTION)
+
+    with database.transaction() as connection:
+        block = find_ai_block(PublicViewer(), connection, paper_id, AiProduct.ZH_SUMMARY, _SETTINGS)
+        questions = find_summary_research_questions(PublicViewer(), connection, [paper_id])
+        rows = find_paper_rows(PublicViewer(), connection, [paper_id])
+
+    assert block is not None
+    assert block.state is AiBlockState.READY
+    assert isinstance(block.value, ZhSummaryValue)
+    assert block.value.reported_fields == ()
+    assert block.value.research_question == question
+    assert questions == {paper_id: question}
+    assert {key: row.summary_research_question for key, row in rows.items()} == questions
+
+
+def test_invalid_text_is_rejected_the_same_way_as_the_paper_page(
+    db: TestDatabase, database: Database, published: uuid.UUID
+) -> None:
+    """研究問題只有不換行空白（U+00A0）：資料庫的 CHECK（`~ '[^[:space:]]'`，測試資料庫的 ctype
+    不把它當空白）放行，`ZhSummaryValue`（`str.strip()`）擋下。論文頁與論文列都經同一個建構，
+    同樣丟 `ValueError`、API 同樣回 500。"""
+    api = Api(database, search_setup(NeverCalled()))
+    owner, _token = api.owner
+    paper_id = make_paper(database, db, 1, snapshot_id=published, title="Trust study blank")
+    put_in_library(database, owner.member_id, paper_id)
+    insert_header(db, paper_id, "zh_summary", _summary(NBSP, method="問卷調查"))
+    message = "research_question 有值時要是不只有空白的字串"
+
+    with database.transaction() as connection:
+        with pytest.raises(ValueError, match=message):
+            find_ai_block(owner, connection, paper_id, AiProduct.ZH_SUMMARY, _SETTINGS)
+        with pytest.raises(ValueError, match=message):
+            find_summary_research_questions(owner, connection, [paper_id])
+        with pytest.raises(ValueError, match=message):
+            find_paper_rows(owner, connection, [paper_id])
+
+    with capture_logs() as logs:
+        page = _send(api, f"/api/v1/papers/{paper_id}")
+        listed = _send(api, "/api/v1/papers", (("scope", "personal"),))
+        library = _send(api, "/api/v1/library")
+    assert [page.status_code, listed.status_code, library.status_code] == [500, 500, 500]
+    assert [entry["event"] for entry in logs].count("請求失敗") == 3
+
+
 def test_statement_count_does_not_grow_with_the_page(
     db: TestDatabase, published: uuid.UUID
 ) -> None:
     counting = CountingDatabase(db.app_url)
     api = Api(counting, search_setup(QueryVectors()))
     owner, _token = api.owner
+    # 找相似論文的來源：不在甲的文獻庫（`personal` 不列它），所以四條路的篇數都一樣。
+    source = make_paper(counting, db, 99, snapshot_id=published, title="Similar source")
+    put_vector(db, source, near(0))
     requests = {
         "list": ("/api/v1/papers", (("scope", "personal"),)),
         "search": ("/api/v1/papers", (("q", "trust"), ("scope", "personal"))),
+        "similar": ("/api/v1/papers", (("similar_to", str(source)), ("scope", "personal"))),
         "library": ("/api/v1/library", ()),
     }
 

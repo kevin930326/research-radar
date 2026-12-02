@@ -69,7 +69,9 @@ def find_paper_rows(
         .mappings()
         .all()
     )
-    questions = find_summary_research_questions(viewer, connection, ids)
+    # 只讀第一句真的讀到的論文；一篇都沒讀到就不打第二句（`find_summary_research_questions` 空的
+    # 不查）。
+    questions = find_summary_research_questions(viewer, connection, [row["id"] for row in rows])
     return {
         row["id"]: PaperRowFacts(
             paper_id=row["id"],
