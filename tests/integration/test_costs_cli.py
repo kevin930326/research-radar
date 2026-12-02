@@ -87,14 +87,15 @@ def test_costs_prints_this_month_by_task(db: TestDatabase, env: Path, paper_id: 
     assert _stdout_lines(result.stdout) == [
         "2026-11 費用（台北時間，美元）",
         "",
-        "工作             費用  功能預算  可呼叫",
-        "zh_summary     1.2346      未設  是",
-        "classify       0.5000      未設  是",
-        "extract_model  0.0000      未設  是",
-        "merge_judge    0.0000      未設  是",
-        "qa_answer      0.0000      未設  是",
-        "eval_judge     0.0000      未設  是",
-        "合計           1.7346",
+        "工作               費用  功能預算  可呼叫",
+        "zh_summary       1.2346      未設  是",
+        "classify         0.5000      未設  是",
+        "extract_model    0.0000      未設  是",
+        "merge_judge      0.0000      未設  是",
+        "qa_answer        0.0000      未設  是",
+        "eval_judge       0.0000      未設  是",
+        "query_translate  0.0000    1.0000  是",
+        "合計             1.7346",
         "",
         "熔斷線：50.0000",
         "離熔斷線：48.2654",
@@ -112,9 +113,9 @@ def test_costs_when_breaker_is_tripped(db: TestDatabase, env: Path, paper_id: uu
 
     assert result.exit_code == 0, result.output
     lines = _stdout_lines(result.stdout)
-    assert "zh_summary     30.0001      未設  否" in lines
-    assert "eval_judge     20.0000      未設  否" in lines
-    assert "合計           50.0001" in lines
+    assert "zh_summary       30.0001      未設  否" in lines
+    assert "eval_judge       20.0000      未設  否" in lines
+    assert "合計             50.0001" in lines
     assert lines[-3:] == ["熔斷線：50.0000", "離熔斷線：0.0000", "只檢索：是"]
 
 
@@ -130,8 +131,8 @@ def test_costs_shows_task_budgets(db: TestDatabase, env: Path, paper_id: uuid.UU
 
     assert result.exit_code == 0, result.output
     lines = _stdout_lines(result.stdout)
-    assert "qa_answer      0.2500    0.2500  否" in lines
-    assert "zh_summary     0.0000      未設  是" in lines
+    assert "qa_answer        0.2500    0.2500  否" in lines
+    assert "zh_summary       0.0000      未設  是" in lines
     assert lines[-1] == "只檢索：是"
 
 

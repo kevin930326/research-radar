@@ -199,14 +199,15 @@ def test_render_cost_report() -> None:
     assert render_cost_report(status) == [
         "2026-11 費用（台北時間，美元）",
         "",
-        "工作             費用  功能預算  可呼叫",
-        "zh_summary     1.2346      未設  是",
-        "classify       0.5000      未設  是",
-        "extract_model  0.0000      未設  是",
-        "merge_judge    0.0000      未設  是",
-        "qa_answer      0.0000    3.0000  是",
-        "eval_judge     0.0000      未設  是",
-        "合計           1.7346",
+        "工作               費用  功能預算  可呼叫",
+        "zh_summary       1.2346      未設  是",
+        "classify         0.5000      未設  是",
+        "extract_model    0.0000      未設  是",
+        "merge_judge      0.0000      未設  是",
+        "qa_answer        0.0000    3.0000  是",
+        "eval_judge       0.0000      未設  是",
+        "query_translate  0.0000      未設  是",
+        "合計             1.7346",
         "",
         "熔斷線：50.0000",
         "離熔斷線：48.2654",
@@ -218,8 +219,8 @@ def test_render_cost_report_when_tripped() -> None:
     status = _status({LlmTask.ZH_SUMMARY: "50.00001"})
     lines = render_cost_report(status)
 
-    assert "zh_summary     50.0000      未設  否" in lines
-    assert "classify        0.0000      未設  否" in lines
+    assert "zh_summary       50.0000      未設  否" in lines
+    assert "classify          0.0000      未設  否" in lines
     assert lines[-3:] == ["熔斷線：50.0000", "離熔斷線：0.0000", "只檢索：是"]
 
 
