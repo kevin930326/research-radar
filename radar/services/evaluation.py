@@ -44,8 +44,9 @@
     有任何一組打開翻譯時，有中日韓文字的 `search` 題**一題只翻一次**
     （`services/query_translation.translate_query`，在交易外、照第一個打開翻譯的組的設定），
     打開翻譯的各組共用同一次翻譯
-    （`retrieve(translation=…)`）。翻譯成功、而且有組的向量腿要英文時，英文翻譯也照「每段不同的
-    指示文字只轉一次」轉成向量（`english_vector`），各組共用。翻譯失敗的題照原文跑（和搜尋一樣），
+    （`retrieve(translation=…)`）。翻譯成功、而且有組的向量腿要英文（`vector_query` 不是
+    `original`、向量腿權重不是 0）時，英文翻譯也照「每段不同的指示文字只轉一次」轉成向量
+    （`english_vector`），各組共用。翻譯失敗的題照原文跑（和搜尋一樣），
     不算錯；英文向量轉不成照查詢向量的規則丟錯（不存半套的 `eval_run`）。報告開頭印翻譯呼叫了
     幾次、成功幾次、失敗幾次（照代碼）、帳本記的費用（`TranslationTally`），不印翻譯結果。
   - `similar` 題：起點 DOI 換成論文 ID 後用 `retrieve(paper_id=…)`（只有向量腿、用存好的向量、不呼叫
@@ -95,10 +96,10 @@ from radar.domain.retrieval import (
     RetrievalConfig,
     RetrievalPage,
     RetrievalScope,
-    VectorQuery,
     clean_search_query,
     needs_translation,
     query_log_facts,
+    uses_english_vector,
 )
 from radar.domain.snapshot import Snapshot
 from radar.domain.viewer import SystemViewer
@@ -364,7 +365,8 @@ def run_search_eval_variants(
     translator = translators[0] if translators else None
     english_embedders: dict[str | None, RetrievalSetup] = {}
     for setup in translators:
-        if setup.retrieval.vector_query is not VectorQuery.ORIGINAL:
+        # 向量腿權重是 0 的組用不到英文向量，不為它轉（不多用額度；Codex 審查 M8）。
+        if uses_english_vector(setup.retrieval):
             english_embedders.setdefault(setup.embedding.query_instruction, setup)
     started_at = chosen_variants[0].setup.clock()
     chosen = _prepare(actor, database, split)
@@ -615,10 +617,7 @@ def _run_question(
                 english_vector: SearchQueryVector | None = None
                 if translated is not None and setup.retrieval.query_translate:
                     translation = translated.translation
-                    if (
-                        translation.text is not None
-                        and setup.retrieval.vector_query is not VectorQuery.ORIGINAL
-                    ):
+                    if translation.text is not None and uses_english_vector(setup.retrieval):
                         english_vector = translated.english_vectors[instruction]
                 pages[key] = retrieve(
                     actor,

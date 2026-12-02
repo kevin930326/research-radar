@@ -26,6 +26,7 @@
 
 import base64
 import binascii
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -233,20 +234,30 @@ def _is_cjk(char: str) -> bool:
 
 
 def _is_kana_or_hangul(char: str) -> bool:
+    """假名或諺文的「文字」：區段裡的標點與符號（例如 `・`、`゠`、半形的 `｡`、`･`）和組合用的濁點
+    不算，只算 Unicode 類別是字母（`L` 開頭，含長音符號 `ー`）的字（Codex 審查 M11）。"""
     code = ord(char)
-    return (
+    in_block = (
         0x3040 <= code <= 0x30FF  # 平假名、片假名
         or 0x31F0 <= code <= 0x31FF  # 片假名擴充
+        or 0xFF66 <= code <= 0xFF9F  # 半形片假名
         or 0x1100 <= code <= 0x11FF  # 諺文字母
         or 0x3130 <= code <= 0x318F  # 諺文相容字母
         or 0xAC00 <= code <= 0xD7AF  # 諺文音節
     )
+    return in_block and unicodedata.category(char).startswith("L")
 
 
 def needs_translation(text: str) -> bool:
     """查詢裡有沒有中日韓文字（漢字、假名、諺文）：有才翻成英文（epic-4g、ADR-0068）；純英文、
     數字與符號不翻、不呼叫模型。"""
     return any(_is_cjk(char) or _is_kana_or_hangul(char) for char in text)
+
+
+def uses_english_vector(config: RetrievalConfig) -> bool:
+    """翻譯成功時向量腿要不要英文翻譯的向量：`vector_query` 不是 `original`，而且向量腿有權重
+    （權重 0＝沒有向量腿，轉了也用不到；Codex 審查 M8）。"""
+    return config.vector_query is not VectorQuery.ORIGINAL and config.vector_weight > 0
 
 
 def query_log_facts(text: str) -> dict[str, object]:

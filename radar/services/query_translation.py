@@ -11,9 +11,10 @@
 - **同時進行**（`translate_alongside`）：翻譯丟給模組層級、有上限的執行緒池（`MAX_WORKERS`
   條，第一次要翻時才建），呼叫端同時做自己的事（原文轉向量）；做完後最多等到翻譯的總時限
   （`query_translate_timeout_seconds`，從丟出翻譯那一刻算起），到了就當逾時
-  （`query_translate_wait_timeout`）、照原文繼續。翻譯那條執行緒自己也知道截止時間（閘門的
-  `deadline`）：排到時已經過了就不呼叫；模型晚於截止才回來，run 記 `query_translate_late`
-  （帳照記）。
+  （`query_translate_wait_timeout`）、照原文繼續，還沒開始的翻譯工作取消。翻譯那條執行緒自己也
+  知道截止時間（閘門的 `deadline`）：排到時已經過了就不碰資料庫、不呼叫；建完 run 要呼叫前過了
+  也不呼叫；模型晚於截止才回來，run 記 `query_translate_late`（帳照記）。排不進執行緒池或取結果時
+  出錯也照原文繼續（`query_translate_error`）。行程收工時 `shutdown_translation_pool` 關池。
 - **翻頁不重翻**：行程內的小快取（`_TranslationCache`：最多 `CACHE_MAX_ENTRIES` 筆、每筆存活
   `CACHE_TTL_SECONDS` 秒），鍵是行程內亂數的 HMAC
   （`domain/fingerprints.query_translation_cache_key`），值只有翻譯或失敗代碼，不存查詢原文；
@@ -34,7 +35,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -230,6 +231,10 @@ def translate_query(
     `setup` 是 None（api 沒有 Anthropic 金鑰）時回 `query_translate_not_configured`、不呼叫。"""
     if setup is None:
         translation = _make(query, None, ErrorCode.QUERY_TRANSLATE_NOT_CONFIGURED)
+    elif deadline is not None and time.monotonic() >= deadline:
+        # 排到時已經過了截止時間（搜尋那邊已經不等了）：不查預算、不借資料庫連線、不呼叫
+        # （Codex 審查 M3）。
+        translation = _make(query, None, ErrorCode.QUERY_TRANSLATE_NOT_STARTED)
     else:
         if deadline is None:
             deadline = time.monotonic() + float(config.query_translate_timeout_seconds)
@@ -279,6 +284,10 @@ def _call_gateway(
             reason = ErrorCode.QUERY_TRANSLATE_BUDGET_DEFERRED
         case TextJobOutcome.NOT_STARTED:
             reason = ErrorCode.QUERY_TRANSLATE_NOT_STARTED
+        case _ if result.reason is ErrorCode.LLM_GATEWAY_ERROR:
+            # 閘門在呼叫之後出了非預期的錯（run 記 `llm_gateway_error`）：日誌照樣是
+            # `query_translate_error`，但保留呼叫過與帳本的費用（Codex 審查 M9）。
+            reason = ErrorCode.QUERY_TRANSLATE_ERROR
         case _:
             reason = result.reason or ErrorCode.QUERY_TRANSLATE_ERROR
     return _make(query, None, reason, called=result.called, cost_usd=result.cost_usd)
@@ -309,12 +318,27 @@ def translate_alongside[T](
         _log_used(query, translation, cached=False)
         return work(), translation
     deadline = time.monotonic() + float(config.query_translate_timeout_seconds)
-    future = _pool().submit(translate_query, database, setup, config, query, deadline=deadline)
-    value = work()
+    future: Future[QueryTranslation] | None
     try:
-        translation = future.result(timeout=max(0.0, deadline - time.monotonic()))
-    except FutureTimeoutError:
-        translation = _make(query, None, ErrorCode.QUERY_TRANSLATE_WAIT_TIMEOUT)
+        future = _pool().submit(translate_query, database, setup, config, query, deadline=deadline)
+    except Exception as exc:
+        # 排不進執行緒池（執行緒起不來、行程正在關）：照原文繼續（Codex 審查 H1）。
+        log.error("翻譯排不進執行緒池，照原文繼續", error_type=type(exc).__name__)
+        future = None
+    value = work()
+    if future is None:
+        translation = _make(query, None, ErrorCode.QUERY_TRANSLATE_ERROR)
+    else:
+        try:
+            translation = future.result(timeout=max(0.0, deadline - time.monotonic()))
+        except FutureTimeoutError:
+            # 還沒開始的就取消（不再借資料庫連線；Codex 審查 M3）；已經開始的照樣做完、自己記帳。
+            future.cancel()
+            translation = _make(query, None, ErrorCode.QUERY_TRANSLATE_WAIT_TIMEOUT)
+        except Exception as exc:
+            # 取結果時的其他錯（被取消、翻譯那邊非預期地丟錯）：照原文繼續（Codex 審查 H1）。
+            log.error("拿翻譯結果時出了非預期的錯，照原文繼續", error_type=type(exc).__name__)
+            translation = _make(query, None, ErrorCode.QUERY_TRANSLATE_ERROR)
     _CACHE.put(query, translation)
     _log_used(query, translation, cached=False)
     return value, translation
@@ -327,6 +351,17 @@ def _log_used(query: str, translation: QueryTranslation, *, cached: bool) -> Non
         cached=cached,
         **query_log_facts(query),
     )
+
+
+def shutdown_translation_pool() -> None:
+    """行程收工時關翻譯的執行緒池（api 的啟停流程呼叫；Codex 審查 M4）：還沒開始的工作取消、正在
+    做的（呼叫模型、記帳）等它做完。沒建過池就什麼都不做。之後再要翻會建新的池（正常收工時已經
+    不收新請求，不會發生）。"""
+    global _executor
+    with _executor_lock:
+        pool, _executor = _executor, None
+    if pool is not None:
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def clear_translation_cache() -> None:

@@ -48,7 +48,8 @@
   查詢字換成英文（「換那條腿的輸入」，不是第三條腿）；向量腿照 `vector_query`：`original` 用原文的
   向量、`english` 用英文翻譯轉的向量、`both` 兩個都查（同一條向量腿裡每篇取比較小的距離，
   `repo/retrieval.search_papers` 的 `extra_vector`）。英文向量在翻譯回來之後才轉（額度、記帳和
-  原文同一條路）；轉不成就退回原文的向量（日誌記 `query_translate_english_vector_unavailable`）。
+  原文同一條路；向量腿權重是 0 時不轉）；轉不成（任何一種錯誤）就退回原文的向量（日誌記
+  `query_translate_english_vector_unavailable`）。
   翻譯失敗、沒翻或關著：和原本一模一樣（全文腿用原文、只用原文的向量；關著時 `search_papers`
   收到的參數和原本逐欄一樣，不建執行緒、不呼叫模型）。翻譯結果只當查詢字（參數綁定），不回給呼叫端、
   不進日誌。翻譯失敗不丟錯。
@@ -84,12 +85,11 @@ from radar.domain.retrieval import (
     RetrievalHit,
     RetrievalPage,
     RetrievalScope,
-    SearchEmbeddingUnavailableError,
-    SearchQuotaExhaustedError,
     VectorQuery,
     clean_search_query,
     needs_translation,
     query_log_facts,
+    uses_english_vector,
 )
 from radar.domain.snapshot import Snapshot
 from radar.domain.viewer import PublicViewer, SystemViewer, Viewer
@@ -437,7 +437,7 @@ def _translated(
     API：翻譯和原文轉向量同時跑；翻譯成功而且向量腿要英文時再轉英文的向量，轉不成就是 None（退回
     原文的向量）。評估：全部用重用的（核對封條與內容），不呼叫任何 provider。"""
     config = setup.retrieval
-    wants_english = config.vector_query is not VectorQuery.ORIGINAL
+    wants_english = uses_english_vector(config)
     if reuse.query_vector is not None:
         vector: Sequence[float] = _check_vector(
             setup, reuse.query_vector, text, name="query_vector"
@@ -466,10 +466,13 @@ def _translated(
         return vector, translation, None
     try:
         return vector, translation, _embed_cleaned_query(viewer, database, setup, translation.text)
-    except SearchQuotaExhaustedError, SearchEmbeddingUnavailableError:
+    except Exception as exc:
+        # 英文向量是多出來的：任何一種失敗（額度、連不上、等額度鎖或寫帳的資料庫錯誤等）都退回原文
+        # 的向量，不讓搜尋出錯（Codex 審查 H2）。例外訊息可能含連線資訊，只記類別名稱。
         log.warning(
             "檢索：英文翻譯沒能轉成向量，向量腿用原文的向量",
             outcome=ErrorCode.QUERY_TRANSLATE_ENGLISH_VECTOR_UNAVAILABLE.value,
+            error_type=type(exc).__name__,
         )
         return vector, translation, None
 

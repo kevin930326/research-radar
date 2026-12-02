@@ -25,7 +25,11 @@ from radar.config import (
     load_taxonomy,
     load_trend_config,
 )
+from radar.domain.auth_settings import AuthSettings
 from radar.domain.contracts import build_client_config, build_display_names, build_trend_params
+from radar.domain.settings import Settings
+from radar.domain.taxonomy import Taxonomy
+from radar.domain.trend_config import TrendConfig
 from radar.entrypoints.api.app import create_app
 from radar.entrypoints.api.auth import AuthRoutes, build_auth_routes, install_auth_routes
 from radar.entrypoints.api.library import (
@@ -52,7 +56,7 @@ from radar.entrypoints.bootstrap import (
 from radar.entrypoints.logging_config import configure_logging
 from radar.services.health import check_readiness
 from radar.services.paper_page import PaperPageSetup
-from radar.services.query_translation import QueryTranslationSetup
+from radar.services.query_translation import QueryTranslationSetup, shutdown_translation_pool
 
 log = structlog.get_logger(__name__)
 
@@ -137,6 +141,7 @@ def main() -> int:
         # （才載入 Anthropic SDK）。打開但沒有 Anthropic 金鑰 → 照常啟動、寫一筆警告，搜尋照原文
         # 繼續（比照 Cloudflare 金鑰沒設的做法）。
         translation = None
+        translation_provider = None
         if retrieval_config.query_translate:
             if settings.anthropic_api_key is None:
                 log.warning(
@@ -145,11 +150,14 @@ def main() -> int:
                     missing=[env_name("anthropic_api_key")],
                 )
             else:
+                # 閘門設定先組（可能丟 ConfigError），provider 最後建：建了就一定走到下面的收尾。
+                gateway = build_gateway_config(settings, paper_setup.models)
+                translation_provider = build_query_translation_provider(
+                    settings, retrieval_config.query_translate_timeout_seconds
+                )
                 translation = QueryTranslationSetup(
-                    provider=build_query_translation_provider(
-                        settings, retrieval_config.query_translate_timeout_seconds
-                    ),
-                    gateway=build_gateway_config(settings, paper_setup.models),
+                    provider=translation_provider,
+                    gateway=gateway,
                     budget=paper_setup.budget,
                     clock=_utc_now,
                 )
@@ -157,6 +165,33 @@ def main() -> int:
         log.error("設定錯誤，無法啟動", service="api", problems=exc.problems)
         return 1
 
+    search_setup = PaperSearchSetup(
+        embedding=embedding_config,
+        retrieval=retrieval_config,
+        cloud_policy=settings.cloud_policy,
+        provider=embedding_provider,
+        clock=_utc_now,
+        translation=translation,
+    )
+    try:
+        return _serve(settings, auth_settings, paper_setup, taxonomy, trend_config, search_setup)
+    finally:
+        # 收工（正常關機或啟動失敗）：關翻譯的執行緒池（還沒開始的取消、正在呼叫或記帳的做完），
+        # 再關翻譯專用的 provider（Codex 審查 M4）。翻譯關著時兩件都是空動作。
+        shutdown_translation_pool()
+        if translation_provider is not None:
+            translation_provider.close()
+
+
+def _serve(
+    settings: Settings,
+    auth_settings: AuthSettings,
+    paper_setup: PaperPageSetup,
+    taxonomy: Taxonomy,
+    trend_config: TrendConfig,
+    search_setup: PaperSearchSetup,
+) -> int:
+    """組好路由、起 uvicorn，回退出碼（`main` 收工時關翻譯的執行緒池與 provider）。"""
     try:
         probes = build_readiness_probes(settings, pool_size=database_pool_size(settings, "api"))
     except MigrationsNotFoundError:
@@ -186,14 +221,7 @@ def main() -> int:
             paper_setup.journals,
             taxonomy,
             build_trend_params(trend_config, paper_setup.journals),
-            PaperSearchSetup(
-                embedding=embedding_config,
-                retrieval=retrieval_config,
-                cloud_policy=settings.cloud_policy,
-                provider=embedding_provider,
-                clock=_utc_now,
-                translation=translation,
-            ),
+            search_setup,
         ),
     )
     # 頁面殼另外掛、不經 create_app 的 web_dist 參數：關機的整合測試會把 create_app 換成只收

@@ -126,7 +126,8 @@ class ErrorCode(StrEnum):
     # 下面幾個只寫日誌（沒有 run）：
     # 搜尋那邊等到總時限還沒拿到翻譯，照原文繼續（翻譯那條執行緒之後自己記 run 的結果）
     QUERY_TRANSLATE_WAIT_TIMEOUT = "query_translate_wait_timeout"
-    # 翻譯的工作排到時已經過了總時限（執行緒都在忙）：不呼叫模型、不寫列
+    # 翻譯的工作排到時已經過了總時限（執行緒都在忙）：不呼叫模型、不寫列。例外：建完 run、要呼叫
+    # 前才過了總時限時，run 也記這個代碼（不呼叫；Codex 審查 M1）
     QUERY_TRANSLATE_NOT_STARTED = "query_translate_not_started"
     # 預算不准（全域熔斷或 `query_translate` 自己的功能預算；`BudgetGuard` 的警告日誌分得出哪一種）
     QUERY_TRANSLATE_BUDGET_DEFERRED = "query_translate_budget_deferred"
