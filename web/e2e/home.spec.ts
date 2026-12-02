@@ -425,6 +425,22 @@ test.describe("home page", () => {
     await expect(block(page, "search").getByText(text("home:home.search.hint"), { exact: true })).toBeHidden();
   });
 
+  // 確認意見 C-L2：「最近加入」的標題連結是行內的（設計稿的文字寬），可點範圍是字的內容區加上下各 10px；
+  // 390 寬（18px）量到每一行剛好 44px。每一行都要至少 44px（ADR-0037），整個連結的框也是。
+  test("phone: each line of a recently added title link is at least 44px tall to tap (ADR-0037)", async ({ page }) => {
+    await openHome(page, PHONE);
+    const links = block(page, "library").locator("[data-library-row] a");
+    await expect(links.first()).toBeVisible();
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+    expect(await links.count()).toBeGreaterThan(0);
+    for (const link of await links.all()) {
+      expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      const lines = await link.evaluate((element) => Array.from(element.getClientRects(), (rect) => rect.height));
+      expect(lines.length).toBeGreaterThan(0);
+      for (const height of lines) expect(height).toBeGreaterThanOrEqual(44);
+    }
+  });
+
   test("brand goes to / and is the current page only on /", async ({ page }) => {
     await page.setViewportSize(DESKTOP);
     await page.goto(`${member.baseURL}/search`);
@@ -649,6 +665,45 @@ test.describe("home page: another tab signs in as someone else (409, ADR-0055)",
     for (const id of aIds) await expect(libraryRow(page, id)).toHaveCount(0);
     expect(idsOf(state, B.member_id)).toEqual([bOnly]);
     expect(idsOf(state, A.member_id)).toEqual(aIds);
+  });
+
+  // 確認意見 C-M1：第二步的列是甲讀到的、清單本身不會 409；只有加入成功後重讀文獻庫時才 409。換人還沒處理完時第二步也要是骨架
+  // （只拿掉 TopicRows 的「switching 時畫骨架」那一句，這條會紅）。
+  test("step 2 add succeeds as A, then re-reading my library is refused (B signed in): until the swap is done step 2 is a skeleton too", async ({ page, apiMock: state }) => {
+    const aIds = idsOf(state, A.member_id);
+    const erp = expectedRows(state.listRows, "topic=erp&has_abstract=true");
+    const target = erp.find((entry) => !aIds.includes(entry.row.id))!.row.id;
+    const bOnly = ROWS.find((entry) => !aIds.includes(entry.row.id) && entry.row.id !== target)!.row.id;
+    libraryOf(state, B.member_id).items = [{ id: bOnly, addedAt: "2026-11-01T00:00:00.000Z" }];
+    await openHome(page);
+    await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(aIds.length);
+    await chip(page, "erp").click();
+    await expect(rows(page)).toHaveCount(erp.length);
+    // 這之後第一次讀文獻庫（加入成功後的重讀）時換成乙；換人流程先問「我是誰」：擋著，看換人還沒處理完時的畫面。
+    await switchToBOnGet(page, state, /\/api\/v1\/library(\?|$)/);
+    const [meGate, releaseMe] = gate();
+    state.meGate = meGate;
+    const meAsked = state.requests.filter((request) => request.path === "/api/v1/me").length;
+    const write = nextAnswer(page, "PUT", "/api/v1/library/");
+    const reread = nextAnswer(page, "GET", "/api/v1/library");
+    await block(page, "start").locator(`[data-paper-row='${target}'] [data-library='add']`).click();
+    expect(await write).toEqual({ expected: A.member_id, status: 200 });
+    expect(await reread).toEqual({ expected: A.member_id, status: 409 });
+    await expect.poll(() => state.requests.filter((request) => request.path === "/api/v1/me").length).toBeGreaterThan(meAsked);
+    // 換人還沒處理完：第二步不留甲讀到的列（含「已加入」），是骨架；文獻庫也是骨架。
+    try {
+      await expect(rows(page)).toHaveCount(0);
+      await expect(block(page, "start").locator("[data-state='loading']")).toBeVisible();
+      await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(0);
+      await expect(block(page, "library").locator("[data-state='loading']")).toBeVisible();
+    } finally {
+      state.meGate = null;
+      releaseMe();
+    }
+    await expect(libraryRow(page, bOnly)).toBeVisible();
+    await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(1);
+    for (const id of aIds) await expect(libraryRow(page, id)).toHaveCount(0);
+    expect(idsOf(state, B.member_id)).toEqual([bOnly]);
   });
 });
 
