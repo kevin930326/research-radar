@@ -179,8 +179,13 @@ test.describe("search box: states", () => {
     await page.getByRole("checkbox", { name: ECOMMERCE }).click();
     await expect(page.getByRole("checkbox", { name: ECOMMERCE })).toBeChecked();
     await page.keyboard.press("Escape");
-    expect(new URL(page.url()).searchParams.get("topic")).toBe("e_commerce");
-    expect(urlQuery(page)).toBe("trust");
+    // 網址是換篩選之後才寫的：等到寫進去再比（主題與 q 在同一個網址裡）。
+    await expect
+      .poll(() => {
+        const address = new URL(page.url()).searchParams;
+        return [address.get("topic"), address.get("q")];
+      })
+      .toEqual(["e_commerce", "trust"]);
     // 還沒送出的字留在框裡（換篩選不會蓋掉）。
     await expect(box(page)).toHaveValue("trust ledger");
     release();
@@ -284,10 +289,9 @@ test.describe("search box: address and filters", () => {
     await expect(box(page)).toHaveValue("");
     await expect(box(page)).toBeFocused();
     await expect(clearButton(page)).toHaveCount(0);
-    // 只清框裡的字：網址與結果不變、沒有多查一次。
+    // 只清框裡的字：網址與結果不變（沒有多查一次，在最後數）。
     expect(urlQuery(page)).toBe("trust");
     await expect(rows(page)).toHaveCount(expectedTotal("q=trust"));
-    expect(listRequests(apiMock.requests).length).toBe(before);
     // 打字之後清空鈕又出現；空著送出就是拿掉 q：回到還沒搜尋。
     await box(page).fill("x");
     await expect(clearButton(page)).toBeVisible();
@@ -296,6 +300,46 @@ test.describe("search box: address and filters", () => {
     await expect(page).toHaveURL(`${member.baseURL}/search`);
     await expect(page.locator("[data-state='start']")).toBeVisible();
     await expect(page.locator("[data-search-examples]")).toBeVisible();
+    // 沒有多查一次：先等替身收到空著送出的那一個請求（沒有 q），再數按清空鈕之後的清單請求。
+    // 清空鈕如果多查了一次，那一個比空著送出早發，到這裡一定已經收到、數得到。
+    await expect.poll(() => listRequests(apiMock.requests).slice(before).some((sent) => !sent.has("q"))).toBe(true);
+    expect(listRequests(apiMock.requests).slice(before).map((sent) => sent.get("q"))).toEqual([null]);
+  });
+
+  test("a new search after 'load 20 more' goes back to 20 and drops the paging from the address", async ({ page }) => {
+    const before = expectedTotal("q=example");
+    const after = expectedTotal("q=paper");
+    expect(before).toBeGreaterThan(PAGE_SIZE);
+    expect(after).toBeGreaterThan(PAGE_SIZE);
+    await openSearch(page, "?q=example");
+    await expect(rows(page)).toHaveCount(PAGE_SIZE);
+    await page.getByRole("button", { name: fill(text("search:search.results.more"), { count: PAGE_SIZE }) }).click();
+    await expect(rows(page)).toHaveCount(before);
+    await expect.poll(() => new URL(page.url()).searchParams.get("shown")).toBe(String(PAGE_SIZE * 2));
+    await box(page).fill("paper");
+    await box(page).press("Enter");
+    await expect.poll(() => urlQuery(page)).toBe("paper");
+    expect(new URL(page.url()).searchParams.get("shown")).toBeNull();
+    await expect(page.locator("[data-result-count]")).toHaveText(foundText(after));
+    await expect(rows(page)).toHaveCount(PAGE_SIZE);
+    await expect(page.locator("[data-shown]")).toHaveText(fill(text("search:search.results.shown"), { shown: PAGE_SIZE, total: after }));
+  });
+
+  test("back from a paper page: the words in the box and the results are still there", async ({ page }) => {
+    const total = expectedTotal("q=trust");
+    await openSearch(page, "?q=trust");
+    await expect(rows(page)).toHaveCount(total);
+    const first = rows(page).first();
+    const firstId = await first.getAttribute("data-paper-row");
+    await first.locator("h3").getByRole("link").click();
+    await expect(page).toHaveURL(`${member.baseURL}/papers/${firstId}`);
+    await expect(page.locator("[data-page='paper']")).toBeVisible();
+    await page.goBack();
+    await expect.poll(() => urlQuery(page)).toBe("trust");
+    await expect(box(page)).toHaveValue("trust");
+    await expect(page.locator("[data-result-count]")).toHaveText(foundText(total));
+    await expect(rows(page)).toHaveCount(total);
+    expect(await rows(page).first().getAttribute("data-paper-row")).toBe(firstId);
   });
 
   test("when the address changes inside the app the box follows it (the nav link to Search empties it)", async ({ page }) => {
