@@ -8,6 +8,8 @@
   向量腿要英文時一定要帶英文翻譯的向量。
 - CLI：`--variant query_translate=…` 寫錯、或打開翻譯卻沒有 Anthropic 金鑰：退出碼 1、不存
   `eval_run`、不呼叫模型。
+- Codex 主審查後補的：向量腿權重 0 的組不轉英文向量（M8）、收尾失敗的翻譯照樣算呼叫與費用（M9）、
+  翻譯失敗時整份輸出沒有題目原文與模型回的文字（M15）。翻譯的總時限用正式的預設 1.5 秒（M16）。
 
 模型是假的（照查詢回準備好的假翻譯），向量 provider 也是假的；查詢、翻譯、論文、DOI 都是
 測試自己編的。
@@ -24,6 +26,7 @@ from typing import Any
 import pytest
 
 import radar.entrypoints.cli.evaluation as cli_evaluation
+import radar.services.llm_gateway as llm_gateway
 from radar.adapters.fake.llm import fake_completion
 from radar.domain.evaluation import (
     TranslationTally,
@@ -77,9 +80,8 @@ ENGLISH_VECTORS: Mapping[str, Sequence[float]] = {
 
 
 def _config(**changes: object) -> RetrievalConfig:
-    return RetrievalConfig.model_validate(
-        RETRIEVAL.model_dump() | {"query_translate_timeout_seconds": "3"} | changes
-    )
+    # 翻譯的總時限用正式的預設 1.5 秒（Codex 審查 M16）。
+    return RetrievalConfig.model_validate(RETRIEVAL.model_dump() | changes)
 
 
 class WithEnglish(FakeQueries):
@@ -337,3 +339,114 @@ def test_cli_refuses_bad_variants_and_a_missing_key(
     assert execute(db, "SELECT count(*) FROM derivation_run WHERE task = 'query_translate'") == [
         (0,)
     ]
+
+
+# --- Codex 主審查後的修正（M8、M9、M15） ---------------------------------------------------------
+
+
+def test_zero_vector_weight_groups_get_no_english_vectors(
+    db: TestDatabase, database: Database, papers: dict[int, uuid.UUID]
+) -> None:
+    """M8：打開翻譯、`vector_query=english` 但向量腿權重是 0 的組，不為它轉英文向量。"""
+    import_eval_queries(SystemViewer(), database, _parsed(SAMPLE.read_text(encoding="utf-8")))
+    vectors = WithEnglish()
+    llm = ByQuery()
+    off = _config()
+    no_vector = _config(query_translate=True, vector_query="english", vector_weight="0")
+    overrides = (("query_translate", True), ("vector_query", "english"), ("vector_weight", "0"))
+    variants = [
+        EvalVariantSetup(
+            apply_eval_variant(1, (), embedding=CONFIG, retrieval=off),
+            _setup(vectors, off, _translation(llm)),
+        ),
+        EvalVariantSetup(
+            apply_eval_variant(2, overrides, embedding=CONFIG, retrieval=off),
+            _setup(vectors, no_vector, _translation(llm)),
+        ),
+    ]
+
+    run_search_eval_variants(SystemViewer(), database, variants, min_similarities=[Decimal("0.2")])
+
+    assert sorted(llm.asked) == sorted(ANSWERS)
+    # 只有原文的查詢向量，沒有英文翻譯的。
+    assert all(text not in vectors.queries for text in TRANSLATED)
+    assert sorted(vectors.queries) == sorted(
+        ["平台採用", "online reviews trust", "數位推力", "區塊鏈治理"]
+    )
+
+
+def test_tally_keeps_calls_and_cost_when_finishing_the_run_fails(
+    db: TestDatabase,
+    database: Database,
+    papers: dict[int, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M9：記帳成功、收尾失敗的翻譯，評估的統計照樣算「呼叫過」與帳本的費用。"""
+
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("收尾失敗（測試）")
+
+    monkeypatch.setattr(llm_gateway, "update_derivation_run_succeeded", broken)
+    import_eval_queries(SystemViewer(), database, _parsed(SAMPLE.read_text(encoding="utf-8")))
+    on = _config(query_translate=True)
+    variants = [
+        EvalVariantSetup(
+            apply_eval_variant(
+                1, (("query_translate", True),), embedding=CONFIG, retrieval=_config()
+            ),
+            _setup(WithEnglish(), on, _translation(ByQuery())),
+        )
+    ]
+
+    comparison = run_search_eval_variants(
+        SystemViewer(), database, variants, min_similarities=[Decimal("0.2")]
+    )
+
+    assert comparison.translation == TranslationTally(
+        questions=3,
+        calls=3,
+        succeeded=0,
+        failures=(("query_translate_error", 2), ("query_translate_not_latin", 1)),
+        cost_usd=_ledger_cost(db),
+    )
+    assert comparison.translation.cost_usd > 0
+
+
+class Refuses(ByQuery):
+    """每一句都回「驗不過」的輸出（帶可辨認的假字，確認不會被印出來）。"""
+
+    def complete(self, request: LlmRequest) -> LlmResult:
+        sent = cloud_text(request.content[0])
+        [query] = [query for query in ANSWERS if f">{query}<" in sent]
+        self.asked.append(query)
+        return interpret_completion(request, fake_completion(f"{query} canary-譯文-7f3c"))
+
+
+def test_cli_output_never_contains_the_questions_or_failed_outputs(
+    db: TestDatabase,
+    env: Path,
+    papers: dict[int, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M15：翻譯失敗時，評估的整份輸出（報告與日誌）同時不含題目原文與模型回的文字。"""
+    assert _invoke("import-queries", input=SAMPLE.read_bytes()).exit_code == 0
+    llm = Refuses()
+    monkeypatch.setattr(cli_evaluation, "build_embedding_provider", lambda *_: WithEnglish())
+    monkeypatch.setattr(cli_evaluation, "build_query_translation_provider", lambda *_: llm)
+    monkeypatch.setenv("RADAR_ANTHROPIC_API_KEY", "sk-ant-FAKE-eval-key")
+
+    result = _invoke(
+        "search",
+        "--variant",
+        "query_translate=on",
+        "--variant",
+        "query_translate=off",
+        "--min-similarity",
+        "0.2",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert sorted(llm.asked) == sorted(ANSWERS)
+    assert "失敗 3 次" in _lines(result.output)[0]
+    assert "canary-譯文-7f3c" not in result.output
+    assert all(query not in result.output for query in ANSWERS)

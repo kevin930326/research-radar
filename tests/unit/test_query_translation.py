@@ -11,16 +11,23 @@
 - 快取鍵與封條（`domain/fingerprints`）、行程內快取（存活時間、筆數上限、失敗也存、不存原文）、
   封條核對（自己建的、換過內容的、別句查詢的都不收）。
 - 翻譯專用的 provider：逾時與總時限不超過翻譯的總時限、缺金鑰只列環境變數名稱。
+- Codex 主審查後補的：半形片假名要翻、假名區段的標點不算（M11）；排不進執行緒池或取結果出錯照原文
+  （H1）；排到時已過截止不碰資料庫（M3）；收工時取消還沒開始的、等正在做的（M4）。
 
 查詢、翻譯、設定值都是測試自己編的。
 """
 
 import dataclasses
+import threading
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from structlog.testing import capture_logs
 
 from radar.adapters.anthropic import AnthropicLlmProvider
 from radar.config import ConfigError, load_retrieval_config, load_settings
@@ -160,6 +167,24 @@ def test_non_string_output_is_a_type_error() -> None:
     ],
 )
 def test_needs_translation_only_for_cjk_kana_and_hangul(text: str, expected: bool) -> None:
+    assert needs_translation(text) is expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("ﾌﾟﾗｯﾄﾌｫｰﾑ", True),  # 半形片假名
+        ("trust ｱ", True),
+        ("platform・adoption", False),  # 片假名區段的中點是標點
+        ("platform ゠ adoption", False),
+        ("trust｡review･", False),  # 半形的句點與中點
+        ("trust \u3099", False),  # 組合用的濁點不是文字
+    ],
+)
+def test_needs_translation_counts_halfwidth_kana_but_not_kana_punctuation(
+    text: str, expected: bool
+) -> None:
+    """Codex 審查 M11：半形片假名要翻；假名區段裡的標點與符號不算文字（不多送一次雲端）。"""
     assert needs_translation(text) is expected
 
 
@@ -448,3 +473,127 @@ def test_translation_provider_without_a_key_names_only_the_variable() -> None:
         build_query_translation_provider(load_settings(BASE_ENV), Decimal("1.5"))
 
     assert caught.value.problems == ["缺少環境變數 RADAR_ANTHROPIC_API_KEY"]
+
+
+# --- 執行緒池：排不進去、取結果出錯、截止已過、收工（Codex 審查 H1、M3、M4） ----------------------
+
+
+ON = RetrievalConfig.model_validate(BASE | {"query_translate": True})
+DUMMY_SETUP = query_translation.QueryTranslationSetup(
+    provider=object(),  # type: ignore[arg-type]
+    gateway=object(),  # type: ignore[arg-type]
+    budget=object(),  # type: ignore[arg-type]
+    clock=lambda: None,  # type: ignore[arg-type,return-value]
+)
+
+
+class NoDatabase:
+    """一碰就失敗的資料庫（證明沒有借連線）。"""
+
+    def __getattr__(self, name: str) -> object:
+        raise AssertionError(f"不該碰資料庫（{name}）")
+
+
+class RefusingPool:
+    """`submit` 就丟錯的執行緒池（執行緒起不來、行程正在關）。"""
+
+    def submit(self, *args: object, **kwargs: object) -> object:
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+
+class CancelledPool:
+    """`submit` 回一個已經被取消的 future（取結果時丟 `CancelledError`）。"""
+
+    def submit(self, *args: object, **kwargs: object) -> Future[object]:
+        future: Future[object] = Future()
+        future.cancel()
+        return future
+
+
+@pytest.fixture
+def fresh_cache() -> Iterator[None]:
+    query_translation.clear_translation_cache()
+    yield
+    query_translation.clear_translation_cache()
+
+
+@pytest.mark.parametrize("pool", [RefusingPool, CancelledPool], ids=["submit", "result"])
+def test_pool_errors_fall_back_to_the_original(
+    monkeypatch: pytest.MonkeyPatch, fresh_cache: None, pool: Callable[[], object]
+) -> None:
+    monkeypatch.setattr(query_translation, "_pool", pool)
+    done: list[str] = []
+
+    def work() -> str:
+        done.append("vector")
+        return "original vector"
+
+    with capture_logs() as logs:
+        value, translation = query_translation.translate_alongside(
+            NoDatabase(),  # type: ignore[arg-type]
+            DUMMY_SETUP,
+            ON,
+            "平台採用",
+            work,
+        )
+
+    # 原文照樣轉向量、搜尋照原文繼續；翻譯是「非預期的錯」。
+    assert (value, done) == ("original vector", ["vector"])
+    assert (translation.text, translation.reason) == (None, ErrorCode.QUERY_TRANSLATE_ERROR)
+    used = [entry["outcome"] for entry in logs if entry["event"] == "檢索：翻譯"]
+    assert used == ["query_translate_error"]
+    assert "平台採用" not in repr(logs)
+
+
+def test_job_that_starts_after_the_deadline_does_not_touch_the_database() -> None:
+    with capture_logs() as logs:
+        translation = query_translation.translate_query(
+            NoDatabase(),  # type: ignore[arg-type]
+            DUMMY_SETUP,
+            ON,
+            "平台採用",
+            deadline=time.monotonic() - 1,
+        )
+
+    assert (translation.reason, translation.called) == (
+        ErrorCode.QUERY_TRANSLATE_NOT_STARTED,
+        False,
+    )
+    assert [entry["outcome"] for entry in logs if entry["event"] == "翻譯：結束"] == [
+        "query_translate_not_started"
+    ]
+
+
+def test_shutdown_cancels_queued_jobs_and_waits_for_running_ones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(query_translation, "_executor", None)
+    monkeypatch.setattr(query_translation, "MAX_WORKERS", 1)
+    started, release, queued_cancelled = threading.Event(), threading.Event(), threading.Event()
+
+    def running() -> str:
+        started.set()
+        if not release.wait(10):
+            raise AssertionError("沒有被放行")
+        return "finished"
+
+    pool = query_translation._pool()
+    first = pool.submit(running)
+    second = pool.submit(lambda: "should not run")
+    second.add_done_callback(lambda _future: queued_cancelled.set())
+    assert started.wait(10)
+
+    closer = threading.Thread(target=query_translation.shutdown_translation_pool)
+    closer.start()
+    # 還沒開始的那件先被取消；正在做的那件還在等（收工會等它做完）。
+    assert queued_cancelled.wait(10)
+    assert second.cancelled()
+    assert not first.done()
+    release.set()
+    closer.join(10)
+
+    assert not closer.is_alive()
+    assert first.result(timeout=0) == "finished"
+    assert query_translation._executor is None
+    # 沒建過池時什麼都不做。
+    query_translation.shutdown_translation_pool()
