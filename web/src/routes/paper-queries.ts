@@ -269,9 +269,9 @@ export const HOME_RECENT = 3;
 /**
  * 系統首頁的「我的文獻庫」（Story 4.5）：總篇數與最近加入的 HOME_RECENT 篇（`GET /api/v1/library` 第一頁，依加入時間新到舊）。
  * 鍵不放在 `["library", …]` 底下（理由同 libraryCountQuery：那一組是文獻庫清單，會被當成可以接著讀的上一份），
- * 也不放在 `["library-count", …]` 底下：加入或移出之後（markInLibrary）不自動重讀，這一區的篇數與排在哪裡
- * （文獻庫有論文時排在「還沒有題目？」上面，Kevin 2026-12-02 決定第 4 點）在首頁停留期間不跳動；每次打開首頁都重讀
- * （`staleTime` 0、`gcTime` 0：沒有畫面在用就丟掉，下次不先顯示舊的）。
+ * 加入或移出之後（markInLibrary）首頁開著就重讀這一份：篇數、最近加入跟著更新（審查 O-H1）；這一區排在哪裡
+ * （文獻庫有論文時排在「還沒有題目？」上面，Kevin 2026-12-02 決定第 4 點）由首頁在第一次讀到時定下，停留期間不換位置。
+ * 每次打開首頁都重讀（`staleTime` 0、`gcTime` 0：沒有畫面在用就丟掉，下次不先顯示舊的）。
  * `memberId`：讀取帶的預期成員（同 `paperListQuery`，鍵最後一段也是這一位；ADR-0055）。
  */
 export function homeLibraryQuery(memberId?: string) {
@@ -288,7 +288,7 @@ export function homeLibraryQuery(memberId?: string) {
  * 加入或移出之後，快取裡這一篇的「在不在我的文獻庫」跟著改：論文頁、找論文的清單（每一份）。
  * 找論文的清單正在讀的（「再載入」、重讀）先取消：那一份是改之前讀的（伺服器那一頁也可能在寫入生效前讀），
  * 讀完會把「已加入」蓋回去（審查 F10）。改完之後，畫面正在用的清單重讀一次，以伺服器為準；
- * 範圍是我的文獻庫、有本頁移出暫留列的那幾份例外，只標成過期（見下面）。沒在用的標成過期，下次打開時重讀。文獻庫清單在下次打開時本來就會重讀；文獻庫篇數（libraryCountQuery）同樣處理。
+ * 範圍是我的文獻庫、有本頁移出暫留列的那幾份例外，只標成過期（見下面）。沒在用的標成過期，下次打開時重讀。文獻庫清單在下次打開時本來就會重讀；文獻庫篇數（libraryCountQuery）與首頁的「我的文獻庫」（homeLibraryQuery）同樣處理。
  * `stillCurrent`：等取消的這段期間可能換了人（登出、登入過期、換人登入），寫快取前再問一次；回 false 就什麼都不寫、
  * 回 false（審查 G1）。回 true 表示寫了。
  */
@@ -318,6 +318,8 @@ export async function markInLibrary(
   void queryClient.invalidateQueries({ queryKey: ["paper-list"], refetchType: "none", predicate: keep });
   void queryClient.invalidateQueries({ queryKey: ["paper-list"], refetchType: "active", predicate: (query) => !keep(query) });
   void queryClient.invalidateQueries({ queryKey: ["library-count"], refetchType: "active" });
+  // 系統首頁「我的文獻庫」的篇數與最近加入（首頁開著才重讀；審查 O-H1）。
+  void queryClient.invalidateQueries({ queryKey: ["home-library"], refetchType: "active" });
   return true;
 }
 

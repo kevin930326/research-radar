@@ -31,11 +31,14 @@ import { externalUrl, formatCount } from "./paper-format";
 //   沒有論文：「這個領域最近沒有有摘要的論文」＋「到找論文看這個領域全部的論文」（/search?topic=X；決定第 5 點）。
 // - 我的文獻庫：篇數（連到 /library）、最近加入的 3 篇（期刊縮寫 · 年份）、「看全部」。空的只有一句（決定第 3 點，沒有上傳區）。
 //   文獻庫有論文時這一區排在「還沒有題目？」上面（決定第 4 點）；還沒讀到篇數時照空的排（先放「還沒有題目？」）。
+//   排在哪裡在第一次讀到文獻庫時定下，停留期間不換位置；在第二步加入或移出之後，這一區的篇數與最近加入重讀（審查 O-H1）。
 // - 資料現況：資料日期列（EXPERIENCE「資料日期列」：首頁的日期不是連結）；收錄、有摘要、本週新增三個讀數。
 //   收錄不是連結；有摘要連到 /search?has_abstract=true、本週新增連到 /search?this_week=true；0 篇不是連結（決定第 5、6 點）。
 //   篇數用計數方塊（/cube，和資料涵蓋範圍同一份）與「本週新增」的清單總篇數，不另開首頁專用的端點。
 // - 每個區塊各自載入、各自出錯：載入中是那一區自己的骨架，錯誤只有那一區顯示「沒有載入成功」＋「重新整理」。
 // - 任何一個 API 回 401：照登入過期處理（路由清快取、回登入頁）；成員專屬的讀取回 409：照「發現換人」處理（ADR-0055）。
+//   換人進行中（paused）或有成員專屬的讀取回 409 還沒處理完：「我的文獻庫」與第二步都畫骨架，不留上一位的資料
+//   （ADR-0055「讀取 409 期間清單是骨架」；審查 G-s1-H）。
 // 「看完整趨勢」、小趨勢圖、上傳區、問答、關係排行表照 AR-67 不放。
 
 /** 第一步的六個領域（決定第 7 點；順序照設計稿）。 */
@@ -110,27 +113,35 @@ export function HomePage({ memberId, paused = false, onSearch, onSignedOut, onMe
     void onMemberChanged();
   }, [memberChanged, onMemberChanged]);
 
+  // 換人進行中，或成員專屬的讀取回 409 還沒處理完（路由還沒換成新的人重新掛上）：成員專屬的區塊畫骨架（ADR-0055）。
+  const switching = paused || memberChanged !== "";
+  const libraryData = !switching && library.data?.kind === "found" ? library.data.list : null;
+  // 文獻庫有論文：「我的文獻庫」排在「還沒有題目？」上面（決定第 4 點）。第一次讀到時定下，之後加入、移出、重讀都不換位置
+  // （審查 O-H1；換了人是整頁重新掛上，會重新定）。還沒讀到時照空的排。
+  const [libraryFirstAtStart, setLibraryFirstAtStart] = useState<boolean | null>(null);
+  if (libraryFirstAtStart === null && libraryData !== null) setLibraryFirstAtStart(libraryData.total > 0);
+  const libraryFirst = libraryFirstAtStart ?? false;
+
   if (signedOut) return null;
 
-  const libraryData = library.data?.kind === "found" ? library.data.list : null;
-  // 文獻庫有論文：「我的文獻庫」排在「還沒有題目？」上面（決定第 4 點）。
-  const libraryFirst = libraryData !== null && libraryData.total > 0;
   const start = (
     <StartBlock
       key="start"
       names={names}
       topic={topic}
       list={topicList}
+      switching={switching}
       onTopic={(key) => setTopic((current) => (current === key ? null : key))}
     />
   );
-  const mine = <LibraryBlock key="library" query={library} />;
+  const mine = <LibraryBlock key="library" query={library} switching={switching} />;
   return (
     <div data-page="home" className="mt-2 flex flex-col gap-12 text-s14 leading-normal tracking-0 text-text-primary split:mt-4 split:gap-16">
+      {/* 整頁的 h1 放在最外層，不放在「找論文」那一區裡（審查 O-L4）。 */}
+      <h1 data-page-heading className="sr-only">
+        {t("home.page.title")}
+      </h1>
       <section data-home-block="search" aria-label={ts("search.page.title")}>
-        <h1 data-page-heading className="sr-only">
-          {t("home.page.title")}
-        </h1>
         <SearchBox
           variant="home"
           query={undefined}
@@ -189,10 +200,10 @@ function Skeleton({ bars }: { bars: readonly (readonly [number, number])[] }) {
   );
 }
 
-/** 重讀失敗的查詢（已經有資料的背景重讀失敗不算）。 */
+/** 重讀失敗的查詢。只有「重新整理」會呼叫（訊息條只在沒有資料的讀取失敗、或計數方塊算不出時出現）。 */
 function retry(queries: readonly UseQueryResult<unknown>[]) {
   for (const query of queries) {
-    if (query.isError || (query.data as { kind?: string } | undefined)?.kind === "memberChanged") void query.refetch();
+    if (query.isError) void query.refetch();
   }
 }
 
@@ -202,11 +213,14 @@ function StartBlock({
   names,
   topic,
   list,
+  switching,
   onTopic,
 }: {
   names: UseQueryResult<DisplayNamesResult>;
   topic: string | null;
   list: UseQueryResult<PaperListResult>;
+  /** 換人進行中：第二步畫骨架（ADR-0055）。 */
+  switching: boolean;
   onTopic: (key: string) => void;
 }) {
   const { t } = useTranslation("home");
@@ -235,7 +249,7 @@ function StartBlock({
         <Step number={2} title={t("home.start.read")} dim={topic === null} first={false}>
           {topic === null ? null : (
             <div data-topic-rows={topic} className="mt-[6px] split:pl-[40px]">
-              <TopicRows topic={topic} list={list} names={namesData} />
+              <TopicRows topic={topic} list={list} names={namesData} switching={switching} />
             </div>
           )}
         </Step>
@@ -308,12 +322,15 @@ function TopicRows({
   topic,
   list,
   names,
+  switching,
 }: {
   topic: string;
   list: UseQueryResult<PaperListResult>;
   names: DisplayNames;
+  switching: boolean;
 }) {
   const { t } = useTranslation("home");
+  if (switching) return <Skeleton bars={START_SKELETON} />;
   const found = list.data?.kind === "found" ? list.data.list : null;
   if (list.isError && found === null) {
     return (
@@ -368,9 +385,14 @@ function TopicRow({ row, names, first }: { row: PaperRow; names: DisplayNames; f
     >
       <div className="min-w-[0px] desktop:max-w-reading-width desktop:flex-1">
         <RowTitle id={row.id} title={row.title} />
-        <Meta row={row} names={names} noAbstract={false} />
+        {/* 期刊全名不平均換行：一行放得下就一行，「·」或年份放不下才換到下一行（設計稿；審查 O-L2）。 */}
+        <Meta row={row} names={names} noAbstract={false} wrap="items" />
         {typeof question !== "string" || question.trim() === "" ? null : (
-          <div data-research-question className="mt-[10px] flex flex-col gap-[2px] split:flex-row split:items-baseline split:gap-3">
+          // 手機上下排時「AI 整理」不拉成整列寬（設計稿；審查 O-L2）；很長的英文字或網址在任何地方都可以斷，不撐出橫向捲動（審查 O-L1）。
+          <div
+            data-research-question
+            className="mt-[10px] flex min-w-[0px] flex-col items-start gap-[2px] [overflow-wrap:anywhere] split:flex-row split:items-baseline split:gap-3"
+          >
             <AiLabel />
             <AiText inline text={question} className="text-s16 leading-170 text-text-reading" />
           </div>
@@ -386,13 +408,16 @@ function TopicRow({ row, names, first }: { row: PaperRow; names: DisplayNames; f
 
 // --- 我的文獻庫 -------------------------------------------------------------------------------------
 
-function LibraryBlock({ query }: { query: UseQueryResult<LibraryListResult> }) {
+function LibraryBlock({ query, switching }: { query: UseQueryResult<LibraryListResult>; switching: boolean }) {
   const { t } = useTranslation("home");
-  const data = query.data?.kind === "found" ? query.data.list : null;
+  const data = !switching && query.data?.kind === "found" ? query.data.list : null;
   let body: ReactNode;
   // 標題下面那一行（篇數）：設計稿在文獻庫是空的、載入中、出錯時也留著那一行的外距（只是沒有字）。
   let aside: ReactNode = null;
-  if (query.isError && data === null) {
+  if (switching) {
+    // 換人進行中：不顯示上一位的篇數與論文（ADR-0055）。
+    body = <Skeleton bars={LIBRARY_SKELETON} />;
+  } else if (query.isError && data === null) {
     body = <BlockError onRetry={() => retry([query])} />;
   } else if (data === null) {
     body = <Skeleton bars={LIBRARY_SKELETON} />;
@@ -442,7 +467,10 @@ const LIBRARY_SKELETON = [
   [330, 22],
 ] as const;
 
-/** 最近加入的一篇（設計稿：19px 標題連到論文頁、下面「JMIS · 2025」）。標題的可點範圍上下各補 10px（ADR-0037），負外距抵掉。 */
+/**
+ * 最近加入的一篇（設計稿：19px 標題連到論文頁、下面「JMIS · 2025」）。標題連結是行內的、寬度就是字的寬度（設計稿；審查 O-L2）；
+ * 可點範圍上下各補 10px（ADR-0037）：行內元素的上下內距不撐開行高，不用負外距抵。
+ */
 function RecentRow({ row }: { row: PaperRow }) {
   const meta = [row.journal === null ? null : journalAbbreviation(row.journal), row.publication_year === null ? null : String(row.publication_year)]
     .filter((part) => part !== null)
@@ -453,9 +481,9 @@ function RecentRow({ row }: { row: PaperRow }) {
         <Link
           to="/papers/$paperId"
           params={{ paperId: row.id }}
-          className="-my-[10px] block py-[10px] text-text-primary no-underline decoration-1 underline-offset-[5px] hover:underline"
+          className="py-[10px] text-text-primary no-underline decoration-1 underline-offset-[5px] hover:underline"
         >
-          <span className="block">{row.title}</span>
+          <span>{row.title}</span>
         </Link>
       </PaperTitle>
       {/* 設計稿：外層照頁面的 14px 行高，裡面 12px 的字（這一行的高度和設計稿一樣）。 */}
@@ -496,14 +524,19 @@ function DataBlock({
       }
     }
   }
-  const failed =
-    broken ||
-    (cube.isError && cubeData === null) ||
-    (thisWeek.isError && weekData === null) ||
-    thisWeek.data?.kind === "memberChanged";
+  // 「本週新增」讀取時不帶成員（只用篇數），不會回 409；這裡不處理換人（審查 O-L3：原本的 memberChanged 判斷是死碼，拿掉）。
+  const failed = broken || (cube.isError && cubeData === null) || (thisWeek.isError && weekData === null);
   let body: ReactNode;
   if (failed) {
-    body = <BlockError onRetry={() => retry(broken ? [cube] : [cube, thisWeek])} />;
+    // 計數方塊讀到了、但算不出數字（broken）：讀取本身是成功的，照資料涵蓋範圍直接重讀計數方塊；一起失敗的本週新增也重讀（審查 O-M1）。
+    body = (
+      <BlockError
+        onRetry={() => {
+          if (broken) void cube.refetch();
+          retry(broken ? [thisWeek] : [cube, thisWeek]);
+        }}
+      />
+    );
   } else if (totals === null || weekData === null) {
     body = (
       <div data-state="loading" aria-busy="true" className="flex gap-12">

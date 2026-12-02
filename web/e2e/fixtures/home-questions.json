@@ -1,7 +1,13 @@
 {
-  "_comment": "系統首頁第二步的研究問題（自己編的測試資料，Story 4.5）：markdown 檢查記號拿掉、html 檢查不變成元素；design 是設計稿上那兩句，截圖用。",
+  "_comment": "系統首頁第二步的研究問題（自己編的測試資料，Story 4.5）：markdown 檢查記號拿掉；html 檢查標籤不變成元素（AiText 的 skipHtml 把標籤整個丟掉，剩下 htmlPlain）；symbols 檢查不是標籤的 <、&、# 原樣顯示；longWord 檢查很長的網址不撐出橫向捲動；design 是設計稿上那兩句，截圖用。",
   "markdown": "研究問題一：**企業**系統導入時會怎樣？",
   "markdownPlain": "研究問題一：企業系統導入時會怎樣？",
   "html": "<img src=x onerror=alert(1)>研究問題二",
-  "design": ["企業系統導入期間，員工會怎麼主動調整自己的工作內容？", "面對氣候風險，企業系統的標準化為什麼同時是助力也是限制？"]
+  "htmlPlain": "研究問題二",
+  "symbols": "研究問題三：x < y && y > z #1",
+  "longWord": "https://example.org/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "design": [
+    "企業系統導入期間，員工會怎麼主動調整自己的工作內容？",
+    "面對氣候風險，企業系統的標準化為什麼同時是助力也是限制？"
+  ]
 }

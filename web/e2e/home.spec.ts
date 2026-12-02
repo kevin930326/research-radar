@@ -3,13 +3,27 @@
 // 只有失敗的區塊顯示訊息條、本週新增 0 篇）各一個測試；另外：領域選取與取消、第二步只畫有研究問題的那一行、文獻庫有論文時的區塊順序、
 // 讀數的連結與不是連結、送出搜尋、品牌與登入後到 /、品牌的「目前這一頁」、找論文的「有摘要」標籤可以移除；三種寬度的整頁截圖（AR-69）。
 // 資料是 fixtures/paper-list.json 的假清單與 fixtures/cube.json（自己編的）；預期的篇數用替身同一套規則算，不另寫一份數字。
+// 審查後修正（fix1）補：409 換人（讀取、第二步清單、第二步加入）、各區塊 401 只跳一次、重新整理只重讀那一塊、第二步加入後
+// 「我的文獻庫」跟著更新而位置不變、研究問題不在找論文與我的文獻庫、文獻庫 4 篇以上、找論文不能自己加「有摘要」、
+// 模型文字與查詢字只當純文字、首頁沒有 AR-67 不放的入口。
 import { fileURLToPath } from "node:url";
 
 import type { Page } from "@playwright/test";
 
 import QUESTIONS from "./fixtures/home-questions.json" with { type: "json" };
 
-import { CUBE_FIXTURE, LIST_FIXTURES, PAPER_FIXTURES, filterListRows, gate, type ApiMockState, type ListFixtureRow } from "./api-mock.ts";
+import {
+  CUBE_FIXTURE,
+  EXPECTED_MEMBER_HEADER,
+  LIST_FIXTURES,
+  MEMBERS,
+  PAPER_FIXTURES,
+  filterListRows,
+  gate,
+  libraryOf,
+  type ApiMockState,
+  type ListFixtureRow,
+} from "./api-mock.ts";
 import { TEXT } from "./expected.ts";
 import { expect, test } from "./fixtures.ts";
 import { SITES } from "./pages.ts";
@@ -21,6 +35,8 @@ const PHONE = { width: 390, height: 844 };
 /** 第一步的六個領域（決定第 7 點；順序照設計稿）。 */
 const TOPICS = ["erp", "supply_chain", "e_commerce", "it_project_management", "information_economics", "ai_data_analytics"];
 const NUMBER = new Intl.NumberFormat("en-US");
+const A = MEMBERS[0]!;
+const B = MEMBERS[1]!;
 
 function text(key: string): string {
   const value = TEXT[key];
@@ -43,10 +59,54 @@ function cubeTotals(): { total: number; withAbstract: number } {
   return { total: sum("total"), withAbstract: sum("with_abstract") };
 }
 
+/** 整頁的 h1「系統首頁」：用無障礙樹找（display:none、aria-hidden 的找不到；審查 G-t2-H5）。 */
+const homeHeading = (page: Page) => page.getByRole("heading", { level: 1, name: text("home:home.page.title") });
+
 async function openHome(page: Page, viewport = DESKTOP): Promise<void> {
   await page.setViewportSize(viewport);
   await page.goto(`${member.baseURL}/`);
-  await expect(page.locator("h1")).toHaveText(text("home:home.page.title"));
+  await expect(homeHeading(page)).toBeVisible();
+}
+
+function fill(template: string, values: Record<string, string | number>): string {
+  return template.replace(/\{\{(\w+)\}\}/g, (_, key: string) => String(values[key]));
+}
+
+/** 這位成員文獻庫裡的論文 ID（新加入的在前）。 */
+const idsOf = (state: ApiMockState, memberId: string) => libraryOf(state, memberId).items.map((record) => record.id);
+
+/** 下一個 `method` 請求（網址以 `prefix` 開頭）帶的預期成員與替身回的狀態（同 library.spec.ts）。 */
+function nextAnswer(page: Page, method: string, prefix: string) {
+  return page
+    .waitForResponse((response) => {
+      const url = new URL(response.url());
+      return response.request().method() === method && `${url.pathname}${url.search}`.startsWith(prefix);
+    })
+    .then(async (response) => ({ expected: (await response.request().allHeaders())[EXPECTED_MEMBER_HEADER], status: response.status() }));
+}
+
+/** 第 `nth` 次收到符合 `pattern` 的 GET 時，先把登入的人換成乙再交給替身（另一個分頁換成乙登入；同 library.spec.ts 的 H3）。 */
+async function switchToBOnGet(page: Page, state: ApiMockState, pattern: RegExp, nth = 1): Promise<void> {
+  let seen = 0;
+  await page.route(pattern, async (route) => {
+    if (route.request().method() === "GET") {
+      seen += 1;
+      if (seen === nth) state.member = B;
+    }
+    await route.fallback();
+  });
+}
+
+/** 這一刻之後收到的 API 請求的路徑（不含查詢字串）。 */
+function pathsSince(state: ApiMockState, from: number): string[] {
+  return state.requests.slice(from).map((request) => request.path.split("?")[0]!);
+}
+
+/** 主控台印出的每一行（測試最後檢查模型文字、查詢字沒有被印出來）。 */
+function consoleLines(page: Page): string[] {
+  const lines: string[] = [];
+  page.on("console", (message) => lines.push(message.text()));
+  return lines;
 }
 
 const block = (page: Page, name: "search" | "start" | "library" | "data") => page.locator(`[data-home-block='${name}']`);
@@ -55,6 +115,7 @@ const rows = (page: Page) => block(page, "start").locator("[data-paper-row]");
 const box = (page: Page) => page.getByRole("textbox", { name: text("search:search.box.label") });
 const errorBar = (scope: ReturnType<Page["locator"]>) => scope.getByRole("alert").filter({ hasText: text("common:states.loadFailed.message") });
 const reading = (page: Page, key: "total" | "withAbstract" | "thisWeek") => block(page, "data").locator(`[data-reading='${key}']`);
+const readings = (page: Page) => block(page, "data").locator("[data-reading]");
 
 function listRequests(requests: { path: string }[]): URLSearchParams[] {
   return requests.filter((request) => request.path.startsWith("/api/v1/papers?")).map((request) => new URL(request.path, member.baseURL).searchParams);
@@ -75,9 +136,11 @@ function withQuestions(state: ApiMockState, questions: string[]): ListFixtureRow
 test.describe("home page", () => {
   test("screen-reader h1, h2 blocks; a library with papers comes before the two steps (decision 4)", async ({ page }) => {
     await openHome(page);
-    // h1 只給螢幕報讀器（決定第 10 點）：只有一個、畫面上 1×1。
+    // h1 只給螢幕報讀器（決定第 10 點）：只有一個、在無障礙樹裡（審查 G-t2-H5）、畫面上 1×1；不在「找論文」那一區裡（審查 O-L4）。
     await expect(page.locator("h1")).toHaveCount(1);
-    expect(await page.locator("h1").evaluate((element) => element.getBoundingClientRect().width)).toBeLessThanOrEqual(1);
+    await expect(homeHeading(page)).toHaveCount(1);
+    expect(await homeHeading(page).evaluate((element) => [element.getBoundingClientRect().width, element.getBoundingClientRect().height])).toEqual([1, 1]);
+    await expect(block(page, "search").locator("h1")).toHaveCount(0);
     await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(2);
     await expect(page.locator("main h2")).toHaveText([
       text("home:home.library.title"),
@@ -139,18 +202,31 @@ test.describe("home page", () => {
   });
 
   test("step 2: only rows with a research question draw the AI line, as plain text (decision 2)", async ({ page, apiMock }) => {
-    const erp = withQuestions(apiMock, [QUESTIONS.markdown, QUESTIONS.html]);
-    expect(erp.length).toBeGreaterThan(2);
+    const erp = withQuestions(apiMock, [QUESTIONS.markdown, QUESTIONS.html, QUESTIONS.symbols]);
+    expect(erp.length).toBeGreaterThan(3);
+    const logged = consoleLines(page);
     await openHome(page);
+    const before = apiMock.requests.length;
     await chip(page, "erp").click();
     await expect(rows(page)).toHaveCount(erp.length);
     const questions = rows(page).locator("[data-research-question]");
-    await expect(questions).toHaveCount(2);
+    await expect(questions).toHaveCount(3);
     await expect(rows(page).nth(0).locator("[data-research-question]")).toContainText(text("ai:ai.badge.short"));
     await expect(rows(page).nth(0).locator("[data-ai-text]")).toHaveText(QUESTIONS.markdownPlain);
-    // 模型的文字裡的 HTML 不變成元素。
+    // 模型的文字裡的 HTML 不變成元素：標籤整個丟掉（AiText 的 skipHtml），剩下的字是純文字、沒有子元素（審查 G-s2-3）。
     await expect(rows(page).locator("img")).toHaveCount(0);
-    for (let index = 2; index < erp.length; index += 1) {
+    await expect(rows(page).nth(1).locator("[data-ai-text]")).toHaveText(QUESTIONS.htmlPlain);
+    await expect(rows(page).nth(1).locator("[data-ai-text] *")).toHaveCount(0);
+    // 不是標籤的 <、&、# 原樣顯示，也沒有子元素。
+    await expect(rows(page).nth(2).locator("[data-ai-text]")).toHaveText(QUESTIONS.symbols);
+    await expect(rows(page).nth(2).locator("[data-ai-text] *")).toHaveCount(0);
+    // 主控台沒有印出研究問題。
+    for (const question of [QUESTIONS.html, QUESTIONS.htmlPlain, QUESTIONS.symbols, QUESTIONS.markdownPlain]) {
+      expect(logged.filter((line) => line.includes(question))).toEqual([]);
+    }
+    // 展開第二步只讀清單，不為每篇另外讀論文頁（決定第 1 點；審查 G-t2-M1）。
+    expect(pathsSince(apiMock, before).filter((path) => path.startsWith("/api/v1/papers/"))).toEqual([]);
+    for (let index = 3; index < erp.length; index += 1) {
       await expect(rows(page).nth(index).locator("[data-research-question]")).toHaveCount(0);
     }
     // 每列：標題連到論文頁、期刊全名、「加入我的文獻庫」與「開啟全文」。
@@ -160,10 +236,24 @@ test.describe("home page", () => {
     await expect(first).toContainText(journal);
     await expect(first.locator("[data-library='add']")).toBeVisible();
     await expect(first.locator("[data-open-full-text]")).toHaveAttribute("href", erp[0]!.row.doi_url!);
-    // 研究問題只在首頁：找論文的同一篇不畫。
-    await page.goto(`${member.baseURL}/search?topic=erp`);
-    await expect(page.locator("[data-paper-row]").first()).toBeVisible();
+  });
+
+  test("the research question line is only on the home page: not in search or my library (decision 2)", async ({ page, apiMock }) => {
+    const erp = withQuestions(apiMock, [QUESTIONS.markdown]);
+    const target = erp[0]!.row;
+    expect(target.summary_research_question).toBe(QUESTIONS.markdown);
+    apiMock.libraryIds = [target.id];
+    await page.setViewportSize(DESKTOP);
+    // 找論文：同一組條件（領域＋有摘要），先確認那一篇在畫面上，再看沒有研究問題那一行（審查 G-t2-H1）。
+    await page.goto(`${member.baseURL}/search?topic=erp&has_abstract=true`);
+    await expect(page.locator(`[data-paper-row='${target.id}']`).getByRole("link", { name: target.title })).toBeVisible();
     await expect(page.locator("[data-research-question]")).toHaveCount(0);
+    await expect(page.getByText(QUESTIONS.markdownPlain)).toHaveCount(0);
+    // 我的文獻庫：那一篇在文獻庫裡。
+    await page.goto(`${member.baseURL}/library`);
+    await expect(page.getByRole("link", { name: target.title }).first()).toBeVisible();
+    await expect(page.locator("[data-research-question]")).toHaveCount(0);
+    await expect(page.getByText(QUESTIONS.markdownPlain)).toHaveCount(0);
   });
 
   test("empty: the picked topic has no recent papers with an abstract, with a link to all its papers (decision 5)", async ({ page, apiMock }) => {
@@ -185,17 +275,21 @@ test.describe("home page", () => {
     apiMock.namesGate = namesGate;
     apiMock.libraryGate = libraryGate;
     apiMock.cubeGate = cubeGate;
-    await openHome(page);
-    for (const name of ["start", "library", "data"] as const) {
-      await expect(block(page, name).locator("[data-state='loading']")).toBeVisible();
+    // 中途失敗也放行擋著的回應（審查 G-t2-M3）。
+    try {
+      await openHome(page);
+      for (const name of ["start", "library", "data"] as const) {
+        await expect(block(page, name).locator("[data-state='loading']")).toBeVisible();
+      }
+      await expect(block(page, "search").locator("[data-search-example]")).toHaveCount(3);
+      await box(page).fill("trust");
+      await box(page).press("Enter");
+      await expect(page).toHaveURL(`${member.baseURL}/search?q=trust`);
+    } finally {
+      releaseNames();
+      releaseLibrary();
+      releaseCube();
     }
-    await expect(block(page, "search").locator("[data-search-example]")).toHaveCount(3);
-    await box(page).fill("trust");
-    await box(page).press("Enter");
-    await expect(page).toHaveURL(`${member.baseURL}/search?q=trust`);
-    releaseNames();
-    releaseLibrary();
-    releaseCube();
   });
 
   test("error: only the failed block shows the message bar, and retrying it reloads only that block", async ({ page, apiMock }) => {
@@ -208,15 +302,73 @@ test.describe("home page", () => {
     await expect(reading(page, "total").locator("[data-reading-number]")).toBeVisible();
     // 還不知道文獻庫有沒有論文：照空的排（兩步在上面）。
     await expect(page.locator("main h2").first()).toHaveText(`${text("home:home.start.titleLead")}${text("home:home.start.titleRest")}`);
+    // 「重新整理」只重讀那一塊：前後比較送出的請求，只多一個文獻庫的讀取（審查 O-M5）。
     apiMock.library = "ok";
+    let before = apiMock.requests.length;
     await block(page, "library").getByRole("button", { name: text("common:states.loadFailed.action") }).click();
     await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(2);
+    expect(pathsSince(apiMock, before)).toEqual(["/api/v1/library"]);
 
     apiMock.cube = "failed";
     await openHome(page);
     await expect(errorBar(block(page, "data"))).toBeVisible();
     await expect(errorBar(block(page, "library"))).toHaveCount(0);
     await expect(errorBar(block(page, "start"))).toHaveCount(0);
+    await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(2);
+    apiMock.cube = "ok";
+    before = apiMock.requests.length;
+    await block(page, "data").getByRole("button", { name: text("common:states.loadFailed.action") }).click();
+    await expect(block(page, "data").locator("[data-reading]")).toHaveCount(3);
+    expect(pathsSince(apiMock, before)).toEqual(["/api/v1/cube"]);
+  });
+
+  test("error: step 2's list fails after a topic is picked; only step 2 shows the bar and retrying reads only the list", async ({ page, apiMock }) => {
+    await openHome(page);
+    await expect(block(page, "data").locator("[data-reading]")).toHaveCount(3);
+    await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(2);
+    apiMock.list = "failed";
+    await chip(page, "erp").click();
+    const step2 = block(page, "start").locator("[data-step='2']");
+    await expect(errorBar(step2)).toBeVisible();
+    await expect(errorBar(block(page, "start"))).toHaveCount(1);
+    await expect(block(page, "start").locator("button[data-topic]")).toHaveCount(6);
+    await expect(chip(page, "erp")).toHaveAttribute("aria-pressed", "true");
+    await expect(errorBar(block(page, "library"))).toHaveCount(0);
+    await expect(errorBar(block(page, "data"))).toHaveCount(0);
+    apiMock.list = "ok";
+    const before = apiMock.requests.length;
+    await step2.getByRole("button", { name: text("common:states.loadFailed.action") }).click();
+    await expect(rows(page)).toHaveCount(expectedRows(apiMock.listRows, "topic=erp&has_abstract=true").length);
+    expect(pathsSince(apiMock, before)).toEqual(["/api/v1/papers"]);
+  });
+
+  test("error: the display names fail; only the two steps show the bar and retrying reads only the names", async ({ page, apiMock }) => {
+    apiMock.displayNames = "failed";
+    await openHome(page);
+    await expect(errorBar(block(page, "start"))).toBeVisible();
+    await expect(block(page, "start").locator("button[data-topic]")).toHaveCount(0);
+    await expect(errorBar(block(page, "library"))).toHaveCount(0);
+    await expect(errorBar(block(page, "data"))).toHaveCount(0);
+    await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(2);
+    await expect(block(page, "data").locator("[data-reading]")).toHaveCount(3);
+    apiMock.displayNames = "ok";
+    const before = apiMock.requests.length;
+    await block(page, "start").getByRole("button", { name: text("common:states.loadFailed.action") }).click();
+    await expect(block(page, "start").locator("button[data-topic]")).toHaveText(TOPICS.map(topicName));
+    expect(pathsSince(apiMock, before)).toEqual(["/api/v1/display-names"]);
+  });
+
+  test("error: the counts are read but cannot be worked out (no snapshot); retrying really reads the counts again (O-M1)", async ({ page, apiMock }) => {
+    apiMock.cubeBody = { ...CUBE_FIXTURE, snapshot: null };
+    await openHome(page);
+    await expect(errorBar(block(page, "data"))).toBeVisible();
+    await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(2);
+    apiMock.cubeBody = CUBE_FIXTURE;
+    const before = apiMock.requests.length;
+    await block(page, "data").getByRole("button", { name: text("common:states.loadFailed.action") }).click();
+    await expect(block(page, "data").locator("[data-reading]")).toHaveCount(3);
+    await expect(errorBar(block(page, "data"))).toHaveCount(0);
+    expect(pathsSince(apiMock, before)).toEqual(["/api/v1/cube"]);
   });
 
   test("readings: total is not a link; with-abstract and this-week link to search with the condition (decision 6)", async ({ page, apiMock }) => {
@@ -230,9 +382,11 @@ test.describe("home page", () => {
     await expect(reading(page, "withAbstract").getByRole("link")).toHaveAttribute("href", "/search?has_abstract=true");
     await expect(reading(page, "thisWeek").getByRole("link")).toHaveText(NUMBER.format(week));
     await expect(reading(page, "thisWeek").getByRole("link")).toHaveAttribute("href", "/search?this_week=true");
-    // 資料日期列在首頁不是連結（EXPERIENCE「資料日期列」）。
-    await expect(block(page, "data").locator("[data-data-date]")).toBeVisible();
-    await expect(block(page, "data").locator("[data-data-date-link]")).toHaveCount(0);
+    // 資料日期列在首頁不是連結（EXPERIENCE「資料日期列」）：用角色找連結、看日期的字（審查 G-t2-L1）。
+    const date = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei" }).format(new Date(CUBE_FIXTURE.snapshot!.as_of));
+    const dateBar = block(page, "data").locator("[data-data-date]");
+    await expect(dateBar).toContainText(fill(text("common:dataDate.bar.asOf"), { date }));
+    await expect(dateBar.getByRole("link")).toHaveCount(0);
     await reading(page, "withAbstract").getByRole("link").click();
     await expect(page).toHaveURL(`${member.baseURL}/search?has_abstract=true`);
     await expect(page.locator("[data-condition='has_abstract']").filter({ visible: true })).toHaveText(text("search:search.condition.hasAbstract"));
@@ -253,7 +407,7 @@ test.describe("home page", () => {
     await box(page).fill("  algorithm trust ");
     await box(page).press("Enter");
     await expect(page).toHaveURL(`${member.baseURL}/search?q=algorithm+trust`);
-    await expect(page.locator("h1")).toHaveText(text("search:search.page.title"));
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(text("search:search.page.title"));
 
     await openHome(page);
     const example = text("search:search.example.erp");
@@ -279,7 +433,7 @@ test.describe("home page", () => {
     await expect(brand).not.toHaveAttribute("aria-current", "page");
     await brand.click();
     await expect(page).toHaveURL(`${member.baseURL}/`);
-    await expect(page.locator("h1")).toHaveText(text("home:home.page.title"));
+    await expect(homeHeading(page)).toBeVisible();
     await expect(brand).toHaveAttribute("aria-current", "page");
     // 導覽列的「找論文」在首頁不是目前頁。
     await expect(page.locator("header").getByRole("link", { name: text("nav:nav.links.search") })).not.toHaveAttribute("aria-current", "page");
@@ -290,15 +444,211 @@ test.describe("home page", () => {
     await page.goto(`${member.baseURL}/login`);
     await page.getByRole("button", { name: text("login:login.button.idle") }).click();
     await expect(page).toHaveURL(`${member.baseURL}/`);
-    await expect(page.locator("h1")).toHaveText(text("home:home.page.title"));
+    await expect(homeHeading(page)).toBeVisible();
   });
 
-  test("an expired login on any block goes back to the login page", async ({ page, apiMock }) => {
-    apiMock.cube = "expired";
+  test("search: a query with <, & and # goes to /search?q=… encoded, shows as typed, and is not logged", async ({ page }) => {
+    const logged = consoleLines(page);
+    const query = "a<b & c#d";
+    await openHome(page);
+    await box(page).fill(query);
+    await box(page).press("Enter");
+    await expect(page).toHaveURL(/\/search\?/);
+    const url = new URL(page.url());
+    expect(url.searchParams.get("q")).toBe(query);
+    // 網址裡是編碼過的（# 沒有變成網址的片段、& 沒有切開參數）。
+    expect(url.hash).toBe("");
+    expect([...url.searchParams.keys()]).toEqual(["q"]);
+    await expect(box(page)).toHaveValue(query);
+    expect(logged.filter((line) => line.includes(query))).toEqual([]);
+  });
+
+  test("a long unbroken research question does not make the page scroll sideways (O-L1)", async ({ page, apiMock }) => {
+    withQuestions(apiMock, [QUESTIONS.longWord]);
+    for (const viewport of [DESKTOP, PHONE]) {
+      await openHome(page, viewport);
+      await chip(page, "erp").click();
+      await expect(rows(page).nth(0).locator("[data-ai-text]")).toHaveText(QUESTIONS.longWord);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    }
+  });
+
+  test("no way in to what AR-67 leaves out: upload, ask, trends, relation ranking (and no step 3)", async ({ page, apiMock }) => {
+    apiMock.libraryIds = [];
+    await openHome(page);
+    await chip(page, "erp").click();
+    await expect(rows(page).first()).toBeVisible();
+    await expect(block(page, "data").locator("[data-reading]")).toHaveCount(3);
+    await expect(page.locator("input[type='file']")).toHaveCount(0);
+    await expect(page.locator("[data-step]")).toHaveCount(2);
+    // 首頁主要區域的每一個連結只到找論文、我的文獻庫、論文頁與全文（DOI）。
+    const hrefs = await page.locator("main a[href]").evaluateAll((links) => links.map((link) => link.getAttribute("href") ?? ""));
+    expect(hrefs.length).toBeGreaterThan(0);
+    const allowed = /^(\/search(\?.*)?|\/library|\/papers\/[0-9a-f-]+|https:\/\/doi\.org\/.+)$/;
+    expect(hrefs.filter((href) => !allowed.test(href))).toEqual([]);
+  });
+
+  test("library with more than 3 papers: the count is the total, only the 3 newest are listed, titles link to the paper page", async ({ page, apiMock }) => {
+    const ids = LIST_FIXTURES.rows.slice(0, 5).map((entry) => entry.row.id);
+    apiMock.libraryIds = ids;
+    await openHome(page);
+    const library = block(page, "library");
+    await expect(library.locator("[data-library-count] a")).toHaveText("5");
+    await expect(library.locator("[data-library-row]")).toHaveCount(3);
+    for (const [index, id] of ids.slice(0, 3).entries()) {
+      const title = LIST_FIXTURES.rows.find((entry) => entry.row.id === id)!.row.title;
+      await expect(library.locator("[data-library-row]").nth(index).getByRole("link", { name: title })).toHaveAttribute("href", `/papers/${id}`);
+    }
+  });
+
+  test("step 2 add and remove: the PUT carries the member, the row turns 'added', my library follows and stays where it was (O-H1)", async ({ page, apiMock }) => {
+    apiMock.libraryIds = [];
+    await openHome(page);
+    const library = block(page, "library");
+    await expect(library.locator("[data-library-empty]")).toBeVisible();
+    const steps = `${text("home:home.start.titleLead")}${text("home:home.start.titleRest")}`;
+    const order = [steps, text("home:home.library.title"), text("home:home.data.title")];
+    await expect(page.locator("main h2")).toHaveText(order);
+    await chip(page, "erp").click();
+    const target = expectedRows(apiMock.listRows, "topic=erp&has_abstract=true")[0]!.row;
+    const row = block(page, "start").locator(`[data-paper-row='${target.id}']`);
+    const added = nextAnswer(page, "PUT", "/api/v1/library/");
+    await row.locator("[data-library='add']").click();
+    expect(await added).toEqual({ expected: A.member_id, status: 200 });
+    await expect(row.locator("[data-library='added']")).toBeVisible();
+    expect(idsOf(apiMock, A.member_id)).toEqual([target.id]);
+    // 「我的文獻庫」跟著更新：篇數、最近加入那一篇；位置不變（第一次讀到時是空的，排在兩步下面）。
+    await expect(library.locator("[data-library-count] a")).toHaveText("1");
+    await expect(library.locator("[data-library-row]")).toHaveCount(1);
+    await expect(library.locator("[data-library-row]").getByRole("link", { name: target.title })).toHaveAttribute("href", `/papers/${target.id}`);
+    await expect(page.locator("main h2")).toHaveText(order);
+
+    // 移出：又回到空的那一句，位置還是不變。
+    const removed = nextAnswer(page, "DELETE", "/api/v1/library/");
+    await row.locator("[data-library='remove']").click();
+    expect((await removed).expected).toBe(A.member_id);
+    await expect(row.locator("[data-library='add']")).toBeVisible();
+    await expect(library.locator("[data-library-empty]")).toHaveText(text("home:home.library.empty"));
+    await expect(library.locator("[data-library-row]")).toHaveCount(0);
+    await expect(page.locator("main h2")).toHaveText(order);
+  });
+});
+
+// 登入過期（401）：五個讀取（文獻庫、第二步清單、顯示名稱、計數方塊、本週新增）任一個回 401 → 回登入頁、帶 next=/ 與 expired，
+// 而且只跳一次（審查 O-M4）。第二步清單要先點領域；本週新增和第二步是同一個端點，所以清單一開始就回 401 的是本週新增。
+const EXPIRED: { name: string; setup: (state: ApiMockState) => void; afterLoad?: (page: Page, state: ApiMockState) => Promise<void> }[] = [
+  { name: "library", setup: (state) => void (state.library = "expired") },
+  {
+    name: "list (step 2)",
+    setup: () => {},
+    afterLoad: async (page, state) => {
+      await expect(block(page, "data").locator("[data-reading]")).toHaveCount(3);
+      state.list = "expired";
+      await chip(page, "erp").click();
+    },
+  },
+  { name: "displayNames", setup: (state) => void (state.displayNames = "expired") },
+  { name: "cube", setup: (state) => void (state.cube = "expired") },
+  { name: "this week", setup: (state) => void (state.list = "expired") },
+];
+
+test.describe("home page: an expired login", () => {
+  for (const expired of EXPIRED) {
+    test(`${expired.name} answers 401: back to the login page with next=/ and expired, only once`, async ({ page, apiMock }) => {
+      // 數「換到登入頁」寫進瀏覽器歷史紀錄幾次（站內換頁走 history 的 pushState／replaceState；同一個網址換兩次也數得到）。
+      await page.addInitScript(() => {
+        const jumps = window as unknown as { loginJumps?: number };
+        for (const name of ["pushState", "replaceState"] as const) {
+          const original = history[name].bind(history);
+          history[name] = (data: unknown, unused: string, url?: string | URL | null) => {
+            if (url !== undefined && url !== null && new URL(url, location.href).pathname === "/login") jumps.loginJumps = (jumps.loginJumps ?? 0) + 1;
+            original(data, unused, url);
+          };
+        }
+      });
+      expired.setup(apiMock);
+      await page.setViewportSize(DESKTOP);
+      await page.goto(`${member.baseURL}/`);
+      await expired.afterLoad?.(page, apiMock);
+      await expect(page).toHaveURL(`${member.baseURL}/login?next=%2F&expired=true`);
+      await expect(page.locator("[data-login-note='expired']")).toBeVisible();
+      await expect(page.getByRole("button", { name: text("login:login.button.idle") })).toBeVisible();
+      expect(await page.evaluate(() => (window as unknown as { loginJumps?: number }).loginJumps)).toBe(1);
+      await expect(page).toHaveURL(`${member.baseURL}/login?next=%2F&expired=true`);
+    });
+  }
+});
+
+// 換人（ADR-0055）：另一個分頁換成乙登入之後，首頁成員專屬的讀取與寫入帶的是甲，替身回 409；畫面換成乙的資料、不顯示甲的，
+// 乙的文獻庫不變（審查 O-M3）。換人還沒處理完時「我的文獻庫」與第二步都是骨架（審查 G-s1-H）。
+test.describe("home page: another tab signs in as someone else (409, ADR-0055)", () => {
+  const ROWS = LIST_FIXTURES.rows;
+  const libraryRow = (page: Page, id: string) => block(page, "library").locator(`[data-library-row='${id}']`);
+
+  test("my library is read as A after B signed in: refused; the page becomes B's and never shows A's papers", async ({ page, apiMock: state }) => {
+    const aIds = idsOf(state, A.member_id);
+    expect(aIds.length).toBeGreaterThan(0);
+    const bOnly = ROWS.find((entry) => !aIds.includes(entry.row.id))!.row.id;
+    libraryOf(state, B.member_id).items = [{ id: bOnly, addedAt: "2026-11-01T00:00:00.000Z" }];
+    await switchToBOnGet(page, state, /\/api\/v1\/library(\?|$)/);
+    const read = nextAnswer(page, "GET", "/api/v1/library");
     await page.setViewportSize(DESKTOP);
     await page.goto(`${member.baseURL}/`);
-    await expect(page).toHaveURL(/\/login\?/);
-    expect(new URL(page.url()).searchParams.get("next")).toBe("/");
+    expect(await read).toEqual({ expected: A.member_id, status: 409 });
+    await expect(libraryRow(page, bOnly)).toBeVisible();
+    await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(1);
+    await expect(block(page, "library").locator("[data-library-count] a")).toHaveText("1");
+    for (const id of aIds) await expect(libraryRow(page, id)).toHaveCount(0);
+    expect(idsOf(state, B.member_id)).toEqual([bOnly]);
+  });
+
+  test("step 2's list is read as A after B signed in: refused; until the swap is done my library is a skeleton, then the page becomes B's", async ({ page, apiMock: state }) => {
+    const aIds = idsOf(state, A.member_id);
+    const bOnly = ROWS.find((entry) => !aIds.includes(entry.row.id))!.row.id;
+    libraryOf(state, B.member_id).items = [{ id: bOnly, addedAt: "2026-11-01T00:00:00.000Z" }];
+    await openHome(page);
+    await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(aIds.length);
+    state.member = B;
+    // 換人流程先問「我是誰」：擋著，看換人還沒處理完時的畫面。
+    const [meGate, releaseMe] = gate();
+    state.meGate = meGate;
+    const meAsked = state.requests.filter((request) => request.path === "/api/v1/me").length;
+    const read = nextAnswer(page, "GET", "/api/v1/papers?");
+    await chip(page, "erp").click();
+    expect(await read).toEqual({ expected: A.member_id, status: 409 });
+    await expect.poll(() => state.requests.filter((request) => request.path === "/api/v1/me").length).toBeGreaterThan(meAsked);
+    // 換人還沒處理完：甲的文獻庫不留在畫面上（骨架），第二步也是骨架。
+    await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(0);
+    await expect(block(page, "library").locator("[data-library-count]")).toHaveCount(0);
+    await expect(block(page, "library").locator("[data-state='loading']")).toBeVisible();
+    await expect(rows(page)).toHaveCount(0);
+    state.meGate = null;
+    releaseMe();
+    await expect(libraryRow(page, bOnly)).toBeVisible();
+    await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(1);
+    for (const id of aIds) await expect(libraryRow(page, id)).toHaveCount(0);
+    expect(idsOf(state, B.member_id)).toEqual([bOnly]);
+  });
+
+  test("step 2 add after B signed in: refused with 409, nothing goes into B's library, the page becomes B's", async ({ page, apiMock: state }) => {
+    const aIds = idsOf(state, A.member_id);
+    const erp = expectedRows(state.listRows, "topic=erp&has_abstract=true");
+    const target = erp.find((entry) => !aIds.includes(entry.row.id))!.row.id;
+    const bOnly = ROWS.find((entry) => !aIds.includes(entry.row.id) && entry.row.id !== target)!.row.id;
+    libraryOf(state, B.member_id).items = [{ id: bOnly, addedAt: "2026-11-01T00:00:00.000Z" }];
+    await openHome(page);
+    await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(aIds.length);
+    await chip(page, "erp").click();
+    await expect(rows(page)).toHaveCount(erp.length);
+    state.member = B;
+    const write = nextAnswer(page, "PUT", "/api/v1/library/");
+    await block(page, "start").locator(`[data-paper-row='${target}'] [data-library='add']`).click();
+    expect(await write).toEqual({ expected: A.member_id, status: 409 });
+    await expect(libraryRow(page, bOnly)).toBeVisible();
+    await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(1);
+    for (const id of aIds) await expect(libraryRow(page, id)).toHaveCount(0);
+    expect(idsOf(state, B.member_id)).toEqual([bOnly]);
+    expect(idsOf(state, A.member_id)).toEqual(aIds);
   });
 });
 
@@ -314,6 +664,32 @@ test.describe("search page: the has-abstract condition from the home page", () =
     await tag.getByRole("button", { name: text("search:search.filter.removeCondition") }).click();
     await expect(page.locator("[data-condition='has_abstract']")).toHaveCount(0);
     expect(new URL(page.url()).searchParams.has("has_abstract")).toBe(false);
+    // 移除之後下一次清單請求不帶 has_abstract（審查 G-t2-H3）。
+    await expect.poll(() => listRequests(apiMock.requests).at(-1)?.has("has_abstract")).toBe(false);
+  });
+
+  test("cannot be added on the search page: no filter menu offers it (only links from the home page bring it in)", async ({ page }) => {
+    const label = text("search:search.condition.hasAbstract");
+    await page.setViewportSize(DESKTOP);
+    await page.goto(`${member.baseURL}/search`);
+    await expect(page.locator("[data-paper-row]").first()).toBeVisible();
+    await expect(page.getByText(label, { exact: true })).toHaveCount(0);
+    const chips = page.locator("[data-filter-chip]");
+    const count = await chips.count();
+    expect(count).toBeGreaterThan(0);
+    for (let index = 0; index < count; index += 1) {
+      await chips.nth(index).click();
+      const menu = page.getByRole("dialog");
+      await expect(menu).toBeVisible();
+      await expect(menu.getByText(label, { exact: true })).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await expect(menu).toHaveCount(0);
+    }
+    // 手機的「篩選」面板也沒有。
+    await page.setViewportSize(PHONE);
+    await page.locator("[data-mobile-filter]").click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await expect(page.getByRole("dialog").getByText(label, { exact: true })).toHaveCount(0);
   });
 });
 
@@ -331,6 +707,7 @@ const SHOTS: {
     ready: async (page) => {
       await expect(rows(page).locator("[data-research-question]")).toHaveCount(2);
       await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(2);
+      await expect(readings(page)).toHaveCount(3);
     },
   },
   {
@@ -341,6 +718,8 @@ const SHOTS: {
     ready: async (page) => {
       await expect(block(page, "library").locator("[data-library-empty]")).toBeVisible();
       await expect(reading(page, "thisWeek").getByRole("link")).toBeVisible();
+      await expect(readings(page)).toHaveCount(3);
+      await expect(chip(page, "erp")).toBeVisible();
     },
   },
   {
@@ -351,6 +730,8 @@ const SHOTS: {
     topic: "erp",
     ready: async (page) => {
       await expect(block(page, "start").locator("[data-topic-none]")).toBeVisible();
+      await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(2);
+      await expect(readings(page)).toHaveCount(3);
     },
   },
   {
@@ -379,7 +760,8 @@ const SHOTS: {
     },
     ready: async (page) => {
       await expect(errorBar(block(page, "library"))).toBeVisible();
-      await expect(reading(page, "total").locator("[data-reading-number]")).toBeVisible();
+      await expect(readings(page)).toHaveCount(3);
+      await expect(chip(page, "erp")).toBeVisible();
     },
   },
   {
@@ -390,6 +772,8 @@ const SHOTS: {
     ready: async (page) => {
       await expect(reading(page, "thisWeek").locator("[data-reading-number]")).toHaveText("0");
       await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(2);
+      await expect(readings(page)).toHaveCount(3);
+      await expect(chip(page, "erp")).toBeVisible();
     },
   },
 ];
@@ -397,24 +781,33 @@ const SHOTS: {
 for (const shot of SHOTS) {
   test(`home ${shot.name}: screenshots at 1440, 1000 and 500 without horizontal scrolling`, async ({ page, apiMock, browserName }) => {
     const release = shot.setup?.(apiMock);
-    for (const width of [1440, 1000, 500]) {
-      await page.setViewportSize({ width, height: 900 });
-      await page.goto(`${member.baseURL}/`);
-      if (shot.topic !== undefined) await chip(page, shot.topic).click();
-      await shot.ready(page);
-      // 桌機三個讀數並排、手機一列一個。
-      if (shot.name !== "loading") {
-        const tops = await block(page, "data")
-          .locator("[data-reading]")
-          .evaluateAll((elements) => elements.map((element) => Math.round(element.getBoundingClientRect().top)));
-        expect(new Set(tops).size).toBe(width >= 900 ? 1 : 3);
-      }
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-      if (browserName === "chromium") {
-        // 領域標籤選中時底色有 200ms 的過場：截圖時讓過場直接跑完，才不會拍到半灰的標籤。
-        await page.screenshot({ path: `${SCREENSHOT_DIR}home-${shot.name}-${width}.png`, fullPage: true, animations: "disabled" });
-      }
+    // 中途失敗也放行擋著的回應（審查 G-t2-M3）。
+    try {
+      await shootAll(page, shot, browserName);
+    } finally {
+      release?.();
     }
-    release?.();
   });
+}
+
+/** 一種狀態的三種寬度：等這個狀態該有的區塊都到齊才量、才拍（載入中以外，資料現況的三個讀數也要在；審查 G-t2-M3）。 */
+async function shootAll(page: Page, shot: (typeof SHOTS)[number], browserName: string): Promise<void> {
+  for (const width of [1440, 1000, 500]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`${member.baseURL}/`);
+    if (shot.topic !== undefined) await chip(page, shot.topic).click();
+    await shot.ready(page);
+    // 桌機三個讀數並排、手機一列一個。
+    if (shot.name !== "loading") {
+      const tops = await block(page, "data")
+        .locator("[data-reading]")
+        .evaluateAll((elements) => elements.map((element) => Math.round(element.getBoundingClientRect().top)));
+      expect(new Set(tops).size).toBe(width >= 900 ? 1 : 3);
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    if (browserName === "chromium") {
+      // 領域標籤選中時底色有 200ms 的過場：截圖時讓過場直接跑完，才不會拍到半灰的標籤。
+      await page.screenshot({ path: `${SCREENSHOT_DIR}home-${shot.name}-${width}.png`, fullPage: true, animations: "disabled" });
+    }
+  }
 }
