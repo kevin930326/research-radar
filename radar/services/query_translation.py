@@ -203,8 +203,8 @@ _CACHE: Final = _TranslationCache()
 
 _executor: ThreadPoolExecutor | None = None
 _executor_lock: Final = threading.Lock()
-# 收工了（`shutdown_translation_pool` 在鎖裡設）：之後 `_pool()` 一律丟錯、不再建新池，翻譯專用的
-# provider 才能安心關（Codex 複查 N1）。
+# 收工了（`shutdown_translation_pool` 在鎖裡設）：之後 `_submit()` 一律丟錯、不再建新池、不再送件，
+# 翻譯專用的 provider 才能安心關（Codex 複查 N1、複查二 R4）。
 _closed = False
 
 
@@ -215,11 +215,18 @@ class TranslationPoolClosedError(RuntimeError):
         super().__init__("翻譯的執行緒池已經關了")
 
 
-def _pool() -> ThreadPoolExecutor:
-    """翻譯用的執行緒池（第一次要翻時才建；關著翻譯的行程永遠不建）。
+def _submit[**P](
+    job: Callable[P, QueryTranslation], *args: P.args, **kwargs: P.kwargs
+) -> Future[QueryTranslation]:
+    """把一件翻譯工作送進翻譯用的執行緒池（第一次要翻時才建池；關著翻譯的行程永遠不建）。
+
+    看「已經收工」、建池、`submit` 都在同一把鎖裡（Codex 複查二 R4）：收工端在鎖裡標記之後，不可能
+    再有送件成功；標記之前送成功的，收工時照 `shutdown` 的規則取消或等它做完。`submit` 只排進佇列、
+    必要時起一條執行緒，不等工作，所以持鎖的時間很短；收工端不在鎖裡等池子（不會互等）。
 
     Raises:
         TranslationPoolClosedError: 已經收工（`shutdown_translation_pool` 之後）。
+        Exception: `submit` 自己丟的（例如執行緒起不來）。
     """
     global _executor
     with _executor_lock:
@@ -229,7 +236,7 @@ def _pool() -> ThreadPoolExecutor:
             _executor = ThreadPoolExecutor(
                 max_workers=MAX_WORKERS, thread_name_prefix="query-translate"
             )
-        return _executor
+        return _executor.submit(job, *args, **kwargs)
 
 
 # --- 翻譯 -------------------------------------------------------------------------------------
@@ -249,10 +256,12 @@ class _Ticket:
         self._accepted = accepted
         self._decided.set()
 
-    def accepted(self, deadline: float) -> bool:
-        """等搜尋那一邊決定（最多等到截止時間）；回這件工作能不能做。"""
-        decided = self._decided.wait(max(0.0, deadline - time.monotonic()))
-        return decided and self._accepted
+    def wait(self, deadline: float) -> bool | None:
+        """等搜尋那一邊決定（最多等到截止時間）：True＝送出成功、False＝確認被拒、None＝到截止
+        還沒收到確認（Codex 複查二 R5：兩種要分開記）。"""
+        if not self._decided.wait(max(0.0, deadline - time.monotonic())):
+            return None
+        return self._accepted
 
 
 def _ticketed_job(
@@ -263,9 +272,17 @@ def _ticketed_job(
     query: str,
     deadline: float,
 ) -> QueryTranslation:
-    """執行緒池裡跑的翻譯工作：送出確認成功才翻；沒有（`submit` 丟錯）就放棄，不碰資料庫、不呼叫、
-    不寫「翻譯：結束」（搜尋那一邊已經記了 `query_translate_error`）。"""
-    if not ticket.accepted(deadline):
+    """執行緒池裡跑的翻譯工作：送出確認成功才翻。不碰資料庫、不呼叫模型的兩種（Codex 複查二 R5）：
+
+    - 確認被拒（`submit` 丟錯）：`query_translate_error`，不寫「翻譯：結束」（搜尋那一邊已經記了
+      `query_translate_error`）。
+    - 到截止還沒收到確認（送件拖過截止）：和「排到時已經過了截止」同一種，
+      `query_translate_not_started`，照樣寫「翻譯：結束」。
+    """
+    accepted = ticket.wait(deadline)
+    if accepted is None:
+        return _finished(query, _make(query, None, ErrorCode.QUERY_TRANSLATE_NOT_STARTED))
+    if not accepted:
         return _make(query, None, ErrorCode.QUERY_TRANSLATE_ERROR)
     return translate_query(database, setup, config, query, deadline=deadline)
 
@@ -291,6 +308,12 @@ def translate_query(
         if deadline is None:
             deadline = time.monotonic() + float(config.query_translate_timeout_seconds)
         translation = _call_gateway(database, setup, config, query, deadline)
+    return _finished(query, translation)
+
+
+def _finished(query: str, translation: QueryTranslation) -> QueryTranslation:
+    """寫「翻譯：結束」（結果代碼、有沒有呼叫、長度與有沒有中文；不記查詢字與翻譯），回
+    `translation`。"""
     log.info(
         "翻譯：結束",
         outcome="succeeded" if translation.reason is None else translation.reason.value,
@@ -373,13 +396,18 @@ def translate_alongside[T](
     future: Future[QueryTranslation] | None = None
     ticket = _Ticket()
     try:
-        future = _pool().submit(_ticketed_job, ticket, database, setup, config, query, deadline)
+        future = _submit(_ticketed_job, ticket, database, setup, config, query, deadline)
     except Exception as exc:
         # 排不進執行緒池（執行緒起不來、行程正在關）：照原文繼續（Codex 審查 H1）。工作可能已經排進
-        # 佇列，由 ticket 叫它放棄（Codex 複查 N2）。
+        # 佇列，由 ticket 叫它放棄（Codex 複查 N2）；先通知、再寫日誌，日誌卡住也不會讓那件工作占著
+        # 執行緒等（Codex 複查二 R5）。
+        ticket.decide(accepted=False)
         log.error("翻譯排不進執行緒池，照原文繼續", error_type=type(exc).__name__)
-    finally:
-        ticket.decide(accepted=future is not None)
+    except BaseException:
+        ticket.decide(accepted=False)
+        raise
+    else:
+        ticket.decide(accepted=True)
     value = work()
     if future is None:
         translation = _make(query, None, ErrorCode.QUERY_TRANSLATE_ERROR)
@@ -428,7 +456,9 @@ def shutdown_translation_pool() -> None:
     """行程收工時關翻譯的執行緒池（api 的啟停流程呼叫；Codex 審查 M4）：還沒開始的工作取消、正在
     做的（呼叫模型、記帳）等它做完。先在鎖裡標「已經收工」，之後（包括收尾期間還在跑的請求）一律
     不再建新池、不再收新的翻譯，搜尋照原文繼續（`query_translate_error`）；所以這個函式回來之後，
-    不會再有翻譯工作用到翻譯專用的 provider（Codex 複查 N1）。沒建過池就只標記。"""
+    不會再有翻譯工作用到翻譯專用的 provider（Codex 複查 N1）。送件（`_submit`）和這個標記用同一把
+    鎖，標記之後不可能再送件成功（Codex 複查二 R4）；等池子在鎖外面做（不和送件互等）。沒建過池就
+    只標記。"""
     global _executor, _closed
     with _executor_lock:
         _closed = True

@@ -436,6 +436,12 @@ def _search(
     return matches, snapshot
 
 
+class _TwoVectorQueryCanceledError(Exception):
+    """`both` 兩個向量的那一句檢索 SQL（`search_papers`）被取消（57014）。在交易裡丟出，讓交易照
+    一般的例外退回、連線還回連線池；`_search_two_vectors` 在交易外面接住再重查。原本的資料庫例外是
+    `__cause__`。"""
+
+
 def _search_two_vectors(
     viewer: Viewer,
     database: Database,
@@ -446,25 +452,26 @@ def _search_two_vectors(
     scope: RetrievalScope,
     filters: PaperListFilters,
 ) -> tuple[list[FusedMatch], Snapshot | None]:
-    """`vector_query=both`、自己開交易（API）的搜尋：兩個向量的 SQL 比原本重，遇到查詢逾時
+    """`vector_query=both`、自己開交易（API）的搜尋：兩個向量的 SQL 比原本重，**那一句**遇到查詢逾時
     （`statement_timeout`，`Database.is_query_canceled`）就在**新的交易**裡改用原文的向量重查一次
     （全文腿照樣用英文，＝`vector_query=original` 的結果），記 warning（結果代碼與錯誤類別，
-    不記查詢字；Codex 複查 H2'）。其他錯誤照舊往外丟。快照與排名出自同一個交易（重查時兩個都
-    重讀），可見範圍、範圍、篩選和第一次一樣。重查的參數和沒給 `extra_vector` 時逐欄一樣。
+    不記查詢字；Codex 複查 H2'）。
+
+    只接那一句（Codex 複查二 R1）：開交易、讀已發佈快照時的 57014 照舊往外丟，其他錯誤也照丟。
+    重查在第一個交易完整結束（退回、連線還回連線池）之後才開始。快照與排名出自同一個交易（重查時
+    兩個都重讀），可見範圍、範圍、篩選和第一次一樣。重查的參數和沒給 `extra_vector` 時逐欄一樣。
 
     評估（呼叫端給了交易）不走這裡：那個交易被取消後不能再用，而且量測不該默默換成另一種查法。"""
     try:
         return _fused_search(
             viewer, database, setup, vector, text_query, scope, filters, extra_vector=extra_vector
         )
-    except Exception as exc:
-        if not Database.is_query_canceled(exc):
-            raise
+    except _TwoVectorQueryCanceledError as canceled:
         # 例外訊息可能含連線資訊或 SQL，只記類別名稱。
         log.warning(
             "檢索：兩個向量的查詢逾時，改用原文的向量重查",
             outcome=ErrorCode.QUERY_TRANSLATE_BOTH_QUERY_TIMEOUT.value,
-            error_type=type(exc).__name__,
+            error_type=type(canceled.__cause__).__name__,
         )
     return _fused_search(viewer, database, setup, vector, text_query, scope, filters)
 
@@ -481,29 +488,35 @@ def _fused_search(
     extra_vector: Sequence[float] | None = None,
 ) -> tuple[list[FusedMatch], Snapshot | None]:
     """自己開一個唯讀交易：讀目前已發佈的快照、跑兩條腿＋RRF。`extra_vector` 是 None 時不傳這個參數
-    （和原本的呼叫逐欄一樣）。"""
+    （和原本的呼叫逐欄一樣）。有 `extra_vector` 時，只有檢索那一句丟的查詢取消（57014）換成
+    `_TwoVectorQueryCanceledError`（交易照樣退回）；其他錯誤、讀快照時的錯誤原樣往外丟。"""
     config = setup.retrieval
     search = (
         search_papers if extra_vector is None else partial(search_papers, extra_vector=extra_vector)
     )
     with _reading(database, None) as reading:
         snapshot = find_latest_published_snapshot(SystemViewer(), reading)
-        matches = search(
-            viewer,
-            reading,
-            model_id=setup.embedding.model_id,
-            vector=vector,
-            text_query=text_query,
-            scope=scope,
-            filters=filters,
-            current_snapshot_id=None if snapshot is None else snapshot.id,
-            leg_limit=config.leg_limit,
-            rrf_k=config.rrf_k,
-            max_distance=config.vector_max_distance,
-            vector_weight=config.vector_weight,
-            text_weight=config.text_weight,
-            text_match=config.text_match,
-        )
+        try:
+            matches = search(
+                viewer,
+                reading,
+                model_id=setup.embedding.model_id,
+                vector=vector,
+                text_query=text_query,
+                scope=scope,
+                filters=filters,
+                current_snapshot_id=None if snapshot is None else snapshot.id,
+                leg_limit=config.leg_limit,
+                rrf_k=config.rrf_k,
+                max_distance=config.vector_max_distance,
+                vector_weight=config.vector_weight,
+                text_weight=config.text_weight,
+                text_match=config.text_match,
+            )
+        except Exception as exc:
+            if extra_vector is None or not Database.is_query_canceled(exc):
+                raise
+            raise _TwoVectorQueryCanceledError() from exc
     return matches, snapshot
 
 
