@@ -32,6 +32,12 @@
      捨入造成的先後也照舊，ADR-0067 第 1 點）；同分時名次比較前面的優先，再依論文 id。
      **權重 0＝沒有那條腿**：那條腿的 CTE 不跑（全文檢索腿不送查詢），論文不進結果、不算 `total`，
      那條腿的名次是 None。兩個權重都是 0 不收。
+  5. 兩個查詢向量（`extra_vector`，epic-4g、ADR-0068 的 `vector_query=both`：原文與英文翻譯）：
+     還是**同一條向量腿**，每篇的距離取兩個裡比較小的那個（`LEAST`），再照它取前 N 名、排名次、
+     比下限；不是多一條腿、不改 RRF。`personal` 在撈出來的向量上直接算兩個距離；其他範圍兩個向量
+     各走一次 HNSW 取前 N 名（各自 MATERIALIZED），合起來每篇取最小的距離再取前 N 名（某篇照最小
+     距離排得進前 N，它在那個向量自己的前 N 名裡一定也排得進，所以合起來不會漏；HNSW 本來就是
+     近似搜尋的取捨照舊）。沒給（預設）時 SQL 和原本一模一樣。
   回融合後全部的結果（最多 2 × N 篇），分頁與 `total` 由 service 切（同一句查詢，兩者一定對得上）。
   找相似論文：沒有查詢文字（只有向量腿），`exclude_paper_id` 排除起點自己；**不看權重**（只有一條
   腿，權重不影響順序；`vector_weight` 是 0 也照樣用向量腿，不會變成空結果）。
@@ -204,11 +210,22 @@ def _scope_condition(viewer: Viewer, scope: RetrievalScope) -> str:
 
 
 def _vector_leg(
-    connection: Connection, scope: RetrievalScope, *, size: int, candidates: str, leg_limit: int
+    connection: Connection,
+    scope: RetrievalScope,
+    *,
+    size: int,
+    candidates: str,
+    leg_limit: int,
+    two_vectors: bool = False,
 ) -> str:
     """向量腿的 CTE（`vector_leg`：每篇的距離，最多 `leg_limit` 篇）。`candidates` 是候選的
     `FROM … WHERE …`（別名 `e` 是向量、`_ALIAS` 是論文）。非 `personal` 範圍會在這個交易裡打開
-    iterative scan、設好 `ef_search`。"""
+    iterative scan、設好 `ef_search`。`two_vectors`：另外有 `:query_vector_extra`，每篇取兩個距離
+    裡比較小的（見模組說明第 5 點）。"""
+    if two_vectors:
+        return _two_vector_leg(
+            connection, scope, size=size, candidates=candidates, leg_limit=leg_limit
+        )
     # 維度是從資料庫讀出來的整數，直接組進 SQL（型別修飾不能用參數）。
     query_vector = f"CAST(:query_vector AS halfvec({size}))"
     distance = f"e.vector::halfvec({size}) <=> {query_vector}"
@@ -221,6 +238,16 @@ def _vector_leg(
             f" vector_leg AS MATERIALIZED (SELECT paper_id, vector <=> {query_vector} AS distance"
             " FROM vector_pool ORDER BY distance, paper_id LIMIT :leg_limit)"
         )
+    _set_hnsw_scan(connection, leg_limit)
+    # 只照距離排：ORDER BY 多加 id 就用不到 HNSW 索引。索引本來就是近似搜尋（加上
+    # relaxed_order），第 N 名附近同距離時誰入榜不保證（ADR-0005 的「2026-11 實作更新」取捨）。
+    return (
+        f"vector_leg AS MATERIALIZED (SELECT e.item_id AS paper_id, {distance} AS distance"
+        f"{candidates} ORDER BY {distance} LIMIT :leg_limit)"
+    )
+
+
+def _set_hnsw_scan(connection: Connection, leg_limit: int) -> None:
     connection.execute(
         text(
             "SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true),"
@@ -228,11 +255,35 @@ def _vector_leg(
         ),
         {"ef_search": max(leg_limit, 40)},
     )
-    # 只照距離排：ORDER BY 多加 id 就用不到 HNSW 索引。索引本來就是近似搜尋（加上
-    # relaxed_order），第 N 名附近同距離時誰入榜不保證（ADR-0005 的「2026-11 實作更新」取捨）。
+
+
+def _two_vector_leg(
+    connection: Connection, scope: RetrievalScope, *, size: int, candidates: str, leg_limit: int
+) -> str:
+    """兩個查詢向量的向量腿（`vector_leg`：每篇取兩個距離裡比較小的，最多 `leg_limit` 篇）。"""
+    first = f"CAST(:query_vector AS halfvec({size}))"
+    second = f"CAST(:query_vector_extra AS halfvec({size}))"
+    if RetrievalScope(scope) is RetrievalScope.PERSONAL:
+        return (
+            f"vector_pool AS MATERIALIZED (SELECT e.item_id AS paper_id,"
+            f" e.vector::halfvec({size}) AS vector{candidates}),"
+            f" vector_leg AS MATERIALIZED (SELECT paper_id,"
+            f" LEAST(vector <=> {first}, vector <=> {second}) AS distance"
+            " FROM vector_pool ORDER BY distance, paper_id LIMIT :leg_limit)"
+        )
+    _set_hnsw_scan(connection, leg_limit)
+    legs = []
+    for name, query_vector in (("vector_leg_first", first), ("vector_leg_second", second)):
+        distance = f"e.vector::halfvec({size}) <=> {query_vector}"
+        legs.append(
+            f"{name} AS MATERIALIZED (SELECT e.item_id AS paper_id, {distance} AS distance"
+            f"{candidates} ORDER BY {distance} LIMIT :leg_limit)"
+        )
     return (
-        f"vector_leg AS MATERIALIZED (SELECT e.item_id AS paper_id, {distance} AS distance"
-        f"{candidates} ORDER BY {distance} LIMIT :leg_limit)"
+        ", ".join(legs) + ", vector_leg AS MATERIALIZED (SELECT paper_id, MIN(distance) AS distance"
+        " FROM (SELECT paper_id, distance FROM vector_leg_first UNION ALL"
+        " SELECT paper_id, distance FROM vector_leg_second) AS two_legs"
+        " GROUP BY paper_id ORDER BY distance, paper_id LIMIT :leg_limit)"
     )
 
 
@@ -253,6 +304,7 @@ def search_papers(
     vector_weight: Decimal = Decimal(1),
     text_weight: Decimal = Decimal(1),
     text_match: TextMatch = TextMatch.ALL,
+    extra_vector: Sequence[float] | None = None,
 ) -> list[FusedMatch]:
     """混合檢索（見模組說明）：融合後的全部結果，照融合後的順序（最多 2 × `leg_limit` 篇）。
 
@@ -264,6 +316,8 @@ def search_papers(
     - `exclude_paper_id`：不列這一篇（找相似論文的起點）。
     - `vector_weight`、`text_weight`：兩條腿在 RRF 的權重（0＝沒有那條腿）；`text_match`：全文檢索腿
       的比對方式。預設等於原本的行為；`text_query` 是 None（找相似論文）時三個都不看。
+    - `extra_vector`：第二個查詢向量（同一個模型、同樣的維度；epic-4g 的英文翻譯）。給了的話向量腿
+      每篇取兩個距離裡比較小的（見模組說明第 5 點）；None（預設）＝原本的行為。
 
     要在呼叫端開好的交易裡呼叫：iterative scan 與 `ef_search` 用 `set_config(…, true)`（只在這個
     交易裡有效）。
@@ -272,11 +326,13 @@ def search_papers(
         TypeError: `model_id` 不是非空字串，或 `scope` 是 `demo` 但 `viewer` 不是
             `PublicViewer`。
         LookupError: `model_id` 沒有登記在 `embedding_model`。
-        ValueError: `vector` 的維度不對或有非有限的數字、`leg_limit`／`rrf_k` 不是正整數、
-            `max_distance` 不在 0 到 2 之間、`text_query` 是空字串、權重不是 0 到 `MAX_LEG_WEIGHT`
-            的有限 `Decimal` 或兩個都是 0，或 `text_match` 不是 `TextMatch`。
+        ValueError: `vector`（或 `extra_vector`）的維度不對或有非有限的數字、`leg_limit`／`rrf_k`
+            不是正整數、`max_distance` 不在 0 到 2 之間、`text_query` 是空字串、權重不是 0 到
+            `MAX_LEG_WEIGHT` 的有限 `Decimal` 或兩個都是 0，或 `text_match` 不是 `TextMatch`。
     """
     size = _check_model(connection, model_id, vector)
+    if extra_vector is not None:
+        _check_model(connection, model_id, extra_vector)
     for name, value in (("leg_limit", leg_limit), ("rrf_k", rrf_k)):
         if type(value) is not int or value < 1:
             raise ValueError(f"{name} 要是正整數")
@@ -319,6 +375,8 @@ def search_papers(
         "vector_weight": vector_weight,
         "text_weight": text_weight,
     }
+    if extra_vector is not None:
+        params["query_vector_extra"] = halfvec_literal(extra_vector)
 
     candidates = (
         f" FROM embedding AS e JOIN paper AS {_ALIAS} ON {_ALIAS}.id = e.item_id"
@@ -327,7 +385,14 @@ def search_papers(
     ranked: list[str] = []
     if use_vector:
         ranked += [
-            _vector_leg(connection, scope, size=size, candidates=candidates, leg_limit=leg_limit),
+            _vector_leg(
+                connection,
+                scope,
+                size=size,
+                candidates=candidates,
+                leg_limit=leg_limit,
+                two_vectors=extra_vector is not None,
+            ),
             "vector_ranked AS (SELECT paper_id,"
             " row_number() OVER (ORDER BY distance, paper_id) AS rank"
             " FROM vector_leg WHERE distance <= :max_distance)",

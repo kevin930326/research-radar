@@ -111,6 +111,33 @@ class ErrorCode(StrEnum):
     # Workers AI 連不上或回了錯（重試用完、設定錯、回應不對、等額度鎖逾時）
     SEARCH_EMBEDDING_UNAVAILABLE = "search_embedding_unavailable"
 
+    # 中文查詢先翻成英文（`radar/services/query_translation.py`、
+    # `llm_gateway.run_paperless_text_job`，epic-4g、ADR-0068）：翻譯失敗一律照原文繼續搜尋、
+    # API 不回錯誤。建了 run 之後的失敗寫進 `derivation_run.failure_reason`（逾時、連不上等沿用
+    # 上面的 `llm_*`）；建 run 之前就停下的只寫日誌（`檢索：翻譯` 的 `outcome`）。
+    # 模型回來了，但已經過了翻譯的總時限（帳照記）：搜尋那邊已經照原文繼續
+    QUERY_TRANSLATE_LATE = "query_translate_late"
+    # 模型輸出的驗證（`radar/domain/query_translation.py`；只看第一行）：
+    QUERY_TRANSLATE_EMPTY = "query_translate_empty"  # 第一行去掉空白後是空的
+    QUERY_TRANSLATE_TOO_LONG = "query_translate_too_long"  # 超過 `query_max_length`
+    # 有控制字元或看不見的格式字元（`domain/member_text_characters` 的共用清單）
+    QUERY_TRANSLATE_INVALID_CHARACTER = "query_translate_invalid_character"
+    QUERY_TRANSLATE_NOT_LATIN = "query_translate_not_latin"  # 字母裡拉丁字母不夠多（例如照抄中文）
+    # 下面幾個只寫日誌（沒有 run）：
+    # 搜尋那邊等到總時限還沒拿到翻譯，照原文繼續（翻譯那條執行緒之後自己記 run 的結果）
+    QUERY_TRANSLATE_WAIT_TIMEOUT = "query_translate_wait_timeout"
+    # 翻譯的工作排到時已經過了總時限（執行緒都在忙）：不呼叫模型、不寫列
+    QUERY_TRANSLATE_NOT_STARTED = "query_translate_not_started"
+    # 預算不准（全域熔斷或 `query_translate` 自己的功能預算；`BudgetGuard` 的警告日誌分得出哪一種）
+    QUERY_TRANSLATE_BUDGET_DEFERRED = "query_translate_budget_deferred"
+    QUERY_TRANSLATE_NOT_CONFIGURED = "query_translate_not_configured"  # api 沒有 Anthropic 金鑰
+    # 設定錯（prompt 檔或登記不對、模型設定讀不到）：不呼叫模型
+    QUERY_TRANSLATE_MISCONFIGURED = "query_translate_misconfigured"
+    # 翻譯時出了非預期的錯（例如寫帳的交易失敗）；建了 run 的話 run 記 `llm_gateway_error`
+    QUERY_TRANSLATE_ERROR = "query_translate_error"
+    # 翻譯成功，但英文翻譯沒能轉成向量（額度用完、連不上）：向量腿退回用原文的向量
+    QUERY_TRANSLATE_ENGLISH_VECTOR_UNAVAILABLE = "query_translate_english_vector_unavailable"
+
     # Batch 送出（`radar/services/llm_batches.py`，Story 2.9、ADR-0041）
     # 送出前重建請求，和規劃時記的 run 鍵對不上（摘要、prompt 版本、模型或設定版本變了，或論文
     # 沒了）：那筆 run 改 failed、不送（`derivation_run.failure_reason`）；整批都對不上時批次

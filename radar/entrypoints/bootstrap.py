@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from functools import partial
 from io import Reader
 from pathlib import Path
@@ -309,6 +310,36 @@ def build_llm_provider(settings: Settings) -> AnthropicLlmProvider:
         retry_wait_jitter=settings.anthropic_retry_wait_jitter,
         retry_after_max=settings.anthropic_retry_after_max,
         deadline=settings.anthropic_deadline,
+    )
+
+
+def build_query_translation_provider(
+    settings: Settings, timeout_seconds: Decimal
+) -> AnthropicLlmProvider:
+    """中文查詢翻譯專用的 `LlmProvider`（epic-4g、ADR-0068）：和 `build_llm_provider` 同一個類別、
+    同一把金鑰，但單次逾時與含重試的總時限都不超過翻譯的總時限（`timeout_seconds`，
+    `config/retrieval.yaml` 的 `query_translate_timeout_seconds`）；重試次數與退避沿用
+    `RADAR_ANTHROPIC_*`（不調高）。不連線；只有翻譯打開時才呼叫（才載入 Anthropic SDK）。
+
+    用完要 `close()`（或用 `with`）。
+
+    Raises:
+        ConfigError: 沒有設定 `RADAR_ANTHROPIC_API_KEY`；訊息只列環境變數名稱。
+    """
+    if settings.anthropic_api_key is None:
+        raise ConfigError([f"缺少環境變數 {env_name('anthropic_api_key')}"])
+    from radar.adapters.anthropic import AnthropicLlmProvider
+
+    limit = float(timeout_seconds)
+    return AnthropicLlmProvider(
+        settings.anthropic_api_key.get_secret_value(),
+        timeout=min(float(settings.anthropic_timeout), limit),
+        attempts=settings.anthropic_attempts,
+        retry_wait_initial=settings.anthropic_retry_wait_initial,
+        retry_wait_max=settings.anthropic_retry_wait_max,
+        retry_wait_jitter=settings.anthropic_retry_wait_jitter,
+        retry_after_max=settings.anthropic_retry_after_max,
+        deadline=min(float(settings.anthropic_deadline), limit),
     )
 
 

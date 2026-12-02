@@ -52,7 +52,10 @@
 `鍵=值;鍵=值` 照對照表 `EVAL_VARIANT_KEYS`（鍵 → 改哪一份設定的哪個欄位、值怎麼讀）套到
 `EmbeddingConfig`／`RetrievalConfig`，再用 `model_validate` 整份重新驗；不收的情況一次列出（第幾組、
 哪個鍵）。鍵：`query_instruction`、`vector_weight`、`text_weight`、`text_match`（後三個是
-epic-4c PR B、ADR-0067 加的，值照 `RetrievalConfig` 的規則驗）。`eval_run_settings_json` 是存進
+epic-4c PR B、ADR-0067 加的，值照 `RetrievalConfig` 的規則驗）、`query_translate`（`on`／`off`，
+中文查詢先翻成英文）、`vector_query`（`original`／`english`／`both`，翻譯成功時向量腿用哪個查詢
+向量；後兩個是 epic-4g、ADR-0068 加的）。翻譯的次數、成功與失敗、費用（`TranslationTally`）印在
+報告開頭（有任何一組打開翻譯時才印），不印翻譯結果與題目文字。`eval_run_settings_json` 是存進
 `eval_run.settings` 的內容（這組實際生效的全部可覆蓋設定）。
 `render_search_eval_comparison` 印報告：只有一組、沒有覆蓋、沒有分半時就是 `render_search_eval`
 （和以前一模一樣），否則每組一段、兩組以上加並排表。
@@ -83,6 +86,7 @@ from radar.domain.retrieval import (
     RetrievalConfig,
     RetrievalHit,
     TextMatch,
+    VectorQuery,
     clean_search_query,
 )
 
@@ -699,6 +703,24 @@ def _parse_text_match(raw: str) -> TextMatch:
     return TextMatch(raw)
 
 
+# `query_translate=on|off`：中文查詢先翻成英文（epic-4g、ADR-0068）。
+VARIANT_ON: Final = "on"
+VARIANT_OFF: Final = "off"
+
+
+def _parse_on_off(raw: str) -> bool:
+    if raw not in {VARIANT_ON, VARIANT_OFF}:
+        raise ValueError(f"只能是 {VARIANT_ON} 或 {VARIANT_OFF}（小寫）")
+    return raw == VARIANT_ON
+
+
+def _parse_vector_query(raw: str) -> VectorQuery:
+    # 同 `_parse_text_match`：只收小寫的值，不用 `VectorQuery(raw)` 自己的錯誤訊息（會帶原值）。
+    if raw not in {mode.value for mode in VectorQuery}:
+        raise ValueError(f"只能是 {'、'.join(mode.value for mode in VectorQuery)}（小寫）")
+    return VectorQuery(raw)
+
+
 # 可覆蓋的鍵 → 怎麼讀、改哪一份設定的哪個欄位（純資料；加鍵＝在這裡加一列）。改了會換查詢向量的
 # 只有指示文字：評估服務照「實際送出的指示文字」決定要不要多轉一次向量，其他鍵（兩條腿的權重、全文
 # 檢索腿的比對方式）一律重用同一個向量。
@@ -714,6 +736,12 @@ EVAL_VARIANT_KEYS: Final[Mapping[str, EvalVariantKey]] = MappingProxyType(
             EvalVariantTarget.RETRIEVAL, "text_weight", _parse_leg_weight
         ),
         "text_match": EvalVariantKey(EvalVariantTarget.RETRIEVAL, "text_match", _parse_text_match),
+        "query_translate": EvalVariantKey(
+            EvalVariantTarget.RETRIEVAL, "query_translate", _parse_on_off
+        ),
+        "vector_query": EvalVariantKey(
+            EvalVariantTarget.RETRIEVAL, "vector_query", _parse_vector_query
+        ),
     }
 )
 
@@ -751,8 +779,9 @@ def _current(variant: EvalVariant, spec: EvalVariantKey) -> object:
 
 
 def _json_value(value: object) -> object:
-    """設定值 → 存進 JSON 的值（`Decimal` 存字串，不用浮點數；`TextMatch` 存它的值）。"""
-    if isinstance(value, TextMatch):
+    """設定值 → 存進 JSON 的值（`Decimal` 存字串，不用浮點數；`TextMatch`、`VectorQuery` 存它的值；
+    布林照原樣）。"""
+    if isinstance(value, (TextMatch, VectorQuery)):
         return value.value
     return str(value) if isinstance(value, Decimal) else value
 
@@ -1247,6 +1276,49 @@ class EvalVariantRun:
 
 
 @dataclass(frozen=True, slots=True)
+class TranslationTally:
+    """一次評估裡查詢翻譯的統計（epic-4g、ADR-0068）：同一題的翻譯只做一次、各組共用。
+
+    - `questions`：要翻的題數（打開翻譯的組裡、有中日韓文字的 `search` 題，每題一次）。
+    - `calls`：真的呼叫了模型幾次（含失敗的）；`succeeded`：成功幾次。
+    - `failures`：失敗的原因代碼 → 次數（照代碼排序）。
+    - `cost_usd`：帳本記的費用合計（`llm_call` 的實際費用；沒有呼叫是 0）。
+    不含翻譯結果與題目文字。
+
+    Raises:
+        ValueError: 次數是負的、成功加失敗不等於題數，或費用是負的。
+    """
+
+    questions: int
+    calls: int
+    succeeded: int
+    failures: tuple[tuple[str, int], ...]
+    cost_usd: Decimal
+
+    def __post_init__(self) -> None:
+        if min(self.questions, self.calls, self.succeeded) < 0 or any(
+            count < 1 for _code, count in self.failures
+        ):
+            raise ValueError("次數不能是負的")
+        if self.succeeded + sum(count for _code, count in self.failures) != self.questions:
+            raise ValueError("成功加失敗要等於要翻的題數")
+        if self.cost_usd < 0:
+            raise ValueError("費用不能是負的")
+
+
+def render_translation_tally(tally: TranslationTally) -> list[str]:
+    """報告開頭的翻譯統計（一到兩行）：題數、呼叫幾次、成功與失敗（照代碼）、費用。不含翻譯結果。"""
+    failed = sum(count for _code, count in tally.failures)
+    detail = "、".join(f"{code} {count}" for code, count in tally.failures)
+    return [
+        f"查詢翻譯：要翻 {tally.questions} 題（同一題各組共用一次翻譯），"
+        f"呼叫模型 {tally.calls} 次，成功 {tally.succeeded} 次，失敗 {failed} 次"
+        + (f"（{detail}）" if detail else ""),
+        f"查詢翻譯的費用（帳本）：{tally.cost_usd} 美元；翻譯失敗的題照原文搜尋",
+    ]
+
+
+@dataclass(frozen=True, slots=True)
 class SearchEvalComparison:
     """`radar eval search` 一次的全部結果（可能有多組設定）。
 
@@ -1264,6 +1336,8 @@ class SearchEvalComparison:
     unsplit_questions: int
     search_questions: int
     instructions: int
+    # 中文查詢的翻譯（epic-4g、ADR-0068）：有任何一組打開翻譯時才有；None＝報告和以前一樣。
+    translation: TranslationTally | None = None
 
     @property
     def query_embeddings(self) -> int:
@@ -1283,6 +1357,8 @@ class SearchEvalComparison:
 def _variant_value_text(value: object, label: Callable[[str], str]) -> str:
     if value is None:
         return VARIANT_NONE
+    if isinstance(value, bool):
+        return VARIANT_ON if value else VARIANT_OFF
     text = str(value)
     if len(text) > VARIANT_VALUE_SHOWN:
         return f"{label(text[:VARIANT_VALUE_SHOWN])}…（共 {len(text)} 字）"
@@ -1305,9 +1381,13 @@ def render_search_eval_comparison(
     """`radar eval search` 印給 Kevin 看的報告。只有一組、沒有覆蓋、沒有分半時就是
     `render_search_eval`（和以前一模一樣）；否則開頭印這次跑哪一半與查詢向量的次數，每組一段
     （「第 N 組：…」接那一組的報告），兩組以上最後印並排表（`label` 同 `render_search_eval`）。"""
+    # 有組打開翻譯時，開頭先印翻譯的次數與費用（epic-4g、ADR-0068）；沒有時和以前一模一樣。
+    header = (
+        [] if comparison.translation is None else render_translation_tally(comparison.translation)
+    )
     if comparison.plain:
-        return render_search_eval(comparison.runs[0].report, label=label)
-    lines: list[str] = []
+        return header + render_search_eval(comparison.runs[0].report, label=label)
+    lines: list[str] = list(header)
     if comparison.split is not None:
         lines.append(
             f"這次只跑{SPLIT_LABELS[comparison.split]}那一半："

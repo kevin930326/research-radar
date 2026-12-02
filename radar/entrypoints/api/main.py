@@ -45,11 +45,14 @@ from radar.entrypoints.bootstrap import (
     MigrationsNotFoundError,
     build_embedding_provider,
     build_fake_login_confirm,
+    build_gateway_config,
+    build_query_translation_provider,
     build_readiness_probes,
 )
 from radar.entrypoints.logging_config import configure_logging
 from radar.services.health import check_readiness
 from radar.services.paper_page import PaperPageSetup
+from radar.services.query_translation import QueryTranslationSetup
 
 log = structlog.get_logger(__name__)
 
@@ -130,6 +133,26 @@ def main() -> int:
             )
         else:
             embedding_provider = build_embedding_provider(settings, embedding_config)
+        # 中文查詢翻成英文（epic-4g、ADR-0068）：只有 retrieval.yaml 打開時才建翻譯專用的 provider
+        # （才載入 Anthropic SDK）。打開但沒有 Anthropic 金鑰 → 照常啟動、寫一筆警告，搜尋照原文
+        # 繼續（比照 Cloudflare 金鑰沒設的做法）。
+        translation = None
+        if retrieval_config.query_translate:
+            if settings.anthropic_api_key is None:
+                log.warning(
+                    "沒有 Anthropic 金鑰，中文查詢不翻譯、照原文搜尋",
+                    service="api",
+                    missing=[env_name("anthropic_api_key")],
+                )
+            else:
+                translation = QueryTranslationSetup(
+                    provider=build_query_translation_provider(
+                        settings, retrieval_config.query_translate_timeout_seconds
+                    ),
+                    gateway=build_gateway_config(settings, paper_setup.models),
+                    budget=paper_setup.budget,
+                    clock=_utc_now,
+                )
     except ConfigError as exc:
         log.error("設定錯誤，無法啟動", service="api", problems=exc.problems)
         return 1
@@ -169,6 +192,7 @@ def main() -> int:
                 cloud_policy=settings.cloud_policy,
                 provider=embedding_provider,
                 clock=_utc_now,
+                translation=translation,
             ),
         ),
     )
