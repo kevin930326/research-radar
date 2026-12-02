@@ -1,0 +1,988 @@
+"""中文查詢先翻成英文再檢索（epic-4g、ADR-0068）對真的 PostgreSQL：
+
+- 閘門（`llm_gateway.run_paperless_text_job`，經 `services/query_translation.translate_query`）：
+  成功時寫一筆沒有論文的 run（`paper_id` NULL、`input_kind = 'query'`、`succeeded`）和一筆
+  `llm_call`（輸出與原始回應照其他工作的做法存，ADR-0030 決定 14）；`input_sha256` 是標準的
+  `domain/fingerprints.input_sha256`（區塊類型 query、來源 user_query，不是查詢字的 SHA-256）。
+  建了 run 之後的每一種失敗記在 `failure_reason`；建 run 之前就停下的（預算、放行、沒設定、設定錯、
+  已過截止時間）不寫任何列、不呼叫模型。
+- 檢索（`services/retrieval.retrieve`）：關著時和原本逐欄一樣（`search_papers` 收到的參數、
+  結果、不建執行緒、不呼叫模型、不寫列）；英文查詢不翻；翻譯成功時全文檢索腿用英文；每一種失敗
+  的結果和關著時一樣；翻譯和原文轉向量真的同時跑（用事件證明，不用固定的等待）；等不到就照原文、
+  翻譯那條執行緒之後自己記 `query_translate_late`；翻頁不重翻（失敗也不重翻）、分頁接得起來；
+  可見範圍照舊；向量腿的三種用法（`both` 每篇取比較小的距離）；英文向量轉不成退回原文的向量。
+- API：翻頁經 `GET /api/v1/papers` 也只翻一次，回應裡沒有翻譯。
+- 日誌不記查詢字與翻譯。
+
+模型一律是假的（`FakeLlmProvider`／`GatedProvider`），prompt 用 repo 裡真的
+`prompts/query_translate/v1.md`（登記表照正式的）；查詢、翻譯、標題、向量都是測試自己編的。
+"""
+
+import hashlib
+import time
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import pytest
+from structlog.testing import capture_logs
+
+import radar.services.llm_gateway as llm_gateway
+import radar.services.retrieval as retrieval_service
+from radar.adapters.fake import FakeLlmProvider
+from radar.adapters.fake.llm import fake_completion
+from radar.domain.ai_outputs import DocumentType, LlmInputBlock, LlmTask, wrap_document
+from radar.domain.embeddings import EmbeddingTransientError
+from radar.domain.errors import ErrorCode
+from radar.domain.fingerprints import input_sha256
+from radar.domain.llm import (
+    Completion,
+    LlmConfigurationError,
+    LlmConnectionError,
+    LlmError,
+    LlmRateLimitedError,
+    LlmServerError,
+    LlmTimeoutError,
+)
+from radar.domain.paper_list import PaperListFilters, PaperListScope
+from radar.domain.papers import PaperOrigin
+from radar.domain.policy import (
+    CloudClearanceError,
+    CloudPolicy,
+    CloudSafeText,
+    ContentSource,
+    cloud_text,
+)
+from radar.domain.retrieval import RetrievalConfig, RetrievalPage, RetrievalScope
+from radar.domain.viewer import MemberViewer, SystemViewer
+from radar.entrypoints.api.paper_list import PaperSearchSetup
+from radar.repo.db import Database
+from radar.services import query_translation
+from radar.services.budget import BudgetGuard
+from radar.services.llm_gateway import TextJobOutcome, run_paperless_text_job
+from radar.services.query_translation import (
+    QueryTranslationSetup,
+    translate_query,
+)
+from radar.services.retrieval import RetrievalSetup, retrieve
+from tests.database import ROOT, TestDatabase
+from tests.integration.test_embeddings import CONFIG, NOW
+from tests.integration.test_paper_list_api import OUTSIDE, make_paper, put_in_library
+from tests.integration.test_paper_search_api import Api
+from tests.integration.test_retrieval import (
+    FAR,
+    QUERY,
+    RETRIEVAL,
+    QueryVectors,
+    database,
+    db,
+    near,
+    other,
+    owner,
+    published,
+    put_vector,
+)
+from tests.llm_support import (
+    GatedProvider,
+    budget_config,
+    create_paper,
+    execute,
+    gateway_config,
+    insert_ledger,
+    models_config,
+)
+
+__all__ = ["database", "db", "other", "owner", "published"]  # fixture 從 test_retrieval 借來
+
+PROMPTS = ROOT / "prompts"
+CHINESE = "平台採用"  # 假查詢
+ENGLISH = "made-up platform adoption"  # 假翻譯
+OUTPUT = f"{ENGLISH}\nsecond line the model should not have written"
+BUDGET = budget_config(query_translate="1")
+ON = RetrievalConfig.model_validate(
+    RETRIEVAL.model_dump() | {"query_translate": True, "query_translate_timeout_seconds": "3"}
+)
+ENGLISH_VECTOR = (0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+FAR_DEADLINE = 3600.0
+
+
+def _with(config: RetrievalConfig, **changes: object) -> RetrievalConfig:
+    return RetrievalConfig.model_validate(config.model_dump() | changes)
+
+
+def translation_setup(
+    provider: Any, *, prompts: Path = PROMPTS, models: Any = None
+) -> QueryTranslationSetup:
+    return QueryTranslationSetup(
+        provider=provider,
+        gateway=gateway_config(prompts, models=models),
+        budget=BUDGET,
+        clock=lambda: NOW,
+    )
+
+
+def replies(*items: Completion | LlmError) -> FakeLlmProvider:
+    return FakeLlmProvider(list(items))
+
+
+def setup_with(
+    provider: Any = None,
+    *,
+    retrieval: RetrievalConfig = ON,
+    translation: QueryTranslationSetup | None = None,
+) -> RetrievalSetup:
+    return RetrievalSetup(
+        embedding=CONFIG,
+        retrieval=retrieval,
+        cloud_policy=CloudPolicy(),
+        provider=provider if provider is not None else QueryVectors(),
+        clock=lambda: NOW,
+        translation=translation,
+    )
+
+
+def search(
+    viewer: Any,
+    database: Database,
+    setup: RetrievalSetup,
+    query: str = CHINESE,
+    *,
+    scope: RetrievalScope = RetrievalScope.TRACKED,
+    k: int = 200,
+    offset: int = 0,
+) -> RetrievalPage:
+    return retrieve(
+        viewer,
+        database,
+        setup,
+        query=query,
+        scope=scope,
+        filters=PaperListFilters(scope=PaperListScope(scope)),
+        k=k,
+        offset=offset,
+    )
+
+
+def ids(page: RetrievalPage) -> list[uuid.UUID]:
+    return [hit.paper_id for hit in page.hits]
+
+
+def runs(db: TestDatabase) -> list[tuple[Any, ...]]:
+    return execute(
+        db,
+        "SELECT paper_id, input_kind, status, failure_reason, input_sha256 FROM derivation_run"
+        " WHERE task = 'query_translate' ORDER BY created_at, id",
+    )
+
+
+def calls(db: TestDatabase) -> list[tuple[Any, ...]]:
+    return execute(
+        db,
+        "SELECT c.output_text, c.output_reject_reason, c.raw_response, c.cost_usd"
+        " FROM llm_call c JOIN derivation_run r ON r.id = c.run_id"
+        " WHERE r.task = 'query_translate' ORDER BY c.created_at, c.id",
+    )
+
+
+def outcomes(logs: Sequence[Mapping[str, Any]], event: str = "檢索：翻譯") -> list[object]:
+    return [entry["outcome"] for entry in logs if entry["event"] == event]
+
+
+@pytest.fixture(autouse=True)
+def executor(monkeypatch: pytest.MonkeyPatch) -> Iterator[ThreadPoolExecutor]:
+    """每個測試自己的翻譯執行緒池與空的快取；結束時等執行緒做完（不留背景工作）。"""
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="test-translate")
+    monkeypatch.setattr(query_translation, "_executor", pool)
+    query_translation.clear_translation_cache()
+    yield pool
+    pool.shutdown(wait=True)
+    query_translation.clear_translation_cache()
+
+
+def _no_pool() -> ThreadPoolExecutor:
+    raise AssertionError("不該建翻譯的執行緒")
+
+
+@pytest.fixture
+def two_papers(db: TestDatabase, database: Database, published: uuid.UUID) -> dict[str, uuid.UUID]:
+    """`by_text`：標題有翻譯的字、向量離查詢很遠（只有翻成英文的全文檢索腿找得到）；
+    `by_vector`：向量和查詢很像、標題沒有翻譯的字。"""
+    by_text = make_paper(
+        database, db, 1, snapshot_id=published, title="Made-up platform adoption study"
+    )
+    by_vector = make_paper(database, db, 2, snapshot_id=published, title="Ledger governance")
+    put_vector(db, by_text, FAR)
+    put_vector(db, by_vector, near(0))
+    return {"by_text": by_text, "by_vector": by_vector}
+
+
+# --- 閘門 -------------------------------------------------------------------------------------
+
+
+def test_success_writes_a_paperless_run_and_stores_the_output(
+    db: TestDatabase, database: Database
+) -> None:
+    provider = replies(fake_completion(OUTPUT, raw={"made_up": "raw"}))
+
+    result = translate_query(
+        database,
+        translation_setup(provider),
+        ON,
+        CHINESE,
+        deadline=time.monotonic() + FAR_DEADLINE,
+    )
+
+    assert (result.text, result.reason, result.called) == (ENGLISH, None, True)
+    assert result.cost_usd is not None
+    assert result.cost_usd > 0
+    [(paper_id, input_kind, status, failure, fingerprint)] = runs(db)
+    assert (paper_id, input_kind, status, failure) == (None, "query", "succeeded", None)
+    block = LlmInputBlock(
+        DocumentType.QUERY, ContentSource.USER_QUERY, wrap_document(DocumentType.QUERY, CHINESE)
+    )
+    assert fingerprint == input_sha256(
+        (block,), LlmTask.QUERY_TRANSLATE, taxonomy_version=None, context_values_version=None
+    )
+    assert fingerprint != hashlib.sha256(CHINESE.encode()).hexdigest()
+    # 帳本存模型回的整段文字與原始回應（和其他工作一樣）；只有驗過的第一行拿去搜尋。
+    [(output_text, reject_reason, raw, cost)] = calls(db)
+    assert (output_text, reject_reason, raw) == (OUTPUT, None, {"made_up": "raw"})
+    assert cost == result.cost_usd
+    # 送出去的是包成 query 文件區塊的查詢字，用設定的模型。
+    [request] = provider.requests
+    assert request.model == models_config().task_model(LlmTask.QUERY_TRANSLATE).model
+    assert [cloud_text(item) for item in request.content] == [
+        wrap_document(DocumentType.QUERY, CHINESE)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("reply", "reason", "recorded"),
+    [
+        (LlmTimeoutError("逾時（測試）"), ErrorCode.LLM_TIMEOUT, False),
+        (LlmRateLimitedError("限流（測試）", status=429), ErrorCode.LLM_RATE_LIMITED, False),
+        (LlmServerError("伺服器錯（測試）", status=500), ErrorCode.LLM_SERVER_ERROR, False),
+        (LlmConnectionError("連不上（測試）"), ErrorCode.LLM_CONNECTION_ERROR, False),
+        (LlmConfigurationError("HTTP 401", status=401), ErrorCode.LLM_CONFIGURATION, False),
+        (fake_completion("no", stop_reason="refusal"), ErrorCode.LLM_REFUSAL, True),
+        (fake_completion("made-up", stop_reason="max_tokens"), ErrorCode.LLM_TRUNCATED, True),
+        (fake_completion(None), ErrorCode.LLM_MALFORMED_RESPONSE, True),
+        (fake_completion("\nmade-up trust"), ErrorCode.QUERY_TRANSLATE_EMPTY, True),
+        (fake_completion("a" * 51), ErrorCode.QUERY_TRANSLATE_TOO_LONG, True),
+        (fake_completion("made-up\x07trust"), ErrorCode.QUERY_TRANSLATE_INVALID_CHARACTER, True),
+        (fake_completion("平台的採用"), ErrorCode.QUERY_TRANSLATE_NOT_LATIN, True),
+    ],
+    ids=[
+        "timeout",
+        "rate-limited",
+        "server-error",
+        "connection-error",
+        "configuration",
+        "refusal",
+        "truncated",
+        "malformed",
+        "empty",
+        "too-long",
+        "invalid-character",
+        "not-latin",
+    ],
+)
+def test_each_failure_after_the_run_is_recorded_on_the_run(
+    db: TestDatabase,
+    database: Database,
+    reply: Completion | LlmError,
+    reason: ErrorCode,
+    recorded: bool,
+) -> None:
+    result = translate_query(
+        database,
+        translation_setup(replies(reply)),
+        ON,
+        CHINESE,
+        deadline=time.monotonic() + FAR_DEADLINE,
+    )
+
+    assert (result.text, result.reason, result.called) == (None, reason, True)
+    [(paper_id, input_kind, status, failure, _sha)] = runs(db)
+    assert (paper_id, input_kind, status, failure) == (None, "query", "failed", reason.value)
+    # 模型有回應（拒答、截斷、格式不對、驗不過）才記帳；連不上、逾時、金鑰錯沒有帳。
+    assert len(calls(db)) == (1 if recorded else 0)
+
+
+def test_unexpected_provider_error_fails_the_run_and_search_goes_on(
+    db: TestDatabase, database: Database
+) -> None:
+    class Broken:
+        def complete(self, request: object) -> object:
+            raise RuntimeError("非預期（測試）")
+
+    result = translate_query(
+        database,
+        translation_setup(Broken()),
+        ON,
+        CHINESE,
+        deadline=time.monotonic() + FAR_DEADLINE,
+    )
+
+    assert (result.text, result.reason) == (None, ErrorCode.QUERY_TRANSLATE_ERROR)
+    [(_paper, _kind, status, failure, _sha)] = runs(db)
+    assert (status, failure) == ("failed", ErrorCode.LLM_GATEWAY_ERROR.value)
+
+
+def test_model_answering_after_the_deadline_is_recorded_as_late(
+    db: TestDatabase, database: Database
+) -> None:
+    provider = replies(fake_completion(ENGLISH))
+    clock = iter([0.0, 10.0])
+
+    result = run_paperless_text_job(
+        SystemViewer(),
+        database,
+        provider,
+        gateway_config(PROMPTS),
+        LlmTask.QUERY_TRANSLATE,
+        CHINESE,
+        validate_output=lambda text: text,
+        budget_allows=BudgetGuard(database, BUDGET, lambda: NOW),
+        deadline=5.0,
+        monotonic=lambda: next(clock),
+    )
+
+    assert (result.outcome, result.reason) == (
+        TextJobOutcome.FAILED,
+        ErrorCode.QUERY_TRANSLATE_LATE,
+    )
+    [(_paper, _kind, status, failure, _sha)] = runs(db)
+    assert (status, failure) == ("failed", "query_translate_late")
+    # 帳照記，輸出也存。
+    [(output_text, _reason, _raw, _cost)] = calls(db)
+    assert output_text == ENGLISH
+
+
+def _ledger_at_limit(db: TestDatabase, database: Database) -> None:
+    """`query_translate` 本月已經花到 1 美元（沒有論文的帳）。"""
+    run_id = execute(
+        db,
+        "INSERT INTO derivation_run (paper_id, task, prompt_version, prompt_sha256, model,"
+        " input_sha256, input_kind, params, code_version, call_mode, status, finished_at,"
+        " created_at) VALUES (NULL, 'query_translate', 1, %s, 'claude-haiku-5-5', %s, 'query',"
+        " '{}'::jsonb, 'test', 'interactive', 'succeeded', %s, %s) RETURNING id",
+        "a" * 64,
+        "c" * 64,
+        NOW,
+        NOW,
+    )[0][0]
+    execute(
+        db,
+        "INSERT INTO llm_call (run_id, input_tokens, output_tokens, cache_creation_input_tokens,"
+        " cache_read_input_tokens, cost_usd, price_tier, is_batch, created_at)"
+        " VALUES (%s, 0, 0, 0, 0, 1, 'standard', false, %s)",
+        run_id,
+        NOW,
+    )
+
+
+def _breaker_tripped(db: TestDatabase, database: Database) -> None:
+    """全部工作本月合計到熔斷線（50 美元，記在一篇論文的分類上）。"""
+    insert_ledger(db, create_paper(database), LlmTask.CLASSIFY, "50", NOW)
+
+
+@pytest.mark.parametrize("spend", [_ledger_at_limit, _breaker_tripped], ids=["task", "breaker"])
+def test_budget_stops_before_the_run_without_rows_or_calls(
+    db: TestDatabase,
+    database: Database,
+    spend: Callable[[TestDatabase, Database], None],
+) -> None:
+    spend(db, database)
+    before = execute(db, "SELECT count(*) FROM derivation_run")
+    provider = replies(fake_completion(ENGLISH))
+
+    result = translate_query(
+        database, translation_setup(provider), ON, CHINESE, deadline=time.monotonic() + 60
+    )
+
+    assert (result.text, result.reason, result.called) == (
+        None,
+        ErrorCode.QUERY_TRANSLATE_BUDGET_DEFERRED,
+        False,
+    )
+    assert provider.requests == []
+    assert execute(db, "SELECT count(*) FROM derivation_run") == before
+
+
+def test_blocked_clearance_stops_before_the_run(
+    db: TestDatabase, database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def blocked(text: str, source: ContentSource, *args: object) -> CloudSafeText:
+        raise CloudClearanceError(source, ErrorCode.CLOUD_BLOCKED_PAYWALLED)
+
+    monkeypatch.setattr(llm_gateway, "clear_for_cloud", blocked)
+    provider = replies(fake_completion(ENGLISH))
+
+    result = translate_query(
+        database, translation_setup(provider), ON, CHINESE, deadline=time.monotonic() + 60
+    )
+
+    assert (result.text, result.reason, result.called) == (
+        None,
+        ErrorCode.CLOUD_BLOCKED_PAYWALLED,
+        False,
+    )
+    assert provider.requests == []
+    assert runs(db) == []
+
+
+def test_deadline_passed_before_the_run_does_not_call(db: TestDatabase, database: Database) -> None:
+    provider = replies(fake_completion(ENGLISH))
+
+    result = translate_query(
+        database, translation_setup(provider), ON, CHINESE, deadline=time.monotonic() - 1
+    )
+
+    assert (result.reason, result.called) == (ErrorCode.QUERY_TRANSLATE_NOT_STARTED, False)
+    assert provider.requests == []
+    assert runs(db) == []
+
+
+def test_missing_setup_prompt_or_model_task_is_misconfiguration_without_rows(
+    db: TestDatabase, database: Database, tmp_path: Path
+) -> None:
+    provider = replies()
+    models = models_config()
+    without_task = models.model_copy(
+        update={
+            "tasks": {
+                task: model
+                for task, model in models.tasks.items()
+                if task is not LlmTask.QUERY_TRANSLATE
+            }
+        }
+    )
+
+    assert translate_query(database, None, ON, CHINESE).reason is (
+        ErrorCode.QUERY_TRANSLATE_NOT_CONFIGURED
+    )
+    empty_prompts = tmp_path / "prompts"
+    empty_prompts.mkdir()
+    assert translate_query(
+        database, translation_setup(provider, prompts=empty_prompts), ON, CHINESE
+    ).reason is (ErrorCode.QUERY_TRANSLATE_MISCONFIGURED)
+    assert translate_query(
+        database, translation_setup(provider, models=without_task), ON, CHINESE
+    ).reason is (ErrorCode.QUERY_TRANSLATE_MISCONFIGURED)
+    assert provider.requests == []
+    assert runs(db) == []
+
+
+# --- 檢索：關著、英文、成功 -------------------------------------------------------------------
+
+
+def _spy_search_papers(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    seen: list[dict[str, Any]] = []
+    original = retrieval_service.search_papers
+
+    def spy(viewer: Any, connection: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs)
+        return original(viewer, connection, **kwargs)
+
+    monkeypatch.setattr(retrieval_service, "search_papers", spy)
+    return seen
+
+
+ORIGINAL_KEYWORDS = {
+    "model_id",
+    "vector",
+    "text_query",
+    "scope",
+    "filters",
+    "current_snapshot_id",
+    "leg_limit",
+    "rrf_k",
+    "max_distance",
+    "vector_weight",
+    "text_weight",
+    "text_match",
+}
+
+
+def test_off_is_exactly_the_old_search(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    two_papers: dict[str, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = _spy_search_papers(monkeypatch)
+    monkeypatch.setattr(query_translation, "_pool", _no_pool)
+    provider = replies()  # 一被呼叫就失敗（沒有準備回覆）
+    off = _with(ON, query_translate=False, vector_query="both")
+
+    plain = search(owner, database, setup_with(retrieval=RETRIEVAL))
+    page = search(
+        owner, database, setup_with(retrieval=off, translation=translation_setup(provider))
+    )
+
+    assert page == plain
+    assert ids(page) == [two_papers["by_vector"]]
+    assert seen[0] == seen[1]
+    assert set(seen[1]) == ORIGINAL_KEYWORDS
+    assert seen[1]["text_query"] == CHINESE
+    assert provider.requests == []
+    assert runs(db) == []
+
+
+def test_english_query_is_not_translated(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    two_papers: dict[str, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(query_translation, "_pool", _no_pool)
+    provider = replies()
+
+    page = search(
+        owner,
+        database,
+        setup_with(translation=translation_setup(provider)),
+        "platform adoption",
+    )
+
+    assert two_papers["by_text"] in ids(page)
+    assert provider.requests == []
+    assert runs(db) == []
+
+
+def test_translated_text_leg_finds_english_titles(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    two_papers: dict[str, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = _spy_search_papers(monkeypatch)
+    vectors = QueryVectors()
+    provider = replies(fake_completion(OUTPUT))
+
+    with capture_logs() as logs:
+        page = search(owner, database, setup_with(vectors, translation=translation_setup(provider)))
+
+    by_id = {hit.paper_id: hit for hit in page.hits}
+    assert by_id[two_papers["by_text"]].text_rank == 1
+    assert by_id[two_papers["by_text"]].vector_rank is None
+    assert by_id[two_papers["by_vector"]].vector_rank == 1
+    # 全文檢索腿換成驗過的第一行；向量腿照原文（vector_query 預設 original），只轉一次向量。
+    assert seen[0]["text_query"] == ENGLISH
+    assert set(seen[0]) == ORIGINAL_KEYWORDS
+    assert vectors.queries == [CHINESE]
+    assert [row[2] for row in runs(db)] == ["succeeded"]
+    assert outcomes(logs) == ["succeeded"]
+    # 日誌不記查詢字與翻譯。
+    assert CHINESE not in repr(logs)
+    assert ENGLISH not in repr(logs)
+    assert "second line" not in repr(logs)
+
+
+# --- 檢索：失敗一律照原文 ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("make", "code"),
+    [
+        (lambda: translation_setup(replies(LlmTimeoutError("逾時（測試）"))), "llm_timeout"),
+        (
+            lambda: translation_setup(replies(fake_completion("平台的採用"))),
+            "query_translate_not_latin",
+        ),
+        (
+            lambda: translation_setup(replies(fake_completion("x", stop_reason="refusal"))),
+            "llm_refusal",
+        ),
+        (lambda: None, "query_translate_not_configured"),
+    ],
+    ids=["timeout", "not-latin", "refusal", "not-configured"],
+)
+def test_every_failure_gives_the_same_page_as_off(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    two_papers: dict[str, uuid.UUID],
+    make: Callable[[], QueryTranslationSetup | None],
+    code: str,
+) -> None:
+    plain = search(owner, database, setup_with(retrieval=RETRIEVAL))
+
+    with capture_logs() as logs:
+        page = search(owner, database, setup_with(translation=make()))
+
+    assert page == plain
+    assert outcomes(logs) == [code]
+
+
+def test_misconfiguration_and_budget_give_the_same_page_as_off(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    two_papers: dict[str, uuid.UUID],
+    tmp_path: Path,
+) -> None:
+    plain = search(owner, database, setup_with(retrieval=RETRIEVAL))
+    empty = tmp_path / "prompts"
+    empty.mkdir()
+
+    with capture_logs() as logs:
+        broken = search(
+            owner, database, setup_with(translation=translation_setup(replies(), prompts=empty))
+        )
+        query_translation.clear_translation_cache()
+        _ledger_at_limit(db, database)
+        budget = search(owner, database, setup_with(translation=translation_setup(replies())))
+
+    assert broken == plain
+    assert budget == plain
+    assert outcomes(logs) == ["query_translate_misconfigured", "query_translate_budget_deferred"]
+
+
+# --- 檢索：同時進行、逾時 ----------------------------------------------------------------------
+
+
+class WaitsForTranslation(QueryVectors):
+    """原文轉向量時先確認翻譯已經在呼叫模型（證明兩件事同時在跑），再決定要不要放行翻譯。"""
+
+    def __init__(
+        self,
+        gated: GatedProvider,
+        *,
+        release: bool,
+        vectors: Mapping[str, Sequence[float]] | None = None,
+    ) -> None:
+        super().__init__(vectors)
+        self.gated = gated
+        self.release = release
+
+    def embed_query(self, text: CloudSafeText) -> list[float]:
+        vector = super().embed_query(text)
+        if len(self.queries) == 1:
+            if not self.gated.entered.wait(10):
+                raise AssertionError("翻譯沒有和原文轉向量同時在跑")
+            if self.release:
+                self.gated.release.set()
+        return vector
+
+
+def test_translation_runs_alongside_the_query_vector(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    two_papers: dict[str, uuid.UUID],
+) -> None:
+    gated = GatedProvider(replies(fake_completion(ENGLISH)))
+    vectors = WaitsForTranslation(gated, release=True)
+
+    page = search(owner, database, setup_with(vectors, translation=translation_setup(gated)))
+
+    assert gated.calls == 1
+    assert two_papers["by_text"] in ids(page)
+    assert [row[2] for row in runs(db)] == ["succeeded"]
+
+
+def test_waiting_too_long_searches_the_original_and_the_late_answer_is_recorded(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    two_papers: dict[str, uuid.UUID],
+    executor: ThreadPoolExecutor,
+) -> None:
+    plain = search(owner, database, setup_with(retrieval=RETRIEVAL))
+    gated = GatedProvider(replies(fake_completion(ENGLISH)))
+    vectors = WaitsForTranslation(gated, release=False)
+    config = _with(ON, query_translate_timeout_seconds="1")
+
+    with capture_logs() as logs:
+        page = search(
+            owner,
+            database,
+            setup_with(vectors, retrieval=config, translation=translation_setup(gated)),
+        )
+        # 搜尋已經照原文回來了；這時才讓模型回答，等翻譯那條執行緒做完。
+        gated.release.set()
+        executor.shutdown(wait=True)
+
+    assert page == plain
+    assert outcomes(logs) == ["query_translate_wait_timeout"]
+    assert outcomes(logs, "翻譯：結束") == ["query_translate_late"]
+    [(_paper, _kind, status, failure, _sha)] = runs(db)
+    assert (status, failure) == ("failed", "query_translate_late")
+    assert len(calls(db)) == 1
+
+
+# --- 檢索：翻頁、快取 -------------------------------------------------------------------------
+
+
+def test_paging_translates_once_and_pages_join_up(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    published: uuid.UUID,
+) -> None:
+    for number in range(5):
+        paper = make_paper(
+            database,
+            db,
+            10 + number,
+            snapshot_id=published,
+            title=f"Made-up platform adoption {number}",
+        )
+        put_vector(db, paper, near(number))
+    provider = replies(fake_completion(ENGLISH))
+    setup = setup_with(translation=translation_setup(provider))
+
+    pages = [search(owner, database, setup, k=2, offset=offset) for offset in (0, 2, 4)]
+    full = search(owner, database, setup)
+
+    assert len(provider.requests) == 1
+    assert [paper for page in pages for paper in ids(page)] == ids(full)
+    assert all(page.total == full.total for page in pages)
+    assert any(hit.text_rank is not None for hit in full.hits)
+    assert len(runs(db)) == 1
+
+
+def test_failures_are_cached_too(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    two_papers: dict[str, uuid.UUID],
+) -> None:
+    provider = replies(LlmTimeoutError("逾時（測試）"))
+    setup = setup_with(translation=translation_setup(provider))
+
+    with capture_logs() as logs:
+        first = search(owner, database, setup, k=1)
+        second = search(owner, database, setup, k=1, offset=1)
+
+    assert len(provider.requests) == 1
+    assert len(runs(db)) == 1
+    assert ids(first) + ids(second) == ids(search(owner, database, setup_with(retrieval=RETRIEVAL)))
+    used = [(entry["outcome"], entry["cached"]) for entry in logs if entry["event"] == "檢索：翻譯"]
+    assert used == [("llm_timeout", False), ("llm_timeout", True)]
+
+
+# --- 檢索：可見範圍 ---------------------------------------------------------------------------
+
+
+CANARY = "canary-5d2a91 Made-up platform adoption private"
+
+
+def test_translated_text_leg_keeps_visibility(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    published: uuid.UUID,
+) -> None:
+    private = make_paper(
+        database, db, 1, snapshot_id=None, issn_l=OUTSIDE, origin=PaperOrigin.IMPORT, title=CANARY
+    )
+    put_in_library(database, owner.member_id, private)
+    put_vector(db, private, FAR)
+    tracked = make_paper(
+        database, db, 2, snapshot_id=published, title="Made-up platform adoption tracked"
+    )
+    put_vector(db, tracked, FAR)
+    # 一句查詢只翻一次（快取），所以每一次搜尋都可以共用同一個假模型的一個回覆。
+    setup = setup_with(translation=translation_setup(replies(fake_completion(ENGLISH))))
+
+    with capture_logs() as logs:
+        mine = search(owner, database, setup, scope=RetrievalScope.PERSONAL)
+        theirs = {
+            scope: search(other, database, setup, scope=scope)
+            for scope in (RetrievalScope.PERSONAL, RetrievalScope.LAB, RetrievalScope.TRACKED)
+        }
+
+    assert ids(mine) == [private]
+    assert mine.hits[0].text_rank == 1
+    assert theirs[RetrievalScope.PERSONAL].hits == ()
+    assert private not in ids(theirs[RetrievalScope.LAB])
+    assert ids(theirs[RetrievalScope.TRACKED]) == [tracked]
+    assert "canary-5d2a91" not in repr(logs)
+
+
+# --- 檢索：向量腿的三種用法 ---------------------------------------------------------------------
+
+
+def _unit(*values: float) -> tuple[float, ...]:
+    norm = sum(value * value for value in values) ** 0.5
+    padded = (*values, *(0.0,) * (8 - len(values)))
+    return tuple(value / norm for value in padded)
+
+
+@pytest.fixture
+def vector_papers(
+    db: TestDatabase, database: Database, published: uuid.UUID
+) -> dict[str, uuid.UUID]:
+    """標題都沒有翻譯的字（全文檢索腿是空的），只看向量腿：
+
+    - `original`：就是原文的向量（和英文的相似度 0）。
+    - `english`：和英文的向量幾乎一樣（和原文的相似度 0.05，低於下限）。
+    - `between`：和兩個都是 0.6 左右。
+    """
+    made = {
+        "original": make_paper(database, db, 1, snapshot_id=published, title="Ledger one"),
+        "english": make_paper(database, db, 2, snapshot_id=published, title="Ledger two"),
+        "between": make_paper(database, db, 3, snapshot_id=published, title="Ledger three"),
+    }
+    put_vector(db, made["original"], QUERY)
+    put_vector(db, made["english"], _unit(0.05, 0.0, 1.0))
+    put_vector(db, made["between"], _unit(1.0, 0.0, 1.0))
+    return made
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected", "embedded"),
+    [
+        ("original", ["original", "between"], [CHINESE]),
+        ("english", ["english", "between"], [CHINESE, ENGLISH]),
+        ("both", ["original", "english", "between"], [CHINESE, ENGLISH]),
+    ],
+)
+def test_vector_query_picks_which_vector_the_vector_leg_uses(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    vector_papers: dict[str, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    expected: list[str],
+    embedded: list[str],
+) -> None:
+    seen = _spy_search_papers(monkeypatch)
+    vectors = QueryVectors({ENGLISH: ENGLISH_VECTOR})
+    setup = setup_with(
+        vectors,
+        retrieval=_with(ON, vector_query=mode),
+        translation=translation_setup(replies(fake_completion(ENGLISH))),
+    )
+
+    page = search(owner, database, setup)
+
+    assert ids(page) == [vector_papers[name] for name in expected]
+    assert all(hit.text_rank is None for hit in page.hits)
+    assert vectors.queries == embedded
+    # 只有 both 多帶一個向量；其他兩種和原本的參數一模一樣。
+    assert ("extra_vector" in seen[0]) is (mode == "both")
+
+
+def test_both_takes_the_smaller_distance_of_the_two_vectors(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    vector_papers: dict[str, uuid.UUID],
+) -> None:
+    vectors = QueryVectors({ENGLISH: ENGLISH_VECTOR})
+    setup = setup_with(
+        vectors,
+        retrieval=_with(ON, vector_query="both"),
+        translation=translation_setup(replies(fake_completion(ENGLISH))),
+    )
+
+    page = search(owner, database, setup)
+
+    # original 對原文的距離 0、english 對英文的距離約 0.001：兩篇都排在只有 0.3 左右的 between
+    # 前面；只算其中一個向量的話，另一篇會低於下限、根本不在結果裡。
+    assert [(hit.paper_id, hit.vector_rank) for hit in page.hits] == [
+        (vector_papers["original"], 1),
+        (vector_papers["english"], 2),
+        (vector_papers["between"], 3),
+    ]
+    assert page.total == 3
+
+
+def test_english_vector_unavailable_falls_back_to_the_original_vector(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    vector_papers: dict[str, uuid.UUID],
+) -> None:
+    class EnglishFails(QueryVectors):
+        def embed_query(self, text: CloudSafeText) -> list[float]:
+            vector = super().embed_query(text)
+            if len(self.queries) > 1:
+                raise EmbeddingTransientError("連不上（測試）")
+            return vector
+
+    plain = search(owner, database, setup_with(retrieval=RETRIEVAL))
+    setup = setup_with(
+        EnglishFails(),
+        retrieval=_with(ON, vector_query="english"),
+        translation=translation_setup(replies(fake_completion(ENGLISH))),
+    )
+
+    with capture_logs() as logs:
+        page = search(owner, database, setup)
+
+    assert ids(page) == ids(plain) == [vector_papers["original"], vector_papers["between"]]
+    assert outcomes(logs, "檢索：英文翻譯沒能轉成向量，向量腿用原文的向量") == [
+        "query_translate_english_vector_unavailable"
+    ]
+    assert outcomes(logs) == ["succeeded"]
+
+
+# --- 評估重用的參數只收自己產生的 ----------------------------------------------------------------
+
+
+def test_translation_and_english_vector_need_a_query_vector(
+    database: Database, owner: MemberViewer
+) -> None:
+    made = query_translation._make(CHINESE, ENGLISH, None)
+
+    with pytest.raises(ValueError, match="只能和 query_vector 一起給"):
+        retrieve(
+            owner,
+            database,
+            setup_with(),
+            query=CHINESE,
+            translation=made,
+            scope=RetrievalScope.TRACKED,
+            filters=PaperListFilters(),
+            k=20,
+        )
+
+
+# --- API ---------------------------------------------------------------------------------------
+
+
+def test_api_pages_translate_once_and_never_return_the_translation(
+    db: TestDatabase, database: Database, published: uuid.UUID
+) -> None:
+    for number in range(25):
+        paper = make_paper(
+            database,
+            db,
+            100 + number,
+            snapshot_id=published,
+            title=f"Made-up platform adoption {number}",
+        )
+        put_vector(db, paper, near(number % 10))
+    provider = replies(fake_completion(ENGLISH))
+    api = Api(
+        database,
+        PaperSearchSetup(
+            embedding=CONFIG,
+            retrieval=ON,
+            cloud_policy=CloudPolicy(),
+            provider=QueryVectors(),
+            clock=lambda: NOW,
+            translation=translation_setup(provider),
+        ),
+    )
+    owner, _token = api.owner
+
+    pages = api.walk([("q", CHINESE)])
+
+    assert len(provider.requests) == 1
+    assert [len(page["items"]) for page in pages] == [20, 5]
+    expected = search(owner, database, setup_with(translation=translation_setup(replies())))
+    assert [uuid.UUID(item["id"]) for page in pages for item in page["items"]] == ids(expected)
+    assert all(ENGLISH not in repr(page) for page in pages)
