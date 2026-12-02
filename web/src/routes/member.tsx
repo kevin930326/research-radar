@@ -1,4 +1,4 @@
-import { queryOptions, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link, Outlet, createRoute, lazyRouteComponent, redirect, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
@@ -14,6 +14,7 @@ import { NotFound } from "../components/states/NotFound";
 import { PageLoading } from "../components/states/PageLoading";
 import type { PaperPage as PaperPageData } from "../datasource/types";
 import { CoveragePage, NUMBER_LINK_CLASS } from "../pages/CoveragePage";
+import { HomePage } from "../pages/HomePage";
 import { LibraryPage } from "../pages/LibraryPage";
 import { LoginPage } from "../pages/LoginPage";
 import { NoticePage } from "../pages/NoticePage";
@@ -25,10 +26,9 @@ import type { ReadAs } from "../datasource/types";
 import { classificationFixesQuery, useSendClassificationFix } from "./classification-fix";
 import { useSendSummaryReport } from "./summary-report";
 import { libraryShown, useFollowMemberChange, useLibraryChange } from "./library-change";
-import { displayNamesQuery, hasHeldRows, paperQuery, paperSource } from "./paper-queries";
+import { cubeQuery, displayNamesQuery, hasHeldRows, paperQuery, thisWeekQuery } from "./paper-queries";
 import { PAGE_FRAME_CLASS, PlainMain, rootRoute } from "./root";
 import {
-  FIRST_PAGE,
   clearMemberQueries,
   loadMember,
   meQuery,
@@ -46,7 +46,8 @@ import {
 //   沒登入（401）就到登入頁，網址帶 next（登入後回到原本那一頁）；本來在站內（快取裡有上一次的成員）
 //   才是「登入過期」，多帶 expired，登入頁顯示「登入過期，請重新登入」。直接打開網址時快取是空的，不顯示。
 //   「我是誰」問不到（網路、伺服器錯誤）是全站共用的「載入失敗」。
-// - 登入後第一頁是找論文（Story 3.14 起；之前是使用須知，AR-67），所以 / 導到 /search。
+// - /：系統首頁（Story 4.5 兩步版），也是登入後第一頁（之前是找論文、更早是使用須知，AR-67）。資料在頁面裡讀，
+//   每個區塊各自載入、各自出錯；任何一個 API 回 401 時照登入過期處理，成員專屬的讀取回 409 時照「發現換人」處理。
 // - /search：找論文（Story 3.14 成員版）。篩選與目前顯示幾篇都寫進網址（AD-21），路由驗證網址參數；
 //   資料在頁面裡讀（篩選列先出來，論文列在讀的時候是骨架），任何一個 API 回 401 時照登入過期處理。
 // - /papers/$paperId：論文頁（Story 3.8）。ID 不是 UUID 時不送請求；看不到或不存在（404）時在導覽列下方顯示
@@ -123,8 +124,30 @@ const appRoute = createRoute({
 const indexRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/",
-  beforeLoad: () => {
-    throw redirect({ to: FIRST_PAGE, replace: true });
+  component: function HomeRoute() {
+    const navigate = indexRoute.useNavigate();
+    const queryClient = useQueryClient();
+    const href = useLocation({ select: (location) => location.href });
+    // 換了人：整頁重新掛上（同找論文、我的文獻庫；ADR-0055）。
+    const swaps = useMemberSwaps(queryClient);
+    const { member } = indexRoute.useRouteContext();
+    const follow = useFollowMemberChange();
+    const paused = useMemberSwapPending(queryClient, member.member_id);
+    return (
+      <HomePage
+        key={`${member.member_id}-${swaps}`}
+        memberId={member.member_id}
+        paused={paused}
+        onMemberChanged={follow}
+        onSearch={(q) => void navigate({ to: "/search", search: { q } })}
+        onSignedOut={() =>
+          void (async () => {
+            await clearMemberQueries(queryClient);
+            await navigate({ to: "/login", search: { next: href, expired: true as const }, replace: true });
+          })()
+        }
+      />
+    );
   },
 });
 
@@ -136,20 +159,7 @@ const noticeRoute = createRoute({
 
 // 資料涵蓋範圍（Story 3.15）：計數方塊、顯示名稱（期刊的全名）與「本週新增」的篇數（找論文清單的總篇數）。
 // 三個都讀到才顯示；任一個讀不到是「沒有載入成功」（按「重新整理」重讀沒讀到的）；任一個回 401 照登入過期處理。
-// 計數方塊每週才更新一次：5 分鐘內回來直接用快取（和找論文清單一樣）。
-const COVERAGE_STALE_MS = 5 * 60 * 1000;
-const cubeQuery = queryOptions({
-  queryKey: ["coverage", "cube"],
-  queryFn: () => paperSource().cube(),
-  retry: false,
-  staleTime: COVERAGE_STALE_MS,
-});
-const thisWeekQuery = queryOptions({
-  queryKey: ["coverage", "this-week"],
-  queryFn: () => paperSource().list({ this_week: true }, 1),
-  retry: false,
-  staleTime: COVERAGE_STALE_MS,
-});
+// 計數方塊與本週新增的查詢在 paper-queries.ts（系統首頁也用；Story 4.5 從這裡搬過去，內容不變）。
 
 const coverageRoute = createRoute({
   getParentRoute: () => appRoute,

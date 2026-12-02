@@ -51,6 +51,7 @@
     },
     "condition": {
       "thisWeek": "本週新增",
+      "hasAbstract": "有摘要",
       "named": "{{label}}：{{value}}",
       "similar": "相似：{{title}}"
     },

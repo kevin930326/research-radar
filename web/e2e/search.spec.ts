@@ -838,7 +838,7 @@ test.describe("search: entry points", () => {
     await expect(nav).toHaveAttribute("aria-current", "page");
     await page.goto(`${member.baseURL}/notice`);
     await page.locator("header").getByRole("link").first().click();
-    await expect(page).toHaveURL(`${member.baseURL}/search`);
+    await expect(page).toHaveURL(`${member.baseURL}/`);
   });
 
   test("a topic tag on the paper page opens search with that topic", async ({ page, apiMock }) => {

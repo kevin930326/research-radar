@@ -32,10 +32,18 @@ export function BrandName({ className }: { className: string }) {
 export const HEADER_CLASS =
   "flex items-center justify-between px-gutter-mobile pt-[14px] tablet:px-gutter-tablet split:pt-[30px] wide:px-gutter-desktop";
 
-/** 品牌連結：連到找論文（Story 3.14 起；之前是使用須知，系統首頁做好後改成系統首頁，AR-67）。可點範圍至少 44 高。 */
+/**
+ * 品牌連結：連到系統首頁（Story 4.5 起；3.14～4.4 是找論文，更早是使用須知，AR-67）。可點範圍至少 44 高。
+ * 「目前這一頁」只在網址完全是 / 時算（activeOptions.exact）：預設是前綴比對，/ 會讓每一頁都被標成目前頁。
+ */
 export function BrandLink({ onClick }: { onClick?: () => void }) {
   return (
-    <Link to="/search" onClick={onClick} className="flex min-h-tap-target items-center gap-[10px] no-underline split:gap-3">
+    <Link
+      to="/"
+      activeOptions={{ exact: true, includeSearch: false }}
+      onClick={onClick}
+      className="flex min-h-tap-target items-center gap-[10px] no-underline split:gap-3"
+    >
       <RadarIcon className="size-[22px]" />
       <BrandName className="text-s21 tracking-001 split:text-brand" />
     </Link>

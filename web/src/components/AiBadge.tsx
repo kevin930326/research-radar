@@ -93,3 +93,21 @@ export function AiBadge({ provenance, first = false, triggerClassName }: AiBadge
     </InfoPopover>
   );
 }
+
+/**
+ * 只有「◇ AI 整理」這幾個字、沒有說明框的標章：系統首頁第二步的論文列（Story 4.5，Kevin 2026-12-02 決定第 2 點；
+ * 設計稿 home-member-two-step.html）。論文列只帶中文重點的研究問題，沒有來歷（模型、產生日期），所以不能點開說明框；
+ * 樣子和上面未核對的短標章一樣。
+ */
+export function AiLabel() {
+  const { t } = useTranslation("ai");
+  return (
+    <span
+      data-ai-badge="unverified"
+      className="inline-flex items-center gap-[7px] font-mono text-label-mono leading-normal tracking-006 whitespace-nowrap text-text-secondary"
+    >
+      <Diamond solid={false} />
+      {t("ai.badge.short")}
+    </span>
+  );
+}

@@ -180,6 +180,25 @@ async function addedElsewhere(ids: readonly string[], memberId: string | undefin
   );
 }
 
+// --- 資料涵蓋範圍（Story 3.15）與系統首頁的資料現況（Story 4.5）---------------------------------------
+
+// 計數方塊與「本週新增」的篇數：資料涵蓋範圍與系統首頁共用同一份快取（同一組鍵；Story 3.15 時寫在 routes/member.tsx，
+// Story 4.5 首頁也要用，搬到這裡，內容不變）。計數方塊每週才更新一次：5 分鐘內回來直接用快取（和找論文清單一樣）。
+const COVERAGE_STALE_MS = 5 * 60 * 1000;
+export const cubeQuery = queryOptions({
+  queryKey: ["coverage", "cube"],
+  queryFn: () => paperSource().cube(),
+  retry: false,
+  staleTime: COVERAGE_STALE_MS,
+});
+/** 「本週新增」的篇數：找論文清單帶 this_week 的總篇數（只讀一頁、只用 total；列裡有成員專屬的欄位，這裡不用）。 */
+export const thisWeekQuery = queryOptions({
+  queryKey: ["coverage", "this-week"],
+  queryFn: () => paperSource().list({ this_week: true }, 1),
+  retry: false,
+  staleTime: COVERAGE_STALE_MS,
+});
+
 // --- 我的文獻庫（Story 3.17）-----------------------------------------------------------------------
 
 /** 成員版才有的文獻庫讀寫函式；示範站沒有文獻庫。 */
@@ -240,6 +259,27 @@ export function libraryCountQuery(memberId?: string) {
     retry: false,
     staleTime: 0,
     // 沒有畫面在用就丟掉：下次用到時不先拿舊的篇數顯示一下才換（審查）。
+    gcTime: 0,
+  });
+}
+
+/** 系統首頁「我的文獻庫」最近加入幾篇（EXPERIENCE.md 畫面 11 第 3 點）。 */
+export const HOME_RECENT = 3;
+
+/**
+ * 系統首頁的「我的文獻庫」（Story 4.5）：總篇數與最近加入的 HOME_RECENT 篇（`GET /api/v1/library` 第一頁，依加入時間新到舊）。
+ * 鍵不放在 `["library", …]` 底下（理由同 libraryCountQuery：那一組是文獻庫清單，會被當成可以接著讀的上一份），
+ * 也不放在 `["library-count", …]` 底下：加入或移出之後（markInLibrary）不自動重讀，這一區的篇數與排在哪裡
+ * （文獻庫有論文時排在「還沒有題目？」上面，Kevin 2026-12-02 決定第 4 點）在首頁停留期間不跳動；每次打開首頁都重讀
+ * （`staleTime` 0、`gcTime` 0：沒有畫面在用就丟掉，下次不先顯示舊的）。
+ * `memberId`：讀取帶的預期成員（同 `paperListQuery`，鍵最後一段也是這一位；ADR-0055）。
+ */
+export function homeLibraryQuery(memberId?: string) {
+  return queryOptions({
+    queryKey: ["home-library", ...memberKey(memberId)],
+    queryFn: () => librarySource().list(HOME_RECENT, null, memberId),
+    retry: false,
+    staleTime: 0,
     gcTime: 0,
   });
 }

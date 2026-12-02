@@ -83,6 +83,11 @@ export interface SearchParams {
   method_match?: "all";
   /** 從「看全部 N 篇」帶進來的條件「本週新增」。 */
   this_week?: true;
+  /**
+   * 從系統首頁的讀數「有摘要 N 篇」帶進來的條件「有摘要」（Story 4.5，Kevin 2026-12-02 決定第 6 點）：可以移除的條件標籤，
+   * 只能從連結帶進來、不能在這一頁自己加（EXPERIENCE.md 畫面 12 第 6 點）。只有 true（後端也收 false，畫面沒有這個入口）。
+   */
+  has_abstract?: true;
   /** 目前顯示幾篇（按過「再載入」才有；省略是一頁）。 */
   shown?: number;
 }
@@ -147,6 +152,7 @@ export function validateSearchParams(search: Record<string, unknown>, currentYea
     topic_match: search.topic_match === "all" ? "all" : undefined,
     method_match: search.method_match === "all" ? "all" : undefined,
     this_week: search.this_week === true || search.this_week === "true" ? true : undefined,
+    has_abstract: search.has_abstract === true || search.has_abstract === "true" ? true : undefined,
     shown: shown !== undefined && shown > 0 ? shown : undefined,
   });
 }
@@ -235,7 +241,7 @@ export function joinKeys(keys: readonly string[]): string | undefined {
   return keys.length === 0 ? undefined : keys.join(",");
 }
 
-/** 有沒有期刊、年份、主題、方法、「本週新增」、相似（Story 4.3）任何一個條件（範圍與搜尋的字不算條件）。 */
+/** 有沒有期刊、年份、主題、方法、「本週新增」、相似（Story 4.3）、「有摘要」（Story 4.5）任何一個條件（範圍與搜尋的字不算條件）。 */
 export function hasConditions(params: SearchParams): boolean {
   return (
     params.similar_to !== undefined ||
@@ -243,7 +249,8 @@ export function hasConditions(params: SearchParams): boolean {
     params.from !== undefined ||
     params.topic !== undefined ||
     params.method !== undefined ||
-    params.this_week === true
+    params.this_week === true ||
+    params.has_abstract === true
   );
 }
 
@@ -258,7 +265,7 @@ export function appliedFilterCount(params: SearchParams): number {
 }
 
 /**
- * 拿掉期刊、年份、主題與帶進來的條件（方法、本週新增、相似；「清除篩選」）；範圍與搜尋的字留著
+ * 拿掉期刊、年份、主題與帶進來的條件（方法、本週新增、相似、有摘要；「清除篩選」）；範圍與搜尋的字留著
  * （設計稿 search.html 的「清除篩選」只清選單與條件標籤，不動搜尋框）。
  */
 export function clearConditions(params: SearchParams): SearchParams {
@@ -287,6 +294,7 @@ export function toApiParams(params: SearchParams): ListPapersParams {
   if (methods.length > 0) api.method = methods;
   if (tidy.method_match === "all") api.method_match = "all";
   if (params.this_week === true) api.this_week = true;
+  if (params.has_abstract === true) api.has_abstract = true;
   if (params.scope !== undefined) api.scope = params.scope;
   if (params.q !== undefined) api.q = params.q;
   else if (params.similar_to !== undefined) api.similar_to = params.similar_to;

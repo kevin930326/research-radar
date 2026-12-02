@@ -32,6 +32,8 @@
 // 論文頁：http://127.0.0.1:4180/__mock/papers 列出每一種狀態的網址（啟動時也印出來）。
 // 找論文：http://127.0.0.1:4180/__mock/search 列出每一種狀態怎麼看（啟動時也印出來）。
 // 我的文獻庫：http://127.0.0.1:4180/__mock/library 列出每一種狀態怎麼看（啟動時也印出來）。
+// 系統首頁（Story 4.5）：http://127.0.0.1:4180/__mock/home 列出每一種狀態怎麼看（啟動時也印出來）。清單多認得 has_abstract
+// （true 只留有摘要的、false 只留沒有的）；論文列的 summary_research_question 照 --list-file 裡的（沒有就沒有這個欄位）。
 //
 // 切換情境（例如看登入失敗、登出失敗）：打開或 curl
 //   http://127.0.0.1:4180/__mock?login=failed            登入：ok／failed（伺服器錯誤）／denied（不在名單裡）
@@ -40,6 +42,7 @@
 //   http://127.0.0.1:4180/__mock?logoutDelay=5000        登出要等幾毫秒（看「登出中…」）
 //   http://127.0.0.1:4180/__mock?signedIn=false          登出（或 true：登入）
 //   http://127.0.0.1:4180/__mock?expire=1                讓目前的登入過期（下一次換頁回到登入頁）
+//   http://127.0.0.1:4180/__mock?namesDelay=600000       顯示名稱要等幾毫秒（系統首頁「還沒有題目？」的骨架，Story 4.5）
 //   http://127.0.0.1:4180/__mock?names=failed            論文頁的顯示名稱：ok／failed（伺服器錯誤：分類那一行是
 //                                                        「沒有載入成功」＋「重試」）／expired（401：回登入頁）
 //   http://127.0.0.1:4180/__mock?list=failed             找論文的清單：ok／failed（伺服器錯誤：「錯誤」狀態）／
@@ -168,6 +171,7 @@ const scenario = {
   login: "ok",
   logout: "ok",
   names: "ok",
+  namesDelay: 0,
   list: "ok",
   loginDelay: 0,
   logoutDelay: 0,
@@ -359,6 +363,7 @@ async function api(req, res, path, query) {
     });
   }
   if (req.method === "GET" && path === "/api/v1/display-names") {
+    if (scenario.namesDelay > 0) await sleep(scenario.namesDelay);
     if (currentMember(req) === null || scenario.names === "expired") return problem(res, 401, "not_authenticated");
     if (scenario.names === "failed") return problem(res, 500, "internal_error");
     return json(res, 200, PAPERS.displayNames);
@@ -659,6 +664,8 @@ function filterRows(query, member) {
           )) &&
         (methods.length === 0 || methods[methodMatch === "all" ? "every" : "some"]((method) => (entry.methods ?? []).includes(method))) &&
         (query.get("this_week") !== "true" || entry.this_week) &&
+        // 系統首頁第二步與「有摘要 N 篇」（Story 4.5）：has_abstract=true 只留有摘要的、false 只留沒有的（同後端）。
+        (!query.has("has_abstract") || entry.row.has_abstract === (query.get("has_abstract") === "true")) &&
         (scope === "tracked" || (scope === "lab" ? entry.lab : libraryIdsOf(member).includes(entry.row.id))) &&
         entry.row.id !== similarTo,
     )
@@ -724,7 +731,21 @@ function searchIndex() {
     { label: "query-all", url: `${base}/__mock?searchAll=1`, note: "先打開這個，再搜尋：每一篇都算找到（設計稿比對用）；0 是照標題篩" },
     { label: "similar", url: `${base}/search?similar_to=38000000-0000-4000-8000-000000000001`, note: "找相似論文：相似的條件標籤、不含那一篇、依相關度排序（Story 4.3）" },
     { label: "similar-none", url: `${base}/__mock?similar=none`, note: "先打開這個，再打開上一個網址：沒有夠相似的論文；ok 是回來" },
+    { label: "has-abstract", url: `${base}/search?has_abstract=true`, note: "從系統首頁「有摘要 N 篇」帶進來的條件「有摘要」（Story 4.5）" },
     { label: "similar-missing", url: `${base}/search?similar_to=38000000-0000-4000-8000-000000000090`, note: "找相似論文的那一篇看不到或不存在（404）：找不到這一頁" },
+  ];
+}
+
+/** 系統首頁每一種狀態怎麼看（給人看的清單；Story 4.5）。 */
+function homeIndex() {
+  const base = `http://127.0.0.1:${args.port}`;
+  return [
+    { label: "home", url: `${base}/`, note: "系統首頁：文獻庫有論文（「我的文獻庫」排在「還沒有題目？」上面）；點一個領域看第二步" },
+    { label: "lib-empty", url: `${base}/__mock?libraryEmpty=1`, note: "先打開這個，再開 /：文獻庫是空的（「你的文獻庫還沒有論文。」）；libraryEmpty=0 回到一開始" },
+    { label: "loading", url: `${base}/__mock?namesDelay=600000&libraryDelay=600000&cubeDelay=600000`, note: "先打開這個，再開 /：三個區塊的骨架（搜尋框照樣可以用）；各自設 0 回來" },
+    { label: "lib-error", url: `${base}/__mock?library=failed`, note: "先打開這個，再開 /：只有「我的文獻庫」沒有載入成功；ok 回來" },
+    { label: "data-error", url: `${base}/__mock?cube=failed`, note: "先打開這個，再開 /：只有「資料現況」沒有載入成功；ok 回來" },
+    { label: "week-0", url: `${base}/`, note: "本週新增 0 篇：--list-file 裡沒有 this_week 的論文時（例如 D 的 design-data/home.json）就是 0 篇、不是連結" },
   ];
 }
 
@@ -862,7 +883,7 @@ function control(res, query) {
   for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote"]) {
     if (query.has(key)) scenario[key] = query.get(key);
   }
-  for (const key of ["searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay"]) {
+  for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay"]) {
     if (query.has(key)) scenario[key] = Number(query.get(key));
   }
   if (query.has("listDelayAfter") || query.has("listFailAfter")) listRequests = 0;
@@ -916,6 +937,7 @@ createServer((req, res) => {
   if (url.pathname === "/__mock/search") return json(res, 200, searchIndex());
   if (url.pathname === "/__mock/library") return json(res, 200, libraryIndex());
   if (url.pathname === "/__mock/coverage") return json(res, 200, coverageIndex());
+  if (url.pathname === "/__mock/home") return json(res, 200, homeIndex());
   if (url.pathname === "/__mock/classification") return json(res, 200, classificationIndex());
   if (url.pathname === "/__mock/summary-report") return json(res, 200, summaryReportIndex());
   if (url.pathname === "/__mock/inject.js") return send(res, 200, injectScript(), { ...SECURITY_HEADERS, "Content-Type": TYPES[".js"] });
@@ -933,6 +955,7 @@ createServer((req, res) => {
   for (const row of searchIndex()) process.stdout.write(`  search ${row.label.padEnd(11)} ${row.url}\n`);
   for (const row of libraryIndex()) process.stdout.write(`  library ${row.label.padEnd(13)} ${row.url}\n`);
   for (const row of coverageIndex()) process.stdout.write(`  coverage ${row.label.padEnd(12)} ${row.url}\n`);
+  for (const row of homeIndex()) process.stdout.write(`  home ${row.label.padEnd(16)} ${row.url}\n`);
   for (const row of classificationIndex()) process.stdout.write(`  classification ${row.label.padEnd(8)} ${row.url}\n`);
   for (const row of summaryReportIndex()) process.stdout.write(`  summary-report ${row.label.padEnd(8)} ${row.url}\n`);
 });

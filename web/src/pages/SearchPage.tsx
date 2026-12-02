@@ -56,7 +56,8 @@ import {
 // - 有條件：「找到 N 篇」、論文列一次一頁（client-config 的 paper_list_page_size），「已顯示 n／N」與「再載入 20 篇」。
 //   N 都是 API 的 total，前端不自己算；條件怎麼合由後端決定。
 // - 篩選寫進網址、選了立刻套用（AD-21）；「再載入」只把網址的「目前顯示幾篇」加一頁，資料來源層接著讀下一頁。
-// - 從論文頁的方法標籤帶進來的方法、「看全部」帶進來的本週新增：可以移除的條件標籤（EXPERIENCE.md 畫面 8 第 2 點、畫面 12 第 6 點）。
+// - 從論文頁的方法標籤帶進來的方法、「看全部」帶進來的本週新增、系統首頁「有摘要 N 篇」帶進來的有摘要（Story 4.5）：
+//   可以移除的條件標籤（EXPERIENCE.md 畫面 8 第 2 點、畫面 12 第 6 點）。
 // - 網址上不認得的期刊、主題、方法代號不送出（後端會回 422）：等顯示名稱讀到、拿掉不認得的再查清單。
 // - 找相似論文（Story 4.3）：網址帶 similar_to（論文頁的「找相似論文」）。搜尋框是空的，篩選那一排多一個可以移除的條件標籤
 //   「相似：〈論文標題〉」（設計稿 search.html「相似沒結果」），右邊「依相關度排序」（Kevin 2026-12-02 決定第 8 點）；篩選與範圍一起作用。
@@ -293,6 +294,14 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
           onRemove={removeCondition((current) => ({ ...current, similar_to: undefined }))}
         />
       )}
+      {/* 系統首頁的讀數「有摘要 N 篇」帶進來的（Story 4.5，Kevin 2026-12-02 決定第 6 點）：只能從連結帶進來、在這一頁移除。 */}
+      {params.has_abstract === true ? (
+        <SimilarTag
+          kind="has_abstract"
+          label={t("search.condition.hasAbstract")}
+          onRemove={removeCondition((current) => ({ ...current, has_abstract: undefined }))}
+        />
+      ) : null}
       {params.this_week === true ? (
         <ConditionTag
           kind="this_week"

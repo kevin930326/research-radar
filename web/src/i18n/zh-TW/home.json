@@ -1,0 +1,35 @@
+{
+  "home": {
+    "page": {
+      "title": "系統首頁"
+    },
+    "search": {
+      "placeholder": "用一句話描述想找的論文，中英文都可以",
+      "hint": "中英文都可以"
+    },
+    "start": {
+      "titleLead": "還沒有題目？",
+      "titleRest": "從這裡開始",
+      "pick": "選一個有興趣的領域",
+      "read": "先讀這幾篇的中文重點"
+    },
+    "topic": {
+      "none": "這個領域最近沒有有摘要的論文",
+      "toSearch": "到找論文看這個領域全部的論文"
+    },
+    "library": {
+      "title": "我的文獻庫",
+      "recent": "最近加入",
+      "seeAll": "看全部",
+      "empty": "你的文獻庫還沒有論文。",
+      "unit": "篇"
+    },
+    "data": {
+      "title": "資料現況",
+      "total": "收錄",
+      "withAbstract": "有摘要",
+      "thisWeek": "本週新增",
+      "unit": "篇"
+    }
+  }
+}
