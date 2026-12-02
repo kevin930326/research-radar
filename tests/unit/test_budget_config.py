@@ -126,8 +126,7 @@ def test_missing_task_is_rejected(tmp_path: Path) -> None:
     problems = _problems(tmp_path, REAL.replace("  eval_judge: null\n", ""))
 
     assert problems == [
-        f"{BUDGET_FILE}：task_budgets_usd："
-        "要列出全部六個工作（沒有個別上限寫 null），缺：eval_judge"
+        f"{BUDGET_FILE}：task_budgets_usd：要列出全部的工作（沒有個別上限寫 null），缺：eval_judge"
     ]
 
 
