@@ -41,6 +41,7 @@ ROW_KEYS = {
     "in_scope",
     "is_retracted",
     "in_my_library",
+    "summary_research_question",
 }
 
 

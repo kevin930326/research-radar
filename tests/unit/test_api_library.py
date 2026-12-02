@@ -78,6 +78,7 @@ ENTRY_JSON = {
         "in_scope": True,
         "is_retracted": False,
         "in_my_library": False,
+        "summary_research_question": None,
     },
     "added_via": "upload",
     "added_at": "2026-11-18T09:30:15.123456Z",

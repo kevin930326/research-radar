@@ -74,6 +74,7 @@ ROW_JSON = {
     "in_scope": True,
     "is_retracted": False,
     "in_my_library": False,
+    "summary_research_question": None,
 }
 SNAPSHOT = Snapshot(
     id=uuid.UUID(int=7),

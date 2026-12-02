@@ -213,6 +213,7 @@ def test_paper_row_from_facts() -> None:
         "in_scope": True,
         "is_retracted": False,
         "in_my_library": False,
+        "summary_research_question": None,
     }
     assert PaperRow.model_config.get("extra") == "forbid"
 

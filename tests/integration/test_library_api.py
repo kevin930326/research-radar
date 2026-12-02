@@ -203,6 +203,7 @@ def test_add_a_visible_paper(db: TestDatabase, database: Database, api: Api) -> 
         "in_scope": True,
         "is_retracted": False,
         "in_my_library": True,
+        "summary_research_question": None,
     }
     ((item_id, owner_id, stored_paper, added_via, added_at),) = _items(db)
     assert (owner_id, stored_paper, added_via) == (api.owner_id, paper_id, "manual")

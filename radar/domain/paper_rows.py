@@ -13,6 +13,10 @@
   回應（`contracts.PaperRow` 沒有這一欄）：呼叫端自己判斷要不要列——文獻庫照列，搜尋與找相似論文
   跳過（K-4e-1 甲、ADR-0050 第 3 節、ADR-0049 第 6 點）。預設假，和 `in_my_library` 一樣只有
   `find_paper_rows` 讀出時才是真的值。
+- `summary_research_question`：論文頁**現在顯示的那一份**中文重點的第一欄（研究問題）；論文頁不顯示
+  中文重點內容、或研究問題那一欄是空的時是 None（epic-4h PR A）。由
+  `repo/ai_blocks.find_summary_research_questions` 判定（和論文頁的 `find_ai_block` 同一套）；
+  文字是模型產生的，前端當純文字顯示。預設 None：沒有讀的地方不會說成「有」。
 """
 
 import uuid
@@ -44,6 +48,7 @@ class PaperRowFacts:
     is_retracted: bool
     in_my_library: bool = False
     is_excluded: bool = False
+    summary_research_question: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.authors, tuple) or not all(

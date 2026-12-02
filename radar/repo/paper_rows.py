@@ -9,6 +9,9 @@
 - `in_my_library`（Story 3.17、ADR-0053）：這篇在不在 `viewer` 自己的文獻庫，由
   `visibility.visible_in_own_library` 組成同一句查詢裡的一欄（整頁一句，不是每篇一句）；
   系統與訪客一律假。
+- `summary_research_question`（epic-4h PR A）：論文頁現在顯示的中文重點的研究問題，由
+  `repo/ai_blocks.find_summary_research_questions` 整批另一句讀（判定和論文頁同一套）；一頁固定
+  兩句，不隨篇數變多。
 """
 
 import uuid
@@ -20,6 +23,7 @@ from sqlalchemy import Connection, text
 from radar.domain.identifiers import IdentifierScheme
 from radar.domain.paper_rows import PAPER_ROW_AUTHOR_LIMIT, PaperRowFacts
 from radar.domain.viewer import Viewer
+from radar.repo.ai_blocks import find_summary_research_questions
 from radar.repo.visibility import visible_in_own_library, visible_papers
 
 # 一次最多讀幾篇（清單一頁的量級；呼叫端分頁）。
@@ -65,6 +69,7 @@ def find_paper_rows(
         .mappings()
         .all()
     )
+    questions = find_summary_research_questions(viewer, connection, ids)
     return {
         row["id"]: PaperRowFacts(
             paper_id=row["id"],
@@ -79,6 +84,7 @@ def find_paper_rows(
             is_retracted=row["is_retracted"],
             in_my_library=row["in_my_library"],
             is_excluded=row["is_excluded"],
+            summary_research_question=questions.get(row["id"]),
         )
         for row in rows
     }

@@ -15,6 +15,10 @@
  * - `has_abstract`：有沒有目前的摘要。
  * - `in_my_library`：這篇在不在**目前登入的成員自己**的文獻庫（Story 3.17、ADR-0053）；
  *   別人的文獻庫不算。
+ * - `summary_research_question`：論文頁現在顯示的那一份中文重點的研究問題（epic-4h PR A；判定和
+ *   論文頁同一套，見 `repo/ai_blocks.find_summary_research_questions`）；沒有時是 null。型別
+ *   和 `ZhSummaryContent.research_question` 一樣，值經同一個 `ZhSummaryValue` 驗證；文字是模型
+ *   產生的，前端一律當純文字顯示。
  */
 export interface PaperRow {
   id: string;
@@ -33,4 +37,5 @@ export interface PaperRow {
   in_scope: boolean;
   is_retracted: boolean;
   in_my_library: boolean;
+  summary_research_question: string | null;
 }
