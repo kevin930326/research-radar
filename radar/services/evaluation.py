@@ -40,6 +40,15 @@
     （`model_id`）與建立時帶的指示文字（唯讀屬性 `query_instruction`）要和這組的設定一樣，讀題目
     之前先全部核對，不同就丟 `EmbeddingModelMismatchError`、一題都不送（審查 H1、Gemini sec 低1；
     `embed_search_query` 送出前也再核對）。
+  - **中文查詢的翻譯**（epic-4g、ADR-0068；`--variant` 的 `query_translate`、`vector_query`）：
+    有任何一組打開翻譯時，有中日韓文字的 `search` 題**一題只翻一次**
+    （`services/query_translation.translate_query`，在交易外、照第一個打開翻譯的組的設定），
+    打開翻譯的各組共用同一次翻譯
+    （`retrieve(translation=…)`）。翻譯成功、而且有組的向量腿要英文（`vector_query` 不是
+    `original`、向量腿權重不是 0）時，英文翻譯也照「每段不同的指示文字只轉一次」轉成向量
+    （`english_vector`），各組共用。翻譯失敗的題照原文跑（和搜尋一樣），
+    不算錯；英文向量轉不成照查詢向量的規則丟錯（不存半套的 `eval_run`）。報告開頭印翻譯呼叫了
+    幾次、成功幾次、失敗幾次（照代碼）、帳本記的費用（`TranslationTally`），不印翻譯結果。
   - `similar` 題：起點 DOI 換成論文 ID 後用 `retrieve(paper_id=…)`（只有向量腿、用存好的向量、不呼叫
     Workers AI、不用額度）。起點被排除或看不到：整題跳過。
   - 額度用完或連不上：丟出原本的錯（不降級、不存半套的 `eval_run`）。
@@ -47,6 +56,7 @@
 """
 
 import uuid
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -72,6 +82,7 @@ from radar.domain.evaluation import (
     ParsedEvalQueries,
     SearchEvalComparison,
     SearchEvalReport,
+    TranslationTally,
     apply_eval_variant,
     eval_doi_targets,
     eval_results_json,
@@ -85,7 +96,10 @@ from radar.domain.retrieval import (
     RetrievalConfig,
     RetrievalPage,
     RetrievalScope,
+    clean_search_query,
+    needs_translation,
     query_log_facts,
+    uses_english_vector,
 )
 from radar.domain.snapshot import Snapshot
 from radar.domain.viewer import SystemViewer
@@ -98,6 +112,7 @@ from radar.repo.evaluation import (
 )
 from radar.repo.papers import find_counted_paper_ids, find_paper_ids_by_dois
 from radar.services.embeddings import EmbeddingModelMismatchError, provider_query_instruction
+from radar.services.query_translation import QueryTranslation, translate_query
 from radar.services.retrieval import (
     RetrievalSetup,
     SearchQueryVector,
@@ -342,6 +357,17 @@ def run_search_eval_variants(
     embedders: dict[str | None, RetrievalSetup] = {}
     for entry in chosen_variants:
         embedders.setdefault(entry.setup.embedding.query_instruction, entry.setup)
+    # 中文查詢的翻譯（epic-4g）：照第一個打開翻譯的組的設定翻（一題一次，各組共用）；英文翻譯的向量
+    # 也照每段不同的指示文字只轉一次（只算向量腿要英文的組）。
+    translators = [
+        entry.setup for entry in chosen_variants if entry.setup.retrieval.query_translate
+    ]
+    translator = translators[0] if translators else None
+    english_embedders: dict[str | None, RetrievalSetup] = {}
+    for setup in translators:
+        # 向量腿權重是 0 的組用不到英文向量，不為它轉（不多用額度；Codex 審查 M8）。
+        if uses_english_vector(setup.retrieval):
+            english_embedders.setdefault(setup.embedding.query_instruction, setup)
     started_at = chosen_variants[0].setup.clock()
     chosen = _prepare(actor, database, split)
     prepared, skips = chosen.prepared, chosen.skips
@@ -354,6 +380,7 @@ def run_search_eval_variants(
         split=None if split is None else split.value,
         # 這次要轉幾次查詢向量（search 題數 × 不同的指示文字數）：Workers AI 的用量。
         planned_query_embeddings=search_questions * len(embedders),
+        translating=translator is not None,
     )
 
     keys = list(setups)
@@ -365,10 +392,12 @@ def run_search_eval_variants(
     untracked: list[EvalUntrackedRelevant] = []
     ran = 0
     cjk_search = 0
+    translations: list[QueryTranslation] = []
     for item in prepared:
         question = item.question
         legs = SET_LEGS[question.query_set]
         vectors: dict[str | None, SearchQueryVector] | None = None
+        translated: _Translated | None = None
         if question.query_set is EvalQuerySet.SEARCH:
             # 查詢向量在交易外先算好：每段不同的指示文字只轉一次，各組與各個下限共用（不重複用
             # Workers AI 的額度）。
@@ -376,8 +405,14 @@ def run_search_eval_variants(
                 instruction: embed_retrieval_query(actor, database, embedder, question.query)
                 for instruction, embedder in embedders.items()
             }
+            if translator is not None:
+                translated = _translate(actor, database, translator, english_embedders, question)
+                if translated is not None:
+                    translations.append(translated.translation)
         try:
-            ran_question = _run_question(actor, database, setups, keys, item, vectors, filters)
+            ran_question = _run_question(
+                actor, database, setups, keys, item, vectors, filters, translated
+            )
         except RetrievalAnchorNotFoundError:
             ran_question = EvalSkipReason.ANCHOR_UNAVAILABLE
         if isinstance(ran_question, EvalSkipReason):
@@ -476,6 +511,50 @@ def run_search_eval_variants(
         unsplit_questions=chosen.unsplit_questions,
         search_questions=search_questions,
         instructions=len(embedders),
+        translation=None if translator is None else _tally(translations),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Translated:
+    """一題的翻譯（各組共用）與英文翻譯的向量（每段不同的指示文字一個；翻譯失敗時是空的）。"""
+
+    translation: QueryTranslation
+    english_vectors: dict[str | None, SearchQueryVector]
+
+
+def _translate(
+    actor: SystemViewer,
+    database: Database,
+    translator: RetrievalSetup,
+    english_embedders: dict[str | None, RetrievalSetup],
+    question: EvalQuestion,
+) -> _Translated | None:
+    """（交易外）有中日韓文字的 `search` 題翻一次、翻譯成功時把英文轉成向量；不用翻回 None。"""
+    text = clean_search_query(question.query, max_length=translator.retrieval.query_max_length)
+    if not needs_translation(text):
+        return None
+    translation = translate_query(database, translator.translation, translator.retrieval, text)
+    english: dict[str | None, SearchQueryVector] = {}
+    if translation.text is not None:
+        english = {
+            instruction: embed_retrieval_query(actor, database, embedder, translation.text)
+            for instruction, embedder in english_embedders.items()
+        }
+    return _Translated(translation, english)
+
+
+def _tally(translations: Sequence[QueryTranslation]) -> TranslationTally:
+    """這次評估的翻譯統計（題數、呼叫幾次、成功與失敗、帳本的費用）。"""
+    failures = Counter(item.reason.value for item in translations if item.reason is not None)
+    return TranslationTally(
+        questions=len(translations),
+        calls=sum(1 for item in translations if item.called),
+        succeeded=sum(1 for item in translations if item.succeeded),
+        failures=tuple(sorted(failures.items())),
+        cost_usd=sum(
+            (item.cost_usd for item in translations if item.cost_usd is not None), Decimal(0)
+        ),
     )
 
 
@@ -519,6 +598,7 @@ def _run_question(
     item: _Prepared,
     vectors: dict[str | None, SearchQueryVector] | None,
     filters: PaperListFilters,
+    translated: _Translated | None,
 ) -> tuple[dict[tuple[int, Decimal], RetrievalPage], frozenset[uuid.UUID]] | EvalSkipReason:
     """一題的全部組 × 全部下限在同一個唯讀、REPEATABLE READ 交易裡跑（見模組說明）；回（每組每個
     下限的結果, 不在 `tracked` 範圍的正解 ID）。起點不在 `tracked` 範圍時回跳過的原因。
@@ -531,13 +611,23 @@ def _run_question(
         if vectors is not None:
             for key in keys:
                 setup = setups[key]
+                instruction = setup.embedding.query_instruction
+                # 打開翻譯的組才帶翻譯（共用同一次）；向量腿要英文的組再帶英文翻譯的向量。
+                translation: QueryTranslation | None = None
+                english_vector: SearchQueryVector | None = None
+                if translated is not None and setup.retrieval.query_translate:
+                    translation = translated.translation
+                    if translation.text is not None and uses_english_vector(setup.retrieval):
+                        english_vector = translated.english_vectors[instruction]
                 pages[key] = retrieve(
                     actor,
                     database,
                     setup,
                     query=item.question.query,
                     # 這組實際送出的指示文字轉的那一個（`retrieve` 也會核對）。
-                    query_vector=vectors[setup.embedding.query_instruction],
+                    query_vector=vectors[instruction],
+                    translation=translation,
+                    english_vector=english_vector,
                     scope=RetrievalScope.TRACKED,
                     filters=filters,
                     k=setup.retrieval.max_results,

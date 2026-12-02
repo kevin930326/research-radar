@@ -13,7 +13,8 @@
   來源（`ContentSource`）也由資料列決定；呼叫端只指定論文、工作、`input_kind`，不能自己給文字
   或來源（ADR-0029：不能讓自由輸入決定來源）。
 - 每段文字包成 `<document type="title|abstract">…</document>`，文字裡的 `</document` 先跳脫，
-  文件內容沒辦法提早「關掉」標籤、假裝成文件外的指令。
+  文件內容沒辦法提早「關掉」標籤、假裝成文件外的指令。不屬於論文的查詢翻譯用同一個包法
+  （`type="query"`，epic-4g、ADR-0068）。
 """
 
 import math
@@ -587,6 +588,8 @@ class DocumentType(StrEnum):
 
     TITLE = "title"
     ABSTRACT = "abstract"
+    # 使用者打的查詢字（不屬於論文的工作，例如 `query_translate`；epic-4g、ADR-0068）
+    QUERY = "query"
 
 
 @dataclass(frozen=True, slots=True)

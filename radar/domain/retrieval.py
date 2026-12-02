@@ -10,6 +10,11 @@
   - 權重只收字串（YAML 的浮點數會失真）或 `Decimal`（同一份設定 `model_dump` 再驗回來時），0 到
     `MAX_LEG_WEIGHT`、最多 `LEG_WEIGHT_DECIMALS` 位小數，存成去掉尾端 0 的寫法（`"1.0"` 和 `"1"`
     是同一個值）；兩個都是 0 不收。權重 0＝沒有那條腿（見 `repo/retrieval.search_papers`）。
+  - 中文查詢先翻成英文（epic-4g、ADR-0068）：`query_translate`（開關，預設關）、
+    `query_translate_timeout_seconds`（翻譯的總時限，含重試；只收字串或 `Decimal`）、`vector_query`
+    （向量腿用原文、英文或兩個都查，`VectorQuery`）。關著時其他兩個值不看。
+  - 要不要翻看 `needs_translation`：查詢裡有中日韓文字（漢字、假名、諺文）才翻。日誌的
+    `query_has_cjk` 只看漢字（`query_log_facts`，原樣不動）。
 - 查詢字串當使用者輸入驗（`clean_search_query`）：不是字串、有控制字元或看不見的格式字元
   （`domain/member_text_characters` 的共用清單）、去掉頭尾空白後是空的、超過長度上限都不收
   （`InvalidSearchQueryError`，訊息只有原因代號，不含查詢內容）。
@@ -21,6 +26,7 @@
 
 import base64
 import binascii
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -94,6 +100,45 @@ class TextMatch(StrEnum):
     ANY = "any"
 
 
+class VectorQuery(StrEnum):
+    """翻譯打開、而且翻譯成功時，向量腿用哪一個查詢向量（`config/retrieval.yaml` 的
+    `vector_query`）。翻譯失敗、沒翻（純英文）或關著時一律用原文的向量。"""
+
+    ORIGINAL = "original"  # 原文的向量（原本的行為）
+    ENGLISH = "english"  # 英文翻譯的向量
+    # 兩個都查：同一條向量腿裡，每篇取兩個距離中比較小的那個再排名（不是多一條腿）
+    BOTH = "both"
+
+
+# 翻譯總時限的上限（秒）：查詢向量自己有 3 秒的總時限，翻譯和它同時跑，不該等得比它久。
+MAX_TRANSLATE_TIMEOUT: Final = Decimal(3)
+TRANSLATE_TIMEOUT_DECIMALS: Final = 3
+_TRANSLATE_TIMEOUT_QUANTUM: Final = Decimal(1).scaleb(-TRANSLATE_TIMEOUT_DECIMALS)
+
+
+def _translate_timeout(value: object) -> Decimal:
+    """翻譯的總時限（秒）：只收字串或 `Decimal`（不收浮點數、整數、布林），有限、大於 0、不超過
+    `MAX_TRANSLATE_TIMEOUT`、最多 `TRANSLATE_TIMEOUT_DECIMALS` 位小數。"""
+    if isinstance(value, str):
+        try:
+            number = Decimal(value.strip())
+        except InvalidOperation:
+            raise ValueError("不是合法的數字") from None
+    elif isinstance(value, Decimal):
+        number = value
+    else:
+        raise ValueError("秒數要寫成字串（加引號），不收數字或其他型別")
+    if not number.is_finite() or not Decimal(0) < number <= MAX_TRANSLATE_TIMEOUT:
+        raise ValueError(f"秒數要大於 0、不超過 {MAX_TRANSLATE_TIMEOUT}")
+    if number.quantize(_TRANSLATE_TIMEOUT_QUANTUM) != number:
+        raise ValueError(f"秒數最多 {TRANSLATE_TIMEOUT_DECIMALS} 位小數")
+    # 去掉尾端 0（`"1.50"` → `1.5`）；上限是 3，不會變成指數寫法。
+    return number.normalize()
+
+
+type TranslateTimeout = Annotated[Decimal, BeforeValidator(_translate_timeout)]
+
+
 class RetrievalConfig(BaseModel):
     """`config/retrieval.yaml`（數字的意思見那份檔案的註解）。
 
@@ -116,6 +161,11 @@ class RetrievalConfig(BaseModel):
     vector_weight: LegWeight = Decimal(1)
     text_weight: LegWeight = Decimal(1)
     text_match: TextMatch = TextMatch.ALL
+    # 中文查詢先翻成英文（epic-4g、ADR-0068）：開關（預設關＝原本的行為）、翻譯的總時限（秒，含
+    # 重試）、向量腿用哪一個查詢向量。關著時後兩個不看。
+    query_translate: bool = Field(default=False, strict=True)
+    query_translate_timeout_seconds: TranslateTimeout = Decimal("1.5")
+    vector_query: VectorQuery = VectorQuery.ORIGINAL
 
     @model_validator(mode="after")
     def _some_leg_counts(self) -> Self:
@@ -181,6 +231,41 @@ def _is_cjk(char: str) -> bool:
         or 0xF900 <= code <= 0xFAFF  # 相容表意字
         or 0x20000 <= code <= 0x3134F  # 擴充 B～G
     )
+
+
+# 半形的濁點、半濁點（`ﾞ`、`ﾟ`）：Unicode 把它們歸成修飾字母（Lm），但單獨出現時只是符號，不算文字
+# （Codex 複查 N5）。
+_HALFWIDTH_SOUND_MARKS: Final = frozenset({0xFF9E, 0xFF9F})
+
+
+def _is_kana_or_hangul(char: str) -> bool:
+    """假名或諺文的「文字」：區段裡的標點與符號（例如 `・`、`゠`、半形的 `｡`、`･`）和組合用的濁點
+    不算，只算 Unicode 類別是字母（`L` 開頭，含長音符號 `ー`）的字（Codex 審查 M11）；半形的濁點、
+    半濁點也不算（Codex 複查 N5）。"""
+    code = ord(char)
+    if code in _HALFWIDTH_SOUND_MARKS:
+        return False
+    in_block = (
+        0x3040 <= code <= 0x30FF  # 平假名、片假名
+        or 0x31F0 <= code <= 0x31FF  # 片假名擴充
+        or 0xFF66 <= code <= 0xFF9F  # 半形片假名
+        or 0x1100 <= code <= 0x11FF  # 諺文字母
+        or 0x3130 <= code <= 0x318F  # 諺文相容字母
+        or 0xAC00 <= code <= 0xD7AF  # 諺文音節
+    )
+    return in_block and unicodedata.category(char).startswith("L")
+
+
+def needs_translation(text: str) -> bool:
+    """查詢裡有沒有中日韓文字（漢字、假名、諺文）：有才翻成英文（epic-4g、ADR-0068）；純英文、
+    數字與符號不翻、不呼叫模型。"""
+    return any(_is_cjk(char) or _is_kana_or_hangul(char) for char in text)
+
+
+def uses_english_vector(config: RetrievalConfig) -> bool:
+    """翻譯成功時向量腿要不要英文翻譯的向量：`vector_query` 不是 `original`，而且向量腿有權重
+    （權重 0＝沒有向量腿，轉了也用不到；Codex 審查 M8）。"""
+    return config.vector_query is not VectorQuery.ORIGINAL and config.vector_weight > 0
 
 
 def query_log_facts(text: str) -> dict[str, object]:

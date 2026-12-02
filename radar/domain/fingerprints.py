@@ -25,6 +25,9 @@
   （`domain/annotations.py`、Story 2.13、ADR-0045）。
 - `query_vector_seal`：查詢向量的封條（HMAC-SHA256，`services/retrieval.py` 用行程內的亂數蓋，
   `retrieve` 只收封條對得上的向量；Story 4.4 審查 H1）。
+- `query_translation_cache_key`、`query_translation_seal`：查詢翻譯的記憶體快取鍵與翻譯結果的封條
+  （HMAC-SHA256，`services/query_translation.py` 用行程內的亂數；快取鍵不存原文，封條讓 `retrieve`
+  只收那個模組產生的翻譯；epic-4g、ADR-0068）。
 
 ## source_hash
 
@@ -429,4 +432,38 @@ def query_vector_seal(
         mac.update(encoded)
     mac.update(len(vector).to_bytes(8, "big"))
     mac.update(struct.pack(f">{len(vector)}d", *vector))
+    return mac.digest()
+
+
+def _mac_text(mac: hmac.HMAC, value: str | None) -> None:
+    """HMAC 裡放一段可以是 None 的字：先一個位元組標有沒有（`0`＝None，`1`＝有，後面接長度與
+    UTF-8 內容），每段都分得開。"""
+    if value is None:
+        mac.update(b"\x00")
+        return
+    encoded = value.encode("utf-8")
+    mac.update(b"\x01")
+    mac.update(len(encoded).to_bytes(8, "big"))
+    mac.update(encoded)
+
+
+def query_translation_cache_key(salt: bytes, query: str) -> bytes:
+    """查詢翻譯的記憶體快取鍵：以 `salt` 為鍵，對（用途、驗過的查詢字）算 HMAC-SHA256。快取只存這個
+    鍵，不存查詢原文；`salt` 每個行程各自產生、不存不印，所以鍵離開行程就對不回查詢字。"""
+    mac = hmac.new(salt, digestmod=hashlib.sha256)
+    _mac_text(mac, "query_translation_cache")
+    _mac_text(mac, query)
+    return mac.digest()
+
+
+def query_translation_seal(
+    salt: bytes, query: str, translated: str | None, reason: str | None
+) -> bytes:
+    """查詢翻譯結果的封條：以 `salt` 為鍵，對（用途、查詢字、翻譯或 None、失敗代碼或 None）算
+    HMAC-SHA256。換掉任何一段（含 None 換成有值）封條都不同。`salt` 由呼叫端保管、不存不印。"""
+    mac = hmac.new(salt, digestmod=hashlib.sha256)
+    _mac_text(mac, "query_translation_seal")
+    _mac_text(mac, query)
+    _mac_text(mac, translated)
+    _mac_text(mac, reason)
     return mac.digest()

@@ -13,7 +13,11 @@
     `鍵=值;鍵=值`（分號隔開、值不能含分號，整段要加引號）。認得的鍵：`query_instruction`（查詢向量
     的指示文字；`none`＝不帶）、`vector_weight`／`text_weight`（兩條腿的權重，0 到 10、最多 3 位
     小數，不能都是 0）、`text_match`（全文檢索腿的比對方式：`all` 或 `any`）；後三個不換查詢向量
-    （epic-4c PR B、ADR-0067）。每組 × 每個 `--min-similarity` 都跑；一組一筆 `eval_run`（同一個
+    （epic-4c PR B、ADR-0067）。`query_translate`（`on`／`off`：中文查詢先用 Claude Haiku 翻成
+    英文，真的會呼叫模型、記帳，要 `RADAR_ANTHROPIC_API_KEY`）、`vector_query`（翻譯成功時向量腿用
+    `original`／`english`／`both`；epic-4g、ADR-0068）。同一題的翻譯一次評估只呼叫一次、各組共用；
+    報告開頭印翻譯呼叫了幾次、成功與失敗、帳本記的費用（不印翻譯結果）。
+    每組 × 每個 `--min-similarity` 都跑；一組一筆 `eval_run`（同一個
     交易）。
     依每段不同的指示文字各建一個 provider（指示文字在 adapter 建立時帶入），用 `ExitStack` 一起關。
     Workers AI 的用量是「`search` 題數 × 各組不同的指示文字有幾種」次（報告開頭印這個數）。
@@ -37,7 +41,9 @@ import typer
 from radar.config import (
     ConfigError,
     database_pool_size,
+    load_budget_config,
     load_embedding_config,
+    load_models_config,
     load_retrieval_config,
     load_settings,
 )
@@ -59,7 +65,12 @@ from radar.domain.evaluation import (
 )
 from radar.domain.retrieval import SearchEmbeddingUnavailableError, SearchQuotaExhaustedError
 from radar.domain.viewer import SystemViewer
-from radar.entrypoints.bootstrap import build_database, build_embedding_provider
+from radar.entrypoints.bootstrap import (
+    build_database,
+    build_embedding_provider,
+    build_gateway_config,
+    build_query_translation_provider,
+)
 from radar.entrypoints.logging_config import configure_logging
 from radar.ports import EmbeddingProvider
 from radar.services.embeddings import EmbeddingModelMismatchError
@@ -72,6 +83,7 @@ from radar.services.evaluation import (
     import_eval_queries,
     run_search_eval_variants,
 )
+from radar.services.query_translation import QueryTranslationSetup
 from radar.services.retrieval import RetrievalSetup
 
 log = structlog.get_logger(__name__)
@@ -167,8 +179,9 @@ def search(
                 "一組設定的覆蓋值，格式「鍵=值;鍵=值」（分號隔開，值不能含分號，整段加引號）；"
                 f"可以給多次一起比（最多 {MAX_EVAL_VARIANTS} 組）。認得的鍵：query_instruction"
                 "（查詢向量的指示文字；none＝不帶）、vector_weight 與 text_weight（兩條腿的權重，"
-                "0 到 10、最多 3 位小數，不能都是 0）、text_match（all 或 any）。不給＝一組、用"
-                "設定檔的值"
+                "0 到 10、最多 3 位小數，不能都是 0）、text_match（all 或 any）、query_translate"
+                "（on 或 off：中文查詢先翻成英文，會呼叫模型）、vector_query（original、english 或"
+                " both）。不給＝一組、用設定檔的值"
             ),
         ),
     ] = None,
@@ -219,6 +232,21 @@ def search(
                     providers[instruction] = stack.enter_context(
                         build_embedding_provider(settings, item.embedding)
                     )
+            # 有組打開中文查詢的翻譯（epic-4g）才建翻譯專用的 provider（真的會呼叫模型、記帳、
+            # 占 query_translate 的預算）；沒有 Anthropic 金鑰就不評估（ConfigError）。
+            translating = [item for item in variants if item.retrieval.query_translate]
+            translation = None
+            if translating:
+                translation = QueryTranslationSetup(
+                    provider=stack.enter_context(
+                        build_query_translation_provider(
+                            settings, translating[0].retrieval.query_translate_timeout_seconds
+                        )
+                    ),
+                    gateway=build_gateway_config(settings, load_models_config()),
+                    budget=load_budget_config(),
+                    clock=_utc_now,
+                )
             setups = [
                 EvalVariantSetup(
                     item,
@@ -228,6 +256,7 @@ def search(
                         cloud_policy=settings.cloud_policy,
                         provider=providers[item.embedding.query_instruction],
                         clock=_utc_now,
+                        translation=translation,
                     ),
                 )
                 for item in variants

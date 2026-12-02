@@ -67,12 +67,39 @@ Batch 結果（Story 2.11、ADR-0043）：查狀態只經 `fetch_llm_batch`、�
 每一個寫入交易（記帳、改 run、寫表頭、出錯後的收尾）都先鎖批次列、核對同一個條件，批次被改走就
 不寫（第 2 步的規則）。
 
+不屬於論文、文字進文字出的工作（epic-4g、ADR-0068；目前只有 `query_translate`）走
+`run_paperless_text_job`，順序和上面一樣、只是沒有論文與表頭：
+
+1. 輸入只有呼叫端給的一段使用者文字，包成 `<document type="query">`、來源固定 `user_query`、經
+   `clear_for_cloud` 放行 → 擋下 `BLOCKED`（帶原因代碼）。
+2. 預算（`budget_allows`；正式程式一律傳 `BudgetGuard(...)`，
+   `tests/arch/test_paperless_budget_guard_wiring.py` 守）→ 不准 `DEFERRED_BUDGET`：不讀 prompt、
+   不寫任何列。
+3. 讀 prompt（雜湊登記）、算 `input_sha256`（`domain/fingerprints.input_sha256`，同 ADR-0030
+   決定 5）、組 `LlmRequest`（不給工具）。
+4. 估輸入 token，超過上限 `TOO_LARGE`。呼叫端給了截止時間（`deadline`，`time.monotonic()` 的值）
+   而這時已經過了 → `NOT_STARTED`（不寫列、不呼叫）。
+5. 建 `running` 的 `derivation_run`（`paper_id` 空、`input_kind` 是 `query`；沒有 `RunKey`、不拿
+   advisory lock、不問 `should_run`），立刻 commit。建完再看一次截止時間，過了 → run `failed`
+   （`query_translate_not_started`）、不呼叫。
+6. 呼叫模型（不開著交易），收到回應那一刻記下時間（第 8 步判斷晚不晚用它）。暫時性錯誤、
+   設定錯 → run `failed`（各自的代碼）、回 `FAILED`（不丟出：呼叫端照原文繼續）。拒答、截斷等
+   → 記帳（存拒收原因）、run `failed`。
+7. 記 `llm_call`（和 `run_llm_job` 同一個 `_record_call`：存輸出文字、原始回應，ADR-0030 決定 14）。
+8. 收到回應時已過截止時間 → run `failed`（`query_translate_late`，帳照記）；文字存不進資料庫或
+   `validate_output` 不過 → run `failed`（原因代碼）；都過 → run `succeeded`、回驗過的文字。
+   不寫任何 AI 結果表。
+呼叫之後出非預期的錯（記帳、驗證、改 run 的交易失敗等）：run 改 `failed`（`llm_gateway_error`；
+不記 `llm_result_pending`，沒有東西會接續這種 run），回 `FAILED` 並保留「呼叫過」與已記帳的費用，
+不丟出（呼叫端照原文繼續；評估的統計不少算）。provider 丟的非預期錯誤照 `run_llm_job` 原樣丟出。
+
 預算檢查是「呼叫前看帳本＋尚未結束的 Batch 預留」（ADR-0041），帳在第 7 步才記，所以同時在途的
 呼叫彼此看不到（熔斷線與每個功能預算都一樣）：超支上限＝同時在途的呼叫數（worker 與所有呼叫閘門的
 CLI 等行程加起來）× 單次最大費用（約 0.042 美元；只在帳都記得進去、沒有工作打開
 `allow_over_input_limit` 時成立，ADR-0031 決定 6）。Anthropic workspace 的每月上限是第二道。
 """
 
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -87,13 +114,17 @@ from pydantic import BaseModel, ValidationError
 from radar.domain.ai_outputs import (
     EXTRACTION_SCHEMA_VERSION,
     HEADER_TABLES,
+    PAPERLESS_TASKS,
     CallMode,
+    DocumentType,
     GatewayConfig,
     InputKind,
     LlmInput,
+    LlmInputBlock,
     LlmTask,
     NewDerivationRun,
     NewLlmCall,
+    NewPaperlessRun,
     NoLlmInputError,
     OutputLang,
     OutputRejectedError,
@@ -106,6 +137,7 @@ from radar.domain.ai_outputs import (
     build_llm_input,
     check_output_storable,
     is_storable_json,
+    wrap_document,
 )
 from radar.domain.context_values import ContextValues
 from radar.domain.errors import ErrorCode
@@ -126,7 +158,13 @@ from radar.domain.llm import (
 )
 from radar.domain.llm_batches import BatchImportStoppedError, BatchItemOutcome, BatchItemRun
 from radar.domain.permissions import Action, require
-from radar.domain.policy import CloudClearanceError, CloudSafeText, clear_for_cloud, cloud_text
+from radar.domain.policy import (
+    CloudClearanceError,
+    CloudSafeText,
+    ContentSource,
+    clear_for_cloud,
+    cloud_text,
+)
 from radar.domain.pricing import estimate_input_tokens, llm_call_cost
 from radar.domain.prompts import PromptIntegrityError
 from radar.domain.taxonomy import Taxonomy
@@ -140,6 +178,7 @@ from radar.repo.llm_ledger import (
     create_batch_llm_call,
     create_derivation_run,
     create_llm_call,
+    create_paperless_derivation_run,
     find_derivation_run,
     find_llm_call_output,
     find_resumable_derivation_run_id,
@@ -147,6 +186,7 @@ from radar.repo.llm_ledger import (
     update_derivation_run_failed,
     update_derivation_run_failed_or_pending,
     update_derivation_run_resumed,
+    update_derivation_run_succeeded,
     update_expired_derivation_runs,
 )
 from radar.repo.papers import find_paper_llm_source
@@ -170,6 +210,8 @@ __all__ = [
     "LlmJob",
     "OutputValidator",
     "PreparedLlmRequest",
+    "TextJobOutcome",
+    "TextJobResult",
     "claim_batch_run",
     "expire_stale_runs",
     "fetch_llm_batch",
@@ -177,6 +219,7 @@ __all__ = [
     "iter_llm_batch_results",
     "prepare_llm_request",
     "run_llm_job",
+    "run_paperless_text_job",
     "send_llm_batch",
 ]
 
@@ -506,6 +549,267 @@ def run_llm_job(
 
     # 8、9.
     return _finish(actor, database, config, job, prompt, run_id, llm_input, saved, cost, False)
+
+
+class TextJobOutcome(StrEnum):
+    """`run_paperless_text_job` 的結果。"""
+
+    SUCCEEDED = "succeeded"  # run succeeded，帶驗過的文字
+    FAILED = "failed"  # 建了 run 之後失敗（run failed，帶原因代碼）
+    BLOCKED = "blocked"  # 放行擋下（沒寫列）
+    DEFERRED_BUDGET = "deferred_budget"  # 預算不准（沒寫列）
+    TOO_LARGE = "too_large"  # 預估輸入超過上限（沒寫列）
+    NOT_STARTED = "not_started"  # 建 run 前已經過了截止時間（沒寫列、沒呼叫）
+
+
+@dataclass(frozen=True)
+class TextJobResult:
+    """一次 `run_paperless_text_job` 的結果。
+
+    - `text`：驗過的輸出（只有 `SUCCEEDED` 有）。
+    - `reason`：擋下或失敗的原因代碼（`SUCCEEDED`、`DEFERRED_BUDGET`、`NOT_STARTED` 沒有）。
+    - `run_id`：有寫 `derivation_run` 時才有。
+    - `called`：有沒有真的呼叫模型（不管成功與否；評估的報告數「呼叫了幾次」用）。
+    - `cost_usd`：有記 `llm_call` 時的費用。
+    """
+
+    outcome: TextJobOutcome
+    text: str | None = None
+    reason: ErrorCode | None = None
+    run_id: uuid.UUID | None = None
+    called: bool = False
+    cost_usd: Decimal | None = None
+
+
+def run_paperless_text_job(
+    actor: Viewer,
+    database: Database,
+    provider: LlmProvider,
+    config: GatewayConfig,
+    task: LlmTask,
+    text: str,
+    *,
+    validate_output: Callable[[str], str],
+    budget_allows: Callable[[LlmTask], bool],
+    deadline: float | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> TextJobResult:
+    """不屬於論文、文字進文字出的一件 LLM 工作（見模組說明「不屬於論文」那一段）。
+
+    `text` 是使用者打的字（呼叫端已經照使用者輸入驗過），來源固定 `user_query`。`validate_output`
+    收模型回的文字、回驗過的文字，不過丟 `OutputRejectedError`。`deadline` 是 `monotonic()` 的截止
+    時間（None＝不限）：建 run 之前已經過了就不建；建完 run 要呼叫前已經過了就不呼叫（run 記
+    `query_translate_not_started`）；模型晚於它才回來（看收到回應那一刻，不看記完帳的時間），run 記
+    `query_translate_late`（帳照記）。
+
+    呼叫之後的非預期錯誤（記帳、驗證、改 run 的交易失敗等，`Exception`）不丟出：run 盡量改
+    `failed`（`llm_gateway_error`），回 `FAILED`，保留 `called` 與已經記帳的 `cost_usd`。
+
+    Raises:
+        PermissionDeniedError: `actor` 不是系統工作（不碰資料庫）。
+        ValueError: `task` 不是不屬於論文的工作、有表頭表，或 `config.call_mode` 不是互動。
+        PromptIntegrityError, PromptFormatError: prompt 檔或登記不對（還沒寫任何列）。
+        ValueError: 預算檢查的時鐘沒有時區（`BudgetGuard`；還沒寫任何列）。
+        Exception: 預算檢查讀帳本、建 run 的錯，provider 丟的非預期錯誤（run 已改 `failed`）原樣
+            丟出。
+    """
+    require(actor, Action.RUN_AI_JOBS, None)
+    task = LlmTask(task)
+    if task not in PAPERLESS_TASKS or task in HEADER_TABLES:
+        raise ValueError(f"{task.value} 不是不屬於論文、文字進文字出的工作")
+    if config.call_mode is not CallMode.INTERACTIVE:
+        raise ValueError("run_paperless_text_job 只支援互動呼叫")
+
+    # 1. 包成文件區塊並放行（來源固定是使用者打的字）。
+    block = LlmInputBlock(
+        DocumentType.QUERY, ContentSource.USER_QUERY, wrap_document(DocumentType.QUERY, text)
+    )
+    try:
+        content = (clear_for_cloud(block.text, block.source, None, config.cloud_policy),)
+    except CloudClearanceError as exc:
+        log.info("LLM 輸入放行擋下", task=task.value, source=exc.source.value, reason=exc.reason)
+        return TextJobResult(TextJobOutcome.BLOCKED, reason=exc.reason)
+
+    # 2. 預算。
+    if not budget_allows(task):
+        return TextJobResult(TextJobOutcome.DEFERRED_BUDGET)
+
+    # 3、4. prompt、指紋、請求、大小、截止時間。
+    prompt = load_prompt(config.prompts_root, task)
+    task_model = config.models.task_model(task)
+    model = task_model.model
+    fingerprint = input_sha256((block,), task, taxonomy_version=None, context_values_version=None)
+    request = _build_request(prompt, model, content)
+    sent_texts = [system_prompt(request), *(cloud_text(item) for item in request.content)]
+    if prompt.schema_class is not None:
+        sent_texts.append(frozen_schema_json(prompt.schema_class))
+    estimated = estimate_input_tokens(sent_texts, config.models.token_estimate)
+    if estimated > config.models.max_input_tokens and not task_model.allow_over_input_limit:
+        return TextJobResult(TextJobOutcome.TOO_LARGE, reason=ErrorCode.LLM_INPUT_TOO_LARGE)
+    if deadline is not None and monotonic() >= deadline:
+        return TextJobResult(TextJobOutcome.NOT_STARTED)
+
+    # 5. 建 running 的 run（短交易，立刻 commit）。
+    with database.transaction() as connection:
+        run_id = create_paperless_derivation_run(
+            connection,
+            NewPaperlessRun(
+                task=task,
+                prompt_version=prompt.version,
+                prompt_sha256=prompt.sha256,
+                model=model,
+                input_sha256=fingerprint,
+                params=_run_params(prompt, task),
+                code_version=config.code_version,
+                call_mode=config.call_mode,
+                eval_run_id=None,
+            ),
+        )
+
+    # 建 run 的交易可能跨過截止時間：呼叫前再看一次，過了就不呼叫（run 記
+    # `query_translate_not_started`；Codex 審查 M1）。
+    if deadline is not None and monotonic() >= deadline:
+        return _finish_paperless_run(
+            database, run_id, ErrorCode.QUERY_TRANSLATE_NOT_STARTED, called=False, cost=None
+        )
+
+    # 6. 呼叫（不開著交易）。
+    try:
+        result = provider.complete(request)
+    except LlmTransientError as exc:
+        return _finish_paperless_run(database, run_id, exc.code, called=True, cost=None)
+    except LlmConfigurationError:
+        return _finish_paperless_run(
+            database, run_id, ErrorCode.LLM_CONFIGURATION, called=True, cost=None
+        )
+    except LlmRejectedError as exc:
+        saved = SavedLlmOutput(text=None, reject_reason=exc.code)
+        try:
+            cost = _record_call(
+                database,
+                config,
+                run_id,
+                model,
+                exc.usage,
+                exc.response_id,
+                exc.request_id,
+                output=saved,
+            )
+        except Exception as error:
+            return _paperless_error(database, run_id, error, cost=None)
+        except BaseException:
+            _try_fail_paperless_run(database, run_id)
+            raise
+        return _finish_paperless_run(database, run_id, exc.code, called=True, cost=cost)
+    except BaseException:
+        _fail_run(database, run_id, ErrorCode.LLM_GATEWAY_ERROR)
+        raise
+    # 收到回應的這一刻（晚不晚看這個時間，不看記完帳的時間：帳本交易慢不算模型晚；Codex 審查 M2）。
+    received = monotonic()
+
+    # 7. 記帳，連同輸出一起存（文字存不進資料庫就存拒收原因）。
+    saved = (
+        SavedLlmOutput(text=result.text, reject_reason=None)
+        if is_storable_json(result.text)
+        else SavedLlmOutput(text=None, reject_reason=ErrorCode.LLM_OUTPUT_UNSTORABLE)
+    )
+    try:
+        cost = _record_call(
+            database,
+            config,
+            run_id,
+            model,
+            result.usage,
+            result.response_id,
+            result.request_id,
+            stop_reason=result.stop_reason,
+            raw=result.raw,
+            output=saved,
+        )
+    except Exception as error:
+        return _paperless_error(database, run_id, error, cost=None)
+    except BaseException:
+        _try_fail_paperless_run(database, run_id)
+        raise
+
+    # 8. 截止時間 → 存不存得進 → 驗證 → succeeded。
+    reason: ErrorCode | None = saved.reject_reason
+    validated: str | None = None
+    if deadline is not None and received > deadline:
+        reason = ErrorCode.QUERY_TRANSLATE_LATE
+    elif saved.text is not None:
+        try:
+            validated = validate_output(saved.text)
+        except OutputRejectedError as exc:
+            reason = exc.code
+        except Exception as error:
+            return _paperless_error(database, run_id, error, cost=cost)
+        except BaseException:
+            _try_fail_paperless_run(database, run_id)
+            raise
+    if reason is not None:
+        return _finish_paperless_run(database, run_id, reason, called=True, cost=cost)
+    try:
+        with database.transaction() as connection:
+            update_derivation_run_succeeded(connection, run_id)
+    except Exception as error:
+        return _paperless_error(database, run_id, error, cost=cost)
+    except BaseException:
+        _try_fail_paperless_run(database, run_id)
+        raise
+    return TextJobResult(
+        TextJobOutcome.SUCCEEDED, text=validated, run_id=run_id, called=True, cost_usd=cost
+    )
+
+
+def _finish_paperless_run(
+    database: Database,
+    run_id: uuid.UUID,
+    reason: ErrorCode,
+    *,
+    called: bool,
+    cost: Decimal | None,
+) -> TextJobResult:
+    """不屬於論文的 run 照 `reason` 改成 `failed`，回 `FAILED`（帶有沒有呼叫、帳本的費用）。改 run
+    的交易失敗就照非預期的錯收尾（`_paperless_error`），一樣保留呼叫過與費用。"""
+    try:
+        _fail_run(database, run_id, reason)
+    except Exception as error:
+        return _paperless_error(database, run_id, error, cost=cost, called=called)
+    return TextJobResult(
+        TextJobOutcome.FAILED, reason=reason, run_id=run_id, called=called, cost_usd=cost
+    )
+
+
+def _paperless_error(
+    database: Database,
+    run_id: uuid.UUID,
+    error: Exception,
+    *,
+    cost: Decimal | None,
+    called: bool = True,
+) -> TextJobResult:
+    """不屬於論文的 run 在呼叫之後出了非預期的錯（記帳、驗證、改 run 的交易失敗等）：盡量把 run
+    改成 `failed`（`llm_gateway_error`），回 `FAILED`，**保留有沒有呼叫與已經記帳的費用**（評估的
+    統計才不會少算；Codex 審查 M9）。例外訊息可能含連線資訊或內容，只記類別名稱。"""
+    log.error("不屬於論文的工作呼叫之後出了非預期的錯", error_type=type(error).__name__)
+    _try_fail_paperless_run(database, run_id)
+    return TextJobResult(
+        TextJobOutcome.FAILED,
+        reason=ErrorCode.LLM_GATEWAY_ERROR,
+        run_id=run_id,
+        called=called,
+        cost_usd=cost,
+    )
+
+
+def _try_fail_paperless_run(database: Database, run_id: uuid.UUID) -> None:
+    """不屬於論文的 run 出錯後的收尾：盡量改成 `failed`（`llm_gateway_error`）。不記
+    `llm_result_pending`：沒有東西會接續這種 run。這一步也失敗只記日誌，原本的例外照樣往上丟。"""
+    try:
+        _fail_run(database, run_id, ErrorCode.LLM_GATEWAY_ERROR)
+    except Exception as cleanup:
+        log.warning("出錯後把 derivation_run 改成 failed 也失敗", error_type=type(cleanup).__name__)
 
 
 def expire_stale_runs(actor: Viewer, database: Database, older_than: timedelta) -> int:

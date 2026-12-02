@@ -88,6 +88,7 @@ from radar.ports import EmbeddingProvider
 from radar.services import cube as cube_service
 from radar.services import paper_list as paper_list_service
 from radar.services import retrieval as retrieval_service
+from radar.services.query_translation import QueryTranslationSetup
 from radar.services.retrieval import MemberScope, RetrievalSetup
 
 log = structlog.get_logger(__name__)
@@ -148,6 +149,9 @@ class PaperSearchSetup:
     cloud_policy: CloudPolicy
     provider: EmbeddingProvider | None
     clock: Callable[[], datetime]
+    # 中文查詢翻成英文（epic-4g、ADR-0068）：翻譯關著、或打開但 api 沒有 Anthropic 金鑰時是 None
+    # （打開時每次要翻都照原文繼續、記 `query_translate_not_configured`）。
+    translation: QueryTranslationSetup | None = None
 
 
 class _ProviderNotConfigured:
@@ -215,6 +219,7 @@ def build_paper_list_routes(
             else _ProviderNotConfigured(search.embedding.model_id)
         ),
         clock=search.clock,
+        translation=search.translation,
     )
 
     def load_cube(viewer: MemberViewer) -> CubeResponse:
