@@ -42,7 +42,7 @@ models:
     long_context_input_usd_per_mtok: "0.50"
     long_context_output_usd_per_mtok: "2.50"
 
-# 六個工作各用哪個模型（一種工作一個設定）。
+# 七個工作各用哪個模型（一種工作一個設定）。
 tasks:
   zh_summary:
     model: claude-haiku-5-5
@@ -60,5 +60,9 @@ tasks:
     model: claude-haiku-5-5
     allow_over_input_limit: false
   eval_judge:
+    model: claude-haiku-5-5
+    allow_over_input_limit: false
+  # 中文查詢先翻成英文（epic-4g，Kevin 2026-12-01 選 K-C 甲）：搜尋的人在等，不走 Batch。
+  query_translate:
     model: claude-haiku-5-5
     allow_over_input_limit: false

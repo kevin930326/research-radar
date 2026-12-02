@@ -9,6 +9,11 @@ ADR-0030）。
   是 NULL）、沒有 `llm_call`；同一篇、同一個模型、同一份輸入同時只有一個 running
   （`uq_derivation_run_embed_running`）。依鍵查的讀取函式都帶 LLM 的工作代碼，讀不到 embed 的列；
   依 id 讀的 `find_derivation_run` 只給閘門讀自己建的 run。
+- 不屬於論文的工作（`PAPERLESS_TASKS`：`query_translate`、`qa_answer`，遷移 0027）的 run 可以
+  沒有 `paper_id`，用 `create_paperless_derivation_run` 建（沒有 `RunKey`、不受
+  `uq_derivation_run_running` 限制）。依鍵查的讀取函式都比對 `paper_id = :paper_id`，讀不到這種
+  列；`find_derivation_run` 也只回有 `paper_id` 的列（`DerivationRun.key.paper_id` 一定有值）。
+  預算與 `radar costs` 的加總不接 `paper`，照樣算進這種列的帳（`repo/llm_batches.py`）。
 - `llm_call`：一次呼叫的 tokens、費用（`numeric(12,6)`，美元）與存下的輸出；`run_id` 唯一。應用
   程式角色對它沒有 UPDATE、DELETE（遷移 0010 收回）：帳只能新增。Batch 結果的帳用
   `create_batch_llm_call`（`ON CONFLICT ... DO NOTHING`，遷移 0017 的部分唯一索引）：同一筆 run
@@ -43,12 +48,14 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 
 from radar.domain.ai_outputs import (
+    PAPERLESS_INPUT_KIND,
     CallMode,
     DerivationRun,
     InputKind,
     LlmTask,
     NewDerivationRun,
     NewLlmCall,
+    NewPaperlessRun,
     RunKey,
     RunStatus,
     SavedLlmOutput,
@@ -65,12 +72,15 @@ from radar.repo.visibility import visible_papers, visible_to_system_only
 
 _KEY_COLUMNS = ("paper_id", "task", "prompt_version", "model", "input_sha256")
 _SHA256 = "'^[0-9a-f]{64}$'"
+# 和 `domain/ai_outputs.PAPERLESS_TASKS`、遷移 0027 同一份清單（單元測試核對）。
+_PAPERLESS_TASKS = "'query_translate', 'qa_answer'"
 
 derivation_run_table = Table(
     "derivation_run",
     Base.metadata,
     Column("id", Uuid, primary_key=True, server_default=text("uuidv7()")),
-    Column("paper_id", Uuid, ForeignKey("paper.id"), nullable=False),
+    # 不屬於論文的工作可以是 NULL（遷移 0027、`ck_derivation_run_paper_id_required`）。
+    Column("paper_id", Uuid, ForeignKey("paper.id")),
     Column("task", Text, nullable=False),
     # 向量化（task＝embed）沒有 prompt，這兩欄是 NULL；其他工作一定有（遷移 0015、ADR-0040）。
     Column("prompt_version", Integer),
@@ -120,9 +130,20 @@ derivation_run_table = Table(
     ),
     CheckConstraint(
         "task IN ('zh_summary', 'classify', 'extract_model', 'merge_judge', 'qa_answer',"
-        " 'eval_judge', 'embed')",
+        " 'eval_judge', 'embed', 'query_translate')",
         name="task",
     ),
+    # 遷移 0027：只有不屬於論文的工作（`PAPERLESS_TASKS`）可以沒有 paper_id；`query_translate`
+    # 一定沒有、輸入一定是 `query`；`query` 只給沒有 paper_id 的列（讀回 `DerivationRun` 的列不會
+    # 是它）。
+    CheckConstraint(
+        f"paper_id IS NOT NULL OR task IN ({_PAPERLESS_TASKS})", name="paper_id_required"
+    ),
+    CheckConstraint(
+        "task <> 'query_translate' OR (paper_id IS NULL AND input_kind = 'query')",
+        name="query_translate_paperless",
+    ),
+    CheckConstraint("input_kind <> 'query' OR paper_id IS NULL", name="query_input_paperless"),
     CheckConstraint(
         "(task = 'embed') = (prompt_version IS NULL)", name="prompt_version_iff_not_embed"
     ),
@@ -134,7 +155,7 @@ derivation_run_table = Table(
     CheckConstraint(f"prompt_sha256 ~ {_SHA256}", name="prompt_sha256_format"),
     CheckConstraint(f"input_sha256 ~ {_SHA256}", name="input_sha256_format"),
     CheckConstraint("model <> ''", name="model_not_empty"),
-    CheckConstraint("input_kind IN ('title', 'abstract', 'fulltext')", name="input_kind"),
+    CheckConstraint("input_kind IN ('title', 'abstract', 'fulltext', 'query')", name="input_kind"),
     CheckConstraint("jsonb_typeof(params) = 'object'", name="params_object"),
     CheckConstraint(
         "taxonomy_version IS NULL OR taxonomy_version <> ''", name="taxonomy_version_not_empty"
@@ -261,7 +282,8 @@ def _key_params(key: RunKey) -> dict[str, object]:
 def find_derivation_run(
     viewer: SystemViewer, connection: Connection, run_id: uuid.UUID, *, for_update: bool
 ) -> DerivationRun | None:
-    """一筆 `derivation_run`；`for_update` 為真時鎖住那一列（`ai_results` 核對狀態用）。
+    """一筆屬於論文的 `derivation_run`；`for_update` 為真時鎖住那一列（`ai_results` 核對狀態用）。
+    沒有 `paper_id` 的列（不屬於論文的工作，遷移 0027）回 None：`DerivationRun.key` 要有論文。
 
     Raises:
         TypeError: `viewer` 不是 `SystemViewer`。
@@ -270,7 +292,10 @@ def find_derivation_run(
     lock = " FOR UPDATE" if for_update else ""
     row = (
         connection.execute(
-            text(f"SELECT {_RUN_COLUMNS} FROM derivation_run WHERE {visible} AND id = :id{lock}"),
+            text(
+                f"SELECT {_RUN_COLUMNS} FROM derivation_run WHERE {visible} AND id = :id"
+                f" AND paper_id IS NOT NULL{lock}"
+            ),
             {"id": run_id},
         )
         .mappings()
@@ -518,6 +543,41 @@ def create_embed_derivation_run(connection: Connection, run: NewEmbedRun) -> uui
         },
     ).scalar_one_or_none()
     return None if value is None else uuid.UUID(str(value))
+
+
+def create_paperless_derivation_run(connection: Connection, run: NewPaperlessRun) -> uuid.UUID:
+    """新增一筆不屬於論文（`paper_id` 是 NULL）的 `running` `derivation_run`，回它的 id
+    （遷移 0027）。
+
+    只收 `PAPERLESS_TASKS` 的工作（`NewPaperlessRun` 建構時擋，資料庫的 CHECK 再擋一次）。沒有
+    `ON CONFLICT`：`paper_id` 是 NULL 時 `uq_derivation_run_running` 不把兩筆當成相同，同一份輸入
+    同時幾個在跑都寫得進去（每次搜尋各自翻譯）。沒有摘要來源、分類表與情境值清單版本。在呼叫端開好
+    的交易裡做，不 commit。
+    """
+    value = connection.execute(
+        text(
+            "INSERT INTO derivation_run"
+            " (paper_id, task, prompt_version, prompt_sha256, model, input_sha256, input_kind,"
+            " params, code_version, call_mode, eval_run_id, status)"
+            " VALUES (NULL, :task, :prompt_version, :prompt_sha256, :model, :input_sha256,"
+            " :input_kind, CAST(:params AS jsonb), :code_version, :call_mode, :eval_run_id,"
+            " 'running')"
+            " RETURNING id"
+        ),
+        {
+            "task": LlmTask(run.task).value,
+            "prompt_version": run.prompt_version,
+            "prompt_sha256": run.prompt_sha256,
+            "model": run.model,
+            "input_sha256": run.input_sha256,
+            "input_kind": PAPERLESS_INPUT_KIND,
+            "params": json.dumps(dict(run.params), sort_keys=True, ensure_ascii=False),
+            "code_version": run.code_version,
+            "call_mode": CallMode(run.call_mode).value,
+            "eval_run_id": run.eval_run_id,
+        },
+    ).scalar_one()
+    return uuid.UUID(str(value))
 
 
 def update_derivation_run_succeeded(connection: Connection, run_id: uuid.UUID) -> bool:
