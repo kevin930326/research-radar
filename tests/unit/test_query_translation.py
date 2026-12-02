@@ -16,6 +16,8 @@
 - Codex 複查一後補的：單獨的半形濁點、半濁點不算（N5）；收工開始後不再建新池、不收新翻譯（N1）；
   執行緒起不來但工作已排進池子時，那件工作不呼叫（N2，真的 `ThreadPoolExecutor`）；工作自己丟的
   `TimeoutError` 不算等候逾時（N3）。
+- Codex 複查二後補的：收工標記與送件在同一把鎖裡，標記之後不可能再送件成功（R4）；送件失敗先通知
+  工作再寫日誌、到截止還沒收到確認記 `query_translate_not_started`（R5）。
 
 查詢、翻譯、設定值都是測試自己編的。
 """
@@ -27,6 +29,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -568,7 +571,7 @@ def test_pool_errors_fall_back_to_the_original(
     pool: Callable[[], object],
     error_type: str,
 ) -> None:
-    monkeypatch.setattr(query_translation, "_pool", pool)
+    monkeypatch.setattr(query_translation, "_executor", pool())
     done: list[str] = []
 
     def work() -> str:
@@ -616,8 +619,8 @@ def test_job_that_starts_after_the_deadline_does_not_touch_the_database() -> Non
 def test_shutdown_cancels_queued_jobs_and_waits_for_running_ones(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(query_translation, "_executor", None)
-    monkeypatch.setattr(query_translation, "MAX_WORKERS", 1)
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-translate-shutdown")
+    monkeypatch.setattr(query_translation, "_executor", pool)
     started, release, queued_cancelled = threading.Event(), threading.Event(), threading.Event()
 
     def running() -> str:
@@ -626,7 +629,6 @@ def test_shutdown_cancels_queued_jobs_and_waits_for_running_ones(
             raise AssertionError("沒有被放行")
         return "finished"
 
-    pool = query_translation._pool()
     first = pool.submit(running)
     second = pool.submit(lambda: "should not run")
     second.add_done_callback(lambda _future: queued_cancelled.set())
@@ -749,3 +751,239 @@ def test_job_left_in_the_pool_by_a_failed_thread_start_never_translates(
     assert follow.result(timeout=10) == "next job"
     pool.shutdown(wait=True)
     assert translations == []
+
+
+# --- Codex 複查二：收工標記與送件同一把鎖（R4）、送件確認的順序與兩種放棄（R5） ------------------
+
+
+class HookedLock:
+    """包住一把真的鎖：指定的執行緒放開鎖之後，跑它的 hook（例如停住等放行）。用來讓請求在「放開
+    `_executor_lock` 之後」停住：舊的寫法這時已經拿到池、還沒送件；新的寫法這時已經送完件。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.after_release: dict[str, Callable[[], None]] = {}
+
+    def __enter__(self) -> None:
+        self._lock.acquire()
+
+    def __exit__(self, *exc: object) -> None:
+        self._lock.release()
+        hook = self.after_release.get(threading.current_thread().name)
+        if hook is not None:
+            hook()
+
+
+def test_closing_cannot_slip_between_getting_the_pool_and_submitting(
+    monkeypatch: pytest.MonkeyPatch, fresh_cache: None
+) -> None:
+    """R4：「已經收工」的檢查與 `submit` 在同一把鎖裡。請求放開鎖之後停住，收工端趁這時標記收工、
+    開始關池；再放行請求。任何一次送件成功時都還沒標記收工（舊的寫法：請求這時才送件，送件時已經
+    標記收工，那件工作照樣翻）。標記之後進來的請求被拒、照原文、不翻。"""
+    request_paused, closer_marked, go = threading.Event(), threading.Event(), threading.Event()
+
+    class WatchedPool(ThreadPoolExecutor):
+        def __init__(self) -> None:
+            super().__init__(max_workers=1, thread_name_prefix="test-translate-race")
+            self.closed_at_submit: list[bool] = []
+            self.submitted, self.job_started = threading.Event(), threading.Event()
+
+        def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+            self.closed_at_submit.append(query_translation._closed)
+
+            def started(*inner_args: Any, **inner_kwargs: Any) -> Any:
+                self.job_started.set()
+                return fn(*inner_args, **inner_kwargs)
+
+            try:
+                return super().submit(started, *args, **kwargs)
+            finally:
+                self.submitted.set()
+
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            # 等請求那件真的送出、開始做了才關（結果固定，不靠時間）。
+            assert self.submitted.wait(10)
+            assert self.job_started.wait(10)
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    pool = WatchedPool()
+    lock = HookedLock()
+
+    def pause_request() -> None:
+        request_paused.set()
+        assert go.wait(10)
+
+    lock.after_release["searcher"] = pause_request
+    lock.after_release["closer"] = closer_marked.set
+    monkeypatch.setattr(query_translation, "_executor", pool)
+    monkeypatch.setattr(query_translation, "_executor_lock", lock)
+    translations = _record_translations(monkeypatch)
+    results: list[tuple[str, QueryTranslation]] = []
+
+    def request() -> None:
+        results.append(
+            query_translation.translate_alongside(
+                NoDatabase(),  # type: ignore[arg-type]
+                DUMMY_SETUP,
+                ON,
+                "平台採用",
+                lambda: "original vector",
+            )
+        )
+
+    searcher = threading.Thread(target=request, name="searcher")
+    closer = threading.Thread(target=query_translation.shutdown_translation_pool, name="closer")
+    with capture_logs() as logs:
+        searcher.start()
+        assert request_paused.wait(10)
+        closer.start()
+        assert closer_marked.wait(10)
+        # 收工已經標記：這時進來的請求被拒，不建新池、不翻。
+        value, refused = query_translation.translate_alongside(
+            NoDatabase(),  # type: ignore[arg-type]
+            DUMMY_SETUP,
+            ON,
+            "別的查詢",
+            lambda: "original vector",
+        )
+        go.set()
+        searcher.join(10)
+        closer.join(10)
+
+    assert not searcher.is_alive()
+    assert not closer.is_alive()
+    # 每一次送件成功時都還沒標記收工。
+    assert pool.closed_at_submit == [False]
+    assert (value, refused.text, refused.reason) == (
+        "original vector",
+        None,
+        ErrorCode.QUERY_TRANSLATE_ERROR,
+    )
+    assert [entry["error_type"] for entry in logs if entry["log_level"] == "error"] == [
+        "TranslationPoolClosedError"
+    ]
+    # 只有標記之前送出的那件翻了（收工等它做完）；被拒的那句沒翻。
+    assert translations == ["translate"]
+    assert [value for value, _translation in results] == ["original vector"]
+    assert query_translation._executor is None
+
+
+class QueuesThenRefuses:
+    """`submit` 先把工作真的排進一個執行緒池（會被執行緒撿去做），再丟錯（執行緒起不來的樣子）。
+    記下每件工作的 ticket 與 future。"""
+
+    def __init__(self, inner: ThreadPoolExecutor) -> None:
+        self.inner = inner
+        self.tickets: list[Any] = []
+        self.jobs: list[Future[QueryTranslation]] = []
+
+    def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        self.tickets.append(args[0])
+        self.jobs.append(self.inner.submit(fn, *args, **kwargs))
+        raise RuntimeError("can't start new thread")
+
+
+def test_refused_submit_tells_the_queued_job_before_logging(
+    monkeypatch: pytest.MonkeyPatch, fresh_cache: None
+) -> None:
+    """R5：送件失敗時先通知工作放棄、再寫日誌（日誌卡住也不會讓已經排進池子的工作占著執行緒等到
+    截止）。寫日誌的那一刻，ticket 已經是「確認被拒」；那件工作回 `query_translate_error`、不翻。"""
+    inner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-translate-refused")
+    pool = QueuesThenRefuses(inner)
+    monkeypatch.setattr(query_translation, "_executor", pool)
+    translations = _record_translations(monkeypatch)
+    real_log = query_translation.log
+    decided_when_logged: list[bool | None] = []
+
+    class LogSpy:
+        def error(self, event: str, **kwargs: Any) -> None:
+            # 不等：截止就是現在，還沒決定就是 None。
+            decided_when_logged.append(pool.tickets[0].wait(time.monotonic()))
+            real_log.error(event, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_log, name)
+
+    monkeypatch.setattr(query_translation, "log", LogSpy())
+
+    with capture_logs() as logs:
+        value, translation = query_translation.translate_alongside(
+            NoDatabase(),  # type: ignore[arg-type]
+            DUMMY_SETUP,
+            ON,
+            "平台採用",
+            lambda: "original vector",
+        )
+        [job] = pool.jobs
+        left = job.result(timeout=10)
+    inner.shutdown(wait=True)
+
+    assert decided_when_logged == [False]
+    assert (value, translation.reason) == ("original vector", ErrorCode.QUERY_TRANSLATE_ERROR)
+    assert (left.reason, left.called) == (ErrorCode.QUERY_TRANSLATE_ERROR, False)
+    assert translations == []
+    # 被拒的那件不寫「翻譯：結束」（搜尋那一邊已經記了）。
+    assert [entry["outcome"] for entry in logs if entry["event"] == "翻譯：結束"] == []
+    assert [entry["outcome"] for entry in logs if entry["event"] == "檢索：翻譯"] == [
+        "query_translate_error"
+    ]
+
+
+class _FakeTime:
+    """只給 `query_translation` 用的時鐘（`monotonic` 由測試撥）。"""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+def test_confirmation_arriving_after_the_deadline_is_not_started(
+    monkeypatch: pytest.MonkeyPatch, fresh_cache: None
+) -> None:
+    """R5：送件拖過截止才回來成功時，工作在截止前沒收到確認 → 記 `query_translate_not_started`
+    （和「排到時已經過了截止」同一種），不碰資料庫、不翻；不是送件錯誤（`query_translate_error`）。
+    搜尋那一邊拿到、存進快取的也是這個代碼。"""
+    clock = _FakeTime()
+    monkeypatch.setattr(query_translation, "time", clock)
+    inner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-translate-late-submit")
+
+    class SlowSubmit:
+        def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Future[QueryTranslation]:
+            # 送件花的時間跨過截止：工作先開始、等不到確認就放棄，送件才回來。
+            clock.now = 10.0
+            future = inner.submit(fn, *args, **kwargs)
+            future.result(timeout=10)
+            return future
+
+    monkeypatch.setattr(query_translation, "_executor", SlowSubmit())
+    translations = _record_translations(monkeypatch)
+
+    with capture_logs() as logs:
+        value, translation = query_translation.translate_alongside(
+            NoDatabase(),  # type: ignore[arg-type]
+            DUMMY_SETUP,
+            ON,
+            "平台採用",
+            lambda: "original vector",
+        )
+    inner.shutdown(wait=True)
+
+    assert value == "original vector"
+    assert (translation.text, translation.reason, translation.called) == (
+        None,
+        ErrorCode.QUERY_TRANSLATE_NOT_STARTED,
+        False,
+    )
+    assert translations == []
+    assert [
+        (entry["outcome"], entry["called"]) for entry in logs if entry["event"] == "翻譯：結束"
+    ] == [("query_translate_not_started", False)]
+    assert [entry["outcome"] for entry in logs if entry["event"] == "檢索：翻譯"] == [
+        "query_translate_not_started"
+    ]
+    assert not [entry for entry in logs if entry["log_level"] == "error"]
+    cached = query_translation._CACHE.get("平台採用")
+    assert cached is not None
+    assert cached.reason is ErrorCode.QUERY_TRANSLATE_NOT_STARTED

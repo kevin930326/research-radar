@@ -23,6 +23,9 @@
   原文的向量重查、其他資料庫錯誤照舊丟出（H2'）；拒答、截斷晚到時記自己的代碼、不記晚到（N4）；
   全文查詢的參數鎖定檢索那一句（N6）；API 失敗翻頁逐頁比狀態碼與整份 JSON（N7）；失敗日誌每組斷言
   呼叫一次與預期的代碼（N8）。
+- Codex 複查二後補的：讀已發佈快照時的查詢逾時照丟、不重查（R1）；重查在第一個交易結束後才開始，
+  兩次之間換了已發佈快照時回應的快照與 `this_week` 用重查讀到的、viewer 兩次一樣、personal 範圍與
+  排除照樣擋（R2）。
 
 模型一律是假的（`FakeLlmProvider`／`GatedProvider`），prompt 用 repo 裡真的
 `prompts/query_translate/v1.md`（登記表照正式的）；查詢、翻譯、標題、向量都是測試自己編的。
@@ -34,6 +37,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -45,6 +49,7 @@ from structlog.testing import capture_logs
 
 import radar.repo.llm_ledger as llm_ledger
 import radar.repo.retrieval as retrieval_repo
+import radar.repo.snapshots as snapshots_repo
 import radar.services.llm_gateway as llm_gateway
 import radar.services.retrieval as retrieval_service
 from radar.adapters.fake import FakeLlmProvider
@@ -85,7 +90,7 @@ from radar.services.query_translation import (
 from radar.services.retrieval import MemberScope, RetrievalSetup, retrieve
 from tests.database import ROOT, TestDatabase
 from tests.integration.test_embeddings import CONFIG, NOW
-from tests.integration.test_paper_list_api import OUTSIDE, make_paper, put_in_library
+from tests.integration.test_paper_list_api import OUTSIDE, make_paper, make_snapshot, put_in_library
 from tests.integration.test_paper_search_api import Api
 from tests.integration.test_retrieval import (
     FAR,
@@ -220,8 +225,8 @@ def executor(monkeypatch: pytest.MonkeyPatch) -> Iterator[ThreadPoolExecutor]:
     query_translation.clear_translation_cache()
 
 
-def _no_pool() -> ThreadPoolExecutor:
-    raise AssertionError("不該建翻譯的執行緒")
+def _no_submit(*args: object, **kwargs: object) -> Any:
+    raise AssertionError("不該建翻譯的執行緒、送翻譯工作")
 
 
 @pytest.fixture
@@ -535,7 +540,7 @@ def test_off_is_exactly_the_old_search(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen = _spy_search_papers(monkeypatch)
-    monkeypatch.setattr(query_translation, "_pool", _no_pool)
+    monkeypatch.setattr(query_translation, "_submit", _no_submit)
     provider = replies()  # 一被呼叫就失敗（沒有準備回覆）
     off = _with(ON, query_translate=False, vector_query="both")
 
@@ -560,7 +565,7 @@ def test_english_query_is_not_translated(
     two_papers: dict[str, uuid.UUID],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(query_translation, "_pool", _no_pool)
+    monkeypatch.setattr(query_translation, "_submit", _no_submit)
     provider = replies()
 
     page = search(
@@ -1136,7 +1141,7 @@ def test_pool_refusing_the_job_searches_the_original(
 ) -> None:
     """H1：翻譯排不進執行緒池 → 搜尋照原文、結果和關著一樣，不丟錯、不呼叫模型。"""
     plain = search(owner, database, setup_with(retrieval=RETRIEVAL))
-    monkeypatch.setattr(query_translation, "_pool", _RefusingPool)
+    monkeypatch.setattr(query_translation, "_executor", _RefusingPool())
     provider = replies(fake_completion(ENGLISH))
 
     with capture_logs() as logs:
@@ -1268,7 +1273,7 @@ def test_off_embeds_the_original_once_per_search_without_a_second_vector(
     """M14：關著時（就算 `vector_query` 寫 english／both）每次搜尋、每一頁原文都只轉一次向量，
     `search_papers` 從沒收到 `extra_vector`，參數和原本的鍵一樣、全文腿用原文。"""
     seen = _spy_search_papers(monkeypatch)
-    monkeypatch.setattr(query_translation, "_pool", _no_pool)
+    monkeypatch.setattr(query_translation, "_submit", _no_submit)
     vectors = QueryVectors({ENGLISH: ENGLISH_VECTOR})
     provider = replies()
     pages = []
@@ -1677,3 +1682,192 @@ def test_both_without_extra_vector_never_retries(
 
     assert getattr(caught.value.orig, "sqlstate", None) == "57014"
     assert len(seen) == 1
+
+
+# --- Codex 複查二：只接檢索那一句的逾時（R1）、重查換快照與可見範圍（R2） ------------------------
+
+
+def test_both_timeout_while_reading_the_snapshot_still_raises(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    vector_papers: dict[str, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1：`both` 只有「兩個向量的那一句檢索 SQL」遇到查詢逾時才重查。讀已發佈快照時資料庫真的
+    丟 57014（同樣用 `statement_timeout`＋`pg_sleep`）→ 照舊往外丟：快照只讀一次、檢索 SQL 沒跑、
+    不記重查的 warning。"""
+    reads: list[str] = []
+    original = snapshots_repo.find_latest_published_snapshot
+
+    def timed_out(viewer: Any, connection: Any) -> Any:
+        reads.append("snapshot")
+        for statement in STATEMENT_TIMEOUT_SQL:
+            connection.execute(text(statement))
+        return original(viewer, connection)
+
+    monkeypatch.setattr(retrieval_service, "find_latest_published_snapshot", timed_out)
+    seen = _spy_search_papers(monkeypatch)
+    setup = setup_with(
+        QueryVectors({ENGLISH: ENGLISH_VECTOR}),
+        retrieval=_with(ON, vector_query="both"),
+        translation=translation_setup(replies(fake_completion(ENGLISH))),
+    )
+
+    with capture_logs() as logs, pytest.raises(OperationalError) as caught:
+        search(owner, database, setup)
+
+    assert getattr(caught.value.orig, "sqlstate", None) == "57014"
+    assert reads == ["snapshot"]
+    assert seen == []
+    assert not any(entry["event"].startswith("檢索：兩個向量的查詢逾時") for entry in logs)
+
+
+def test_both_retry_reads_the_new_snapshot_and_keeps_the_viewer_and_visibility(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    published: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2：`both` 兩個向量的 SQL 逾時後重查——
+
+    - 第一個交易完整結束（退回、連線還回）之後、重查的交易開始之前，另一條連線發佈新的快照、把幾篇
+      改成新快照的論文。回應的快照、`this_week` 用的快照 id 與結果都是重查那個交易讀到的（新的）；
+      第一次讀到的是舊的。
+    - `search_papers` 兩次收到的 viewer（位置參數）是同一個。
+    - 重查（只有原文的向量）照樣是 personal 範圍：別人的私人論文、被排除的、不在自己文獻庫的都不
+      出現，雖然它們的向量就是原文的向量、標題也有翻譯的字。
+    """
+    title = "Made-up platform adoption"  # 英文的全文檢索腿也找得到
+    mine_private = make_paper(
+        database, db, 1, snapshot_id=None, issn_l=OUTSIDE, origin=PaperOrigin.IMPORT, title=title
+    )
+    mine_tracked = make_paper(database, db, 2, snapshot_id=None, title=title)
+    mine_old = make_paper(database, db, 3, snapshot_id=published, title=title)
+    mine_excluded = make_paper(database, db, 4, snapshot_id=None, title=title)
+    theirs_private = make_paper(
+        database, db, 5, snapshot_id=None, issn_l=OUTSIDE, origin=PaperOrigin.IMPORT, title=CANARY
+    )
+    not_mine = make_paper(database, db, 6, snapshot_id=None, title=title)
+    for paper in (mine_private, mine_tracked, mine_old, mine_excluded):
+        put_in_library(database, owner.member_id, paper)
+    put_in_library(database, other.member_id, theirs_private)
+    execute(db, "UPDATE paper SET excluded_reason = 'erratum' WHERE id = %s", mine_excluded)
+    new_snapshot_papers = (mine_private, mine_tracked, mine_excluded, theirs_private, not_mine)
+    for paper in (*new_snapshot_papers, mine_old):
+        put_vector(db, paper, QUERY)
+
+    calls: list[tuple[Any, dict[str, Any]]] = []
+    original_search = retrieval_repo.search_papers
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        viewer = args[0] if args else kwargs["viewer"]
+        calls.append((viewer, dict(kwargs)))
+        if "extra_vector" in kwargs:
+            connection = args[1] if len(args) > 1 else kwargs["connection"]
+            for statement in STATEMENT_TIMEOUT_SQL:
+                connection.execute(text(statement))
+        return original_search(*args, **kwargs)
+
+    monkeypatch.setattr(retrieval_service, "search_papers", spy)
+
+    transactions: list[str] = []
+    switched: list[uuid.UUID] = []
+    at_switch: list[list[str]] = []
+    real_transaction = database.read_only_snapshot_transaction
+
+    def switch_snapshot() -> None:
+        new = make_snapshot(db, 2)
+        for paper in new_snapshot_papers:
+            execute(db, "UPDATE paper SET first_snapshot_id = %s WHERE id = %s", new, paper)
+        switched.append(new)
+
+    @contextmanager
+    def watched(**kwargs: Any) -> Iterator[Any]:
+        if calls and "extra_vector" in calls[-1][1] and not switched:
+            # 兩個向量的那一句已經被取消、這是重查的交易：先記下之前的交易都結束了沒，再換快照。
+            at_switch.append(list(transactions))
+            switch_snapshot()
+        transactions.append("enter")
+        try:
+            with real_transaction(**kwargs) as connection:
+                yield connection
+        finally:
+            # 真的交易已經退回或 commit、連線已經還回連線池。
+            transactions.append("exit")
+
+    monkeypatch.setattr(database, "read_only_snapshot_transaction", watched)
+    setup = setup_with(
+        QueryVectors({ENGLISH: ENGLISH_VECTOR}),
+        retrieval=_with(ON, vector_query="both"),
+        translation=translation_setup(replies(fake_completion(ENGLISH))),
+    )
+    this_week = PaperListFilters(scope=PaperListScope.PERSONAL, this_week=True)
+
+    with capture_logs() as logs:
+        page = retrieve(
+            owner,
+            database,
+            setup,
+            query=CHINESE,
+            scope=RetrievalScope.PERSONAL,
+            filters=this_week,
+            k=200,
+            offset=0,
+        )
+
+    [new] = switched
+    # 換快照時，第一個（被取消的）交易已經完整結束；重查是另一個交易。
+    assert at_switch == [["enter", "exit"]]
+    assert transactions == ["enter", "exit", "enter", "exit"]
+    first, retry = calls
+    assert first[0] is owner
+    assert retry[0] is owner
+    assert first[1]["current_snapshot_id"] == published
+    assert retry[1]["current_snapshot_id"] == new
+    assert "extra_vector" in first[1]
+    assert set(retry[1]) == ORIGINAL_KEYWORDS
+    assert retry[1]["scope"] is RetrievalScope.PERSONAL
+    assert retry[1]["filters"] == this_week
+    assert retry[1]["text_query"] == ENGLISH
+    assert page.snapshot is not None
+    assert page.snapshot.id == new
+    assert set(ids(page)) == {mine_private, mine_tracked}
+    for hidden in (mine_old, mine_excluded, theirs_private, not_mine):
+        assert hidden not in ids(page)
+    assert outcomes(logs, "檢索：兩個向量的查詢逾時，改用原文的向量重查") == [
+        "query_translate_both_query_timeout"
+    ]
+    assert "canary-5d2a91" not in repr(logs)
+
+    # 對照：新快照之後，`vector_query=original` 查到的就是這一頁（同一個快照、同樣的結果）；
+    # 別人自己的 personal 找得到那篇私人論文（證明擋下它的是可見範圍，不是向量或全文）。
+    original_setup = setup_with(
+        QueryVectors({ENGLISH: ENGLISH_VECTOR}),
+        retrieval=_with(ON, vector_query="original"),
+        translation=translation_setup(replies(fake_completion(ENGLISH))),
+    )
+    control = retrieve(
+        owner,
+        database,
+        original_setup,
+        query=CHINESE,
+        scope=RetrievalScope.PERSONAL,
+        filters=this_week,
+        k=200,
+        offset=0,
+    )
+    assert page == control
+    theirs = retrieve(
+        other,
+        database,
+        original_setup,
+        query=CHINESE,
+        scope=RetrievalScope.PERSONAL,
+        filters=this_week,
+        k=200,
+        offset=0,
+    )
+    assert ids(theirs) == [theirs_private]
