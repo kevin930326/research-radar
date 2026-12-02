@@ -44,23 +44,24 @@
    2. 預算檢查（正式程式一律傳 `BudgetGuard(...)`，新的架構測試 `tests/arch/test_paperless_budget_guard_wiring.py` 守著，規則和 `run_llm_job` 一樣）。
    3. 讀 `prompts/query_translate/v1.md`（雜湊登記）、算 `input_sha256`、組請求、估輸入 token。
    4. 截止時間已經過了就不建 run、不呼叫。
-   5. 建 `running` 的 `derivation_run`（`paper_id` NULL、`input_kind = 'query'`，遷移 0027）。
-   6. 呼叫 provider（不給工具、沒有 `output_schema`＝一般文字）。
+   5. 建 `running` 的 `derivation_run`（`paper_id` NULL、`input_kind = 'query'`，遷移 0027）。建完要呼叫前再看一次截止時間，過了就不呼叫，run 記 `query_translate_not_started`。
+   6. 呼叫 provider（不給工具、沒有 `output_schema`＝一般文字），收到回應那一刻記下時間。
    7. 記 `llm_call`（重用閘門既有的記帳函式，輸出與原始回應照其他工作的做法存，ADR-0030 決定 14）。
-   8. 模型晚於截止時間才回來 → run 記 `query_translate_late`；否則驗證輸出 → run 改 `succeeded` 或 `failed`（帶原因代碼）。
+   8. 收到回應那一刻已經過了截止時間 → run 記 `query_translate_late`（晚不晚看收到回應的時間，不看記完帳的時間）；否則驗證輸出 → run 改 `succeeded` 或 `failed`（帶原因代碼）。
+   9. 呼叫之後出了非預期的錯（記帳、驗證、改 run 的交易失敗等）：run 盡量改 `failed`（`llm_gateway_error`），入口回「失敗」而不丟錯，並保留「呼叫過」與已經記帳的費用（評估的統計才不會少算）。
 4. **`input_sha256` 照 ADR-0030 決定 5 的同一個函式算**（`domain/fingerprints.input_sha256`；區塊的文件類型 `query`、來源 `user_query`），不加 HMAC。
 5. **模型輸出當使用者輸入驗**（`domain/query_translation.validate_translation`，純函式），依序：只取第一行 → 去頭尾空白 → 不能是空的（`query_translate_empty`）→ 長度不超過 `query_max_length`（`query_translate_too_long`）→ 不能有控制字元與看不見的格式字元（沿用 `domain/member_text_characters` 的同一份清單；`query_translate_invalid_character`）→ 字母（Unicode 的 L 類）裡拉丁字母至少 4/5，而且至少一個（照抄中文、只有數字都不過；`query_translate_not_latin`）。驗過的字只當全文檢索腿與英文向量的查詢字：一律以參數帶進 SQL、不回給前端、不進日誌。
-6. **同時進行**（`services/query_translation.translate_alongside`）：翻譯丟進模組層級的執行緒池（最多 4 條，第一次要翻時才建），請求那條執行緒同時把原文轉成向量；做完後最多等到總時限（從丟出翻譯那一刻算），等不到就是 `query_translate_wait_timeout`、照原文繼續。翻譯那條執行緒自己也知道截止時間（閘門的 `deadline`）：排到時已經過了就不呼叫（`query_translate_not_started`），模型晚回來就記 `query_translate_late`（帳照記）。
+6. **同時進行**（`services/query_translation.translate_alongside`）：翻譯丟進模組層級的執行緒池（最多 4 條，第一次要翻時才建），請求那條執行緒同時把原文轉成向量；做完後最多等到總時限（從丟出翻譯那一刻算），等不到就是 `query_translate_wait_timeout`、照原文繼續，還沒開始的翻譯工作取消。翻譯那條執行緒自己也知道截止時間（閘門的 `deadline`）：排到時已經過了就不查預算、不借資料庫連線、不呼叫（`query_translate_not_started`），模型晚回來就記 `query_translate_late`（帳照記）。翻譯排不進執行緒池、或取結果時出了非預期的錯，也照原文繼續（`query_translate_error`）。api 收工時關執行緒池（還沒開始的取消、正在呼叫或記帳的做完）再關翻譯專用的 provider；worker 與 CLI 不變。
 7. **翻譯專用的 provider**：bootstrap 另建一個 `AnthropicLlmProvider`（同一個類別），單次逾時與含重試的總時限都取「現有設定」與「翻譯總時限」比較小的那個；重試次數與退避照 `RADAR_ANTHROPIC_*`，不調高。api 只有開關打開、而且有 `RADAR_ANTHROPIC_API_KEY` 時才建；打開但沒有金鑰 → 照常啟動、寫一筆只有變數名稱的警告，每次要翻都記 `query_translate_not_configured`、照原文搜尋（比照 Cloudflare 金鑰沒設的做法）。
 8. **翻譯結果怎麼用**：
    - 全文檢索腿：翻譯成功就一律用英文（換那條腿的輸入，不是第三條腿）；失敗用原文（＝原本的行為）。
-   - 向量腿：`original` 用原文的向量；`english` 用英文翻譯轉的向量；`both` 兩個都查，**在同一條向量腿裡**每篇取比較小的距離再排名、比下限，不改 RRF。英文的向量在翻譯回來之後才轉（額度、記帳走既有的 `embed_search_query`）；轉不成（額度用完、連不上）就退回原文的向量，日誌記 `query_translate_english_vector_unavailable`。
-9. **`both` 的 SQL**（`repo/retrieval.search_papers` 的 `extra_vector`）：`personal` 在撈出來的向量上直接算兩個距離取 `LEAST`；其他範圍兩個向量各走一次 HNSW 取前 N 名（兩個 `MATERIALIZED` 的 CTE，iterative scan 的設定和原本一樣），`UNION ALL` 後每篇取 `MIN(distance)`，再照（距離, 論文 id）取前 N 名。某篇照最小距離排得進前 N，它在那個向量自己的前 N 名裡一定也排得進，所以合起來不會漏（HNSW 本來就是近似搜尋的取捨照舊）。沒給 `extra_vector` 時 SQL 和原本一模一樣。執行計畫測試（`tests/integration/test_retrieval_two_vectors_plan.py`）證明兩個向量都用得到索引。
+   - 向量腿：`original` 用原文的向量；`english` 用英文翻譯轉的向量；`both` 兩個都查，**在同一條向量腿裡**每篇取比較小的距離再排名、比下限，不改 RRF。英文的向量在翻譯回來之後才轉（額度、記帳走既有的 `embed_search_query`）；向量腿權重是 0（沒有向量腿）時不轉。轉不成（任何一種錯誤：額度用完、連不上、寫帳的資料庫錯誤等）就退回原文的向量，日誌記 `query_translate_english_vector_unavailable`（加錯誤的類別名稱）。
+9. **`both` 的 SQL**（`repo/retrieval.search_papers` 的 `extra_vector`）：`personal` 在撈出來的向量上直接算兩個距離取 `LEAST`；其他範圍兩個向量各走一次 HNSW 取前 N 名（兩個 `MATERIALIZED` 的 CTE，iterative scan 的設定和原本一樣），`UNION ALL` 後每篇取 `MIN(distance)`，再照（距離, 論文 id）取前 N 名。某篇照最小距離排得進前 N，它和那個向量的距離一定也排得進那個向量自己的前 N 名，所以**距離比第 N 名近的**不會漏（HNSW 本來就是近似搜尋的取捨照舊）。例外是第 N 名剛好有好幾篇同距離：兩個候選查詢只照距離截斷，同距離的那幾篇誰被截掉不保證照論文 id，所以合起來的前 N 名在這個邊界上不一定和「全部照（距離, id）排」一樣。沒給 `extra_vector` 時 SQL 和原本一模一樣。執行計畫測試（`tests/integration/test_retrieval_two_vectors_plan.py`）證明兩個向量都用得到索引。
 10. **翻頁不重翻**：行程內的小快取，**最多 256 筆、每筆存活 10 分鐘**（一頁 20 篇，翻到第 5 頁大約一兩分鐘；10 分鐘夠翻完一次搜尋，又不會讓一次失敗擋太久）。鍵是行程內亂數當鑰匙的 HMAC（不存查詢原文），值只有翻譯或失敗代碼；**失敗也存**，存活期間同一句查詢都照原文，翻頁的排名才一致。存的是搜尋那一邊「最後用了什麼」（逾時就存逾時）。翻譯結果帶封條（同查詢向量的做法），`retrieve` 只收翻譯服務產生的。
 11. **失敗一律照原文繼續**，API 不回錯誤、回應形狀不變（`openapi.json` 沒變）。每一種失敗都有一個結果代碼：
-    - **建了 run 之後**（記在 `derivation_run.failure_reason`）：`llm_timeout`、`llm_rate_limited`、`llm_server_error`、`llm_connection_error`、`llm_configuration`（這五種沒有 `llm_call`）；`llm_refusal`、`llm_truncated`、`llm_malformed_response`、`llm_invalid_request`、`llm_output_unstorable`、`query_translate_empty`、`query_translate_too_long`、`query_translate_invalid_character`、`query_translate_not_latin`、`query_translate_late`（模型有回應的記 `llm_call`）；非預期的錯誤記 `llm_gateway_error`。
-    - **建 run 之前就停下**（不寫 run，**只在日誌看得到次數**，事件「翻譯：結束」與「檢索：翻譯」的 `outcome`）：`query_translate_budget_deferred`（全域熔斷或 `query_translate` 自己的預算）、`cloud_blocked_*`（放行擋下）、`query_translate_not_configured`（沒有金鑰）、`query_translate_misconfigured`（`models.yaml` 沒有這個工作、prompt 檔或登記不對）、`query_translate_not_started`、`llm_input_too_large`、`query_translate_error`（非預期的錯誤）。
-    - **只在搜尋那一邊**：`query_translate_wait_timeout`（搜尋不等了；翻譯那條執行緒照樣做完並自己記 run）、`query_translate_english_vector_unavailable`（翻譯成功、英文向量轉不成）。
+    - **建了 run 之後**（記在 `derivation_run.failure_reason`）：`query_translate_not_started`（建完 run 才過了截止時間，沒呼叫）、`llm_timeout`、`llm_rate_limited`、`llm_server_error`、`llm_connection_error`、`llm_configuration`（這六種沒有 `llm_call`）；`llm_refusal`、`llm_truncated`、`llm_malformed_response`、`llm_invalid_request`、`llm_output_unstorable`、`query_translate_empty`、`query_translate_too_long`、`query_translate_invalid_character`、`query_translate_not_latin`、`query_translate_late`（模型有回應的記 `llm_call`）；非預期的錯誤記 `llm_gateway_error`。
+    - **建 run 之前就停下**（不寫 run，**只在日誌看得到次數**：數事件「翻譯：結束」的 `outcome`，每真的跑一次翻譯寫一筆；不要數「檢索：翻譯」，它每次搜尋與翻頁都寫一筆、快取命中也算，會重複算同一次失敗）：`query_translate_budget_deferred`（全域熔斷或 `query_translate` 自己的預算）、`cloud_blocked_*`（放行擋下）、`query_translate_not_configured`（沒有金鑰）、`query_translate_misconfigured`（`models.yaml` 沒有這個工作、prompt 檔或登記不對）、`query_translate_not_started`、`llm_input_too_large`、`query_translate_error`（非預期的錯誤）。
+    - **只在搜尋那一邊**：`query_translate_wait_timeout`（搜尋不等了；翻譯那條執行緒照樣做完並自己記 run；數「檢索：翻譯」裡 `cached` 是 false 的）、`query_translate_english_vector_unavailable`（翻譯成功、英文向量轉不成；它自己的警告事件，一次搜尋或翻頁一筆）。
 12. **評估**（`radar eval search --variant`）：加兩個鍵 `query_translate=on|off`、`vector_query=original|english|both`，可以和既有的鍵組合；沒給時照 `retrieval.yaml`。有任何一組打開翻譯時，有中日韓文字的 `search` 題**一題只翻一次**（在交易外、照第一個打開翻譯的組的設定），打開翻譯的各組共用；英文翻譯的向量也照「每段不同的指示文字只轉一次」共用。報告開頭印要翻幾題、呼叫模型幾次、成功幾次、失敗幾次（照代碼）、帳本記的費用；**報告與日誌不印翻譯結果與題目文字**。`eval_run.settings` 記這兩個鍵（布林存布林、`vector_query` 存它的值）。評估打開翻譯但沒有金鑰 → 退出碼 1、不評估。
 13. **日誌**只記長度、有沒有中文、結果代碼、有沒有呼叫模型、是不是快取；不記查詢字與翻譯。
 
@@ -75,9 +76,13 @@
 
 - **帳本會存翻譯結果與原始回應**（`llm_call.output_text`、`raw_response`；資料庫裡，只有擁有者與系統讀得到），照 ADR-0030 決定 14 的既有做法；不進日誌、不進評估報告。`input_sha256` 照 ADR-0030 決定 5，短查詢理論上可以用字典反推；要不要改成不存或改用 HMAC 是改那兩條決定的範圍，主對話交給 Kevin 決定。
 - **建 run 之前就停下的失敗只在日誌看得到次數**：AD-8 的順序是「放行 → 預算 → prompt → 寫 run → 呼叫」，在預算或放行那一步寫一筆 `failed` 的 run 等於改這個順序。日誌沒有長期保存，要數這幾種得在日誌還在時數。
-- **帳本與搜尋可能對不上**：搜尋那一邊在總時限到時就不等了（`query_translate_wait_timeout`），翻譯那條執行緒的截止判斷是「模型回來那一刻有沒有超過截止時間」。模型剛好在截止前一點點回來、記帳與收尾的幾毫秒跨過截止，帳上會是 `succeeded`，搜尋卻已經用了原文。這種時候快取存的是「逾時」，同一句查詢 10 分鐘內都照原文。
-- **晚到的回答照樣花錢**：搜尋不等了，模型的費用照記（`query_translate_late`）；呼叫不會被取消（同步 SDK 沒有取消）。翻譯專用 provider 的總時限不超過翻譯的總時限，所以多花的時間有上限。
-- **`english`／`both` 多一次 Workers AI 呼叫**：每次中文搜尋多用一次查詢向量的額度與記帳（`api_call` 多一筆），而且這一次在翻譯回來之後才轉（不能同時跑），反應時間多一次 Workers AI 往返。預設 `original` 不多這一次。
+- **帳本與搜尋可能對不上**：搜尋那一邊在總時限到時就不等了（`query_translate_wait_timeout`），翻譯那條執行緒的截止判斷是「收到模型回應那一刻有沒有超過截止時間」（不看記完帳的時間，帳本的交易慢不算模型晚）。模型剛好在截止前一點點回來、記帳與收尾的幾毫秒跨過截止，帳上會是 `succeeded`，搜尋卻已經用了原文。這種時候快取存的是「逾時」，同一句查詢 10 分鐘內都照原文。
+- **晚到的回答照樣花錢**：搜尋不等了，模型的費用照記（`query_translate_late`）；呼叫不會被取消（同步 SDK 沒有取消）。翻譯專用 provider 的總時限不超過翻譯的總時限，所以多花的時間有上限。這個總時限是建 provider 時給的固定值（Anthropic adapter 沒有「這一次最多用幾秒」的參數），不扣掉排隊、查預算、建 run 已經用掉的時間；要每次嘗試只用剩下的時間得改 adapter 的介面，這一輪不改，只在呼叫前再看一次截止時間。
+- **`english`／`both` 多一次 Workers AI 呼叫**：每次中文搜尋多用一次查詢向量的額度與記帳（`api_call` 多一筆），而且這一次在翻譯回來之後才轉（不能同時跑），反應時間多一次 Workers AI 往返。預設 `original` 不多這一次。**這一次的等待沒有限制在翻譯的總時限內**：Workers AI 的 adapter 只有建立時給的總時限（`embeddings.yaml` 的 `query_request`，3 秒），沒有「這一次最多用幾秒」的參數；要讓英文向量只用剩下的時間得改 adapter 的介面，這一輪不改。最壞情況搜尋多等一段完整的查詢向量時限，打開 `english`／`both` 前要量反應時間。
+- **`english`／`both` 每一頁都重轉英文向量**：快取只存翻譯，不存英文向量（原文的向量本來也是每頁重轉）。第一頁英文向量轉成功、下一頁轉不成（限流、額度剩不多）時，那一頁退回原文的向量，排名可能和第一頁對不起來，位移分頁可能重複或漏列。原文路徑遇到同樣的情況是整頁回錯誤，退回原文比較溫和；打開 `english`／`both` 前由 Kevin 量。
+- **`both` 的 SQL 遇到資料庫逾時，搜尋回錯誤**：`both` 多查一次 HNSW 與一句兩個向量的 SQL，比原本重；遇到資料庫逾時和現在原文搜尋的那一句 SQL 逾時是同一類（現在也是回錯誤），不是翻譯失敗，所以不退回、不重試。`both` 預設不開，打開前要量查詢時間。
+- **同一句查詢同時進來會各翻一次**：快取在第一個翻譯回來之後才有，兩個人在同一瞬間搜同一句時兩邊都沒命中、各自呼叫模型，後回來的覆蓋快取。實驗室規模很少發生；代價是多一次約萬分之一美元，翻頁的排名可能換一次。不做「共用進行中的工作」（要多一套同步機制）。
+- **第一行合格、後面的行存不進資料庫時整個翻譯放棄**：閘門先看整段回覆能不能存進 `text` 欄位，存不進（只有 NUL 之類的字元）就記 `llm_output_unstorable`（ADR-0030 決定 14 照舊），不再取第一行。機率極低，放棄＝照原文，是安全的方向。
 - **記憶體快取**：只在單一行程、重啟就清空；不同的 api 行程各有各的（現在只有一個）。失敗也存，所以一次逾時會讓同一句查詢 10 分鐘內都照原文；換到的是翻頁一致與不重複花錢。快取鍵是行程內亂數的 HMAC，離開行程就對不回查詢字。
 - **執行緒池與連線池**：api 的連線池 8 條、不多開（`max_overflow=0`）。一次中文搜尋最多同時用 2 條（請求那條轉向量時寫 `api_call`、翻譯那條每一步一個短交易）；兩邊都不會拿著連線等對方（請求那條等翻譯時沒有開著交易，翻譯那條呼叫模型時也沒有開著交易），所以不會互等。翻譯最多 4 條執行緒，最多占 4 條連線，搜尋自己的讀取永遠有連線。評估是 CLI（連線池 2 條），翻譯在主執行緒、交易外依序跑，不另開執行緒。
 - **api 行程打開翻譯會載入 Anthropic SDK**：峰值 RSS 約多 48 MB（ADR-0029 量的數字），api 的 `mem_limit` 是 350 MB。關著時不載入（既有測試 `test_api_process_does_not_load_the_anthropic_sdk` 守著 import 時不載入，新的 unit 測試守著關著時不建 provider）。打開前要在正式主機量一次 api 的記憶體。
