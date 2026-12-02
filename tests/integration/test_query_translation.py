@@ -29,6 +29,7 @@ from typing import Any
 import pytest
 from structlog.testing import capture_logs
 
+import radar.repo.retrieval as retrieval_repo
 import radar.services.llm_gateway as llm_gateway
 import radar.services.retrieval as retrieval_service
 from radar.adapters.fake import FakeLlmProvider
@@ -66,7 +67,7 @@ from radar.services.query_translation import (
     QueryTranslationSetup,
     translate_query,
 )
-from radar.services.retrieval import RetrievalSetup, retrieve
+from radar.services.retrieval import MemberScope, RetrievalSetup, retrieve
 from tests.database import ROOT, TestDatabase
 from tests.integration.test_embeddings import CONFIG, NOW
 from tests.integration.test_paper_list_api import OUTSIDE, make_paper, put_in_library
@@ -149,7 +150,7 @@ def search(
     setup: RetrievalSetup,
     query: str = CHINESE,
     *,
-    scope: RetrievalScope = RetrievalScope.TRACKED,
+    scope: MemberScope = RetrievalScope.TRACKED,
     k: int = 200,
     offset: int = 0,
 ) -> RetrievalPage:
@@ -481,7 +482,7 @@ def test_missing_setup_prompt_or_model_task_is_misconfiguration_without_rows(
 
 def _spy_search_papers(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     seen: list[dict[str, Any]] = []
-    original = retrieval_service.search_papers
+    original = retrieval_repo.search_papers
 
     def spy(viewer: Any, connection: Any, **kwargs: Any) -> Any:
         seen.append(kwargs)
