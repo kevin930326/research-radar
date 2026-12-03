@@ -144,7 +144,13 @@ test.describe("home page", () => {
     expect(await homeHeading(page).evaluate((element) => [element.getBoundingClientRect().width, element.getBoundingClientRect().height])).toEqual([1, 1]);
     await expect(block(page, "search").locator("h1")).toHaveCount(0);
     await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(2);
+    // 「找論文」那一區也有 h2，只給螢幕報讀器（Kevin 2026-12-04 決定 B 乙）：在那一區裡、是那一區的名稱、畫面上 1×1。
+    const searchHeading = block(page, "search").getByRole("heading", { level: 2, name: text("search:search.page.title") });
+    await expect(searchHeading).toHaveCount(1);
+    expect(await searchHeading.evaluate((element) => [element.getBoundingClientRect().width, element.getBoundingClientRect().height])).toEqual([1, 1]);
+    await expect(page.getByRole("region", { name: text("search:search.page.title") })).toHaveAttribute("data-home-block", "search");
     await expect(page.locator("main h2")).toHaveText([
+      text("search:search.page.title"),
       text("home:home.library.title"),
       `${text("home:home.start.titleLead")}${text("home:home.start.titleRest")}`,
       text("home:home.data.title"),
@@ -168,6 +174,7 @@ test.describe("home page", () => {
     await expect(library.getByRole("link")).toHaveCount(0);
     await expect(library.locator("[data-library-count]")).toHaveCount(0);
     await expect(page.locator("main h2")).toHaveText([
+      text("search:search.page.title"),
       `${text("home:home.start.titleLead")}${text("home:home.start.titleRest")}`,
       text("home:home.library.title"),
       text("home:home.data.title"),
@@ -302,8 +309,8 @@ test.describe("home page", () => {
     await expect(errorBar(block(page, "data"))).toHaveCount(0);
     await expect(block(page, "start").locator("button[data-topic]")).toHaveCount(6);
     await expect(reading(page, "total").locator("[data-reading-number]")).toBeVisible();
-    // 還不知道文獻庫有沒有論文：照空的排（兩步在上面）。
-    await expect(page.locator("main h2").first()).toHaveText(`${text("home:home.start.titleLead")}${text("home:home.start.titleRest")}`);
+    // 還不知道文獻庫有沒有論文：照空的排（兩步在上面；第一個 h2 是「找論文」那一區只給螢幕報讀器的標題）。
+    await expect(page.locator("main h2").nth(1)).toHaveText(`${text("home:home.start.titleLead")}${text("home:home.start.titleRest")}`);
     // 「重新整理」只重讀那一塊：前後比較送出的請求，只多一個文獻庫的讀取（審查 O-M5）。
     apiMock.library = "ok";
     let before = apiMock.requests.length;
@@ -525,7 +532,7 @@ test.describe("home page", () => {
     const library = block(page, "library");
     await expect(library.locator("[data-library-empty]")).toBeVisible();
     const steps = `${text("home:home.start.titleLead")}${text("home:home.start.titleRest")}`;
-    const order = [steps, text("home:home.library.title"), text("home:home.data.title")];
+    const order = [text("search:search.page.title"), steps, text("home:home.library.title"), text("home:home.data.title")];
     await expect(page.locator("main h2")).toHaveText(order);
     await chip(page, "erp").click();
     const target = expectedRows(apiMock.listRows, "topic=erp&has_abstract=true")[0]!.row;

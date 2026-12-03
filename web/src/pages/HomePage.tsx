@@ -51,6 +51,8 @@ const SECTION_CLASS =
   "border-t border-hairline pt-[30px] split:grid split:grid-cols-[200px_minmax(0,1fr)] split:items-start split:gap-x-[40px] split:pt-[44px] wide:grid-cols-[300px_minmax(0,1fr)] wide:gap-x-16";
 const HEADING_CLASS = "font-title-zh text-section-title-zh leading-150 text-text-primary max-split:text-s21";
 const BAR_CLASS = "max-w-full bg-hairline";
+/** 「找論文」那一區只給螢幕報讀器的 h2 的 id（區塊用它當名稱）。 */
+const SEARCH_HEADING_ID = "home-search-heading";
 /** 數字的連結（設計稿 a.num：字色不變、滑過才有底線）。看得到的是數字，可點範圍至少 44×44（ADR-0037），負外距抵掉。 */
 const NUMBER_LINK_CLASS =
   "-mx-[12px] -my-[4px] inline-block min-w-tap-target px-[12px] py-[4px] text-text-primary no-underline decoration-1 underline-offset-[6px] hover:underline max-split:-my-[10px] max-split:py-[10px]";
@@ -145,7 +147,11 @@ export function HomePage({ memberId, paused = false, onSearch, onSignedOut, onMe
       <h1 data-page-heading className="sr-only">
         {t("home.page.title")}
       </h1>
-      <section data-home-block="search" aria-label={ts("search.page.title")}>
+      {/* 「找論文」這一區的第二層標題只給螢幕報讀器，畫面不變（Story 4.5「區塊標題從第二層開始」；Kevin 2026-12-04 決定 B 乙）。 */}
+      <section data-home-block="search" aria-labelledby={SEARCH_HEADING_ID}>
+        <h2 id={SEARCH_HEADING_ID} className="sr-only">
+          {ts("search.page.title")}
+        </h2>
         <SearchBox
           variant="home"
           query={undefined}
