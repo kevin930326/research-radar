@@ -288,7 +288,7 @@ test.describe("desktop nav bar", () => {
     await page.waitForTimeout(800);
     await expect(page.locator("header")).toBeVisible();
     release();
-    await expect(page.locator("h1")).toHaveText(TEXT["search:search.page.title"]);
+    await expect(page.locator("h1")).toHaveText(TEXT["home:home.page.title"]);
   });
 
   test("logout success goes to the login page; the back button there needs signing in again", async ({ page }) => {

@@ -65,10 +65,9 @@ export const MISSING_PATH = "/no/such/page";
 
 export const SITES: Site[] = [
   // /login 是登入頁（Story 3.5），不用登入；其他頁要登入（測試裡由 api-mock.ts 回「已登入」）。
-  // / 是系統首頁（Story 4.5）：還沒放進這份清單——security.spec.ts 本來就另外檢查 /，放進來測試標題會重複、整套跑不起來
-  // （要改 security.spec.ts，不在准改清單；epic-4h D 決定紀錄的停下項）。/search 是找論文（Story 3.14）。
+  // / 是系統首頁（Story 4.5）。/search 是找論文（Story 3.14）。
   // /library 是我的文獻庫（Story 3.17）。/coverage 是資料涵蓋範圍（Story 3.15，兩站都有）。
-  { name: "member", baseURL: MEMBER_URL, pages: ["/search", "/library", "/notice", "/coverage", "/login", ...PAPER_PAGES] },
+  { name: "member", baseURL: MEMBER_URL, pages: ["/", "/search", "/library", "/notice", "/coverage", "/login", ...PAPER_PAGES] },
   // 示範站：/papers 是論文清單（Story 3.14 示範站，讀 fixtures/demo-preview 的範例匯出）；/papers/<ID> 是論文頁
   // （Story 3.9，上面幾篇）。首頁（Epic 13）還沒做，其他網址是「找不到這一頁」。
   { name: "demo", baseURL: DEMO_URL, pages: ["/papers", "/coverage", ...DEMO_PAPER_PAGES] },

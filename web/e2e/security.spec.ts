@@ -4,7 +4,7 @@ import { SECURITY_HEADERS } from "./expected.ts";
 import { expect, test } from "./fixtures.ts";
 
 for (const site of SITES) {
-  for (const path of ["/", ...site.pages, MISSING_PATH]) {
+  for (const path of [...new Set(["/", ...site.pages]), MISSING_PATH]) {
     test(`${site.name} ${path}: document carries the site-wide security headers`, async ({ page }) => {
       const response = await page.goto(`${site.baseURL}${path}`);
       expect(response).not.toBeNull();
