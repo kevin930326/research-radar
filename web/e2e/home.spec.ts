@@ -6,6 +6,8 @@
 // 審查後修正（fix1）補：409 換人（讀取、第二步清單、第二步加入）、各區塊 401 只跳一次、重新整理只重讀那一塊、第二步加入後
 // 「我的文獻庫」跟著更新而位置不變、研究問題不在找論文與我的文獻庫、文獻庫 4 篇以上、找論文不能自己加「有摘要」、
 // 模型文字與查詢字只當純文字、首頁沒有 AR-67 不放的入口。
+// Codex 補審後（D-fix3）補：第二步 409 之後、「我是誰」回來之前取消或換領域也不露出上一位的文獻庫；加入後重讀文獻庫失敗時
+// 只有那一區顯示訊息條、按「重新整理」恢復；主控台檢查也比對研究問題的原始字。
 import { fileURLToPath } from "node:url";
 
 import type { Page } from "@playwright/test";
@@ -220,8 +222,8 @@ test.describe("home page", () => {
     // 不是標籤的 <、&、# 原樣顯示，也沒有子元素。
     await expect(rows(page).nth(2).locator("[data-ai-text]")).toHaveText(QUESTIONS.symbols);
     await expect(rows(page).nth(2).locator("[data-ai-text] *")).toHaveCount(0);
-    // 主控台沒有印出研究問題。
-    for (const question of [QUESTIONS.html, QUESTIONS.htmlPlain, QUESTIONS.symbols, QUESTIONS.markdownPlain]) {
+    // 主控台沒有印出研究問題：原始的字（帶 ** 的）與顯示出來的字都不行（D 補審 #13a）。
+    for (const question of [QUESTIONS.markdown, QUESTIONS.html, QUESTIONS.htmlPlain, QUESTIONS.symbols, QUESTIONS.markdownPlain]) {
       expect(logged.filter((line) => line.includes(question))).toEqual([]);
     }
     // 展開第二步只讀清單，不為每篇另外讀論文頁（決定第 1 點；審查 G-t2-M1）。
@@ -548,6 +550,46 @@ test.describe("home page", () => {
     await expect(library.locator("[data-library-row]")).toHaveCount(0);
     await expect(page.locator("main h2")).toHaveText(order);
   });
+
+  // D 補審 #4：react-query 重讀失敗時留著上一次的資料（空的），不能一邊「已加入」一邊「還沒有論文」、又沒有「重新整理」。
+  test("step 2 add succeeds but re-reading my library fails: only my library shows the bar, and retrying it shows the new count", async ({ page, apiMock }) => {
+    apiMock.libraryIds = [];
+    await openHome(page);
+    const library = block(page, "library");
+    await expect(library.locator("[data-library-empty]")).toBeVisible();
+    await chip(page, "erp").click();
+    const erp = expectedRows(apiMock.listRows, "topic=erp&has_abstract=true");
+    await expect(rows(page)).toHaveCount(erp.length);
+    await expect(block(page, "data").locator("[data-reading]")).toHaveCount(3);
+    const target = erp[0]!.row;
+    const row = block(page, "start").locator(`[data-paper-row='${target.id}']`);
+    apiMock.library = "failed";
+    const added = nextAnswer(page, "PUT", "/api/v1/library/");
+    const reread = nextAnswer(page, "GET", "/api/v1/library");
+    const listReread = nextAnswer(page, "GET", "/api/v1/papers?");
+    await row.locator("[data-library='add']").click();
+    expect(await added).toEqual({ expected: A.member_id, status: 200 });
+    expect(await reread).toEqual({ expected: A.member_id, status: 500 });
+    expect((await listReread).status).toBe(200);
+    await expect(row.locator("[data-library='added']")).toBeVisible();
+    // 只有「我的文獻庫」有訊息條：不留空的那一句、也沒有篇數；兩步與資料現況照舊。
+    await expect(errorBar(library)).toBeVisible();
+    await expect(library.locator("[data-library-empty]")).toHaveCount(0);
+    await expect(library.locator("[data-library-count]")).toHaveCount(0);
+    await expect(errorBar(block(page, "start"))).toHaveCount(0);
+    await expect(errorBar(block(page, "data"))).toHaveCount(0);
+    await expect(rows(page)).toHaveCount(erp.length);
+    await expect(block(page, "data").locator("[data-reading]")).toHaveCount(3);
+    // 「重新整理」只重讀這一區，讀到之後是新的篇數與最近加入。
+    apiMock.library = "ok";
+    const before = apiMock.requests.length;
+    await library.getByRole("button", { name: text("common:states.loadFailed.action") }).click();
+    await expect(library.locator("[data-library-count] a")).toHaveText("1");
+    await expect(library.locator("[data-library-row]")).toHaveCount(1);
+    await expect(library.locator("[data-library-row]").getByRole("link", { name: target.title })).toHaveAttribute("href", `/papers/${target.id}`);
+    await expect(errorBar(library)).toHaveCount(0);
+    expect(pathsSince(apiMock, before)).toEqual(["/api/v1/library"]);
+  });
 });
 
 // 登入過期（401）：五個讀取（文獻庫、第二步清單、顯示名稱、計數方塊、本週新增）任一個回 401 → 回登入頁、帶 next=/ 與 expired，
@@ -702,6 +744,56 @@ test.describe("home page: another tab signs in as someone else (409, ADR-0055)",
     }
     await expect(libraryRow(page, bOnly)).toBeVisible();
     await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(1);
+    for (const id of aIds) await expect(libraryRow(page, id)).toHaveCount(0);
+    expect(idsOf(state, B.member_id)).toEqual([bOnly]);
+  });
+
+  // D 補審 #1：第二步回 409 之後、「我是誰」回來之前取消領域（或換一個），第二步的查詢換了鍵、沒有 409；
+  // 這時也不能露出快取裡甲的「我的文獻庫」（篇數、標題）與第二步的列。
+  test("after step 2's 409 and before 'who am I' answers, cancelling or changing the topic never brings back A's library", async ({ page, apiMock: state }) => {
+    const aIds = idsOf(state, A.member_id);
+    expect(aIds.length).toBeGreaterThan(0);
+    const aTitles = aIds.map((id) => ROWS.find((entry) => entry.row.id === id)!.row.title);
+    const bOnly = ROWS.find((entry) => !aIds.includes(entry.row.id))!.row.id;
+    libraryOf(state, B.member_id).items = [{ id: bOnly, addedAt: "2026-11-01T00:00:00.000Z" }];
+    await openHome(page);
+    const library = block(page, "library");
+    await expect(library.locator("[data-library-row]")).toHaveCount(aIds.length);
+    await expect(library.locator("[data-library-count] a")).toHaveText(String(aIds.length));
+    state.member = B;
+    const [meGate, releaseMe] = gate();
+    state.meGate = meGate;
+    const meAsked = state.requests.filter((request) => request.path === "/api/v1/me").length;
+    const noAOnScreen = async () => {
+      await expect(library.locator("[data-library-row]")).toHaveCount(0);
+      await expect(library.locator("[data-library-count]")).toHaveCount(0);
+      await expect(library.locator("[data-state='loading']")).toBeVisible();
+      for (const title of aTitles) await expect(page.getByText(title, { exact: true })).toHaveCount(0);
+      await expect(rows(page)).toHaveCount(0);
+    };
+    try {
+      const read = nextAnswer(page, "GET", "/api/v1/papers?");
+      await chip(page, "erp").click();
+      expect(await read).toEqual({ expected: A.member_id, status: 409 });
+      await expect.poll(() => state.requests.filter((request) => request.path === "/api/v1/me").length).toBeGreaterThan(meAsked);
+      await noAOnScreen();
+      // 再點一次同一個領域：取消（第二步沒有內容），「我的文獻庫」還是骨架。
+      await chip(page, "erp").click();
+      await expect(chip(page, "erp")).toHaveAttribute("aria-pressed", "false");
+      await noAOnScreen();
+      // 換一個領域：第二步是骨架，「我的文獻庫」還是骨架。
+      await chip(page, "supply_chain").click();
+      await expect(chip(page, "supply_chain")).toHaveAttribute("aria-pressed", "true");
+      await expect(block(page, "start").locator("[data-step='2'] [data-state='loading']")).toBeVisible();
+      await noAOnScreen();
+    } finally {
+      state.meGate = null;
+      releaseMe();
+    }
+    // 放開之後整頁換成乙。
+    await expect(libraryRow(page, bOnly)).toBeVisible();
+    await expect(library.locator("[data-library-row]")).toHaveCount(1);
+    await expect(library.locator("[data-library-count] a")).toHaveText("1");
     for (const id of aIds) await expect(libraryRow(page, id)).toHaveCount(0);
     expect(idsOf(state, B.member_id)).toEqual([bOnly]);
   });

@@ -37,8 +37,8 @@ import { externalUrl, formatCount } from "./paper-format";
 //   篇數用計數方塊（/cube，和資料涵蓋範圍同一份）與「本週新增」的清單總篇數，不另開首頁專用的端點。
 // - 每個區塊各自載入、各自出錯：載入中是那一區自己的骨架，錯誤只有那一區顯示「沒有載入成功」＋「重新整理」。
 // - 任何一個 API 回 401：照登入過期處理（路由清快取、回登入頁）；成員專屬的讀取回 409：照「發現換人」處理（ADR-0055）。
-//   換人進行中（paused）或有成員專屬的讀取回 409 還沒處理完：「我的文獻庫」與第二步都畫骨架，不留上一位的資料
-//   （ADR-0055「讀取 409 期間清單是骨架」；審查 G-s1-H）。
+//   換人進行中（paused）或這一頁看過成員專屬的讀取回 409（到重新掛上為止）：「我的文獻庫」與第二步都畫骨架，不留上一位的資料
+//   （ADR-0055「讀取 409 期間清單是骨架」；審查 G-s1-H、D 補審 #1）。
 // 「看完整趨勢」、小趨勢圖、上傳區、問答、關係排行表照 AR-67 不放。
 
 /** 第一步的六個領域（決定第 7 點；順序照設計稿）。 */
@@ -113,8 +113,12 @@ export function HomePage({ memberId, paused = false, onSearch, onSignedOut, onMe
     void onMemberChanged();
   }, [memberChanged, onMemberChanged]);
 
-  // 換人進行中，或成員專屬的讀取回 409 還沒處理完（路由還沒換成新的人重新掛上）：成員專屬的區塊畫骨架（ADR-0055）。
-  const switching = paused || memberChanged !== "";
+  // 換人進行中，或成員專屬的讀取回過 409（路由還沒換成新的人重新掛上）：成員專屬的區塊畫骨架（ADR-0055）。
+  // 看過一次 409 就記住，直到這一頁因 key 重新掛上（換人流程做完一定會 noteMemberSwap 或回登入頁）：只看目前訂閱的查詢的話，
+  // 「我是誰」回來之前取消或換領域，第二步的查詢換了鍵、沒有 409，快取裡上一位的「我的文獻庫」會又出現（D 補審 #1）。
+  const [sawMemberChanged, setSawMemberChanged] = useState(false);
+  if (!sawMemberChanged && memberChanged !== "") setSawMemberChanged(true);
+  const switching = paused || sawMemberChanged || memberChanged !== "";
   const libraryData = !switching && library.data?.kind === "found" ? library.data.list : null;
   // 文獻庫有論文：「我的文獻庫」排在「還沒有題目？」上面（決定第 4 點）。第一次讀到時定下，之後加入、移出、重讀都不換位置
   // （審查 O-H1；換了人是整頁重新掛上，會重新定）。還沒讀到時照空的排。
@@ -200,7 +204,7 @@ function Skeleton({ bars }: { bars: readonly (readonly [number, number])[] }) {
   );
 }
 
-/** 重讀失敗的查詢。只有「重新整理」會呼叫（訊息條只在沒有資料的讀取失敗、或計數方塊算不出時出現）。 */
+/** 重讀失敗的查詢。只有「重新整理」會呼叫（訊息條只在沒有資料的讀取失敗、「我的文獻庫」的任何讀取失敗、或計數方塊算不出時出現）。 */
 function retry(queries: readonly UseQueryResult<unknown>[]) {
   for (const query of queries) {
     if (query.isError) void query.refetch();
@@ -417,7 +421,8 @@ function LibraryBlock({ query, switching }: { query: UseQueryResult<LibraryListR
   if (switching) {
     // 換人進行中：不顯示上一位的篇數與論文（ADR-0055）。
     body = <Skeleton bars={LIBRARY_SKELETON} />;
-  } else if (query.isError && data === null) {
+  } else if (query.isError) {
+    // 讀取失敗，包含加入或移出之後的重讀失敗（react-query 還留著上一次的資料）：不留舊的篇數與最近加入，顯示訊息條讓人重讀這一區（D 補審 #4）。
     body = <BlockError onRetry={() => retry([query])} />;
   } else if (data === null) {
     body = <Skeleton bars={LIBRARY_SKELETON} />;
