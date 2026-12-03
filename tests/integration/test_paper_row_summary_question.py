@@ -357,6 +357,10 @@ def test_invalid_text_is_rejected_the_same_way_as_the_paper_page(
         library = _send(api, "/api/v1/library")
     assert [page.status_code, listed.status_code, library.status_code] == [500, 500, 500]
     assert [entry["event"] for entry in logs].count("請求失敗") == 3
+    # 失敗的日誌也不帶這一筆中文重點的任何文字（同列的方法、被拒的研究問題）。
+    logged = repr(logs)
+    for value in ("問卷調查", NBSP, repr(NBSP)[1:-1]):
+        assert value not in logged, value
 
 
 def test_statement_count_does_not_grow_with_the_page(
