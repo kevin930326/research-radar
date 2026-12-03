@@ -101,8 +101,8 @@ export function SearchBox({
             className="h-tap-target min-w-[0px] flex-1 bg-transparent p-[0px] text-s19 leading-150 tracking-002 text-text-primary placeholder:text-text-tertiary split:text-s22"
           />
           {text === "" ? null : (
-            // 按鈕本身 44px（ADR-0037），裡面只有 11px 的叉；設計稿的 32px 圓（滑過時的底色）沒有畫（決定紀錄的停下項），
-            // 滑過時只換圖示的顏色。負外距 6px 讓它在版面上只佔 32px（設計稿那個圓的大小）。
+            // 按鈕本身 44px（ADR-0037），負外距 6px 讓它在版面上只佔 32px。裡面是設計稿那個 32px 的圓（button.qx）：
+            // 滑過時圖示變亮、圓有 10% 的底色（Kevin 2026-12-04 決定 15 乙，代幣 clear-button-hover）。
             <button
               type="button"
               data-search-clear
@@ -111,9 +111,11 @@ export function SearchBox({
                 setText("");
                 inputRef.current?.focus();
               }}
-              className="-m-[6px] inline-flex size-tap-target shrink-0 cursor-pointer items-center justify-center rounded-full bg-transparent p-[0px] text-text-secondary hover:text-text-primary"
+              className="group -m-[6px] inline-flex size-tap-target shrink-0 cursor-pointer items-center justify-center rounded-full bg-transparent p-[0px] text-text-secondary hover:text-text-primary"
             >
-              <CrossIcon size={11} />
+              <span data-search-clear-circle className="inline-flex size-[32px] items-center justify-center rounded-full group-hover:bg-clear-button-hover">
+                <CrossIcon size={11} />
+              </span>
             </button>
           )}
           <button
