@@ -22,6 +22,7 @@
 
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
+from typing import Final
 
 import structlog
 from sqlalchemy import (
@@ -307,6 +308,18 @@ def find_paper_llm_source(
     return PaperLlmSource(paper_id=row["id"], title=row["title"], abstract=abstract)
 
 
+# `domain/processing.plan_for` 要看的三件事要讀的欄與 JOIN（`paper` 表的名稱固定是 `paper`）。
+# `find_paper_processing_facts` 與 `repo/ai_blocks.find_summary_research_questions`（論文列一次讀
+# 一整頁）共用這一段，「目前的摘要」是哪一筆兩邊一樣（`is_current`）。
+PROCESSING_FACTS_COLUMNS: Final = (
+    "paper.origin, paper.excluded_reason, current_abstract.content AS abstract_content"
+)
+PROCESSING_FACTS_JOIN: Final = (
+    "LEFT JOIN paper_abstract AS current_abstract"
+    " ON current_abstract.paper_id = paper.id AND current_abstract.is_current"
+)
+
+
 def find_paper_processing_facts(
     viewer: Viewer, connection: Connection, paper_id: uuid.UUID
 ) -> ProcessingFacts | None:
@@ -316,9 +329,7 @@ def find_paper_processing_facts(
     row = (
         connection.execute(
             text(
-                "SELECT paper.origin, paper.excluded_reason, a.content AS abstract_content"
-                " FROM paper LEFT JOIN paper_abstract AS a"
-                " ON a.paper_id = paper.id AND a.is_current"
+                f"SELECT {PROCESSING_FACTS_COLUMNS} FROM paper {PROCESSING_FACTS_JOIN}"
                 f" WHERE {visible} AND paper.id = :id"
             ),
             {"id": paper_id},

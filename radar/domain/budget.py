@@ -96,7 +96,7 @@ class BudgetConfig(BaseModel):
     ) -> Mapping[LlmTask, Decimal | None]:
         missing = [task.value for task in LlmTask if task not in value]
         if missing:
-            raise ValueError("要列出全部六個工作（沒有個別上限寫 null），缺：" + "、".join(missing))
+            raise ValueError("要列出全部的工作（沒有個別上限寫 null），缺：" + "、".join(missing))
         return value
 
     @model_validator(mode="after")

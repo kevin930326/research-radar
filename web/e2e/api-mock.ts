@@ -138,6 +138,7 @@ function rowFromPage(page: PaperPageResponse): PaperRow {
     in_scope: paper.in_scope,
     is_retracted: paper.is_retracted,
     in_my_library: false,
+    summary_research_question: null,
   };
 }
 

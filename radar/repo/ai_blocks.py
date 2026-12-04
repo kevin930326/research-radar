@@ -1,7 +1,9 @@
 """AI 區塊的判定：全專案只有 `find_ai_block` 一個函式（AD-30、ADR-0015、ADR-0035、Story 2.7）。
 另有 `list_effective_topic_keys`：標註抽樣讀有效主題（Story 2.13）；`list_disagreeing_paper_ids`：
-管理指令列出成員意見不同的論文（Story 3.11）。讀有效值 view 的 SQL 只准放在
-這個模組（`tests/arch/test_ai_table_reads.py` 的 `VIEW_READERS`）。
+管理指令列出成員意見不同的論文（Story 3.11）；`find_summary_research_questions`：論文列一次讀一整頁
+「論文頁現在顯示的中文重點」的研究問題（epic-4h PR A），判定和 `find_ai_block` 共用同一段 SQL
+（`_zh_summary_columns`）、同一個 `plan_for` 與同一個列 → 區塊的判斷（`_zh_summary_block`）。
+讀有效值 view 的 SQL 只准放在這個模組（`tests/arch/test_ai_table_reads.py` 的 `VIEW_READERS`）。
 
 判定順序固定（前面的條件成立就不往下看）：
 
@@ -55,13 +57,19 @@ from radar.domain.ai_outputs import (
 from radar.domain.fingerprints import input_sha256
 from radar.domain.judgments import JudgmentKind, JudgmentTarget, SummaryField
 from radar.domain.llm_schemas import EvidenceType, SupportLevel
-from radar.domain.processing import plan_for
+from radar.domain.papers import PaperOrigin
+from radar.domain.processing import ProcessingFacts, plan_for
 from radar.domain.taxonomy import TaxonomyField
 from radar.domain.viewer import Viewer
 from radar.repo.ai_outputs import find_rejected_ai_result_id
 from radar.repo.llm_batches import find_batch_attention_run
 from radar.repo.llm_ledger import find_running_call_mode
-from radar.repo.papers import find_paper_llm_source, find_paper_processing_facts
+from radar.repo.papers import (
+    PROCESSING_FACTS_COLUMNS,
+    PROCESSING_FACTS_JOIN,
+    find_paper_llm_source,
+    find_paper_processing_facts,
+)
 from radar.repo.visibility import visible_papers, visible_summary_report_marks
 
 
@@ -93,15 +101,10 @@ def find_ai_block(
     effective: AiBlock | None
     match product:
         case AiProduct.ZH_SUMMARY:
-            # 回報的標記只有成員與系統讀得到；示範站產生器讀成空的（Story 3.12）。
-            marks = visible_summary_report_marks(viewer)
             row = (
                 connection.execute(
                     text(
-                        "SELECT e.zh_summary_id, e.input_kind, e.generated_at, e.model,"
-                        " e.research_question, e.method, e.theory, e.findings,"
-                        f" CASE WHEN {marks} THEN e.reported_fields ELSE ARRAY[]::text[] END"
-                        " AS reported_fields"
+                        f"SELECT {_zh_summary_columns(viewer)}"
                         " FROM effective_zh_summary AS e JOIN paper ON paper.id = e.paper_id"
                         f" WHERE {visible} AND e.paper_id = :paper_id"
                     ),
@@ -192,6 +195,62 @@ def find_ai_block(
     return AiBlock(product, AiBlockState.PENDING_BATCH)
 
 
+def find_summary_research_questions(
+    viewer: Viewer, connection: Connection, paper_ids: Iterable[uuid.UUID]
+) -> dict[uuid.UUID, str | None]:
+    """這些論文（`viewer` 看得到的）在論文頁**現在顯示的那一份**中文重點的研究問題（論文 id → 文字
+    或 None）；看不到、不存在的論文不在結果裡。一整批一句查詢（論文列用，不是每篇一句）。
+
+    和 `find_ai_block` 的中文重點同一套判定：`plan_for` 說不做（被排除、手填書目、沒有摘要）→
+    None；沒有有效的那一筆（被拒收、執行中、預算延後、還沒產生；被取代的舊一筆不在 view 裡）→
+    None；有效的那一筆四欄全空（`empty`）→ None；`ready` → 研究問題那一欄（可能是 None）。被回報、
+    還沒處理的欄位論文頁照樣顯示文字，這裡也照樣帶（不帶回報標記）。
+
+    文字是模型產生的：經 `_zh_summary_block` 組成 `ZhSummaryValue`（和論文頁同一個驗證）才取出。
+    """
+    wanted = sorted(set(paper_ids))
+    if not wanted:
+        return {}
+    visible = visible_papers(viewer, alias="paper")
+    rows = (
+        connection.execute(
+            text(
+                f"SELECT paper.id AS paper_id, {PROCESSING_FACTS_COLUMNS},"
+                f" {_zh_summary_columns(viewer)}"
+                f" FROM paper {PROCESSING_FACTS_JOIN}"
+                " LEFT JOIN effective_zh_summary AS e ON e.paper_id = paper.id"
+                f" WHERE {visible} AND paper.id = ANY(CAST(:ids AS uuid[]))"
+            ),
+            {"ids": wanted},
+        )
+        .mappings()
+        .all()
+    )
+    found: dict[uuid.UUID, str | None] = {}
+    for row in rows:
+        paper_id = uuid.UUID(str(row["paper_id"]))
+        if paper_id in found:
+            # 有效的中文重點一篇最多一筆（`find_ai_block` 用 one_or_none）；多一筆是資料壞了。
+            raise RuntimeError("一篇論文有不只一筆有效的中文重點")
+        facts = ProcessingFacts(
+            origin=PaperOrigin(row["origin"]),
+            excluded_reason=row["excluded_reason"],
+            abstract=row["abstract_content"],
+        )
+        plan = plan_for(facts).for_task(AiProduct.ZH_SUMMARY.processing_task)
+        if plan.skip is not None or row["zh_summary_id"] is None:
+            found[paper_id] = None
+            continue
+        block = _zh_summary_block(row)
+        value = block.value
+        found[paper_id] = (
+            value.research_question
+            if block.state is AiBlockState.READY and isinstance(value, ZhSummaryValue)
+            else None
+        )
+    return found
+
+
 def list_effective_topic_keys(
     viewer: Viewer, connection: Connection, paper_ids: Iterable[uuid.UUID]
 ) -> dict[uuid.UUID, tuple[str, ...]]:
@@ -240,6 +299,21 @@ def _ai_provenance(row: RowMapping, *, human_verified: bool) -> Provenance:
         generated_at=generated_at,
         input_kind=InputKind(row["input_kind"]),
         human_verified=human_verified,
+    )
+
+
+def _zh_summary_columns(viewer: Viewer) -> str:
+    """有效中文重點（`effective_zh_summary AS e`）要讀的欄：`find_ai_block` 與
+    `find_summary_research_questions` 共用，讀出的列交給 `_zh_summary_block`。
+
+    回報的標記只有成員與系統讀得到；示範站產生器讀成空的（Story 3.12）。
+    """
+    marks = visible_summary_report_marks(viewer)
+    return (
+        "e.zh_summary_id, e.input_kind, e.generated_at, e.model,"
+        " e.research_question, e.method, e.theory, e.findings,"
+        f" CASE WHEN {marks} THEN e.reported_fields ELSE ARRAY[]::text[] END"
+        " AS reported_fields"
     )
 
 

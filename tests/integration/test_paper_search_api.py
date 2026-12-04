@@ -936,6 +936,7 @@ def test_without_q_or_similar_to_the_response_is_the_list_field_by_field(
             "in_scope": row.in_scope,
             "is_retracted": row.is_retracted,
             "in_my_library": row.in_my_library,
+            "summary_research_question": row.summary_research_question,
         }
 
     walked: dict[str, list[uuid.UUID]] = {}
@@ -979,6 +980,7 @@ ITEM_KEYS = {
     "in_scope",
     "is_retracted",
     "in_my_library",
+    "summary_research_question",
 }
 
 
