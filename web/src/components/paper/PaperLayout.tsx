@@ -13,7 +13,7 @@ import { externalUrl } from "../../pages/paper-format";
 
 // 論文頁的版面（EXPERIENCE.md 畫面 8；設計稿 docs/ux/reference/screens/paper.html、paper-ai-failed.html、paper-demo.html）。
 // 成員版（pages/PaperPage.tsx，Story 3.8）與示範站（pages/DemoPaperPage.tsx，Story 3.9）共用：
-// 成員版才有的區塊（我的文獻庫）由成員版的頁面用 `member` 放進來，這個檔不 import 它們，示範站的建置才不會帶到
+// 成員版才有的區塊（我的文獻庫、找相似論文等）由成員版的頁面用 `member` 放進來，這個檔不 import 它們，示範站的建置才不會帶到
 // （「示範站的後端功能：不存在，不顯示入口」；e2e/build-output.spec.ts 檢查）。
 // 900px 以上兩欄：主要欄（最寬 760）＋輔助欄（248，靠右、捲動時固定）。899px 以下一欄，
 // 「取得全文」在書目與分類下方，「開啟全文」在底部固定列。
@@ -74,6 +74,8 @@ export interface MemberSlots {
   classificationFix?: ClassificationFixRender;
   /** 回報錯誤（Story 3.12）：中文重點是 ready 時那一塊交給它排（見 ZhSummaryParts）；沒給就照原本的樣子。 */
   summaryReport?: SummaryReportRender;
+  /** 找相似論文（Story 4.3）：主要欄最後（原文摘要之後；沒有摘要時在研究模型之後）；沒給就沒有。 */
+  similar?: ReactNode;
 }
 
 /** 示範站沒有完整內容的論文（Story 3.9）。 */
@@ -127,6 +129,7 @@ export function PaperLayout({ page, names, onRetryNames, member, limited }: Pape
             <ZhSummarySection block={page.zh_summary} firstBadge={first === "zh_summary"} report={member?.summaryReport} />
             <ResearchModelSection block={page.research_model} firstBadge={first === "research_model"} />
             {page.abstract === null ? null : <AbstractSection abstract={page.abstract} />}
+            {member?.similar}
           </>
         ) : (
           <>

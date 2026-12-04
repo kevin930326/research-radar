@@ -26,6 +26,9 @@
 // 有控制字元 → 422 request_invalid（同後端 clean_search_query 的簡化版）；其他照「標題（不分大小寫）含查詢字的每一個詞」篩，
 // 再套範圍與篩選；順序是假清單本來的順序（當作相關度，測試資料可以預期）。state.search 改成 quota／unavailable
 // 時，帶 q 的請求回 503 search_quota_exhausted／search_embedding_unavailable（額度用完、向量服務連不上）。
+// Story 4.3 加上找相似論文（清單的 similar_to）：q 和 similar_to 同時給 → 422；那一篇不在論文頁假資料、也不在假清單 → 404
+// not_found（論文頁假資料的 not-found 也是）；其他照範圍與篩選、不含那一篇、照假清單本來的順序（當作相關度）。
+// state.similar 改成 none 時回 0 篇（看「沒有夠相似的論文」）。沒有 similar_to 的請求和原本一樣。
 // 其他 /api/ 路徑不處理（交給後面的 route 或預設行為）。
 import type { Page, Route } from "@playwright/test";
 
@@ -133,6 +136,9 @@ export function filterListRows(
   }
   const words = queryWords(query);
   if (words === null) return null;
+  // 找相似論文（Story 4.3）：後端不收 q 和 similar_to 同時給（422）；結果不含那一篇。
+  const similarTo = query.get("similar_to");
+  if (similarTo !== null && query.has("q")) return null;
   return rows
     .filter(
       (entry) =>
@@ -145,10 +151,16 @@ export function filterListRows(
           )) &&
         (methods.length === 0 || methods[methodMatch === "all" ? "every" : "some"]((method) => (entry.methods ?? []).includes(method))) &&
         (query.get("this_week") !== "true" || entry.this_week) &&
-        (scope === "tracked" || (scope === "lab" ? entry.lab : (library?.includes(entry.row.id) ?? entry.personal))),
+        (scope === "tracked" || (scope === "lab" ? entry.lab : (library?.includes(entry.row.id) ?? entry.personal))) &&
+        entry.row.id !== similarTo,
     )
-    // 搜尋（q）時照相關度排：假清單的順序當作相關度的順序（不改）；沒有 q 照舊依年份新到舊。
-    .sort((a, b) => (query.has("q") ? 0 : (b.row.publication_year ?? 0) - (a.row.publication_year ?? 0)));
+    // 搜尋（q）與找相似論文時照相關度排：假清單的順序當作相關度的順序（不改）；都沒有照舊依年份新到舊。
+    .sort((a, b) => (query.has("q") || similarTo !== null ? 0 : (b.row.publication_year ?? 0) - (a.row.publication_year ?? 0)));
+}
+
+/** 找相似論文的那一篇替身認不認得（論文頁假資料或假清單裡有）；不認得的後端回 404（Story 4.3）。 */
+export function knownSimilarAnchor(rows: readonly ListFixtureRow[], id: string): boolean {
+  return PAPER_FIXTURES.papers[id] !== undefined || rows.some((entry) => entry.row.id === id);
 }
 
 /** 論文頁假資料的一篇換成論文列（加入我的文獻庫時用；論文頁的論文不一定在假清單裡）。 */
@@ -277,6 +289,8 @@ export interface ApiMockState {
   listGate: Promise<void> | null;
   /** 搜尋（清單帶 q 的請求）：成功／今天的額度用完（503 search_quota_exhausted）／向量服務連不上（503 search_embedding_unavailable）。 */
   search: "ok" | "quota" | "unavailable";
+  /** 找相似論文（清單帶 similar_to 的請求，Story 4.3）：照篩選回／none 是 0 篇（「沒有夠相似的論文」）。 */
+  similar: "ok" | "none";
   /** client-config 回的設定（預設是 fixtures/paper-list.json 的；測試可以換一頁幾篇）。 */
   clientConfig: ClientConfig;
   /** 找論文的假清單（預設是 fixtures/paper-list.json 的每一列；測試可以換成別的）。 */
@@ -368,6 +382,7 @@ export function createApiState(): ApiMockState {
     list: "ok",
     listGate: null,
     search: "ok",
+    similar: "ok",
     clientConfig: LIST_FIXTURES.clientConfig,
     listRows: LIST_FIXTURES.rows,
     libraries: {
@@ -574,7 +589,10 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       // 接到請求時就照這時登入的那一位、這時的文獻庫算好回應（伺服器在這時讀資料庫）；閘門只延遲送出（審查 G2、G3）。
       const asker = state.member;
       const mine = asker === null ? [] : libraryOf(state, asker.member_id).items.map((record) => record.id);
-      const rows = filterListRows(state.listRows, url.searchParams, mine);
+      const similarTo = url.searchParams.get("similar_to");
+      const similarMissing = similarTo !== null && !knownSimilarAnchor(state.listRows, similarTo);
+      const filtered = filterListRows(state.listRows, url.searchParams, mine);
+      const rows = filtered !== null && similarTo !== null && state.similar === "none" ? [] : filtered;
       const pageSize = LIST_FIXTURES.clientConfig.paper_list_page_size;
       const page = rows === null ? null : listPage(rows, url.searchParams.get("cursor"), pageSize, LIST_FIXTURES.snapshot);
       const answer = page === null ? null : { ...page, items: page.items.map((row) => ({ ...row, in_my_library: mine.includes(row.id) })) };
@@ -585,6 +603,7 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       if (mismatch !== null) return problem(route, ...mismatch);
       if (state.list === "failed") return problem(route, 500, "internal_error");
       if (answer === null) return problem(route, 422, "request_invalid");
+      if (similarMissing) return problem(route, 404, "not_found");
       if (url.searchParams.has("q") && state.search === "quota") return problem(route, 503, "search_quota_exhausted");
       if (url.searchParams.has("q") && state.search === "unavailable") return problem(route, 503, "search_embedding_unavailable");
       return json(route, answer);

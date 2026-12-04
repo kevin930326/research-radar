@@ -54,6 +54,13 @@ export interface SearchParams {
    * 這是使用者輸入：只當純文字顯示、原樣送給後端驗（不收的字後端回 422），前端不寫進日誌。
    */
   q?: string;
+  /**
+   * 找相似論文（Story 4.3）：從論文頁的「找相似論文」帶進來的那一篇的論文 ID。顯示成可以移除的條件標籤「相似：〈論文標題〉」
+   * （EXPERIENCE.md 畫面 12 第 5 點），和範圍、篩選一起送給後端，照相關度排；只能從論文頁帶進來，不能在這一頁自己加。
+   * 後端不收 `q` 和它同時給（422）：網址兩個都有時只留 `q`（validateSearchParams）；在這一頁打字送出時拿掉它（SearchPage）。
+   * 不是 UUID 的值照樣留著，畫面直接顯示「找不到這一頁」（不送出去）。
+   */
+  similar_to?: string;
   /** 範圍：省略是所有追蹤期刊。 */
   scope?: Exclude<PaperListScope, "tracked">;
   /** 期刊代號，逗號分隔（多選）。 */
@@ -99,6 +106,13 @@ function queryValue(value: unknown): string | undefined {
   return trimmed === "" ? undefined : trimmed;
 }
 
+/** 網址上的 `similar_to`：只收字串，去掉頭尾空白後是空的就省略（是不是論文 ID 由畫面判斷）。 */
+function similarValue(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
 function yearValue(value: unknown): number | undefined {
   const year = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
   return Number.isInteger(year) && year >= 1 && year <= 9999 ? year : undefined;
@@ -119,8 +133,11 @@ export function validateSearchParams(search: Record<string, unknown>, currentYea
   const hasYears =
     from !== undefined && to !== undefined && TRACKING_START_YEAR <= from && from <= to && to <= currentYear;
   const shown = typeof search.shown === "number" && Number.isInteger(search.shown) ? search.shown : undefined;
+  const q = queryValue(search.q);
   return tidyMatch({
-    q: queryValue(search.q),
+    q,
+    // q 和 similar_to 後端不收同時給（422）：兩個都有時只留 q（搜尋框裡的字看得到，相似的標籤拿掉）。
+    similar_to: q === undefined ? similarValue(search.similar_to) : undefined,
     scope: scope === "tracked" ? undefined : scope,
     journal: journal.length > 0 ? journal.join(",") : undefined,
     from: hasYears ? from : undefined,
@@ -218,9 +235,10 @@ export function joinKeys(keys: readonly string[]): string | undefined {
   return keys.length === 0 ? undefined : keys.join(",");
 }
 
-/** 有沒有期刊、年份、主題、方法、「本週新增」任何一個條件（範圍不算條件）。 */
+/** 有沒有期刊、年份、主題、方法、「本週新增」、相似（Story 4.3）任何一個條件（範圍與搜尋的字不算條件）。 */
 export function hasConditions(params: SearchParams): boolean {
   return (
+    params.similar_to !== undefined ||
     params.journal !== undefined ||
     params.from !== undefined ||
     params.topic !== undefined ||
@@ -240,7 +258,7 @@ export function appliedFilterCount(params: SearchParams): number {
 }
 
 /**
- * 拿掉期刊、年份、主題與帶進來的條件（方法、本週新增；「清除篩選」）；範圍與搜尋的字留著
+ * 拿掉期刊、年份、主題與帶進來的條件（方法、本週新增、相似；「清除篩選」）；範圍與搜尋的字留著
  * （設計稿 search.html 的「清除篩選」只清選單與條件標籤，不動搜尋框）。
  */
 export function clearConditions(params: SearchParams): SearchParams {
@@ -271,7 +289,37 @@ export function toApiParams(params: SearchParams): ListPapersParams {
   if (params.this_week === true) api.this_week = true;
   if (params.scope !== undefined) api.scope = params.scope;
   if (params.q !== undefined) api.q = params.q;
+  else if (params.similar_to !== undefined) api.similar_to = params.similar_to;
   return api;
+}
+
+/** 相似標籤上的論文標題最多多寬（半形字算 1、其他算 2）：設計稿 search.html「相似沒結果」把 69 個字的英文標題截在第 55 個字。 */
+export const SIMILAR_TITLE_WIDTH = 56;
+
+/**
+ * 相似標籤上的論文標題（Story 4.3）：超過 SIMILAR_TITLE_WIDTH 就截斷、後面加「…」（設計稿「相似沒結果」的寫法）。
+ * 截點剛好不是空白時，退回到截點前最後一個空白；那個空白落在前一半以內、或根本沒有空白（例如中文）時就直接截在截點，
+ * 所以很長的英文字也可能截在字中間。截完去掉尾巴的空白與半形、全形標點（，。：；、）。
+ * 標題是資料庫的文字：這裡只截字，畫面只當純文字顯示。
+ */
+export function similarTagTitle(title: string, maxWidth: number = SIMILAR_TITLE_WIDTH): string {
+  const chars = [...title.trim()];
+  let width = 0;
+  let cut = -1;
+  for (const [index, char] of chars.entries()) {
+    width += char.codePointAt(0)! < 0x1100 ? 1 : 2;
+    if (width > maxWidth) {
+      cut = index;
+      break;
+    }
+  }
+  if (cut < 0) return chars.join("");
+  let head = chars.slice(0, cut).join("");
+  if (!/\s/.test(chars[cut]!)) {
+    const space = head.lastIndexOf(" ");
+    if (space > head.length / 2) head = head.slice(0, space);
+  }
+  return `${head.replace(/[\s,.;:–—\-，。：；、]+$/u, "")}…`;
 }
 
 /** 年份選單的選項：不限、今年、近 3 年、近 5 年、自訂（設計稿 search-no-box.html 的年份選單）。 */

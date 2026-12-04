@@ -115,9 +115,15 @@ export interface PaperList extends PaperListResponse {
  * - `found`：讀到了（`items` 最多到要求的篇數，多讀到的放在 `pending`）；`readAs` 見 ReadAs。
  * - `signedOut`：沒登入或登入過期（401）。
  * - `memberChanged`：帶的預期成員和現在登入的人不同（409，ADR-0055）。
- * 條件不合法（422 `request_invalid`，ADR-0047）與其他錯誤丟出例外，畫面顯示 State Patterns「12. 找論文」的「錯誤」。
+ * - `notFound`：只在這次請求帶了 `similar_to`（找相似論文，Story 4.3）時：那一篇不存在、看不到或被排除（404 `not_found`，ADR-0002）。
+ * 條件不合法（422 `request_invalid`，ADR-0047）、沒帶 `similar_to` 的 404 與其他錯誤丟出例外，
+ * 畫面顯示 State Patterns「12. 找論文」的「錯誤」（「沒有載入成功」＋「重新整理」）。
  */
-export type PaperListResult = { kind: "found"; list: PaperList; readAs?: ReadAs } | { kind: "signedOut" } | { kind: "memberChanged" };
+export type PaperListResult =
+  | { kind: "found"; list: PaperList; readAs?: ReadAs }
+  | { kind: "signedOut" }
+  | { kind: "memberChanged" }
+  | { kind: "notFound" };
 
 /** 論文頁與找論文用的讀取函式（只有成員版有；示範站的論文頁與論文清單在 DemoPaperSource）。 */
 export interface PaperSource {
