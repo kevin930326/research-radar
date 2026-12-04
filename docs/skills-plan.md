@@ -30,6 +30,7 @@
 - `webapp-testing`（anthropics）：改用 Playwright 官方的 `playwright-cli`。
 - `web-design-guidelines`（Vercel）：和 `impeccable` 重疊，擇一即可。
 - `fastapi-templates` 等 FastAPI 範本：會自帶專案結構，和架構階段的決定衝突。
+- `graphify`（[Graphify-Labs/graphify](https://github.com/Graphify-Labs/graphify)）：把 repo 畫成知識圖譜。2026-12-04 試裝後拔掉：五題對照，用一句話問圖漏了 24 個該找檔案中的 9 個，回來的內容八成以上不相干，沒有比一般搜尋好；它最強的「整理文件」要派上百個子代理、花大量額度才能試。重新考慮時看 PR #198 的說明。
 - Vercel 的 `deploy-to-vercel`、Supabase 的 `supabase`：和本專案架構無關。
 
 ## 不需要安裝（Claude app 內建）
