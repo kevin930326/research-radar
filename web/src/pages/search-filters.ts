@@ -11,6 +11,14 @@ import type { DisplayNames, ListPapersParams, PaperListScope } from "../generate
 export const TRACKING_START_YEAR = 2016;
 
 /**
+ * 搜尋框最多打幾個字（找論文與系統首頁的搜尋框；Kevin 2026-12-04 決定 17 甲）：打不進第 501 個字，就不會送出一定被拒（422）的查詢。
+ * 後端的上限是 config/retrieval.yaml 的 query_max_length（去掉頭尾空白後的字數），search-box.test.tsx 釘住兩邊一樣。
+ * 瀏覽器的 maxLength 算 UTF-16 單位（罕用字可能一個字算 2），只會比後端嚴、不會比後端鬆。
+ * 網址帶進來的 q（分享的連結）不受這個上限截斷：框裡照原樣顯示、照原樣送出，超過就由後端回 422。
+ */
+export const SEARCH_QUERY_MAX_LENGTH = 500;
+
+/**
  * 期刊選單的快速選項「AIS 核心 11 本」：AIS Senior Scholars' Basket（Kevin 2026-11-20 確認的 11 本）。
  * 值是追蹤期刊設定（config/journals.yaml）的期刊代號，和 display-names 的 key 相同。
  */

@@ -16,6 +16,7 @@ import { useCallback, useRef, useState, useSyncExternalStore, type FormEvent } f
 import { useTranslation } from "react-i18next";
 
 import { DESKTOP_QUERY } from "../../hooks/use-close-across-breakpoint";
+import { SEARCH_QUERY_MAX_LENGTH } from "../../pages/search-filters";
 import { CrossIcon } from "./parts";
 
 /** 有沒有 matchMedia（單元測試的伺服器端渲染沒有 window、jsdom 沒有 matchMedia）。 */
@@ -98,6 +99,7 @@ export function SearchBox({
             autoComplete="off"
             // 字是 22px、行高 1.5（33px），輸入框本身 44px 高（ADR-0037）：這一列本來就被 44px 的搜尋鈕撐到 44，版面不變。
             enterKeyHint="search"
+            maxLength={SEARCH_QUERY_MAX_LENGTH}
             className="h-tap-target min-w-[0px] flex-1 bg-transparent p-[0px] text-s19 leading-150 tracking-002 text-text-primary placeholder:text-text-tertiary split:text-s22"
           />
           {text === "" ? null : (
