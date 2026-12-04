@@ -12,7 +12,7 @@
 @theme {
   --*: initial;
 
-  /* colors（DESIGN.md colors，20 個） */
+  /* colors（DESIGN.md colors，21 個） */
   --color-background: #050609;
   --color-background-glow-inner: #0b0f19;
   --color-background-glow-mid: #07090f;
@@ -26,6 +26,7 @@
   --color-border: #efeae042;
   --color-popover-surface: #050609eb;
   --color-menu-item-hover: #efeae00f;
+  --color-clear-button-hover: #efeae01a;
   --color-scrim: #050609b8;
   --color-data-warm: #ffecd0;
   --color-data-white: #f4f5fa;

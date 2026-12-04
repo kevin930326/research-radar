@@ -21,6 +21,7 @@ export const COLOR_SWATCHES: readonly string[] = [
   "bg-border",
   "bg-popover-surface",
   "bg-menu-item-hover",
+  "bg-clear-button-hover",
   "bg-scrim",
   "bg-data-warm",
   "bg-data-white",

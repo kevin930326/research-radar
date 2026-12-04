@@ -228,9 +228,7 @@ test.describe("search box: states", () => {
 
   test("error when the query is rejected (422, too long): 'did not load' + 'reload'; the words stay", async ({ page, apiMock }) => {
     const long = "a".repeat(QUERY_MAX_LENGTH + 1);
-    await openSearch(page, "?topic=e_commerce");
-    await box(page).fill(long);
-    await box(page).press("Enter");
+    await openSearch(page, `?q=${long}&topic=e_commerce`);
     await expect(errorBar(page)).toBeVisible();
     await expectSentQuery(apiMock.requests, long);
     await expect(box(page)).toHaveValue(long);

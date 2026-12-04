@@ -20,6 +20,7 @@ colors:
   border: '#EFEAE042'
   popover-surface: '#050609EB'
   menu-item-hover: '#EFEAE00F'
+  clear-button-hover: '#EFEAE01A'
   scrim: '#050609B8'
   data-warm: '#FFECD0'
   data-white: '#F4F5FA'
@@ -418,6 +419,7 @@ v1 的 Must 畫面裡只有示範站首頁是探索類。之後的 2D 鄰居圖�
 | `border` | `#EFEAE0` 不透明度 26% | 次要按鈕、輸入框、說明框、狀態標記的框 | — | — |
 | `popover-surface` | `#050609` 不透明度 92% | 原本是說明框、選單的底；2026-11-27 起說明框、帳號選單、篩選選單都改用不透明的 `background`（半透明時下面的字會透上來），目前沒有畫面在用，新的彈出層不要用它 | — | — |
 | `menu-item-hover` | `#EFEAE0` 不透明度 6% | 選單項目滑過時的底色（Kevin 2026-11-16 決定） | 大面積底色 | — |
+| `clear-button-hover` | `#EFEAE0` 不透明度 10% | 搜尋框清空鈕（設計稿 `search.html` 的 `button.qx`）滑過時那個 32px 圓的底色（Kevin 2026-12-04 決定 15 乙） | 大面積底色 | — |
 | `scrim` | `#050609` 不透明度 72% | 彈出視窗後面壓暗頁面 | — | — |
 | `data-warm`、`data-white`、`data-cool` | `#FFECD0`、`#F4F5FA`、`#C4D6FF` | 資料。星系裡由內圈到外圈；圖表的主要線條用 `data-white` | 按鈕、文字 | 17.5、18.6、13.9 : 1 |
 | `data-dim` | `#7E8CAC` | 不完整或作為背景的資料：沒有摘要的星、圖表裡沒被選取的線 | — | 6.0 : 1 |
