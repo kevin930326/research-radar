@@ -29,6 +29,8 @@
 // Story 4.3 加上找相似論文（清單的 similar_to）：q 和 similar_to 同時給 → 422；那一篇不在論文頁假資料、也不在假清單 → 404
 // not_found（論文頁假資料的 not-found 也是）；其他照範圍與篩選、不含那一篇、照假清單本來的順序（當作相關度）。
 // state.similar 改成 none 時回 0 篇（看「沒有夠相似的論文」）。沒有 similar_to 的請求和原本一樣。
+// Story 4.5（系統首頁）加上清單的 has_abstract（true 只留有摘要的、false 只留沒有的；沒帶的請求和原本一樣）與
+// state.namesGate（顯示名稱晚一點回，看「還沒有題目？」的骨架）。論文列的 summary_research_question 照 state.listRows 裡的。
 // 其他 /api/ 路徑不處理（交給後面的 route 或預設行為）。
 import type { Page, Route } from "@playwright/test";
 
@@ -151,6 +153,8 @@ export function filterListRows(
           )) &&
         (methods.length === 0 || methods[methodMatch === "all" ? "every" : "some"]((method) => (entry.methods ?? []).includes(method))) &&
         (query.get("this_week") !== "true" || entry.this_week) &&
+        // 系統首頁第二步與「有摘要 N 篇」（Story 4.5）：has_abstract=true 只留有摘要的、false 只留沒有的（同後端）。
+        (!query.has("has_abstract") || entry.row.has_abstract === (query.get("has_abstract") === "true")) &&
         (scope === "tracked" || (scope === "lab" ? entry.lab : (library?.includes(entry.row.id) ?? entry.personal))) &&
         entry.row.id !== similarTo,
     )
@@ -283,6 +287,8 @@ export interface ApiMockState {
   paperByMember: Record<string, PaperPageResponse>;
   /** 顯示名稱：成功／伺服器錯誤（500）／登入過期（401）。 */
   displayNames: "ok" | "failed" | "expired";
+  /** 顯示名稱：設了就等它 resolve 才回（系統首頁「還沒有題目？」的骨架，Story 4.5）。 */
+  namesGate: Promise<void> | null;
   /** 找論文的清單：成功／伺服器錯誤（500）／登入過期（401）。 */
   list: "ok" | "failed" | "expired";
   /** 找論文：設了就等它 resolve 才回清單（看載入中的骨架、「載入中…」）。 */
@@ -379,6 +385,7 @@ export function createApiState(): ApiMockState {
     paperGate: null,
     paperByMember: {},
     displayNames: "ok",
+    namesGate: null,
     list: "ok",
     listGate: null,
     search: "ok",
@@ -567,6 +574,7 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
     }
     if (method === "GET" && path === "/api/v1/display-names") {
       state.requests.push({ method, path, body });
+      if (state.namesGate !== null) await state.namesGate;
       if (state.member === null || state.displayNames === "expired") return problem(route, 401, "not_authenticated");
       if (state.displayNames === "failed") return problem(route, 500, "internal_error");
       return json(route, PAPER_FIXTURES.displayNames);

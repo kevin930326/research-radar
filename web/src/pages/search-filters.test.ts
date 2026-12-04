@@ -290,3 +290,22 @@ describe("search query in the URL", () => {
     expect(appliedFilterCount({ q: "trust" })).toBe(0);
   });
 });
+
+describe("the has-abstract condition from the home page (Story 4.5)", () => {
+  it("keeps only has_abstract=true from the URL", () => {
+    expect(validateSearchParams({ has_abstract: true }, 2026).has_abstract).toBe(true);
+    expect(validateSearchParams({ has_abstract: "true" }, 2026).has_abstract).toBe(true);
+    for (const value of [false, "false", "1", 1, ["true"], null]) {
+      expect(validateSearchParams({ has_abstract: value }, 2026).has_abstract).toBeUndefined();
+    }
+  });
+
+  it("is a condition: sent to the API, not the start state, removed by clearing the filters", () => {
+    expect(toApiParams({ has_abstract: true })).toEqual({ has_abstract: true });
+    expect(toApiParams({})).toEqual({});
+    expect(isStart({ has_abstract: true })).toBe(false);
+    expect(clearConditions({ has_abstract: true, scope: "lab", q: "trust" })).toEqual({ q: "trust", scope: "lab" });
+    // 不是篩選選單選的：手機「清除篩選」只在選單有選時出現，不算它。
+    expect(appliedFilterCount({ has_abstract: true })).toBe(0);
+  });
+});

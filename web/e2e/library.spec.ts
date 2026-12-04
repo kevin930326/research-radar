@@ -907,7 +907,8 @@ test.describe("search rows: remove (second version)", () => {
     await expect(page).toHaveURL(`${member.baseURL}/login`);
     apiMock.loginList = [MEMBERS[1]!];
     await page.getByRole("button", { name: text("login:login.button.idle") }).click();
-    await expect(page).toHaveURL(`${member.baseURL}/search`);
+    await expect(page).toHaveURL(`${member.baseURL}/`);
+    await page.locator("header").getByRole("link", { name: text("nav:nav.links.search") }).click();
     await expect(page.locator("[data-paper-row]")).toHaveCount(start.length);
     for (const id of aAdded) {
       await expect(searchRow(page, id).locator("[data-library='add']")).toBeVisible();
@@ -1251,7 +1252,8 @@ test.describe("search rows: remove (review fixes)", () => {
     await expect(page).toHaveURL(`${member.baseURL}/login`);
     apiMock.loginList = [MEMBERS[0]!];
     await page.getByRole("button", { name: text("login:login.button.idle") }).click();
-    await expect(page).toHaveURL(`${member.baseURL}/search`);
+    await expect(page).toHaveURL(`${member.baseURL}/`);
+    await page.locator("header").getByRole("link", { name: text("nav:nav.links.search") }).click();
     const [listGate2, releaseList2] = gate();
     apiMock.listGate = listGate2;
     await page.getByRole("button", { name: text("search:search.scope.personal"), exact: true }).click();

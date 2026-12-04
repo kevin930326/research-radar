@@ -17,7 +17,8 @@
     "8. 論文頁（輔助欄「引用」：複製 APA 引用、已複製、下載 RIS、下載 BibTeX；Story 3.10）",
     "9. 資料涵蓋範圍（標題、說明、三個讀數、摘要覆蓋率表與圖例、Elsevier 的說明、名詞說明；State Patterns「9. 資料涵蓋範圍」）與全站頁尾（資料來源、資料涵蓋範圍、使用須知、更新頻率；Story 3.15）。說明、表格的提示與指到一格的字、圖例、Elsevier 的前兩句與名詞說明的解釋只在設計稿（docs/ux/reference/screens/coverage.html），放 otherSources；說明與名詞說明裡的「14 本」「2016 年」照設計稿寫死（coverage-text.test.ts 檢查和 config/journals.yaml 一致），圖例的門檻與名詞說明「快照編號」的例子（設計稿的 #12）由資料帶入（佔位符）",
     "12. 找論文（Epic 4 版，Story 4.2：搜尋框的提示字、三個例句、「找到 N 篇」後面那一句、依相關度排序、找不到相關的論文的三行；State Patterns「12. 找論文」）。搜尋框的報讀名稱「搜尋論文」、清空鈕「清除文字」、送出鈕「搜尋」、例句前的「例如」與搜尋時骨架的報讀名稱「搜尋中」只在設計稿（docs/ux/reference/screens/search.html），放 otherSources",
-    "8. 論文頁第 6 點「找相似論文」與 12. 找論文第 5 點（相似的條件標籤「相似：〈論文標題〉」）、State Patterns「12. 找論文」的「沒有依據：找相似論文沒有結果」（Story 4.3）"
+    "8. 論文頁第 6 點「找相似論文」與 12. 找論文第 5 點（相似的條件標籤「相似：〈論文標題〉」）、State Patterns「12. 找論文」的「沒有依據：找相似論文沒有結果」（Story 4.3）",
+    "11. 系統首頁（Story 4.5 兩步版，AR-67：只給報讀器的第一層標題、搜尋框的提示字與手機那一行、「還沒有題目？從這裡開始」與兩步、「這個領域最近沒有有摘要的論文」與連結、我的文獻庫的篇數、最近加入、看全部、資料現況的三個讀數；State Patterns「11. 系統首頁」）與 12. 找論文第 6 點的條件標籤「有摘要」（Kevin 2026-12-02 決定）。區塊標題「還沒有題目？從這裡開始」桌機在「？」後面換行，所以拆成兩個鍵；文獻庫是空的那一句是 AR-67 的過渡做法、不在 EXPERIENCE.md，出處是 epics.md Story 4.5，放 otherSources"
   ],
   "strings": {
     "notice:notice.page.title": "使用須知",
@@ -240,7 +241,26 @@
     "search:search.none.titleOnly": "沒有摘要的論文只比對標題。",
     "paper:paper.similar.open": "找相似論文",
     "search:search.condition.similar": "相似：{{title}}",
-    "search:search.similar.none": "沒有夠相似的論文"
+    "search:search.similar.none": "沒有夠相似的論文",
+    "search:search.condition.hasAbstract": "有摘要",
+    "home:home.page.title": "系統首頁",
+    "home:home.search.placeholder": "用一句話描述想找的論文，中英文都可以",
+    "home:home.search.hint": "中英文都可以",
+    "home:home.start.titleLead": "還沒有題目？",
+    "home:home.start.titleRest": "從這裡開始",
+    "home:home.start.pick": "選一個有興趣的領域",
+    "home:home.start.read": "先讀這幾篇的中文重點",
+    "home:home.topic.none": "這個領域最近沒有有摘要的論文",
+    "home:home.topic.toSearch": "到找論文看這個領域全部的論文",
+    "home:home.library.title": "我的文獻庫",
+    "home:home.library.recent": "最近加入",
+    "home:home.library.seeAll": "看全部",
+    "home:home.library.unit": "篇",
+    "home:home.data.title": "資料現況",
+    "home:home.data.total": "收錄",
+    "home:home.data.withAbstract": "有摘要",
+    "home:home.data.thisWeek": "本週新增",
+    "home:home.data.unit": "篇"
   },
   "absent": [
     "問答的資料怎麼處理",
@@ -453,6 +473,10 @@
     "search:search.results.searching": {
       "text": "搜尋中",
       "source": "docs/ux/reference/screens/search.html"
+    },
+    "home:home.library.empty": {
+      "text": "你的文獻庫還沒有論文。",
+      "source": "_bmad-output/planning-artifacts/epics.md"
     }
   }
 }

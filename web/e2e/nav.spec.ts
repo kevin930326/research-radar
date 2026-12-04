@@ -93,7 +93,7 @@ test.describe("desktop nav bar", () => {
     const header = page.locator("header");
     // 品牌、找論文、我的文獻庫（Story 3.17；AR-67：其他連結還沒做）。
     await expect(header.getByRole("link")).toHaveCount(3);
-    await expect(header.getByRole("link").first()).toHaveAttribute("href", "/search");
+    await expect(header.getByRole("link").first()).toHaveAttribute("href", "/");
     await expect(header.getByRole("link").nth(2)).toHaveAttribute("href", "/library");
     await expect(header.getByRole("button", { name: ACCOUNT })).toBeVisible();
     await expect(header.getByRole("button", { name: MENU })).toBeHidden();
@@ -288,7 +288,7 @@ test.describe("desktop nav bar", () => {
     await page.waitForTimeout(800);
     await expect(page.locator("header")).toBeVisible();
     release();
-    await expect(page.locator("h1")).toHaveText(TEXT["search:search.page.title"]);
+    await expect(page.locator("h1")).toHaveText(TEXT["home:home.page.title"]);
   });
 
   test("logout success goes to the login page; the back button there needs signing in again", async ({ page }) => {
@@ -334,7 +334,7 @@ test.describe("desktop nav bar", () => {
     apiMock.loginList = [second];
     apiMock.requests.length = 0;
     await page.getByRole("button", { name: LOGIN }).click();
-    await expect(page).toHaveURL(`${member.baseURL}/search`);
+    await expect(page).toHaveURL(`${member.baseURL}/`);
     const post = apiMock.requests.find((request) => request.method === "POST");
     expect(post?.body).toEqual({ member_id: second.member_id, next: null });
     await page.getByRole("button", { name: ACCOUNT }).click();
