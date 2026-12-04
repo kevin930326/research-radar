@@ -344,12 +344,16 @@ def test_invalid_text_is_rejected_the_same_way_as_the_paper_page(
     message = "research_question 有值時要是不只有空白的字串"
 
     with database.transaction() as connection:
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match=message) as page_error:
             find_ai_block(owner, connection, paper_id, AiProduct.ZH_SUMMARY, _SETTINGS)
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match=message) as questions_error:
             find_summary_research_questions(owner, connection, [paper_id])
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match=message) as rows_error:
             find_paper_rows(owner, connection, [paper_id])
+    # 例外訊息不帶這一筆的文字：正式環境的日誌會把例外訊息寫進去（測試的 capture_logs 看不到）。
+    for caught in (page_error, questions_error, rows_error):
+        for value in ("問卷調查", NBSP):
+            assert value not in str(caught.value), value
 
     with capture_logs() as logs:
         page = _send(api, f"/api/v1/papers/{paper_id}")
@@ -357,6 +361,10 @@ def test_invalid_text_is_rejected_the_same_way_as_the_paper_page(
         library = _send(api, "/api/v1/library")
     assert [page.status_code, listed.status_code, library.status_code] == [500, 500, 500]
     assert [entry["event"] for entry in logs].count("請求失敗") == 3
+    # 失敗的日誌也不帶這一筆中文重點的任何文字（同列的方法、被拒的研究問題）。
+    logged = repr(logs)
+    for value in ("問卷調查", repr(NBSP)[1:-1]):
+        assert value not in logged, value
 
 
 def test_statement_count_does_not_grow_with_the_page(
