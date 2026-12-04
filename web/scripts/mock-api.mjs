@@ -51,6 +51,10 @@
 //                                                        再換條件看錯誤：資料日期那一行留著）
 //   http://127.0.0.1:4180/__mock?listTotal=126           清單回報的總篇數改成這個數字（設計稿比對時對齊設計稿的數字；
 //                                                        0 是不改）
+//   http://127.0.0.1:4180/__mock?search=quota            搜尋（清單帶 q）：ok／quota（503 search_quota_exhausted：今天的額度
+//                                                        用完）／unavailable（503 search_embedding_unavailable：向量服務連不上）
+//   http://127.0.0.1:4180/__mock?searchAll=1             搜尋時每一篇都算找到（設計稿比對用：設計稿的查詢字是中文、假清單的
+//                                                        標題是英文；0 是照標題篩）
 //   http://127.0.0.1:4180/__mock?library=failed          我的文獻庫的清單：ok／failed（「錯誤」）／expired（401）
 //   http://127.0.0.1:4180/__mock?libraryDelay=600000     我的文獻庫的清單要等幾毫秒（看載入中的骨架）
 //   http://127.0.0.1:4180/__mock?libraryEmpty=1          文獻庫清空（看「空的」；0 是回到一開始的那幾篇）
@@ -168,6 +172,8 @@ const scenario = {
   listDelayAfter: 0,
   listTotal: 0,
   listFailAfter: 0,
+  search: "ok",
+  searchAll: 0,
   cube: "ok",
   cubeDelay: 0,
   library: "ok",
@@ -269,6 +275,7 @@ const TITLES = {
   409: "Conflict",
   422: "Unprocessable Entity",
   500: "Internal Server Error",
+  503: "Service Unavailable",
 };
 
 function problem(res, status, code) {
@@ -591,6 +598,25 @@ async function libraryChange(req, res, id, restore) {
 /** 追蹤範圍的第一年（同 config/journals.yaml 的 start_year）：更早的年份後端回 422。 */
 const START_YEAR = 2016;
 
+/** 搜尋的查詢字最多幾個字（同 config/retrieval.yaml 的 query_max_length）。 */
+const QUERY_MAX_LENGTH = 500;
+
+/**
+ * 搜尋（q，Story 4.2）的簡化版，和 e2e/api-mock.ts 同一套規則：有控制字元、去掉頭尾空白後是空的或超過 500 字是 null（422）；
+ * 收的話回「標題（不分大小寫）要含的詞」（以空白切開）。沒有 q、或 searchAll 時是空陣列（不篩）。
+ */
+function queryWords(query) {
+  const raw = query.get("q");
+  if (raw === null) return [];
+  const control = [...raw].some((char) => {
+    const code = char.codePointAt(0);
+    return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+  });
+  const text = raw.trim();
+  if (control || text === "" || [...text].length > QUERY_MAX_LENGTH) return null;
+  return scenario.searchAll > 0 ? [] : text.toLowerCase().split(/\s+/);
+}
+
 /**
  * 依網址參數篩選假清單（後端的簡化版，和 e2e/api-mock.ts 的 filterListRows 同一套規則）；年份不合、
  * 不認得的期刊／主題／方法代號（顯示名稱裡沒有）是 null（422）。
@@ -612,9 +638,12 @@ function filterRows(query, member) {
   if (!known(names.journals, journals) || !known(names.topics, topics, ["unclassified"]) || !known(names.methods, methods)) {
     return null;
   }
+  const words = queryWords(query);
+  if (words === null) return null;
   return LIST.rows
     .filter(
       (entry) =>
+        words.every((word) => entry.row.title.toLowerCase().includes(word)) &&
         (journals.length === 0 || journals.includes(entry.row.journal ?? "")) &&
         (years.length === 0 || years.includes(entry.row.publication_year ?? 0)) &&
         (topics.length === 0 ||
@@ -625,7 +654,8 @@ function filterRows(query, member) {
         (query.get("this_week") !== "true" || entry.this_week) &&
         (scope === "tracked" || (scope === "lab" ? entry.lab : libraryIdsOf(member).includes(entry.row.id))),
     )
-    .sort((a, b) => (b.row.publication_year ?? 0) - (a.row.publication_year ?? 0));
+    // 搜尋（q）時照相關度排：假清單的順序當作相關度的順序（不改）；沒有 q 照舊依年份新到舊。
+    .sort((a, b) => (query.has("q") ? 0 : (b.row.publication_year ?? 0) - (a.row.publication_year ?? 0)));
 }
 
 /** 找論文的清單：篩選、分頁（cursor 是位移「o20」）。 */
@@ -641,6 +671,8 @@ async function paperList(req, res, query) {
   if (outcome === "failed") return problem(res, 500, "internal_error");
   const rows = filterRows(query, member);
   if (rows === null) return problem(res, 422, "request_invalid");
+  if (query.has("q") && scenario.search === "quota") return problem(res, 503, "search_quota_exhausted");
+  if (query.has("q") && scenario.search === "unavailable") return problem(res, 503, "search_embedding_unavailable");
   const size = LIST.clientConfig.paper_list_page_size;
   const cursor = query.get("cursor");
   const offset = cursor !== null && /^o\d+$/.test(cursor) ? Number(cursor.slice(1)) : 0;
@@ -669,6 +701,11 @@ function searchIndex() {
     { label: "zero", url: `${base}/search?journal=misq&from=2016&to=2016`, note: "沒有結果" },
     { label: "loading", url: `${base}/__mock?listDelay=600000`, note: "先打開這個，再開任何找論文的網址：骨架" },
     { label: "error", url: `${base}/__mock?list=failed`, note: "先打開這個，再開任何找論文的網址：錯誤" },
+    { label: "query", url: `${base}/search?q=trust`, note: "搜尋：標題含 trust 的論文，依相關度排序（Story 4.2）" },
+    { label: "query-none", url: `${base}/search?q=quantum`, note: "搜尋沒有找到：找不到相關的論文" },
+    { label: "query-quota", url: `${base}/__mock?search=quota`, note: "先打開這個，再搜尋：額度用完（503，畫面是錯誤）；ok 是回來" },
+    { label: "query-down", url: `${base}/__mock?search=unavailable`, note: "先打開這個，再搜尋：向量服務連不上（503，畫面是錯誤）" },
+    { label: "query-all", url: `${base}/__mock?searchAll=1`, note: "先打開這個，再搜尋：每一篇都算找到（設計稿比對用）；0 是照標題篩" },
   ];
 }
 
@@ -803,10 +840,10 @@ function paperIndex() {
 }
 
 function control(res, query) {
-  for (const key of ["login", "logout", "names", "list", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote"]) {
+  for (const key of ["login", "logout", "names", "list", "search", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote"]) {
     if (query.has(key)) scenario[key] = query.get(key);
   }
-  for (const key of ["loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay"]) {
+  for (const key of ["searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay"]) {
     if (query.has(key)) scenario[key] = Number(query.get(key));
   }
   if (query.has("listDelayAfter") || query.has("listFailAfter")) listRequests = 0;

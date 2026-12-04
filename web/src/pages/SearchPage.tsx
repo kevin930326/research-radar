@@ -9,6 +9,7 @@ import { focusFilters, type FilterState } from "../components/search/filters";
 import { FilterMenus } from "../components/search/FilterMenus";
 import { MobileFilters } from "../components/search/MobileFilters";
 import { PaperRowList, SkeletonRows } from "../components/search/PaperRows";
+import { SearchBox } from "../components/search/SearchBox";
 import { AnyMatchLink, ConditionTag, ErrorBar, More } from "../components/search/ListParts";
 import { NoticeIcon } from "../components/search/parts";
 import type { PaperList } from "../datasource/types";
@@ -34,17 +35,20 @@ import {
   type SearchParams,
 } from "./search-filters";
 
-// 找論文（Story 3.14 成員版；EXPERIENCE.md 畫面 12 的 Epic 3 版、State Patterns「12. 找論文」；
-// 設計稿 docs/ux/reference/screens/search-no-box.html）。
-// 照 AR-67：範圍切換與期刊、年份、主題三個篩選選單；沒有搜尋框、例句、「沒有摘要的論文只比對標題…」那一句，
-// 結果依年份排序（後端的排序，ADR-0050 第 5 點）。
-// - 沒有任何條件（所有追蹤期刊、沒有篩選）：列本週新增的論文（前 3 篇，設計稿）與「看全部 N 篇」（帶「本週新增」條件）。
+// 找論文（Story 3.14 成員版、Story 4.2 加上搜尋框；EXPERIENCE.md 畫面 12、State Patterns「12. 找論文」；
+// 設計稿 docs/ux/reference/screens/search.html，論文列照 search-no-box.html 2026-11-20 第二版：README 第 83 行）。
+// - 搜尋框（SearchBox）：送出的一句話寫進網址的 q（可以分享、重新整理還在），和範圍、篩選一起送給後端，照相關度排；
+//   「找到 N 篇」後面接「沒有摘要的論文只比對標題…」，右邊「依相關度排序」。沒有 q 時照舊依年份排序（ADR-0050 第 5 點）。
+//   「清除篩選」不拿掉 q（設計稿的「清除篩選」只清選單與條件標籤）。「想看跨多篇的整理？」照 AR-67 不放（Epic 5）。
+// - 有 q、0 篇：「找不到相關的論文」三行（State Patterns 的「沒有依據」；那一列的提示含「放寬期刊與年份」，有篩選時也是它）。
+// - 沒有任何條件（沒有 q、所有追蹤期刊、沒有篩選）：三個例句，下面列本週新增的論文（前 3 篇，設計稿）與「看全部 N 篇」（帶「本週新增」條件）。
 // - 有條件：「找到 N 篇」、論文列一次一頁（client-config 的 paper_list_page_size），「已顯示 n／N」與「再載入 20 篇」。
 //   N 都是 API 的 total，前端不自己算；條件怎麼合由後端決定。
 // - 篩選寫進網址、選了立刻套用（AD-21）；「再載入」只把網址的「目前顯示幾篇」加一頁，資料來源層接著讀下一頁。
 // - 從論文頁的方法標籤帶進來的方法、「看全部」帶進來的本週新增：可以移除的條件標籤（EXPERIENCE.md 畫面 8 第 2 點、畫面 12 第 6 點）。
 // - 網址上不認得的期刊、主題、方法代號不送出（後端會回 422）：等顯示名稱讀到、拿掉不認得的再查清單。
-// - 載入中：6 列骨架，篩選列照樣可以改；錯誤：訊息條＋「重新整理」（條件留著）；篩到 0 篇：「沒有符合的論文」＋「清除篩選」。
+// - 載入中：6 列骨架，搜尋框與篩選列照樣可以改；錯誤（含搜尋額度用完、向量服務連不上兩種 503 與查詢字不收的 422）：
+//   訊息條「沒有載入成功」＋「重新整理」（Kevin 2026-12-02 決定第 9 點），打的字與條件留著；沒有 q、篩到 0 篇：「沒有符合的論文」＋「清除篩選」。
 // - 任何一個 API 回 401：照登入過期處理（由路由清快取、回登入頁）。
 // 頁面最外層把字級、行高、字距設成設計稿 .pp 的樣子（14px、瀏覽器預設行高、沒有字距、最亮的字色），區塊只寫不一樣的地方。
 // 頁尾在 Story 3.15（Kevin 2026-11-16 決定），導覽列其他連結的目的地還沒做（AR-67）。
@@ -136,7 +140,7 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
   // 同時符合查到 0 篇：主題與方法都改回任一個、其他條件不變時有幾篇（「改看符合任一個的 N 篇」；Story 3.20）。
   // 向 API 再查一次、只用 total（讀一頁；同一組條件之前讀過就接著用那一份，不再打 API）。查失敗、登入過期、換了人
   // 都只是不顯示這個連結，不另外報錯（清單本身的查詢照常處理那幾種情況）。
-  const allZero = !start && !personalZero && found !== null && found.total === 0 && hasAllMatch(params);
+  const allZero = !start && !personalZero && found !== null && found.total === 0 && params.q === undefined && hasAllMatch(params);
   const anyList = useQuery({
     ...paperListQuery(queryClient, toApiParams(anyMatch(params)), 1, memberId),
     enabled: allZero && known !== null && !paused,
@@ -281,7 +285,7 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
       />
     );
   } else if (found === null || limit === null) {
-    body = <SkeletonRows label={t("search.results.loading")} />;
+    body = <SkeletonRows label={params.q === undefined ? t("search.results.loading") : t("search.results.searching")} />;
   } else if (start) {
     body = <StartBlock list={found} names={state.names} />;
   } else if (personalZero) {
@@ -290,12 +294,16 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
     const total = libraryCount.data?.kind === "found" ? libraryCount.data.total : null;
     body =
       total === null ? (
-        <SkeletonRows label={t("search.results.loading")} />
+        <SkeletonRows label={params.q === undefined ? t("search.results.loading") : t("search.results.searching")} />
       ) : total === 0 ? (
         <LibraryEmptyBar />
+      ) : params.q !== undefined ? (
+        <NoneBar />
       ) : (
         <ZeroBar clear={null} />
       );
+  } else if (found.total === 0 && params.q !== undefined) {
+    body = <NoneBar />;
   } else if (found.total === 0) {
     // 範圍裡本來就沒有論文、也沒有條件時，沒有東西可以清除。
     body = <ZeroBar clear={hasConditions(params) ? params : null} anyCount={anyCount} anyChecked={anyChecked} />;
@@ -305,7 +313,7 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
     const loadingMore = list.isPlaceholderData && list.fetchStatus !== "idle";
     body = (
       <>
-        <CountLine total={found.total} thisWeek={params.this_week === true} />
+        <CountLine total={found.total} thisWeek={params.this_week === true} searching={params.q !== undefined} />
         <PaperRowList rows={rows} names={state.names} />
         {/* 還有沒顯示的（後端說還有下一頁，或已經讀到的比顯示的多）才放「再載入」；total 比較大但沒有下一頁時不放，免得按了沒反應。 */}
         {rows.length < found.total &&
@@ -330,7 +338,8 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
       <h1 data-page-heading tabIndex={-1} className="mt-[14px] font-title-zh text-page-title-zh text-text-primary split:mt-[18px]">
         {t("search.page.title")}
       </h1>
-      <div className="mt-6 split:mt-8 split:flex split:flex-wrap split:items-center split:gap-x-[28px] split:gap-y-3">
+      <SearchBox query={params.q} examples={start} onSearch={(q) => state.update((current) => ({ ...current, q }))} />
+      <div className="mt-4 split:mt-[22px] split:flex split:flex-wrap split:items-center split:gap-x-[28px] split:gap-y-3">
         <ScopeSwitch params={params} onChange={(scope) => state.update((current) => ({ ...current, scope }))} />
         <span aria-hidden="true" className="hidden h-[18px] w-px bg-border split:block" />
         <div className="hidden flex-wrap items-center gap-2 split:flex">
@@ -402,30 +411,45 @@ function ClearLink({ params, className }: { params: SearchParams; className: str
 }
 
 /**
- * 「找到 N 篇」（從「看全部」進來時前面接「本週新增 ·」），右邊「依年份排序」（手機不顯示，設計稿）。
- * 左邊這一段是 h2（樣子不變）：論文標題是 h3，h1 下面不跳一層（審查 S2-15）。
+ * 「找到 N 篇」（從「看全部」進來時前面接「本週新增 ·」），右邊「依年份排序」；搜尋時「找到 N 篇」後面接
+ * 「沒有摘要的論文只比對標題…」（手機換到下一行），右邊「依相關度排序」（右邊那句手機不顯示，設計稿）。
+ * 「找到 N 篇」這一段是 h2（樣子不變）：論文標題是 h3，h1 下面不跳一層（審查 S2-15）。
  */
-function CountLine({ total, thisWeek }: { total: number; thisWeek: boolean }) {
+function CountLine({ total, thisWeek, searching }: { total: number; thisWeek: boolean; searching: boolean }) {
   const { t } = useTranslation("search");
+  const heading = (
+    <h2 className={searching ? "inline" : undefined}>
+      {thisWeek ? (
+        <span>
+          <span className="text-text-primary">{t("search.condition.thisWeek")}</span>
+          <span className="px-[10px] text-text-tertiary">·</span>
+        </span>
+      ) : null}
+      <span data-result-count className="text-s16 text-text-reading">
+        <WithNumber
+          template={t("search.results.found")}
+          value={formatCount(total)}
+          numberClass="font-mono tracking-002 text-text-primary"
+        />
+      </span>
+    </h2>
+  );
   return (
     <div className="mt-8 flex items-baseline justify-between gap-6 text-s14 leading-170 text-text-secondary split:mt-[44px]">
-      <h2>
-        {thisWeek ? (
-          <span>
-            <span className="text-text-primary">{t("search.condition.thisWeek")}</span>
-            <span className="px-[10px] text-text-tertiary">·</span>
+      {searching ? (
+        <div>
+          {heading}
+          <span data-title-only className="mt-[2px] block split:mt-[0px] split:ml-4 split:inline">
+            {t("search.results.titleOnly")}
           </span>
-        ) : null}
-        <span data-result-count className="text-s16 text-text-reading">
-          <WithNumber
-            template={t("search.results.found")}
-            value={formatCount(total)}
-            numberClass="font-mono tracking-002 text-text-primary"
-          />
-        </span>
-      </h2>
+        </div>
+      ) : (
+        heading
+      )}
       <span className="hidden shrink-0 split:inline">
-        <span className="font-mono text-s13 tracking-006 text-text-secondary">{t("search.results.byYear")}</span>
+        <span className="font-mono text-s13 tracking-006 text-text-secondary">
+          {searching ? t("search.results.byRelevance") : t("search.results.byYear")}
+        </span>
       </span>
     </div>
   );
@@ -487,6 +511,26 @@ function ZeroBar({
             <ClearLink params={clear} className="-my-1 text-nav" />
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 搜尋沒有找到（State Patterns「12. 找論文」的「沒有依據：找不到相關的論文」；設計稿 search.html「找不到」）：
+ * 「找不到相關的論文」，下面一行「換個說法、改用英文，或放寬期刊與年份」，再一行「沒有摘要的論文只比對標題。」
+ */
+function NoneBar() {
+  const { t } = useTranslation("search");
+  return (
+    <div role="status" data-state="none" className="mt-[36px] flex max-w-reading-width items-start gap-[14px] split:mt-12">
+      <span className="flex text-text-secondary">
+        <NoticeIcon className="mt-[7px]" />
+      </span>
+      <div>
+        <p className="text-s17 leading-170 text-text-primary">{t("search.none.message")}</p>
+        <p className="mt-[14px] text-s15 leading-190 text-pretty text-text-secondary">{t("search.none.hint")}</p>
+        <p className="mt-[10px] text-s13 leading-170 text-text-tertiary">{t("search.none.titleOnly")}</p>
       </div>
     </div>
   );
