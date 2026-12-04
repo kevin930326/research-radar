@@ -194,6 +194,7 @@ actual_hours:
   - {round: epic-4c, stories: "檢索評估可比較設定、兩條腿的權重可調（PR 185、186，不是 Story；設定值量過沒過判準、沒開第三個 PR）", estimate_h: null, elapsed_h: 13, kevin_h_low: 0.25, kevin_h_high: 0.25, rough: true}
   - {round: epic-4f, stories: "後端小修：搜尋與找相似跳過排名後才被排除的論文、補 radar rescope 三個測試缺口（PR 187、188，不是 Story）", estimate_h: null, elapsed_h: 2.5, kevin_h_low: 0.15, kevin_h_high: 0.2, rough: true}
   - {round: epic-4g, stories: "中文查詢先翻成英文再檢索：新工作 query_translate 與遷移 0027、翻譯與向量腿三種用法（PR 190、191，不是 Story；預設關，真實資料量過沒有淨進步、維持關著）", estimate_h: null, elapsed_h: 10.5, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
+  - {round: "epic-4h～epic-4h4", stories: "4.2 搜尋框、4.3 找相似論文的前端、4.5 系統首頁兩步版，加上 PaperRow 補中文重點第一欄、清空鈕滑過底色、搜尋框 500 字上限（PR 193～197）", estimate_h: 9, elapsed_h: 9.5, kevin_h_low: 1.0, kevin_h_high: 1.0, rough: true}
 
 generated: 11-14-2026 03:46
 last_updated: 11-17-2026 03:10
