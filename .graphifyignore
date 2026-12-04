@@ -1,0 +1,6 @@
+# graphify 建圖時略過的資料夾（語法同 .gitignore）。
+# 外部裝進來的 skill 與 BMAD 工具本身，不是這個專案的程式或文件，放進圖只會變雜訊。
+.claude/
+.agents/
+_bmad/
+graphify-out/

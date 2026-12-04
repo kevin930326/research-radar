@@ -139,3 +139,6 @@ _bmad/custom/config.user.toml
 
 # 示範站範例產生器（tests/demo_preview.py）的暫存資料夾（被直接殺掉、或舊範例搬不回去時留下）
 web/e2e/fixtures/.demo-preview.work-*/
+
+# graphify（開發用的程式碼知識圖譜，只留在本機；見 .claude/skills/graphify/SOURCE.md）
+graphify-out/
