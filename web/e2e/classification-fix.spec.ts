@@ -330,7 +330,7 @@ for (const [name, { label, prepare }] of Object.entries(STATES)) {
       expect(box).not.toBeNull();
       expect(box!.x).toBeGreaterThanOrEqual(0);
       expect(box!.x + box!.width).toBeLessThanOrEqual(width);
-      await page.screenshot({ path: `${SCREENSHOT_DIR}paper-fix-${name}-${width}.png`, fullPage: true });
+      await page.screenshot({ path: `${SCREENSHOT_DIR}paper-fix-${name}-${width}.png`, fullPage: true, animations: "disabled" });
     });
   }
 }
