@@ -333,6 +333,8 @@ def _zh_summary_block(row: RowMapping) -> AiBlock:
     texts = [row[field.value] for field in SummaryField]
     if all(value is None for value in texts):
         return AiBlock(AiProduct.ZH_SUMMARY, AiBlockState.EMPTY, provenance=provenance)
+    # 回報欄位的轉換放在降級範圍外：資料庫只允許四種欄名，轉不過是程式或資料庫規則壞了，照樣丟錯。
+    reported_fields = tuple(SummaryField(field) for field in row["reported_fields"])
     try:
         value = ZhSummaryValue(
             zh_summary_id=row["zh_summary_id"],
@@ -340,10 +342,10 @@ def _zh_summary_block(row: RowMapping) -> AiBlock:
             method=row["method"],
             theory=row["theory"],
             findings=row["findings"],
-            reported_fields=tuple(SummaryField(field) for field in row["reported_fields"]),
+            reported_fields=reported_fields,
         )
     except ValueError as error:
-        # `ZhSummaryValue` 的訊息只有欄位名稱；`SummaryField` 的訊息是回報欄位的名稱，都不是內容。
+        # `ZhSummaryValue` 的訊息都是寫死的字串（最多帶欄位名稱），不帶內容。
         log.error(
             "有效的中文重點驗證不過，當成這篇沒有中文重點",
             zh_summary_id=str(row["zh_summary_id"]),
