@@ -1,6 +1,6 @@
 """`_zh_summary_block` 降級的範圍（epic-4i、ADR-0069）。
 
-只有四欄內容驗證不過（`ZhSummaryValue` 丟 `ValueError`）才降級成 `failed`；回報欄位的名稱轉不過
+只有 `ZhSummaryValue` 驗證不過（實務上只有四欄內容會不過）才降級成 `failed`；回報欄位的名稱轉不過
 （資料庫只允許四種欄名，轉不過＝程式或資料庫規則壞了）照樣丟錯，不被當成「這篇沒有中文重點」吞掉，
 日誌的 `reason` 也就不會帶到未知的值。資料列是測試自己編的。
 """
@@ -16,7 +16,7 @@ from structlog.testing import capture_logs
 from radar.domain.ai_blocks import AiBlockState
 from radar.repo.ai_blocks import _zh_summary_block
 
-NBSP = " "
+NBSP = "\u00a0"
 
 
 def _row(**overrides: object) -> RowMapping:

@@ -229,6 +229,8 @@ def test_other_bad_field_degrades_the_same_way(db: TestDatabase, database: Datab
     assert _questions(listed["items"]) == {paper_id: None}
     for logs in (page_logs, listed_logs):
         assert _degraded_ids(logs, METHOD_REASON) == [str(summary_id)]
+        # 這一列真正的內容是研究問題：日誌也不能帶到它。
+        assert GOOD_QUESTION not in repr(logs)
 
 
 def test_repo_reads_return_failed_and_none(db: TestDatabase, database: Database) -> None:
