@@ -262,10 +262,10 @@ development_status:
 
   epic-4: in-progress
   4-1-混合檢索: done  # 2026-11-28 PR 159、163 合併；Mac 的真實資料庫已遷移到 0024
-  4-2-找論文加上搜尋框: backlog
-  4-3-找相似論文: in-progress  # 後端（similar_to）已在 PR 163；前端還沒做
+  4-2-找論文加上搜尋框: done
+  4-3-找相似論文: done
   4-4-搜尋的評估題組-最小版本: done  # 2026-11-28 PR 165 合併；Kevin 在 Mac 的真實資料量測：19 題、前 10 名命中率 84.2%（目標 ≥70%）；試用主機上線後要重跑
-  4-5-系統首頁-兩步版: backlog
+  4-5-系統首頁-兩步版: done
   4-6-部署到試用主機並跑冒煙測試: backlog
   epic-4-retrospective: optional
 
