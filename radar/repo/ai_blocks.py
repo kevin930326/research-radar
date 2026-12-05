@@ -9,7 +9,8 @@
 
 1. `plan_for` 說不做 → `not_applicable` 或 `no_input`。
 2. 有效值（人工值或 `active`，只讀 `effective_*` 三個 view）→ `ready`（帶值與來歷）或 `empty`
-   （只帶來歷）。新的一次被拒收不影響舊的有效值（這一步在第 3 步前面）。
+   （只帶來歷）。新的一次被拒收不影響舊的有效值（這一步在第 3 步前面）。中文重點的有效值驗證不過
+   （資料庫放行、`ZhSummaryValue` 不放行的壞資料）→ `failed`，記錯誤日誌、不丟錯（ADR-0069）。
 3. 目前這組鍵有平常流程的 `rejected`，或有平常流程的 `running` run 屬於卡在 `needs_attention`
    的批次（Story 2.11、ADR-0004 決定第 4 點）→ `failed`。
 4. 這個工作現在預算不准 → `deferred_budget`。
@@ -30,6 +31,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, assert_never
 
+import structlog
 from sqlalchemy import Connection, RowMapping, text
 
 from radar.domain.ai_blocks import (
@@ -71,6 +73,8 @@ from radar.repo.papers import (
     find_paper_processing_facts,
 )
 from radar.repo.visibility import visible_papers, visible_summary_report_marks
+
+log = structlog.get_logger(__name__)
 
 
 def find_ai_block(
@@ -203,7 +207,8 @@ def find_summary_research_questions(
 
     和 `find_ai_block` 的中文重點同一套判定：`plan_for` 說不做（被排除、手填書目、沒有摘要）→
     None；沒有有效的那一筆（被拒收、執行中、預算延後、還沒產生；被取代的舊一筆不在 view 裡）→
-    None；有效的那一筆四欄全空（`empty`）→ None；`ready` → 研究問題那一欄（可能是 None）。被回報、
+    None；有效的那一筆四欄全空（`empty`）→ None；有效的那一筆驗證不過（`failed`，ADR-0069）→
+    None、同一批其他論文照常；`ready` → 研究問題那一欄（可能是 None）。被回報、
     還沒處理的欄位論文頁照樣顯示文字，這裡也照樣帶（不帶回報標記）。
 
     文字是模型產生的：經 `_zh_summary_block` 組成 `ZhSummaryValue`（和論文頁同一個驗證）才取出。
@@ -318,18 +323,33 @@ def _zh_summary_columns(viewer: Viewer) -> str:
 
 
 def _zh_summary_block(row: RowMapping) -> AiBlock:
+    """有效中文重點的一列 → 區塊。
+
+    驗證不過（例如研究問題只有不換行空白：資料庫的 CHECK 放行、`ZhSummaryValue` 不放行）時不丟錯，
+    降級成 `failed`（論文頁顯示「沒有產生成功」、論文列的研究問題是 None），記一筆錯誤日誌（只帶
+    `zh_summary_id` 與驗證訊息，不帶內容），同一頁其他論文照常（epic-4i、ADR-0069）。
+    """
     provenance = _ai_provenance(row, human_verified=False)
     texts = [row[field.value] for field in SummaryField]
     if all(value is None for value in texts):
         return AiBlock(AiProduct.ZH_SUMMARY, AiBlockState.EMPTY, provenance=provenance)
-    value = ZhSummaryValue(
-        zh_summary_id=row["zh_summary_id"],
-        research_question=row["research_question"],
-        method=row["method"],
-        theory=row["theory"],
-        findings=row["findings"],
-        reported_fields=tuple(SummaryField(field) for field in row["reported_fields"]),
-    )
+    try:
+        value = ZhSummaryValue(
+            zh_summary_id=row["zh_summary_id"],
+            research_question=row["research_question"],
+            method=row["method"],
+            theory=row["theory"],
+            findings=row["findings"],
+            reported_fields=tuple(SummaryField(field) for field in row["reported_fields"]),
+        )
+    except ValueError as error:
+        # `ZhSummaryValue` 的訊息只有欄位名稱；`SummaryField` 的訊息是回報欄位的名稱，都不是內容。
+        log.error(
+            "有效的中文重點驗證不過，當成這篇沒有中文重點",
+            zh_summary_id=str(row["zh_summary_id"]),
+            reason=str(error),
+        )
+        return AiBlock(AiProduct.ZH_SUMMARY, AiBlockState.FAILED)
     return AiBlock(AiProduct.ZH_SUMMARY, AiBlockState.READY, value, provenance)
 
 
