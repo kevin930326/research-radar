@@ -144,7 +144,8 @@ function meSnapshot(queryClient: QueryClient): { query: unknown; updates: number
  * - 問的請求被別的確認取消（找論文切回視窗時重新問會先取消路上的請求）：跟著再問一次，會併進取消它的那一方新送出的請求，
  *   不當成「問不到」（Codex 審查高 2）。快取原本有資料時，TanStack Query 取消請求不丟錯，而是把取消之前的資料當答案還回來
  *   （修正確認 F1）；所以不看有沒有丟錯，看快取那一筆這次有沒有真的寫入：同一筆查詢、寫入次數沒變，就是還回來的舊資料。
- *   （認出別人時 loadMember 清掉快取再寫，是新的一筆查詢。）
+ *   （認出別人時 loadMember 清掉快取再寫，是新的一筆查詢。別的流程在中間清過快取時，也會被當成新的答案，
+ *   但清快取一定讓世代號加 1，checkMemberAfterHint 一律照「換了人」處理，不會因此判成同一位。）
  * 再問到上限還是沒有新的答案、或其他錯誤：丟出（呼叫的一方當成「問不到」）。
  */
 async function askAfterHint(queryClient: QueryClient): Promise<Member | null> {
