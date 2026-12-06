@@ -18,7 +18,7 @@
 | 主要畫面做完之後 | `impeccable` | [pbakaus/impeccable](https://github.com/pbakaus/impeccable) | 審查與修飾現有畫面：手機版、對比、點擊範圍 | [x] 2026-11-21，來源 commit `b49177d`（只裝說明文件，沒裝腳本與 hook；它的啟動腳本會下載引擎到家目錄，見 skill 資料夾的 `SOURCE.md`） |
 | 做摘要、問答功能時 | `llm-evaluation` | [wshobson/agents](https://github.com/wshobson/agents) | 建立 eval 題組、比較模型與 prompt | [x] 2026-11-14，來源 commit `9c61ab2` |
 | 寫 DOI 正規化、去重複等函式時 | `property-based-testing` | [trailofbits/skills](https://github.com/trailofbits/skills) | 測輸入千變萬化的函式 | [x] 2026-11-14，來源 commit `149d7b2`（只裝 skill，沒裝 evals 與腳本） |
-| 第一次部署上線之前 | `insecure-defaults`、`differential-review`、`supply-chain-risk-auditor` | [trailofbits/skills](https://github.com/trailofbits/skills) | 資安檢查、PyPI 套件風險 | [ ] |
+| 第一次部署上線之前 | `insecure-defaults`、`differential-review`、`supply-chain-risk-auditor` | [trailofbits/skills](https://github.com/trailofbits/skills) | 資安檢查、PyPI 套件風險 | `differential-review` [x] 2026-12-06，來源 commit `149d7b2`（只裝說明文件，沒裝 plugin 的指令與子代理；拿掉 `allowed-tools` 一行，見 skill 資料夾的 `SOURCE.md`）；`insecure-defaults` [ ] 上游在 2026-08 改成會派多個子代理的 workflow，已經沒有 SKILL.md，沒裝（最後一版 skill 在 commit `d5fe2e6`）；`supply-chain-risk-auditor` [ ] 要跑它附的腳本才能用，腳本會讀 `gh` 的登入 token、連外部服務，沒裝；兩個等 Kevin 決定 |
 
 ## 選配
 
