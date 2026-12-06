@@ -125,7 +125,8 @@ services:
     # （公開的主機名稱與目的地在 Cloudflare 後台設定，Kevin 手動）。版本釘住，升級時改這裡。
     image: cloudflare/cloudflared:2026.11.2
     # --metrics：在 compose 的內部網路開 /ready（有連上 Cloudflare 才回 200），給 release.sh 確認
-    # Tunnel 現在連著；沒有 ports:，主機與外面都連不到。
+    # Tunnel 現在連著；沒有 ports:，主機與外面都連不到。同一個網路的 api、worker、db 讀得到 /metrics 等診斷
+    # 資料（不含 token）；只有 api 被打進來時才有意義，接受。
     command: ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:20241", "run"]
     env_file:
       # TUNNEL_TOKEN（Cloudflare 後台建 Tunnel 時給的 token）。

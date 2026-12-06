@@ -649,6 +649,8 @@ def _run_release(
         "FAKE_LOG": str(log),
         "FAKE_MIGRATE_EXIT": str(migrate_exit),
         "FAKE_IMAGE": image,
+        # 外層 shell 留著舊的標籤：每一次 compose 呼叫仍要帶這次的 SHA。
+        "RADAR_IMAGE_TAG": OLD_SHA,
     }
     if outer_owner_url is not None:
         env["RADAR_MIGRATION_DATABASE_URL"] = outer_owner_url

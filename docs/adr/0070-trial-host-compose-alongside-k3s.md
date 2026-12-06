@@ -70,7 +70,7 @@ Kevin 2026-12-06 在主機上跑唯讀指令盤點（不寫主機名稱與 IP）
 4. **資料庫三個角色都要密碼，沒有 trust。** `POSTGRES_INITDB_ARGS` 把本機 socket 與 TCP 都設成
    `scram-sha-256`、`POSTGRES_HOST_AUTH_METHOD=scram-sha-256`。`deploy/db-init/` 的兩個腳本不改（本機、CI 照舊
    用 trust），試用另外掛兩個檔：`deploy/db-init-trial/05-check-passwords.sh` 先在 shell 裡檢查三個密碼
-   （去掉前後空白後至少 32 個字元、互不相同；不把密碼送進 SQL），不合格就讓初始化失敗；
+   （至少 32 個字元、前後沒有空白、互不相同；不把密碼送進 SQL），不合格就讓初始化失敗；
    `30-role-passwords.sql` 用 psql 的 `\getenv` 從環境變數讀兩個密碼（不出現在指令列），在不寫任何 SQL 日誌的
    連線裡、同一筆交易設好。
 5. **不對主機開任何埠。** compose 檔沒有 `ports:`；對外只走 cloudflared 主動連出去的 Tunnel，Tunnel 的公開
@@ -107,11 +107,13 @@ Kevin 2026-12-06 在主機上跑唯讀指令盤點（不寫主機名稱與 IP）
 - **db 容器一直帶著兩個角色的密碼**：`.env.db` 的 `RADAR_OWNER_PASSWORD`、`RADAR_APP_PASSWORD` 只有第一次初始化
   用得到，之後仍在 db 容器的環境變數裡。接受（同上）。
 - **初始化失敗時資料卷會留半套**：PostgreSQL 映像的初始化腳本失敗後，下次啟動不會重跑。手冊寫明：第 7 步、
-  資料庫還是空的時候，刪掉這個新的資料卷重來；搬完家之後絕對不刪。
-- **`ALTER ROLE … PASSWORD` 失敗時，密碼可能出現在 PostgreSQL 的錯誤日誌**（日誌會附上出錯的那一句）。正常
-  不會失敗（兩個角色由前一個腳本剛建好），接受。
+  先確認五條（實際掛載的資料卷、建立時間、只有 postgres 與 radar 兩個資料庫、兩個資料庫都沒有任何人建的
+  東西），Kevin 自己決定才刪掉這個新的資料卷重來；搬完家之後絕對不刪。
+- **`ALTER ROLE … PASSWORD` 仍把兩個應用角色的明文密碼送進 PostgreSQL**：那個連線已經關掉所有 SQL 日誌，
+  只有資料庫在那一刻發生 PANIC（最嚴重、會讓整個資料庫停下的錯誤）時，日誌才會附上那一句。要完全不送明文，
+  得在主機上先算好 SCRAM 驗證資料，多一套要維護的程式；列成待決定（SUMMARY），目前接受。
 - **沒有在真的主機或 PostgreSQL 上跑過**：compose 檔、`release.sh`、`smoke.sh`、`05-check-passwords.sh`、`30-role-passwords.sql` 都只有
-  靜態檢查（`bash -n`、YAML 解析）。本機沒有 `shellcheck`，沒跑。第一次部署時照手冊每一步的「預期看到」確認。
+  靜態檢查（`bash -n`、YAML 解析），`release.sh` 與 `05-check-passwords.sh` 另外在測試裡用假的指令跑過。本機沒有 `shellcheck`，沒跑。第一次部署時照手冊每一步的「預期看到」確認。
 - **cron 用 Kevin 帳號的 crontab**：要在 docker 群組裡才能 `docker compose exec`。
 - **GHCR 的映像目前是私有的**：主機要嘛登入（存一把 `read:packages` 的 token），要嘛 Kevin 把套件改成公開。
   手冊兩種都寫，等 Kevin 決定。

@@ -62,7 +62,7 @@ sudo k3s kubectl -n research-radar get svc
 預期看到：grobid（8070）與 postgres（5432）兩個 `ClusterIP`。把兩個 `CLUSTER-IP` 抄下來（第 3 步用）。
 
 ```sh
-ip -4 -o route | awk '$1 ~ /^[0-9]/ {print $1}' | python3 -c 'import ipaddress, sys; new = [ipaddress.ip_network(n) for n in ("172.31.250.0/24", "172.17.0.0/16")]; hits = [r.strip() for r in sys.stdin if r.strip() and any(ipaddress.ip_network(r.strip(), strict=False).overlaps(n) for n in new)]; print("重疊：" + " ".join(hits) if hits else "沒有重疊")'
+ip -4 -o route | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\./) {print $i; break}}' | python3 -c 'import ipaddress, sys; new = [ipaddress.ip_network(n) for n in ("172.31.250.0/24", "172.17.0.0/16")]; hits = [r.strip() for r in sys.stdin if r.strip() and any(ipaddress.ip_network(r.strip(), strict=False).overlaps(n) for n in new)]; print("重疊：" + " ".join(hits) if hits else "沒有重疊")'
 ```
 
 預期看到：`沒有重疊`（compose 檔固定用 `172.31.250.0/24`，Docker 預設的 `docker0` 用 `172.17.0.0/16`；
@@ -349,10 +349,11 @@ Access 的兩個值、`RADAR_SITE_ORIGIN`、R2 的五個值，等第 6 步拿到
 cd /opt/research-radar && docker compose up -d --wait db
 ```
 
-- 預期看到：`Container radar-trial-db-1  Healthy`。
-- 不對的話（一直不是 Healthy）：看 `docker compose logs db | tail -30`。看到
-  `RADAR_OWNER_PASSWORD 與 RADAR_APP_PASSWORD 都要設` 就是 `.env.db` 少了或太短；健康檢查要兩個角色都有密碼
-  才算健康，所以初始化只做一半時會一直不健康。這時照下面「第一次初始化失敗時」做，**不要直接刪資料卷**。
+- 預期看到：`Container radar-trial-db-1  Healthy`（第一次初始化通常一分鐘內；最多等大約 3 分半才會報錯）。
+- 不對的話（報錯、不是 Healthy）：看 `docker compose logs --tail 30 db`。看到
+  `POSTGRES_PASSWORD、RADAR_OWNER_PASSWORD、RADAR_APP_PASSWORD 都要設` 就是 `.env.db` 少了、太短、前後有空白，
+  或三個密碼有重複；健康檢查要兩個角色都有密碼才算健康，所以初始化只做一半時會一直不健康。這時照下面
+  「第一次初始化失敗時」做，**不要直接刪資料卷**。
 
 ### 第一次初始化失敗時（只有這種情況）
 
@@ -512,14 +513,31 @@ Access，然後在開發者工具 → Application（或「儲存空間」）→ 
 | # | 項目 | 怎麼確認 |
 |---|---|---|
 | 1 | 設定只從環境變數讀，經 `radar/config.py` | compose 檔只用 `environment` 與 `env_file`；架構測試 `tests/arch/test_env_access.py` 守著 |
-| 2 | api、worker 無狀態，重啟不掉資料 | 先在瀏覽器記下系統首頁「收錄 N 篇」的數字 → `docker compose restart api worker` → `./smoke.sh https://<公開的主機名稱>` 通過、首頁數字一樣 |
+| 2 | api、worker 無狀態，重啟不掉資料 | 照表格下面「第 2 項：重啟不掉資料」做 |
 | 3 | `/healthz`、`/readyz`；資料庫連不上時 `/readyz` 回未就緒 | 冒煙測試第 2、4 段；資料庫連不上：照表格下面「第 3 項：資料庫連不上」三條做 |
-| 4 | 收到 SIGTERM 時工作做完或放回佇列 | `docker compose stop worker` → `docker compose logs --tail 5 worker` 有「正常關機」→ `docker inspect --format '{{.State.ExitCode}}' radar-trial-worker-1` 是 `0` → `docker compose up -d worker`；工作「做完或放回佇列」的行為由既有的整合測試守著（ADR-0004） |
+| 4 | 收到 SIGTERM 時工作做完或放回佇列 | 照表格下面「第 4 項：worker 正常關機」做；工作「做完或放回佇列」的行為由既有的整合測試守著（ADR-0004） |
 | 5 | 日誌只寫 stdout | `docker compose logs --tail 5 api` 看得到日誌；容器裡沒有日誌檔 |
 | 6 | 遷移與排程是獨立的 `radar` 指令，服務啟動時不自動跑 | `release.sh` 第 4 步另外跑 `radar migrate`；排程在 crontab |
 | 7 | 排程只經外部的 `radar enqueue` | `crontab -l` 三行都是 `radar enqueue` |
 | 8 | CI 每個 commit 建出 amd64 與 arm64 的映像 | `docker buildx imagetools inspect "ghcr.io/kevin930326/research-radar:$SHA"` 列出 `linux/amd64` 與 `linux/arm64` |
 | 9 | 資料庫在叢集外，只靠連線字串 | `DATABASE_URL` 指向 compose 的 `db`，不是 k3s 裡那一個；k3s 沒有動 |
+
+### 第 2 項：重啟不掉資料（在主機上）
+
+先在瀏覽器記下系統首頁「收錄 N 篇」的數字。
+
+```sh
+cd /opt/research-radar && docker compose restart api worker
+```
+
+- 預期看到：`Container radar-trial-api-1 Started`、`Container radar-trial-worker-1 Started`。
+- 不對的話：`docker compose up -d --no-build api worker`。
+
+```sh
+./smoke.sh https://<公開的主機名稱>
+```
+
+預期看到：`冒煙測試通過。`；瀏覽器重新整理，首頁的數字和剛才一樣。
 
 ### 第 3 項：資料庫連不上（在主機上；停 db 的這一兩分鐘網站會回未就緒）
 
@@ -531,7 +549,7 @@ cd /opt/research-radar && docker compose stop db
 - 退回：`docker compose start db`。
 
 ```sh
-docker compose exec -T api python -c "import http.client; c = http.client.HTTPConnection('127.0.0.1', 8000, timeout=5); c.request('GET', '/readyz'); print(c.getresponse().status)"
+docker compose exec -T api python -c "import http.client; c = http.client.HTTPConnection('127.0.0.1', 8000, timeout=30); c.request('GET', '/readyz'); print(c.getresponse().status)"
 ```
 
 預期看到：`503`。
@@ -541,6 +559,33 @@ docker compose start db
 ```
 
 預期看到：`Container radar-trial-db-1 Started`；過幾秒再貼上一條，印出 `200`。
+
+### 第 4 項：worker 正常關機（在主機上）
+
+```sh
+cd /opt/research-radar && docker compose stop worker
+```
+
+- 預期看到：`Container radar-trial-worker-1 Stopped`（最多等 45 秒）。
+- 退回：`docker compose up -d --no-build worker`。
+
+```sh
+docker compose logs --tail 5 worker
+```
+
+預期看到：最後幾行有「正常關機」。
+
+```sh
+docker inspect --format '{{.State.ExitCode}}' radar-trial-worker-1
+```
+
+預期看到：`0`。
+
+```sh
+docker compose up -d --no-build worker
+```
+
+預期看到：`Container radar-trial-worker-1 Started`。
 
 ### 111、6443、10250 三個埠從外面連不連得到（在 Mac 上）
 
@@ -609,7 +654,23 @@ rm -rf incoming && mkdir -p incoming/db-init incoming/db-init-trial && ok=1; for
 ./release.sh "$SHA"
 ```
 
-`crontab` 有改的話再 `crontab /opt/research-radar/crontab`，最後跑 `./smoke.sh https://<公開的主機名稱>`。
+- 預期看到：第 1～8 步依序跑完，最後 `換版完成：<舊 SHA> → <新 SHA>`。
+- 不對的話：畫面會寫「停在第幾步」與上一版的 SHA。重試就重貼這一條（不要再貼上面的備份）；要退回就照下面
+  「退回上一版」做。
+
+`crontab` 這次有改的話（`diff crontab previous/crontab` 有輸出）才貼：
+
+```sh
+crontab /opt/research-radar/crontab
+```
+
+預期看到：沒有輸出。退回：`crontab previous/crontab.installed`。
+
+```sh
+./smoke.sh https://<公開的主機名稱>
+```
+
+預期看到：`冒煙測試通過。`
 
 ## 退回上一版（在主機上）
 
