@@ -379,14 +379,14 @@ docker compose exec db psql -U postgres -d postgres -tAc "SELECT string_agg(datn
 （會問 postgres 的密碼。）預期看到：`postgres,radar`。多了別的資料庫就停。
 
 ```sh
-docker compose exec db psql -U postgres -d radar -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')"
+docker compose exec db psql -U postgres -d radar -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'"
 ```
 
-預期看到：`0`（radar 裡除了擴充套件自己帶的東西，沒有任何資料表、檢視、序列；第 8 步的還原會建出幾十張表）。
+預期看到：`0`（radar 裡沒有任何資料表、檢視、序列、索引；vector 與 pg_trgm 不建這類物件；第 8 步的還原會建出幾十張表）。
 不是 0 就停：**資料庫裡已經有資料，絕對不要刪**。
 
 ```sh
-docker compose exec db psql -U postgres -d postgres -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')"
+docker compose exec db psql -U postgres -d postgres -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'"
 ```
 
 預期看到：`0`（postgres 這個資料庫裡也沒有任何人建的東西）。不是 0 就停，不要刪。
