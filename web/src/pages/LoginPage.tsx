@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 
 import { BrandName, RadarIcon } from "../components/Brand";
 import { Offline } from "../components/states/Offline";
+import { announceMemberChange } from "../routes/member-broadcast";
 import { FIRST_PAGE, clearMemberQueries, memberSession, safeNextPath, type LoginSearch } from "../routes/session";
 
 // 畫面 10「登入」（State Patterns「10. 登入」、Story 3.5）：開發與試用期間是假登入頁（AR-67、ADR-0046）。
@@ -66,6 +67,9 @@ export function LoginPage({ search }: { search: LoginSearch }) {
     mutationFn: () => memberSession().logIn({ memberId: search.member, next: search.next }),
     onSuccess: async (outcome) => {
       if (outcome.kind === "signedIn") {
+        // 告訴同一個瀏覽器的其他分頁「身分可能變了」（不帶資料；routes/member-broadcast.ts，09-H1）：換了人的分頁整頁換成現在的人，
+        // 還是同一位的分頁不動。
+        announceMemberChange();
         // 可能換了一個人（已登入時用 ?member= 換測試成員）：先清掉上一位的查詢快取。
         await clearMemberQueries(queryClient);
         // 後端已經只收站內路徑；這裡再檢查一次（也不回登入頁自己）。
