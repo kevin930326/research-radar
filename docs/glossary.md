@@ -1269,3 +1269,6 @@
 - **CF_Authorization cookie**：通過 Cloudflare Access 登入後瀏覽器拿到的憑證，像進大樓時換到的臨時通行證；試用主機的冒煙測試借它代表 Kevin 通過 Access，只用不顯示的提示輸入、不印出來（ADR-0070）。
 - **`cap_drop: [ALL]`、`no-new-privileges`**：compose 裡把容器的 Linux 特殊權限全部拿掉、並禁止容器裡的程式再取得更高權限的兩個設定；像把員工證上用不到的門禁全部關掉（試用主機的 api、worker、cloudflared，ADR-0070）。
 - **GHCR 套件的公開／私有**：GitHub 映像倉庫裡每個映像套件可以設成任何人都能下載（公開）或要登入才能下載（私有）；2026-12-06 查到本專案的映像是私有的，試用主機要登入或改公開（ADR-0070 待決定）。
+- **cloudflared 的 `/ready`**：cloudflared 開 `--metrics` 之後提供的網址，現在至少有一條連到 Cloudflare 的連線就回 200，像查「電話現在有沒有接通」，不是翻舊的通話紀錄；`release.sh` 用它確認 Tunnel 連著（ADR-0070）。
+- **`start_period`（健康檢查的寬限期）**：容器剛啟動的這段時間裡，健康檢查失敗不算數；試用主機的資料庫第一次初始化可能要一兩分鐘，所以給 180 秒寬限（ADR-0070）。
+- **PANIC（PostgreSQL）**：PostgreSQL 最嚴重的錯誤等級，發生時整個資料庫會停下重啟；試用主機設角色密碼的那個連線把 SQL 日誌關到只剩這一級才記（ADR-0070）。
