@@ -43,14 +43,15 @@ services:
       POSTGRES_HOST_AUTH_METHOD: scram-sha-256
     volumes:
       - db-data:/var/lib/postgresql
-      # 資料卷第一次初始化時依檔名順序執行：建兩個角色、建擴充套件（和本機、CI 同一份）、
-      # 再設兩個角色的密碼（試用才有）。之後不會重跑。
+      # 資料卷第一次初始化時依檔名順序執行：先在 shell 裡檢查三個密碼（試用才有）、建兩個角色、
+      # 建擴充套件（和本機、CI 同一份）、再設兩個角色的密碼（試用才有）。之後不會重跑。
+      - ./db-init-trial/05-check-passwords.sh:/docker-entrypoint-initdb.d/05-check-passwords.sh:ro
       - ./db-init/10-roles.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro
       - ./db-init/20-extensions.sql:/docker-entrypoint-initdb.d/20-extensions.sql:ro
       - ./db-init-trial/30-role-passwords.sql:/docker-entrypoint-initdb.d/30-role-passwords.sql:ro
     healthcheck:
       # 用 postgres 登入、確認 radar_owner 與 radar_app 都有密碼才算健康：初始化只做一半（例如
-      # 30-role-passwords.sql 失敗後容器重啟、映像跳過初始化）時一直是不健康，`up --wait db` 會失敗。
+      # 05-check-passwords.sh 或 30-role-passwords.sql 失敗後容器重啟、映像跳過初始化）時一直是不健康，`up --wait db` 會失敗。
       # 走 TCP：初始化期間的暫時伺服器只開 Unix socket，這樣初始化跑完才算健康。密碼從容器自己的
       # 環境變數經 PGPASSWORD 給 psql（$$ 是 compose 的跳脫，容器裡的 shell 看到的是 $），
       # 不出現在指令列。
@@ -61,9 +62,12 @@ services:
           --no-psqlrc --tuples-only --no-align --command
           "SELECT count(*) FROM pg_authid WHERE rolname IN ('radar_owner', 'radar_app') AND rolpassword IS NOT NULL"
           | grep -qx 2
-      interval: 2s
+      # 第一次初始化可能要一兩分鐘：start_period 內的失敗不算，期間每 2 秒查一次；之後每 10 秒查一次。
+      interval: 10s
       timeout: 3s
-      retries: 30
+      retries: 3
+      start_period: 180s
+      start_interval: 2s
     mem_limit: 1g
     restart: unless-stopped
     logging: *logging
@@ -120,7 +124,9 @@ services:
     # Cloudflare Tunnel 的連線程式：從主機主動連到 Cloudflare，外面的請求經 Tunnel 進到 api:8000
     # （公開的主機名稱與目的地在 Cloudflare 後台設定，Kevin 手動）。版本釘住，升級時改這裡。
     image: cloudflare/cloudflared:2026.11.2
-    command: ["tunnel", "--no-autoupdate", "run"]
+    # --metrics：在 compose 的內部網路開 /ready（有連上 Cloudflare 才回 200），給 release.sh 確認
+    # Tunnel 現在連著；沒有 ports:，主機與外面都連不到。
+    command: ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:20241", "run"]
     env_file:
       # TUNNEL_TOKEN（Cloudflare 後台建 Tunnel 時給的 token）。
       - path: .env.cloudflared

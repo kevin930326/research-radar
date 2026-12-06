@@ -62,7 +62,7 @@ sudo k3s kubectl -n research-radar get svc
 預期看到：grobid（8070）與 postgres（5432）兩個 `ClusterIP`。把兩個 `CLUSTER-IP` 抄下來（第 3 步用）。
 
 ```sh
-ip -4 -o route | awk '$1 != "default" {print $1}' | python3 -c 'import ipaddress, sys; new = [ipaddress.ip_network(n) for n in ("172.31.250.0/24", "172.17.0.0/16")]; hits = [r.strip() for r in sys.stdin if r.strip() and any(ipaddress.ip_network(r.strip(), strict=False).overlaps(n) for n in new)]; print("重疊：" + " ".join(hits) if hits else "沒有重疊")'
+ip -4 -o route | awk '$1 ~ /^[0-9]/ {print $1}' | python3 -c 'import ipaddress, sys; new = [ipaddress.ip_network(n) for n in ("172.31.250.0/24", "172.17.0.0/16")]; hits = [r.strip() for r in sys.stdin if r.strip() and any(ipaddress.ip_network(r.strip(), strict=False).overlaps(n) for n in new)]; print("重疊：" + " ".join(hits) if hits else "沒有重疊")'
 ```
 
 預期看到：`沒有重疊`（compose 檔固定用 `172.31.250.0/24`，Docker 預設的 `docker0` 用 `172.17.0.0/16`；
@@ -221,7 +221,7 @@ SHA=<部署的 SHA>
 預期看到：沒有輸出（SHA 不是秘密，只是版本號）。之後每一條都在同一個 SSH 視窗裡貼。
 
 ```sh
-ok=1; for f in compose.trial.yaml release.sh smoke.sh crontab trial.env.example db-init/10-roles.sql db-init/20-extensions.sql db-init-trial/30-role-passwords.sql; do curl -q -fsSL -o "$f" "https://raw.githubusercontent.com/kevin930326/research-radar/$SHA/deploy/$f" || { echo "下載失敗：$f"; ok=0; }; done; [ "$ok" = 1 ] && echo 全部下載成功
+ok=1; for f in compose.trial.yaml release.sh smoke.sh crontab trial.env.example db-init/10-roles.sql db-init/20-extensions.sql db-init-trial/05-check-passwords.sh db-init-trial/30-role-passwords.sql; do curl -q -fsSL -o "$f" "https://raw.githubusercontent.com/kevin930326/research-radar/$SHA/deploy/$f" || { echo "下載失敗：$f"; ok=0; }; done; [ "$ok" = 1 ] && echo 全部下載成功
 ```
 
 預期看到：`全部下載成功`。有「下載失敗」就重貼這一條（第一次部署，目錄裡還沒有別的東西）。
@@ -231,7 +231,7 @@ mv compose.trial.yaml compose.yaml && chmod 755 release.sh smoke.sh && ls -lR
 ```
 
 預期看到：`compose.yaml`、`release.sh`（`-rwxr-xr-x`）、`smoke.sh`、`crontab`、`trial.env.example`、
-`db-init/` 兩個 `.sql`、`db-init-trial/` 一個 `.sql`。
+`db-init/` 兩個 `.sql`、`db-init-trial/` 的 `05-check-passwords.sh` 與 `30-role-passwords.sql`。
 
 ```sh
 printf 'RADAR_IMAGE_TAG=%s\n' "$SHA" > .env && cat .env
@@ -307,11 +307,11 @@ Access 的兩個值、`RADAR_SITE_ORIGIN`、R2 的五個值，等第 6 步拿到
 - 檢查（只印名稱與值的長度，不印值）：
 
   ```sh
-  awk -F= '!/^#/ && /=/ {print FILENAME, $1, length($0) - length($1) - 1} !/^#/ && NF && !/=/ {print FILENAME, "第 " FNR " 行沒有等號"}' .env.db .env.radar .env.migrate
+  awk -F= '/^#/ || !NF {next} $1 ~ /^[A-Z][A-Z0-9_]*$/ && /=/ {print FILENAME, $1, length($0) - length($1) - 1; next} {print FILENAME, "第 " FNR " 行格式不對"}' .env.db .env.radar .env.migrate
   ```
 
   - 預期看到：每個名稱後面的數字都不是 0；`.env.db` 三個都是 64。不用的選填名稱（例如心跳網址）整行刪掉。
-  - 出現「沒有等號」：那一行貼錯了（可能是單獨貼了一個值），用 `nano` 修掉。
+  - 出現「格式不對」：那一行貼錯了（可能是單獨貼了一個值），用 `nano` 修掉。這個檢查不會印出那一行的內容。
 - 寫錯了：重開 `nano` 改就好，這一步還沒有任何程式讀這些檔。
 
 ## 第 6 步：**等 Kevin 操作**：Cloudflare 後台（在瀏覽器）
@@ -357,21 +357,34 @@ cd /opt/research-radar && docker compose up -d --wait db
 ### 第一次初始化失敗時（只有這種情況）
 
 PostgreSQL 映像的初始化只在資料卷是空的時候跑一次；失敗後要讓它重跑，只能刪掉這個資料卷。**先確認它真的是
-這一次剛建、從來沒有還原過資料**，三條都對才刪；任何一條不對就停下來找顧問。
+這一次剛建、從來沒有還原過資料**，下面四條都對才刪；任何一條不對就停下來找顧問。
+
+```sh
+docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Name}}{{end}}{{end}}' "$(docker compose ps -a -q db)"
+```
+
+預期看到：`radar-trial_db-data`（db 容器實際掛的就是下面要查、要刪的那一個資料卷）。不是就停。
 
 ```sh
 docker volume inspect --format '{{.CreatedAt}}' radar-trial_db-data
 ```
 
-預期看到：今天、幾分鐘前的時間（UTC）。不是今天剛建的就停。
+預期看到：今天、幾分鐘前的時間（UTC），也就是這次第 7 步才建的。不是就停。
 
 ```sh
-docker compose exec db psql -U postgres -d radar -tAc "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')"
+docker compose exec db psql -U postgres -d postgres -tAc "SELECT string_agg(datname, ',' ORDER BY datname) FROM pg_database WHERE NOT datistemplate"
 ```
 
-（會問 postgres 的密碼。）預期看到：`0`（沒有任何資料表＝還沒搬家）。不是 0 就停：**資料庫裡已經有資料，絕對不要刪**。
+（會問 postgres 的密碼。）預期看到：`postgres,radar`。多了別的資料庫就停。
 
-確認上面兩條都對、而且第 8 步還沒做過，Kevin 自己決定要刪，才貼：
+```sh
+docker compose exec db psql -U postgres -d radar -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'"
+```
+
+預期看到：`0`（radar 裡沒有任何資料表；第 8 步的還原會建出幾十張表）。不是 0 就停：**資料庫裡已經有資料，
+絕對不要刪**。
+
+四條都對、而且第 8 步還沒做過，Kevin 自己決定要刪，才貼：
 
 ```sh
 docker compose rm -sf db && docker volume rm radar-trial_db-data
@@ -494,13 +507,34 @@ Access，然後在開發者工具 → Application（或「儲存空間」）→ 
 |---|---|---|
 | 1 | 設定只從環境變數讀，經 `radar/config.py` | compose 檔只用 `environment` 與 `env_file`；架構測試 `tests/arch/test_env_access.py` 守著 |
 | 2 | api、worker 無狀態，重啟不掉資料 | 先在瀏覽器記下系統首頁「收錄 N 篇」的數字 → `docker compose restart api worker` → `./smoke.sh https://<公開的主機名稱>` 通過、首頁數字一樣 |
-| 3 | `/healthz`、`/readyz`；資料庫連不上時 `/readyz` 回未就緒 | 冒煙測試第 2、4 段；資料庫連不上：`docker compose stop db` → `docker compose exec -T api python -c "import urllib.request,urllib.error;print(urllib.request.urlopen('http://127.0.0.1:8000/readyz').status)"` 印出 `HTTP Error 503` → `docker compose start db`（停 db 的這一兩分鐘網站會回未就緒） |
-| 4 | 收到 SIGTERM 時工作做完或放回佇列 | `docker compose stop worker` → `docker compose logs worker | tail -5` 有「正常關機」→ `docker inspect --format '{{.State.ExitCode}}' radar-trial-worker-1` 是 `0` → `docker compose up -d worker`；工作「做完或放回佇列」的行為由既有的整合測試守著（ADR-0004） |
+| 3 | `/healthz`、`/readyz`；資料庫連不上時 `/readyz` 回未就緒 | 冒煙測試第 2、4 段；資料庫連不上：照表格下面「第 3 項：資料庫連不上」三條做 |
+| 4 | 收到 SIGTERM 時工作做完或放回佇列 | `docker compose stop worker` → `docker compose logs --tail 5 worker` 有「正常關機」→ `docker inspect --format '{{.State.ExitCode}}' radar-trial-worker-1` 是 `0` → `docker compose up -d worker`；工作「做完或放回佇列」的行為由既有的整合測試守著（ADR-0004） |
 | 5 | 日誌只寫 stdout | `docker compose logs --tail 5 api` 看得到日誌；容器裡沒有日誌檔 |
 | 6 | 遷移與排程是獨立的 `radar` 指令，服務啟動時不自動跑 | `release.sh` 第 4 步另外跑 `radar migrate`；排程在 crontab |
 | 7 | 排程只經外部的 `radar enqueue` | `crontab -l` 三行都是 `radar enqueue` |
 | 8 | CI 每個 commit 建出 amd64 與 arm64 的映像 | `docker buildx imagetools inspect "ghcr.io/kevin930326/research-radar:$SHA"` 列出 `linux/amd64` 與 `linux/arm64` |
 | 9 | 資料庫在叢集外，只靠連線字串 | `DATABASE_URL` 指向 compose 的 `db`，不是 k3s 裡那一個；k3s 沒有動 |
+
+### 第 3 項：資料庫連不上（在主機上；停 db 的這一兩分鐘網站會回未就緒）
+
+```sh
+cd /opt/research-radar && docker compose stop db
+```
+
+- 預期看到：`Container radar-trial-db-1 Stopped`。
+- 退回：`docker compose start db`。
+
+```sh
+docker compose exec -T api python -c "import http.client; c = http.client.HTTPConnection('127.0.0.1', 8000, timeout=5); c.request('GET', '/readyz'); print(c.getresponse().status)"
+```
+
+預期看到：`503`。
+
+```sh
+docker compose start db
+```
+
+預期看到：`Container radar-trial-db-1 Started`；過幾秒再貼上一條，印出 `200`。
 
 ### 111、6443、10250 三個埠從外面連不連得到（在 Mac 上）
 
@@ -530,17 +564,26 @@ cd /opt/research-radar && SHA=<新的 SHA>
 
 先把新版的部署檔整套下載到暫存資料夾，**全部成功才換進來**；換之前把現在這一套留在 `previous/`，退回時用。
 
+上一次換版確定成功（冒煙測試通過、用了一陣子沒問題），才清掉上一次留下的 `previous/`：
+
 ```sh
-rm -rf incoming && mkdir -p incoming/db-init incoming/db-init-trial && ok=1; for f in compose.trial.yaml release.sh smoke.sh crontab trial.env.example db-init/10-roles.sql db-init/20-extensions.sql db-init-trial/30-role-passwords.sql; do curl -q -fsSL -o "incoming/$f" "https://raw.githubusercontent.com/kevin930326/research-radar/$SHA/deploy/$f" || { echo "下載失敗：$f"; ok=0; }; done; [ "$ok" = 1 ] && echo 全部下載成功
+rm -rf previous
+```
+
+預期看到：沒有輸出。**這一輪換版途中失敗、要重試時，不要貼這一條**（`previous/` 是退回用的那一套）。
+
+```sh
+rm -rf incoming && mkdir -p incoming/db-init incoming/db-init-trial && ok=1; for f in compose.trial.yaml release.sh smoke.sh crontab trial.env.example db-init/10-roles.sql db-init/20-extensions.sql db-init-trial/05-check-passwords.sh db-init-trial/30-role-passwords.sql; do curl -q -fsSL -o "incoming/$f" "https://raw.githubusercontent.com/kevin930326/research-radar/$SHA/deploy/$f" || { echo "下載失敗：$f"; ok=0; }; done; [ "$ok" = 1 ] && echo 全部下載成功
 ```
 
 預期看到：`全部下載成功`。有「下載失敗」就停在這裡（現在跑著的那一套完全沒動），之後重貼這一條。
 
 ```sh
-rm -rf previous && mkdir -p previous && cp -p compose.yaml release.sh smoke.sh crontab .env previous/ && cp -pr db-init db-init-trial previous/ && crontab -l > previous/crontab.installed && mv incoming/compose.trial.yaml incoming/compose.yaml && cp -p incoming/compose.yaml incoming/release.sh incoming/smoke.sh incoming/crontab incoming/trial.env.example . && cp -p incoming/db-init/* db-init/ && cp -p incoming/db-init-trial/* db-init-trial/ && chmod 755 release.sh smoke.sh && echo 已換成新版的部署檔
+[ ! -e previous ] || { echo "previous/ 還在：這一輪已經換過檔，重試就直接跑下面的 release.sh；要開始新的一輪，先確認上一輪成功再刪 previous/"; false; } && mkdir -p previous && cp -p compose.yaml release.sh smoke.sh crontab .env previous/ && cp -pr db-init db-init-trial previous/ && crontab -l > previous/crontab.installed && mv incoming/compose.trial.yaml incoming/compose.yaml && cp -p incoming/compose.yaml incoming/release.sh incoming/smoke.sh incoming/crontab incoming/trial.env.example . && cp -p incoming/db-init/* db-init/ && cp -p incoming/db-init-trial/* db-init-trial/ && chmod 755 release.sh smoke.sh && echo 已換成新版的部署檔
 ```
 
-預期看到：`已換成新版的部署檔`。
+- 預期看到：`已換成新版的部署檔`。
+- 看到「previous/ 還在」：這一輪之前已經換過檔，不要動 `previous/`，直接跑下一條。
 
 ```sh
 ./release.sh "$SHA"

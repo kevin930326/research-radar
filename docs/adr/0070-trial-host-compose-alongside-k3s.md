@@ -69,8 +69,10 @@ Kevin 2026-12-06 在主機上跑唯讀指令盤點（不寫主機名稱與 IP）
    - 名稱與說明在 `deploy/trial.env.example`（值全空）。
 4. **資料庫三個角色都要密碼，沒有 trust。** `POSTGRES_INITDB_ARGS` 把本機 socket 與 TCP 都設成
    `scram-sha-256`、`POSTGRES_HOST_AUTH_METHOD=scram-sha-256`。`deploy/db-init/` 的兩個腳本不改（本機、CI 照舊
-   用 trust），試用另外掛 `deploy/db-init-trial/30-role-passwords.sql`：用 psql 的 `\getenv` 從環境變數讀兩個
-   密碼（不出現在指令列），任一個沒設或短於 32 個字元就讓初始化失敗。
+   用 trust），試用另外掛兩個檔：`deploy/db-init-trial/05-check-passwords.sh` 先在 shell 裡檢查三個密碼
+   （去掉前後空白後至少 32 個字元、互不相同；不把密碼送進 SQL），不合格就讓初始化失敗；
+   `30-role-passwords.sql` 用 psql 的 `\getenv` 從環境變數讀兩個密碼（不出現在指令列），在不寫任何 SQL 日誌的
+   連線裡、同一筆交易設好。
 5. **不對主機開任何埠。** compose 檔沒有 `ports:`；對外只走 cloudflared 主動連出去的 Tunnel，Tunnel 的公開
    主機名稱指到 `api:8000`。compose 的網路固定用 `172.31.250.0/24`，避開 k3s 的 `10.42.0.0/16` 與
    `10.43.0.0/16`。主機上 111、6443、10250 這三個 k3s／系統的埠從外面連不連得到，手冊第 11 步檢查；要關的話
@@ -108,7 +110,7 @@ Kevin 2026-12-06 在主機上跑唯讀指令盤點（不寫主機名稱與 IP）
   資料庫還是空的時候，刪掉這個新的資料卷重來；搬完家之後絕對不刪。
 - **`ALTER ROLE … PASSWORD` 失敗時，密碼可能出現在 PostgreSQL 的錯誤日誌**（日誌會附上出錯的那一句）。正常
   不會失敗（兩個角色由前一個腳本剛建好），接受。
-- **沒有在真的主機或 PostgreSQL 上跑過**：compose 檔、`release.sh`、`smoke.sh`、`30-role-passwords.sql` 都只有
+- **沒有在真的主機或 PostgreSQL 上跑過**：compose 檔、`release.sh`、`smoke.sh`、`05-check-passwords.sh`、`30-role-passwords.sql` 都只有
   靜態檢查（`bash -n`、YAML 解析）。本機沒有 `shellcheck`，沒跑。第一次部署時照手冊每一步的「預期看到」確認。
 - **cron 用 Kevin 帳號的 crontab**：要在 docker 群組裡才能 `docker compose exec`。
 - **GHCR 的映像目前是私有的**：主機要嘛登入（存一把 `read:packages` 的 token），要嘛 Kevin 把套件改成公開。

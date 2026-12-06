@@ -16,7 +16,7 @@
 #     *.cloudflareaccess.com 的登入頁。任何一個沒被轉走，第 4 段就不做（不送 cookie）。
 #  4. 經過 Tunnel、帶 Access 憑證：/healthz、/readyz 回 200；/ 回前端外殼，六個安全標頭的值和 api 的設定
 #     一字不差；/api/v1/not-found 回 404。
-#  5. 裝好的 crontab 和部署目錄裡的 crontab 一行一行相同；最近一次 sweep 是 succeeded，而且最後的紀錄在
+#  5. 裝好的 crontab 和部署目錄裡的 crontab 一行一行相同；最近一次做完的 sweep 是 succeeded，而且最後的紀錄在
 #     20 分鐘內（cron 每 15 分鐘排一次）。
 #  6. 印 api、worker 的實際記憶體（只印容器名稱與數字），抄進 PR 說明與 ADR-0003。
 set -Euo pipefail
@@ -215,6 +215,7 @@ query = """
       FROM procrastinate_jobs AS j
       JOIN procrastinate_events AS e ON e.job_id = j.id
      WHERE j.task_name = %s
+       AND j.status::text NOT IN ('todo', 'doing')
      GROUP BY j.id, j.status
      ORDER BY j.id DESC
      LIMIT 1

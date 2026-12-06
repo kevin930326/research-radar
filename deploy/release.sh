@@ -80,8 +80,9 @@ compose_new() {
 
 step "第 1 步：檢查部署目錄的檔案與必填的設定"
 [[ -f compose.yaml ]] || stop_here "找不到 ${DEPLOY_DIR}/compose.yaml"
-# db 第一次初始化要掛的三個檔（少了 Docker 會建成空資料夾，留下半成品的資料庫）。
-for file in db-init/10-roles.sql db-init/20-extensions.sql db-init-trial/30-role-passwords.sql; do
+# db 第一次初始化要掛的四個檔（少了 Docker 會建成空資料夾，留下半成品的資料庫）。
+for file in db-init-trial/05-check-passwords.sh db-init/10-roles.sql db-init/20-extensions.sql \
+  db-init-trial/30-role-passwords.sql; do
   [[ -f "${file}" ]] || stop_here "找不到 ${DEPLOY_DIR}/${file}（見手冊第 4 步）"
 done
 for entry in "${REQUIRED_NAMES[@]}"; do
@@ -92,9 +93,15 @@ for entry in "${REQUIRED_NAMES[@]}"; do
   [[ "${mode}" == 600 ]] || stop_here "${file} 的權限是 ${mode}，要是 600（chmod 600 ${file}）"
   [[ "${owner}" == "$(id -u)" ]] || stop_here "${file} 不是目前的使用者擁有的"
   for name in ${entry#*:}; do
-    # 只看「名稱=」後面有沒有東西；.env.migrate 的值包在單引號裡，空的單引號也算沒有值。
-    grep -Eq "^${name}=([^'[:space:]]|'[^']+')" "${file}" \
-      || stop_here "${file} 裡沒有 ${name}，或它的值是空的"
+    # 只看「名稱=」後面有沒有東西（不印值）。.env.migrate 的值要包在單引號裡（第 4 步照這個格式讀），
+    # 空的單引號也算沒有值；其他三個檔是 format: raw，值不加引號。
+    if [[ "${file}" == .env.migrate ]]; then
+      pattern="^${name}='[^']+'\$"
+    else
+      pattern="^${name}=[^'[:space:]]"
+    fi
+    grep -Eq "${pattern}" "${file}" \
+      || stop_here "${file} 裡沒有 ${name}、它的值是空的，或引號不對（見 trial.env.example）"
   done
 done
 # 擁有者與超級使用者的密碼不能進長駐容器讀的 .env.radar。
@@ -156,8 +163,19 @@ except OSError:
 running() {
   [[ -n "$(compose_new ps --status running --quiet "$1")" ]]
 }
+# cloudflared 的 /ready：現在至少有一條連到 Cloudflare 的連線才回 200（從 api 容器經內部網路問）。
 tunnel_connected() {
-  compose_new logs --no-color cloudflared 2>/dev/null | grep -q 'Registered tunnel connection'
+  compose_new exec -T api python -c '
+import http.client
+import sys
+
+try:
+    connection = http.client.HTTPConnection("cloudflared", 20241, timeout=3)
+    connection.request("GET", "/ready")
+    sys.exit(0 if connection.getresponse().status == 200 else 1)
+except OSError:
+    sys.exit(1)
+' >/dev/null 2>&1
 }
 deadline=$((SECONDS + READY_TIMEOUT_SECONDS))
 until api_ready && running worker && running cloudflared && tunnel_connected; do

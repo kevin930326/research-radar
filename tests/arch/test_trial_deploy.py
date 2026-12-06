@@ -27,6 +27,7 @@ RELEASE = DEPLOY / "release.sh"
 SMOKE = DEPLOY / "smoke.sh"
 ENV_EXAMPLE = DEPLOY / "trial.env.example"
 ROLE_PASSWORDS = DEPLOY / "db-init-trial" / "30-role-passwords.sql"
+CHECK_PASSWORDS = DEPLOY / "db-init-trial" / "05-check-passwords.sh"
 CRONTAB = DEPLOY / "crontab"
 MANUAL = ROOT / "docs" / "deploy" / "trial-host.md"
 SECURITY_HEADERS = ROOT / "radar" / "entrypoints" / "api" / "security_headers.json"
@@ -236,6 +237,7 @@ def test_db_runs_shared_init_scripts_then_trial_passwords_read_only() -> None:
     mounts = [v for v in volumes if "docker-entrypoint-initdb.d" in v]
 
     assert mounts == [
+        "./db-init-trial/05-check-passwords.sh:/docker-entrypoint-initdb.d/05-check-passwords.sh:ro",
         "./db-init/10-roles.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro",
         "./db-init/20-extensions.sql:/docker-entrypoint-initdb.d/20-extensions.sql:ro",
         "./db-init-trial/30-role-passwords.sql:/docker-entrypoint-initdb.d/30-role-passwords.sql:ro",
@@ -256,20 +258,93 @@ def test_role_passwords_come_from_environment_only() -> None:
     assert re.search(r"PASSWORD\s+'", sql) is None
 
 
-def test_role_passwords_rejected_when_missing_short_or_reused() -> None:
-    sql = ROLE_PASSWORDS.read_text(encoding="utf-8")
-    branch = re.search(r"\\if :passwords_ok\n\\else\n(.*?)\n\\endif", sql, re.S)
+GOOD_PASSWORDS = {
+    "POSTGRES_PASSWORD": "p" * 32,
+    "RADAR_OWNER_PASSWORD": "o" * 32,
+    "RADAR_APP_PASSWORD": "a" * 32,
+}
 
-    assert r"\getenv postgres_password POSTGRES_PASSWORD" in sql
-    for variable in ("owner_password", "app_password", "postgres_password"):
-        assert f"length(btrim(:'{variable}')) >= 32" in sql
-    for first, second in (("owner", "app"), ("owner", "postgres"), ("app", "postgres")):
-        assert f":'{first}_password' <> :'{second}_password'" in sql
-    assert "AS passwords_ok \\gset" in sql
-    assert branch, "長度不夠時要走的分支不見了"
-    assert "RAISE EXCEPTION" in branch[1]
-    # 檢查要在 ALTER ROLE 前面。
-    assert sql.index("AS passwords_ok") < sql.index("ALTER ROLE radar_owner")
+
+def _check_passwords(values: dict[str, str], *, sourced: bool) -> subprocess.CompletedProcess[str]:
+    # 映像對沒有執行權限的 .sh 用 source 載入（外層是 set -Eeo pipefail 的 bash），有的話直接執行。
+    command = (
+        ["bash", "-c", 'set -Eeo pipefail; source "$0"; echo after', str(CHECK_PASSWORDS)]
+        if sourced
+        else ["bash", str(CHECK_PASSWORDS)]
+    )
+    return subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", **values},
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("sourced", [True, False])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"POSTGRES_PASSWORD": ""},
+        {"RADAR_OWNER_PASSWORD": "o" * 31},
+        {"RADAR_APP_PASSWORD": " " * 40},
+        {"RADAR_APP_PASSWORD": "  " + "a" * 30 + "  "},
+        {"RADAR_OWNER_PASSWORD": " " + "o" * 39},
+        {"RADAR_APP_PASSWORD": "o" * 32},
+        {"POSTGRES_PASSWORD": "a" * 32},
+    ],
+    ids=[
+        "superuser-empty",
+        "owner-short",
+        "app-blank",
+        "app-short-after-trim",
+        "owner-leading-space",
+        "app-equals-owner",
+        "superuser-equals-app",
+    ],
+)
+def test_check_passwords_stops_init_for_bad_passwords(
+    change: dict[str, str], sourced: bool
+) -> None:
+    result = _check_passwords({**GOOD_PASSWORDS, **change}, sourced=sourced)
+
+    assert result.returncode != 0
+    assert "after" not in result.stdout
+    assert "至少 32 個字元" in result.stderr
+    # 不印任何密碼。
+    for value in {**GOOD_PASSWORDS, **change}.values():
+        if value.strip():
+            assert value not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("sourced", [True, False])
+def test_check_passwords_accepts_good_passwords(sourced: bool) -> None:
+    result = _check_passwords(GOOD_PASSWORDS, sourced=sourced)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    if sourced:
+        assert result.stdout == "after\n"
+
+
+def test_superuser_password_never_reaches_sql() -> None:
+    sql = ROLE_PASSWORDS.read_text(encoding="utf-8")
+
+    assert "POSTGRES_PASSWORD" not in sql
+    assert "postgres_password" not in sql
+    # 長度、相同與否只在 shell 裡比，不送進 SQL。
+    assert "length(" not in sql
+    assert "<>" not in sql
+
+
+def test_role_passwords_fail_init_when_unset() -> None:
+    sql = ROLE_PASSWORDS.read_text(encoding="utf-8")
+
+    for variable in ("owner_password", "app_password"):
+        branch = re.search(rf"\\if :\{{\?{variable}\}}\n\\else\n(.*?)\n\\endif", sql, re.S)
+        assert branch, variable
+        assert "RAISE EXCEPTION" in branch[1]
+        assert sql.index(branch[0]) < sql.index("BEGIN;")
 
 
 def test_role_passwords_set_together_without_statement_logging() -> None:
@@ -280,6 +355,8 @@ def test_role_passwords_set_together_without_statement_logging() -> None:
         "SET log_statement = 'none';",
         "SET log_min_error_statement = 'panic';",
         "SET log_min_duration_statement = -1;",
+        "SET log_min_duration_sample = -1;",
+        "SET log_transaction_sample_rate = 0;",
     ):
         assert setting in sql
         assert sql.index(setting) < first_secret
@@ -506,7 +583,7 @@ def test_manual_and_compose_header_use_the_same_deploy_directory() -> None:
 OLD_SHA = "1" * 40
 NEW_SHA = "2" * 40
 FAKE_DOCKER = """#!/usr/bin/env bash
-echo "$*" >> "$FAKE_LOG"
+echo "tag=${RADAR_IMAGE_TAG:-} $*" >> "$FAKE_LOG"
 case "$*" in
   *"radar migrate"*) exit "${FAKE_MIGRATE_EXIT:-0}" ;;
   *" ps "*) echo fake-container ;;
@@ -532,6 +609,7 @@ SECRET_CONTENT = {
     ".env.migrate": "RADAR_MIGRATION_DATABASE_URL='postgresql://radar_owner:pw@db:5432/radar'\n",
 }
 INIT_FILES = (
+    "db-init-trial/05-check-passwords.sh",
     "db-init/10-roles.sql",
     "db-init/20-extensions.sql",
     "db-init-trial/30-role-passwords.sql",
@@ -596,6 +674,11 @@ def test_release_success_writes_new_tag_after_migrate(tmp_path: Path) -> None:
     result, deploy, calls = _run_release(tmp_path)
 
     assert result.returncode == 0, result.stderr
+    # 每一次 compose 呼叫都帶這次的 SHA（不靠 .env，也不被外層 shell 的值蓋掉）。
+    compose_calls = [call for call in calls if " compose " in f" {call} "]
+    assert compose_calls
+    for call in compose_calls:
+        assert call.startswith(f"tag={NEW_SHA} "), call
     assert _tag(deploy) == f"RADAR_IMAGE_TAG={NEW_SHA}\n"
     migrate = next(i for i, call in enumerate(calls) if "radar migrate" in call)
     start = next(i for i, call in enumerate(calls) if "up --detach --no-build" in call)
@@ -659,3 +742,23 @@ def test_release_stops_when_a_db_init_file_is_missing(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert "30-role-passwords.sql" in result.stderr
     assert calls == []
+
+
+def test_release_requires_quoted_owner_url_before_touching_docker(tmp_path: Path) -> None:
+    unquoted = "RADAR_MIGRATION_DATABASE_URL=postgresql://radar_owner:pw@db:5432/radar\n"
+    result, _, calls = _run_release(tmp_path, overrides={".env.migrate": unquoted})
+
+    assert result.returncode != 0
+    assert "RADAR_MIGRATION_DATABASE_URL" in result.stderr
+    assert calls == []
+
+
+def test_release_checks_tunnel_through_cloudflared_ready_endpoint() -> None:
+    command = _services()["cloudflared"]["command"]
+    code = _without_comments(RELEASE.read_text(encoding="utf-8"))
+
+    # /ready 只開在 compose 的內部網路（沒有 ports:），回答「現在有沒有連上」，不看舊日誌。
+    assert command == ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:20241", "run"]
+    assert 'HTTPConnection("cloudflared", 20241' in code
+    assert '"/ready"' in code
+    assert "Registered tunnel connection" not in code
