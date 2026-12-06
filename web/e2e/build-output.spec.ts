@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 
 import { expect, test } from "@playwright/test";
 
+import { MEMBER_CHANNEL } from "../src/routes/member-channel.ts";
+
 const WEB_ROOT = fileURLToPath(new URL("../", import.meta.url));
 
 function bundleText(outDir: string): string {
@@ -111,6 +113,17 @@ test("demo build has no summary report", ({ browserName }) => {
   const member = jsText("dist");
   const demo = jsText("dist-demo");
   for (const marker of ["data-summary-report", "data-report-open", "summary-reports"]) {
+    expect(member.includes(marker), `member has ${marker}`).toBe(true);
+    expect(demo.includes(marker), `demo has ${marker}`).toBe(false);
+  }
+});
+
+// 完整審查 09-H1：各分頁之間的「身分可能變了」提示（BroadcastChannel，routes/member-broadcast.ts）只在成員版。
+// 讀建置結果的檔案、不開瀏覽器，三個瀏覽器的專案都跑也一樣快（這一條不加 skip）。
+test("demo build has no cross-tab member hint", () => {
+  const member = jsText("dist");
+  const demo = jsText("dist-demo");
+  for (const marker of [MEMBER_CHANNEL, "BroadcastChannel"]) {
     expect(member.includes(marker), `member has ${marker}`).toBe(true);
     expect(demo.includes(marker), `demo has ${marker}`).toBe(false);
   }

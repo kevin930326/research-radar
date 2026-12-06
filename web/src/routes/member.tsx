@@ -26,6 +26,7 @@ import type { ReadAs } from "../datasource/types";
 import { classificationFixesQuery, useSendClassificationFix } from "./classification-fix";
 import { useSendSummaryReport } from "./summary-report";
 import { libraryShown, useFollowMemberChange, useLibraryChange } from "./library-change";
+import { useMemberChangeHints } from "./member-broadcast";
 import { cubeQuery, displayNamesQuery, hasHeldRows, paperQuery, thisWeekQuery } from "./paper-queries";
 import { PAGE_FRAME_CLASS, PlainMain, rootRoute } from "./root";
 import {
@@ -66,9 +67,13 @@ const loginRoute = createRoute({
   },
 });
 
-/** 登入後的頁面共用的外框：導覽列＋這一頁的內容。手機的滿版選單打開時，頁面本身藏起來（設計稿整頁換成選單）。 */
+/**
+ * 登入後的頁面共用的外框：導覽列＋這一頁的內容。手機的滿版選單打開時，頁面本身藏起來（設計稿整頁換成選單）。
+ * 掛著的時候聽同一個瀏覽器其他分頁的「身分可能變了」（登出、登入成功；routes/member-broadcast.ts，09-H1）。
+ */
 function AppLayout() {
   const { member } = appRoute.useRouteContext();
+  useMemberChangeHints();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   return (
     <div className={`${PAGE_FRAME_CLASS} flex min-h-screen flex-col ${mobileMenuOpen ? "max-split:hidden" : ""}`}>
