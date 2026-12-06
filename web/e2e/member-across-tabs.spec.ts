@@ -8,7 +8,7 @@
 import type { Page, Request } from "@playwright/test";
 
 import { MEMBER_CHANNEL } from "../src/routes/member-channel.ts";
-import { LIST_FIXTURES, MEMBERS, installApiMock, libraryOf, type ApiMockState } from "./api-mock.ts";
+import { LIST_FIXTURES, MEMBERS, gate, installApiMock, libraryOf, type ApiMockState } from "./api-mock.ts";
 import { TEXT } from "./expected.ts";
 import { expect, test } from "./fixtures.ts";
 import { SITES } from "./pages.ts";
@@ -52,11 +52,6 @@ async function logOut(page: Page): Promise<void> {
   await page.getByRole("button", { name: ACCOUNT }).click();
   await page.getByRole("menuitem", { name: LOGOUT }).click();
   await expect(page).toHaveURL(`${member.baseURL}/login`);
-}
-
-/** 這個分頁下一次問「我是誰」的回應。 */
-function nextMe(page: Page) {
-  return page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/me");
 }
 
 test.describe("another tab of the same browser signs out or switches member (09-H1)", () => {
@@ -105,25 +100,42 @@ test.describe("another tab of the same browser signs out or switches member (09-
     await row(page, first!).getByRole("checkbox").check();
     await row(page, first!).locator("[data-library='remove']:visible").click();
     const gone = row(page, first!).locator("[data-library-gone]");
+    const restore = row(page, first!).locator("[data-library='restore']");
     await expect(gone).toBeVisible();
-    await expect(row(page, first!).locator("[data-library='restore']")).toBeVisible();
+    await expect(restore).toBeVisible();
     // 只記分頁一自己送的清單讀取（兩個分頁共用替身的 requests）。
     const listReads: string[] = [];
     page.on("request", (request: Request) => {
       const path = new URL(request.url()).pathname;
       if (request.method() === "GET" && path === "/api/v1/library") listReads.push(path);
     });
+    // 攔住分頁一的「我是誰」：放行之前確認一直在路上（Codex 審查中：不靠「等一個畫面」判斷確認做完了沒）。
+    const [hold, release] = gate();
+    await page.route(
+      (address) => address.pathname === "/api/v1/me",
+      async (route) => {
+        await hold;
+        await route.fallback();
+      },
+    );
     const other = await secondTab(page, state);
-    const asked = nextMe(page);
+    const asked = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/v1/me");
     await signIn(other, A);
-    // 分頁一收到提示、問了一次「我是誰」，是同一位。
-    expect((await asked).status()).toBe(200);
-    // 讓那一次回應之後的畫面更新跑完（下一個畫面）再看。
-    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0))));
+    // 分頁一收到提示、問了「我是誰」（答案還攔著）。這時按「復原」：先等確認的結果，還沒送（D1）；那一列還在。
+    await asked;
+    const restored = page.waitForResponse(
+      (response) => response.request().method() === "POST" && new URL(response.url()).pathname === `/api/v1/library/${first}/restore`,
+    );
+    await restore.click();
+    expect(state.requests.filter((request) => request.method === "POST" && request.path.endsWith("/restore"))).toEqual([]);
     await expect(gone).toBeVisible();
-    await expect(row(page, first!).locator("[data-library='restore']")).toBeVisible();
-    await expect(page).toHaveURL(`${member.baseURL}/library`);
+    // 放行：還是同一位，復原才送出、成功（誤判成換人時復原不會送、這一頁會整頁重新掛上）。到這一刻清單一次都沒有重讀。
+    release();
+    expect((await restored).status()).toBe(200);
     expect(listReads).toEqual([]);
+    await expect(gone).toHaveCount(0);
+    await expect(row(page, first!)).toBeVisible();
+    await expect(page).toHaveURL(`${member.baseURL}/library`);
   });
 
   test("the hint carries no data: a listener on the same channel in tab one gets no member ID or name", async ({ page, apiMock: state }) => {

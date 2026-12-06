@@ -6,14 +6,22 @@
 // - 寫入的保護不變：寫入照樣帶預期成員，後端在那一刻比對（ADR-0055）。這裡只讓畫面早一點換成對的人。
 // - 瀏覽器沒有 BroadcastChannel 時安靜略過。示範站沒有成員版的外框、登入頁與帳號選單，建置不會帶到這個檔（e2e/build-output.spec.ts）。
 import type { QueryClient } from "@tanstack/react-query";
-import { useQueryClient } from "@tanstack/react-query";
+import { isCancelledError, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { useEffect } from "react";
 
 import type { Member } from "../datasource/types";
 import { followMemberChange } from "./library-change";
 import { MEMBER_CHANNEL } from "./member-channel";
-import { clearMemberQueries, loadMember, memberGeneration, trackMemberCheck, type MemberCheckVerdict } from "./session";
+import {
+  clearMemberQueries,
+  loadMember,
+  meQuery,
+  memberGeneration,
+  pendingMemberCheck,
+  trackMemberCheck,
+  type MemberCheckVerdict,
+} from "./session";
 
 /** 外框開著的那一個頻道（同一個分頁最多一個）：這個分頁自己送的訊息從它送，自己不會收到。 */
 let listening: BroadcastChannel | null = null;
@@ -31,8 +39,11 @@ export function announceMemberChange(): void {
       return;
     }
     const channel = new BroadcastChannel(MEMBER_CHANNEL);
-    channel.postMessage(null);
-    channel.close();
+    try {
+      channel.postMessage(null);
+    } finally {
+      channel.close();
+    }
   } catch {
     // 見上面：不擋登入、登出。
   }
@@ -66,7 +77,9 @@ export function listenForMemberChange(onHint: () => void): () => void {
  *   （世代號變了）就不再回登入頁一次（比照 followMemberChange 的 G2b）。
  * - 換了人：`follow`（既有的「發現換人」流程 followMemberChange：清快取、noteMemberSwap、整頁換成現在的人）。
  * - 問不到（離線、伺服器錯誤）：不動，不登出。問的途中快取已經被清過（loadMember 認出別人之後才失敗）就照換了人處理。
- * 進行中的確認記進 trackMemberCheck：確認還在路上時按的加入、移出先等結果，換了人或沒有人就不送（D1）。
+ * 進行中的確認記進 trackMemberCheck：確認還在路上時按的加入、移出先等結果，換了人或沒有人就不送（D1）。登記的時候已經有別的確認
+ * 在進行（例如找論文切回視窗的確認）：等著的寫入兩個都等，任一個是換了人就不送（只記一筆的登記會被這一次蓋掉；Codex 審查高 2）。
+ * 「我是誰」的答案一定來自收到提示之後才送出的請求（askAfterHint；Codex 審查高 1）。
  * 回傳的 promise 不會 reject（訊息事件那裡沒有人能處理錯誤）。
  */
 export async function checkMemberAfterHint(
@@ -75,11 +88,15 @@ export async function checkMemberAfterHint(
 ): Promise<MemberCheckVerdict> {
   let settle: (verdict: MemberCheckVerdict) => void = () => {};
   const verdict = new Promise<MemberCheckVerdict>((resolve) => (settle = resolve));
-  trackMemberCheck(queryClient, verdict);
+  const earlier = pendingMemberCheck(queryClient);
+  trackMemberCheck(
+    queryClient,
+    earlier === undefined ? verdict : Promise.all([earlier, verdict]).then(([before, mine]) => (before === "changed" ? "changed" : mine)),
+  );
   const generation = memberGeneration(queryClient);
   let member: Member | null | undefined;
   try {
-    ({ member } = await loadMember(queryClient));
+    member = await askAfterHint(queryClient);
   } catch {
     member = undefined;
   }
@@ -108,6 +125,34 @@ export async function checkMemberAfterHint(
   } finally {
     // 上面已經有結果時這一行沒有作用；中途丟例外時等著的寫入一律不送。
     settle("changed");
+  }
+}
+
+/** 被別的確認取消時跟著再問的次數上限（每一次都會併進取消它的那一方新送出的請求；只是不讓它無限輪下去）。 */
+const CANCELLED_ASKS = 3;
+
+/**
+ * 問「我是誰」（loadMember），而且答案一定來自收到提示之後才送出的請求（Codex 審查高 1）：
+ * - 收到提示時已經有一個請求在路上（例如換頁時路由的登入檢查問的）：它可能是在別的分頁換人之前送出的，答案可能是舊的。
+ *   先等它結束、不採用它的答案（它的呼叫者照自己的流程處理結果），再問一次。
+ * - 問的請求被別的確認取消（找論文切回視窗時重新問會先取消路上的請求）：跟著再問一次，會併進取消它的那一方新送出的請求，
+ *   不當成「問不到」（Codex 審查高 2）。
+ * 其他錯誤照樣丟出（呼叫的一方當成「問不到」）。
+ */
+async function askAfterHint(queryClient: QueryClient): Promise<Member | null> {
+  if (queryClient.getQueryState(meQuery.queryKey)?.fetchStatus === "fetching") {
+    try {
+      await queryClient.fetchQuery(meQuery);
+    } catch {
+      // 路上那一個失敗或被取消都不影響：下面重新問。
+    }
+  }
+  for (let asked = 1; ; asked += 1) {
+    try {
+      return (await loadMember(queryClient)).member;
+    } catch (error) {
+      if (!isCancelledError(error) || asked >= CANCELLED_ASKS) throw error;
+    }
   }
 }
 
