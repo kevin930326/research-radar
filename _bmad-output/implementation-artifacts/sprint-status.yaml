@@ -167,6 +167,9 @@
 #   2026-12-02 22:28 epic-4h 開工、2026-12-04 23:32（台北）PR 197 合併，含等待約 49 小時。實際在跑約 9.5 小時
 #   （4h 約 4.5、4h2 約 1.3、4h3 約 1.1、4h4 約 0.6、合併約 2）；中間 12-03 白天 Kevin 斷網、沒有在跑。
 #   Kevin 兩次回報自己動手各「大概半小時」，記成 1.0。
+# epic-4h5＋epic-4h6 那一筆：合併後收尾（更新 72 張 e2e 截圖並關掉兩處截圖動畫、補記 epic-4h 工時、4.2／4.3／4.5 改 done 與兩條驗收條件註記、
+#   清理 worktree 與分支；PR 200～202），不是 Story、沒有估計。2026-12-05 01:15 epic-4h5 開工、2026-12-06 約 01:20（台北）PR 201 合併，
+#   含等待約 24 小時；實際在跑約 1.6 小時。Kevin 2026-12-06 回報自己動手「大概半小時」，記成 0.5。
 # 重估的倍率只用 kevin_h_low、kevin_h_high（見上面「怎麼重估」第 1 點），elapsed_h 只留著對照。
 # 這個區塊要留在 generated 上面，重跑 skill 才不會洗掉註解（2026-11-14 測過）。
 actual_hours:
@@ -199,6 +202,7 @@ actual_hours:
   - {round: epic-4f, stories: "後端小修：搜尋與找相似跳過排名後才被排除的論文、補 radar rescope 三個測試缺口（PR 187、188，不是 Story）", estimate_h: null, elapsed_h: 2.5, kevin_h_low: 0.15, kevin_h_high: 0.2, rough: true}
   - {round: epic-4g, stories: "中文查詢先翻成英文再檢索：新工作 query_translate 與遷移 0027、翻譯與向量腿三種用法（PR 190、191，不是 Story；預設關，真實資料量過沒有淨進步、維持關著）", estimate_h: null, elapsed_h: 10.5, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
   - {round: "epic-4h～epic-4h4", stories: "4.2 搜尋框、4.3 找相似論文的前端、4.5 系統首頁兩步版，加上 PaperRow 補中文重點第一欄、清空鈕滑過底色、搜尋框 500 字上限（PR 193～197）", estimate_h: 9, elapsed_h: 49, kevin_h_low: 1.0, kevin_h_high: 1.0, rough: true}
+  - {round: "epic-4h5＋epic-4h6", stories: "合併後收尾：更新 72 張 e2e 截圖並關掉兩處截圖動畫、補記 epic-4h 工時、4.2／4.3／4.5 改 done 與兩條驗收條件註記、清理 worktree 與分支（PR 200～202，不是 Story）", estimate_h: null, elapsed_h: 24, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
 
 generated: 11-14-2026 03:46
 last_updated: 11-17-2026 03:10
