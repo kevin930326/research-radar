@@ -36,12 +36,14 @@ type FieldLabelKey =
 
 /**
  * 成員版排「回報錯誤」要的零件：`heading(action)` 是標題列（`action` 放右邊）、`list` 是四欄、`note` 是固定一行
- * 「供篩選閱讀，不可直接放入論文」。表單放在標題列和四欄之間。
+ * 「供篩選閱讀，不可直接放入論文」。表單放在標題列和四欄之間。`zhSummaryId` 是畫面上這一筆中文重點的 ID（只有 ready 才有），
+ * 回報的草稿開始填時記下它（10-H1）。
  */
 export interface ZhSummaryParts {
   heading: (action: ReactNode) => ReactNode;
   list: ReactNode;
   note: ReactNode;
+  zhSummaryId: string | null;
 }
 
 export type SummaryReportRender = (parts: ZhSummaryParts) => ReactNode;
@@ -151,6 +153,7 @@ export function ZhSummarySection({ block, firstBadge, report }: ZhSummarySection
         {t("paper.summary.screeningOnly")}
       </NoteLine>
     ),
+    zhSummaryId: value?.zh_summary_id ?? null,
   };
   return (
     <section data-block="zh_summary" data-block-state={block.state} aria-labelledby="paper-zh-summary" className={SECTION_CLASS}>
