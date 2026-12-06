@@ -149,7 +149,7 @@ describe("after a hint from another tab, ask who is signed in again (09-H1)", ()
     expect(follow).not.toHaveBeenCalled();
   });
 
-  it("Codex H2: the search page's return check cancels the shared request and asks again; an add pressed meanwhile waits for that answer and is not sent", async () => {
+  it("Codex H2: a search-page return check already running when the hint arrives is waited for too; an add pressed meanwhile waits for the new answer and is not sent", async () => {
     const queryClient = signedInAsA();
     // 找論文有一列暫留：切回視窗才會確認（同 member-check.test.ts 的 holdRow）。
     const key = paperListKey(filtersKey(toApiParams({ scope: "personal" })), 20, A.member_id);
@@ -169,13 +169,44 @@ describe("after a hint from another tab, ask who is signed in again (09-H1)", ()
     leave();
     const second = confirm("focus");
     // 新的答案還沒回來：一筆都不能送。
-    await Promise.resolve();
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(source.add).not.toHaveBeenCalled();
     answerNew(B);
     await Promise.all([first, second, hint]);
     expect(await sent).toBe("failed");
     expect(source.add).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("the hint's own request cancelled by a search-page return check: the old member TanStack hands back is not trusted; it asks again and the waiting add waits", async () => {
+    // 快取原本有資料時，請求被取消，TanStack Query 不丟「已取消」，而是把舊資料（甲）當答案還回來（修正確認 F1）。
+    const queryClient = signedInAsA();
+    const key = paperListKey(filtersKey(toApiParams({ scope: "personal" })), 20, A.member_id);
+    const row = { id: PAPER, title: "Fake paper", in_my_library: false } as unknown as PaperList["items"][number];
+    queryClient.setQueryData(key, { kind: "found", list: { items: [row], pending: [], next_cursor: null, total: 1 }, readAs: A.member_id });
+    const stop = new QueryObserver(queryClient, { queryKey: key, queryFn: () => new Promise<never>(() => {}), staleTime: Infinity }).subscribe(() => {});
+    let answerNew: (member: typeof B) => void = () => {};
+    const answer = new Promise<typeof B>((resolve) => (answerNew = resolve));
+    // 提示問的那一次一直不回（之後被取消）；之後問的都等 answerNew。
+    const me = vi.spyOn(datasource.session!, "me").mockReturnValueOnce(new Promise(() => {})).mockReturnValue(answer);
+    // 提示先到、加入在等它；找論文切回視窗的確認併進同一個請求；離開再切回，取消那個請求、重新問。
+    const hint = checkMemberAfterHint(queryClient, { toLogin: () => {}, follow: () => {} });
+    const source = addSource();
+    const sent = sendLibraryChange(queryClient, source, PAPER, "add", () => {}, { expectedMemberId: A.member_id });
+    const { confirm, leave } = memberCheckOnReturn(queryClient, { swap: () => {}, toLogin: () => {}, reload: () => {} });
+    const first = confirm("focus");
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    leave();
+    const second = confirm("focus");
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    // 新的答案還沒回來：提示沒有結論、加入沒有送。
+    expect(source.add).not.toHaveBeenCalled();
+    answerNew(B);
+    expect(await hint).toBe("changed");
+    await Promise.all([first, second]);
+    expect(await sent).toBe("failed");
+    expect(source.add).not.toHaveBeenCalled();
+    expect(me).toHaveBeenCalledTimes(2);
     stop();
   });
 
@@ -274,8 +305,14 @@ describe("the hint between tabs (09-H1)", () => {
 
   it("a real channel: a message from another channel of the same name reaches the listener; after stopping, none does", async () => {
     // 收不到時不要等到整個測試逾時才結束、也不要留下沒關的頻道（Codex 審查中）：每次收訊最多等一秒，所有頻道在 finally 關掉。
-    const within = <T>(promise: Promise<T>) =>
-      Promise.race([promise, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("no message within 1s")), 1000))]);
+    const within = async <T>(promise: Promise<T>) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([promise, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error("no message within 1s")), 1000)))]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
     let heard: () => void = () => {};
     const first = new Promise<void>((resolve) => (heard = resolve));
     const onHint = vi.fn(() => heard());

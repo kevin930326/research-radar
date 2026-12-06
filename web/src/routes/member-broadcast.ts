@@ -6,7 +6,7 @@
 // - 寫入的保護不變：寫入照樣帶預期成員，後端在那一刻比對（ADR-0055）。這裡只讓畫面早一點換成對的人。
 // - 瀏覽器沒有 BroadcastChannel 時安靜略過。示範站沒有成員版的外框、登入頁與帳號選單，建置不會帶到這個檔（e2e/build-output.spec.ts）。
 import type { QueryClient } from "@tanstack/react-query";
-import { isCancelledError, useQueryClient } from "@tanstack/react-query";
+import { CancelledError, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { useEffect } from "react";
 
@@ -131,13 +131,21 @@ export async function checkMemberAfterHint(
 /** 被別的確認取消時跟著再問的次數上限（每一次都會併進取消它的那一方新送出的請求；只是不讓它無限輪下去）。 */
 const CANCELLED_ASKS = 3;
 
+/** 快取裡「我是誰」的那一筆查詢，與它成功寫入過幾次（比對答案是不是這次問到的）。 */
+function meSnapshot(queryClient: QueryClient): { query: unknown; updates: number } {
+  const query = queryClient.getQueryCache().find({ queryKey: meQuery.queryKey, exact: true });
+  return { query, updates: query?.state.dataUpdateCount ?? 0 };
+}
+
 /**
  * 問「我是誰」（loadMember），而且答案一定來自收到提示之後才送出的請求（Codex 審查高 1）：
  * - 收到提示時已經有一個請求在路上（例如換頁時路由的登入檢查問的）：它可能是在別的分頁換人之前送出的，答案可能是舊的。
  *   先等它結束、不採用它的答案（它的呼叫者照自己的流程處理結果），再問一次。
  * - 問的請求被別的確認取消（找論文切回視窗時重新問會先取消路上的請求）：跟著再問一次，會併進取消它的那一方新送出的請求，
- *   不當成「問不到」（Codex 審查高 2）。
- * 其他錯誤照樣丟出（呼叫的一方當成「問不到」）。
+ *   不當成「問不到」（Codex 審查高 2）。快取原本有資料時，TanStack Query 取消請求不丟錯，而是把取消之前的資料當答案還回來
+ *   （修正確認 F1）；所以不看有沒有丟錯，看快取那一筆這次有沒有真的寫入：同一筆查詢、寫入次數沒變，就是還回來的舊資料。
+ *   （認出別人時 loadMember 清掉快取再寫，是新的一筆查詢。）
+ * 再問到上限還是沒有新的答案、或其他錯誤：丟出（呼叫的一方當成「問不到」）。
  */
 async function askAfterHint(queryClient: QueryClient): Promise<Member | null> {
   if (queryClient.getQueryState(meQuery.queryKey)?.fetchStatus === "fetching") {
@@ -148,11 +156,15 @@ async function askAfterHint(queryClient: QueryClient): Promise<Member | null> {
     }
   }
   for (let asked = 1; ; asked += 1) {
+    const before = meSnapshot(queryClient);
     try {
-      return (await loadMember(queryClient)).member;
+      const { member } = await loadMember(queryClient);
+      const after = meSnapshot(queryClient);
+      if (after.query !== before.query || after.updates !== before.updates) return member;
     } catch (error) {
-      if (!isCancelledError(error) || asked >= CANCELLED_ASKS) throw error;
+      if (!(error instanceof CancelledError)) throw error;
     }
+    if (asked >= CANCELLED_ASKS) throw new CancelledError();
   }
 }
 

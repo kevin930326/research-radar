@@ -105,9 +105,15 @@ test.describe("another tab of the same browser signs out or switches member (09-
     await expect(restore).toBeVisible();
     // 只記分頁一自己送的清單讀取（兩個分頁共用替身的 requests）。
     const listReads: string[] = [];
+    // 分頁一「復原送出」與「我是誰回來」的先後（瀏覽器發生的順序，不靠時間）。
+    const order: string[] = [];
     page.on("request", (request: Request) => {
       const path = new URL(request.url()).pathname;
       if (request.method() === "GET" && path === "/api/v1/library") listReads.push(path);
+      if (request.method() === "POST" && path === `/api/v1/library/${first}/restore`) order.push("restore sent");
+    });
+    page.on("response", (response) => {
+      if (new URL(response.url()).pathname === "/api/v1/me") order.push("me answered");
     });
     // 攔住分頁一的「我是誰」：放行之前確認一直在路上（Codex 審查中：不靠「等一個畫面」判斷確認做完了沒）。
     const [hold, release] = gate();
@@ -127,11 +133,12 @@ test.describe("another tab of the same browser signs out or switches member (09-
       (response) => response.request().method() === "POST" && new URL(response.url()).pathname === `/api/v1/library/${first}/restore`,
     );
     await restore.click();
-    expect(state.requests.filter((request) => request.method === "POST" && request.path.endsWith("/restore"))).toEqual([]);
     await expect(gone).toBeVisible();
     // 放行：還是同一位，復原才送出、成功（誤判成換人時復原不會送、這一頁會整頁重新掛上）。到這一刻清單一次都沒有重讀。
     release();
     expect((await restored).status()).toBe(200);
+    // 復原是在「我是誰」回來之後才送的（沒等確認就送時，復原排在前面）。
+    expect(order).toEqual(["me answered", "restore sent"]);
     expect(listReads).toEqual([]);
     await expect(gone).toHaveCount(0);
     await expect(row(page, first!)).toBeVisible();
