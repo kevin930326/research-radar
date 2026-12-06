@@ -8,7 +8,8 @@
   文字）。另外直接寫出每一種的預期值與論文頁的狀態，免得兩邊一起錯成 null 也會過。
 - 可見範圍：別人的私人論文不在別人的清單與文獻庫裡，直接讀也讀不到；訪客身分一樣讀不到。訪客讀
   公開論文（有被回報的欄位）：論文列與 `find_ai_block(PublicViewer())` 一樣。
-- 不合規的資料（研究問題只有不換行空白 U+00A0）：論文列與論文頁同樣經 `ZhSummaryValue` 擋下。
+- 不合規的資料（研究問題只有不換行空白 U+00A0）：論文列與論文頁同樣經 `ZhSummaryValue` 擋下、
+  同樣降級（ADR-0069）。
 - 句數：1 篇與 20 篇（一整頁）時四條路執行的 SQL 句數一樣，讀中文重點的只有一句。
 - 日誌不帶這段文字（而且日誌真的有收到東西）。
 
@@ -330,38 +331,39 @@ def test_public_viewer_reads_the_same_as_the_paper_page(
     assert {key: row.summary_research_question for key, row in rows.items()} == questions
 
 
-def test_invalid_text_is_rejected_the_same_way_as_the_paper_page(
+def test_invalid_text_degrades_the_same_way_as_the_paper_page(
     db: TestDatabase, database: Database, published: uuid.UUID
 ) -> None:
     """研究問題只有不換行空白（U+00A0）：資料庫的 CHECK（`~ '[^[:space:]]'`，測試資料庫的 ctype
     不把它當空白）放行，`ZhSummaryValue`（`str.strip()`）擋下。論文頁與論文列都經同一個建構，
-    同樣丟 `ValueError`、API 同樣回 500。"""
+    同樣降級（論文頁 `failed`、論文列 None），API 都回 200（epic-4i、ADR-0069）。"""
     api = Api(database, search_setup(NeverCalled()))
     owner, _token = api.owner
     paper_id = make_paper(database, db, 1, snapshot_id=published, title="Trust study blank")
     put_in_library(database, owner.member_id, paper_id)
     insert_header(db, paper_id, "zh_summary", _summary(NBSP, method="問卷調查"))
-    message = "research_question 有值時要是不只有空白的字串"
 
     with database.transaction() as connection:
-        with pytest.raises(ValueError, match=message) as page_error:
-            find_ai_block(owner, connection, paper_id, AiProduct.ZH_SUMMARY, _SETTINGS)
-        with pytest.raises(ValueError, match=message) as questions_error:
-            find_summary_research_questions(owner, connection, [paper_id])
-        with pytest.raises(ValueError, match=message) as rows_error:
-            find_paper_rows(owner, connection, [paper_id])
-    # 例外訊息不帶這一筆的文字：正式環境的日誌會把例外訊息寫進去（測試的 capture_logs 看不到）。
-    for caught in (page_error, questions_error, rows_error):
-        for value in ("問卷調查", NBSP):
-            assert value not in str(caught.value), value
+        block = find_ai_block(owner, connection, paper_id, AiProduct.ZH_SUMMARY, _SETTINGS)
+        questions = find_summary_research_questions(owner, connection, [paper_id])
+        rows = find_paper_rows(owner, connection, [paper_id])
+    assert block is not None
+    assert block.state is AiBlockState.FAILED
+    assert block.value is None
+    assert block.provenance is None
+    assert questions == {paper_id: None}
+    assert {key: row.summary_research_question for key, row in rows.items()} == questions
 
     with capture_logs() as logs:
         page = _send(api, f"/api/v1/papers/{paper_id}")
         listed = _send(api, "/api/v1/papers", (("scope", "personal"),))
         library = _send(api, "/api/v1/library")
-    assert [page.status_code, listed.status_code, library.status_code] == [500, 500, 500]
-    assert [entry["event"] for entry in logs].count("請求失敗") == 3
-    # 失敗的日誌也不帶這一筆中文重點的任何文字（同列的方法、被拒的研究問題）。
+    assert [page.status_code, listed.status_code, library.status_code] == [200, 200, 200]
+    assert page.json()["zh_summary"] == {"state": "failed", "value": None, "provenance": None}
+    assert _questions(listed.json()["items"]) == questions
+    assert _questions([item["paper"] for item in library.json()["items"]]) == questions
+    assert [entry["event"] for entry in logs].count("請求完成") == 3
+    # 降級的日誌也不帶這一筆中文重點的任何文字（同列的方法、被拒的研究問題）。
     logged = repr(logs)
     for value in ("問卷調查", repr(NBSP)[1:-1]):
         assert value not in logged, value
