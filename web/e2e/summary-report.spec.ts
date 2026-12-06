@@ -259,6 +259,59 @@ test("the summary changed before sending: 'not sent', the draft is cleared, noth
   await expect(mark(page, "findings")).toBeVisible();
 });
 
+test("a draft refilled before the re-read arrives keeps the old version: sent after the new one shows, it is refused and nothing is written (10-H1)", async ({ page, apiMock: state }) => {
+  const before = paperPage("normal").zh_summary.value!;
+  const paperPath = `/api/v1/papers/${paperId("normal")}`;
+  const findings = page.locator("main [data-summary-field='findings']");
+  await openForm(page);
+  await pick(page, "findings").click();
+  await note(page).fill(NOTE);
+  // 攔住論文頁的重讀：放行之前畫面還是舊的那一筆。
+  const [hold, release] = gate();
+  await page.route(
+    (address) => address.pathname === paperPath,
+    async (route) => {
+      if (route.request().method() === "GET") await hold;
+      await route.fallback();
+    },
+  );
+  state.summaryReport = "changed";
+  const first = nextReport(page);
+  await send(page).click();
+  expect((await first).status).toBe(409);
+  await expect(note(page)).toHaveValue("");
+  state.summaryReport = "ok";
+  // 重讀還沒回來：照畫面上舊的那一筆重選、重寫。
+  await expect(findings).not.toContainText(REGENERATED_FINDINGS);
+  await pick(page, "findings").click();
+  await note(page).fill(NOTE);
+  // 放行之後新的一筆才出現；草稿是在那之前寫的，送出帶舊的編號，伺服器回 409，什麼都沒寫、草稿再清一次。
+  release();
+  await expect(findings).toContainText(REGENERATED_FINDINGS);
+  const second = nextReport(page);
+  const rereadAgain = page.waitForResponse((response) => response.request().method() === "GET" && new URL(response.url()).pathname === paperPath);
+  await send(page).click();
+  const resent = await second;
+  expect(resent.body).toEqual({ field: "findings", note: NOTE, zh_summary_id: before.zh_summary_id });
+  expect(resent.status).toBe(409);
+  await expect(form(page).getByRole("alert")).toHaveText(text("paper:paper.report.failed"));
+  await expect(note(page)).toHaveValue("");
+  // 替身那邊也什麼都沒寫：新的一筆沒有任何回報。等第二次 409 引起的重讀回來，再開始下一段。
+  const stored = state.reportedBlocks[paperId("normal")] as { value?: { zh_summary_id: string; reported_fields: string[] } };
+  expect(stored.value).toMatchObject({ zh_summary_id: `${before.zh_summary_id}-regenerated`, reported_fields: [] });
+  await rereadAgain;
+  await expect(page.locator("main [data-summary-field] [data-note='reported']")).toHaveCount(0);
+  // 新的一筆已經在畫面上之後才開始填的：送新的編號、收下。
+  await pick(page, "findings").click();
+  await note(page).fill(NOTE);
+  const third = nextReport(page);
+  await send(page).click();
+  const accepted = await third;
+  expect(accepted.body).toEqual({ field: "findings", note: NOTE, zh_summary_id: `${before.zh_summary_id}-regenerated` });
+  expect(accepted.status).toBe(200);
+  await expect(mark(page, "findings")).toBeVisible();
+});
+
 test("keyboard: after the summary changed and the draft is cleared, the focus goes to the first field (epic-3o item 1, Kevin chose B)", async ({ page, apiMock: state }) => {
   // 清掉之後「送出回報」不能按，焦點原本會掉到 body；改成移到第一個「欄位」（它就是 role=radio 的按鈕，沒選時是整組唯一在 Tab 順序裡的那顆）。
   await openForm(page);
