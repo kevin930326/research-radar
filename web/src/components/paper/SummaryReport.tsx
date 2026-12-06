@@ -20,7 +20,7 @@ import type { ZhSummaryParts } from "./ZhSummarySection";
 // 409 之後重讀還沒回來、照舊內容重填，重讀回來之後才按送出，送的仍是舊的那一筆（伺服器再回一次 409、再清一次），
 // 舊說明不會帶著新版的 ID 寫進新版（epic-3i D5、ADR-0064）。不鎖表單、不加畫面狀態。
 
-/** 回報錯誤要的動作：由成員版的路由（routes/summary-report.ts）給。 */
+/** 回報錯誤要的動作：由成員版的路由（routes/member.tsx 的 useSummaryReport，送出用 routes/summary-report.ts）給。 */
 export interface SummaryReportControl {
   /**
    * 送出：成功回 true（外層已經換上新的中文重點區塊），沒有成功回 false；送出前中文重點換了新版（409 `summary_changed`，

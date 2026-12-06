@@ -289,12 +289,17 @@ test("a draft refilled before the re-read arrives keeps the old version: sent af
   release();
   await expect(findings).toContainText(REGENERATED_FINDINGS);
   const second = nextReport(page);
+  const rereadAgain = page.waitForResponse((response) => response.request().method() === "GET" && new URL(response.url()).pathname === paperPath);
   await send(page).click();
   const resent = await second;
   expect(resent.body).toEqual({ field: "findings", note: NOTE, zh_summary_id: before.zh_summary_id });
   expect(resent.status).toBe(409);
   await expect(form(page).getByRole("alert")).toHaveText(text("paper:paper.report.failed"));
   await expect(note(page)).toHaveValue("");
+  // 替身那邊也什麼都沒寫：新的一筆沒有任何回報。等第二次 409 引起的重讀回來，再開始下一段。
+  const stored = state.reportedBlocks[paperId("normal")] as { value?: { zh_summary_id: string; reported_fields: string[] } };
+  expect(stored.value).toMatchObject({ zh_summary_id: `${before.zh_summary_id}-regenerated`, reported_fields: [] });
+  await rereadAgain;
   await expect(page.locator("main [data-summary-field] [data-note='reported']")).toHaveCount(0);
   // 新的一筆已經在畫面上之後才開始填的：送新的編號、收下。
   await pick(page, "findings").click();
