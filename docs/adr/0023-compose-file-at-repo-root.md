@@ -24,7 +24,7 @@ Story 1.1 實作時把本機用的 compose 放在根目錄的 `compose.yaml`，�
 
 1. 本機開發用的 compose 檔是 repo 根目錄的 `compose.yaml`（四個服務：`db`、`rustfs`、`api`、`worker`）。
 2. `deploy/` 繼續放部署與維運用的檔案：現在有 `crontab`、`db-init/`（本機與 CI 的資料庫初始化腳本），之後的 `release.sh`、`demo-worker/` 也放這裡。
-3. 正式／試用主機的 compose（只有 `api`、`worker`、`cloudflared`）在 Story 3.19 放 `deploy/`，檔名與內容由那個 Story 決定。
+3. 正式／試用主機的 compose（只有 `api`、`worker`、`cloudflared`）在 Story 3.19 放 `deploy/`，檔名與內容由那個 Story 決定。（3.19 定為 `deploy/compose.trial.yaml`，見 ADR-0070。）
 4. 架構文件的原始碼結構同步改成：根目錄多一行 `compose.yaml`，`deploy/` 那行拿掉「compose 檔」並註明見本 ADR。
 
 ## 理由

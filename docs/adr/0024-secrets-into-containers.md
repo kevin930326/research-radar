@@ -20,7 +20,7 @@
 
 ## 決定
 
-本機與 CI 選 B；正式主機用什麼方式（C 或沿用 B）留到 Story 3.19 決定。
+本機與 CI 選 B；正式主機用什麼方式（C 或沿用 B）留到 Story 3.19 決定。（3.19 的試用主機先照沿用 env_file 做、等 Kevin 確認，見 ADR-0070。）
 
 1. `compose.yaml` 的 api、worker 加 `env_file: [{path: .env.radar, required: false, format: raw}]`；`db`、`rustfs` 不讀。`format: raw`（Codex 補審 C2 補上）讓 `.env.radar` 的值原樣讀入：沒有它時 compose 會對值做變數替換，`abc$SUFFIX` 會變成 `abc`、`${HOME}` 會取到主機的值。
 2. `compose.yaml` 的檔頭規則改成「只用這個 env_file、不做變數替換」。`environment` 裡寫的值（`DATABASE_URL` 等）比 `.env.radar` 優先，所以 `.env.radar` 蓋不掉容器內的資料庫連線。
