@@ -3,22 +3,33 @@
 #
 #   cd /opt/research-radar && ./release.sh <40 碼的 commit SHA>
 #
-# 步驟：檢查檔案 → 拉這個 SHA 的映像 → 確認 db 在跑 → radar migrate（擁有者角色）→
-# 把 SHA 寫進 .env → 重啟 api、worker、cloudflared → 等 /readyz 回 200。
+# 步驟：檢查檔案與必填的設定 → 拉這個 SHA 的映像 → 確認 db 健康 → radar migrate（擁有者角色）→
+# 把 SHA 寫進 .env → 用這個 SHA 重啟 api、worker、cloudflared → 等 /readyz、worker、Tunnel 都就緒，
+# 並確認跑的是這個 SHA 的映像。
 #
 # - 任何一步失敗就停下，印出停在哪一步。不自動退回資料庫，也不自動退回程式（退回方式見
 #   docs/deploy/trial-host.md「退回上一版」）。
 # - 不刪任何資料卷、不 down、不 prune。
-# - 擁有者的連線字串只從 .env.migrate 讀進一個子 shell，用 `-e RADAR_MIGRATION_DATABASE_URL`
-#   （只寫名稱）傳進執行 radar migrate 的那一次容器：不進長駐的容器、不出現在指令列、不印出來。
+# - 擁有者的連線字串只從 .env.migrate 當文字讀進一個子 shell（不執行那個檔，讀之前先清掉外層同名的變數），用
+#   `-e RADAR_MIGRATION_DATABASE_URL`（只寫名稱）傳進執行 radar migrate 的那一次容器：不進長駐的
+#   容器、不出現在指令列、不印出來。
 # - 映像的標籤只在 migrate 成功之後才寫進 .env；在那之前失敗，現在跑著的服務與 .env 都不動。
 # -E：函式與子 shell 裡的失敗也會觸發下面的 ERR 處理。
 set -Eeuo pipefail
 
 READY_TIMEOUT_SECONDS=120
+IMAGE_REPOSITORY=ghcr.io/kevin930326/research-radar
 DEPLOY_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-SECRET_FILES=(.env.radar .env.db .env.cloudflared .env.migrate)
 STEP="開始之前"
+previous_tag=""
+tmp_env=""
+# 每個秘密檔一定要有、而且不能是空值的變數（「檔名:名稱 名稱…」；只檢查名稱與有沒有值，不印值）。
+REQUIRED_NAMES=(
+  ".env.db:POSTGRES_PASSWORD RADAR_OWNER_PASSWORD RADAR_APP_PASSWORD"
+  ".env.radar:DATABASE_URL RADAR_ADMIN_EMAIL RADAR_ACCESS_TEAM_DOMAIN RADAR_ACCESS_AUDIENCE RADAR_SITE_ORIGIN"
+  ".env.cloudflared:TUNNEL_TOKEN"
+  ".env.migrate:RADAR_MIGRATION_DATABASE_URL"
+)
 
 usage() {
   echo "用法：$0 <40 碼的 commit SHA>（CI 推到 GHCR 的映像標籤）" >&2
@@ -27,11 +38,13 @@ usage() {
 
 on_error() {
   local status=$?
-  # 子 shell（第 4 步）裡失敗時只把退出碼交回外層，由外層印一次。
+  # 子 shell 與 $(…) 裡失敗時只把退出碼交回外層，由外層印一次。
   [[ ${BASH_SUBSHELL} -eq 0 ]] || exit "${status}"
   echo >&2
   echo "換版沒有完成：停在「${STEP}」（退出碼 ${status}）。" >&2
   echo "資料庫沒有自動退回。服務要退回上一版，照 docs/deploy/trial-host.md「退回上一版」做。" >&2
+  [[ -z "${previous_tag}" ]] || echo "上一版的 SHA：${previous_tag}" >&2
+  [[ -z "${tmp_env}" ]] || rm -f "${tmp_env}"
   exit "${status}"
 }
 
@@ -39,6 +52,11 @@ step() {
   STEP=$1
   echo
   echo "== ${STEP}"
+}
+
+stop_here() {
+  echo "$*" >&2
+  false
 }
 
 [[ $# -eq 1 ]] || usage
@@ -55,28 +73,41 @@ compose() {
   docker compose --project-directory "${DEPLOY_DIR}" "$@"
 }
 
-# 這一次指定的 SHA 蓋過 .env 裡舊的標籤（shell 的環境變數優先於 .env）；寫進 .env 是最後才做。
+# 這一次指定的 SHA 蓋過 .env 與外層 shell 裡的標籤；寫進 .env 是 migrate 成功之後才做。
 compose_new() {
   RADAR_IMAGE_TAG="${SHA}" compose "$@"
 }
 
-step "第 1 步：檢查部署目錄的檔案"
-[[ -f compose.yaml ]] || { echo "找不到 ${DEPLOY_DIR}/compose.yaml" >&2; false; }
-for file in "${SECRET_FILES[@]}"; do
-  [[ -f "${file}" ]] || { echo "找不到 ${file}（見 deploy/trial.env.example）" >&2; false; }
+step "第 1 步：檢查部署目錄的檔案與必填的設定"
+[[ -f compose.yaml ]] || stop_here "找不到 ${DEPLOY_DIR}/compose.yaml"
+# db 第一次初始化要掛的三個檔（少了 Docker 會建成空資料夾，留下半成品的資料庫）。
+for file in db-init/10-roles.sql db-init/20-extensions.sql db-init-trial/30-role-passwords.sql; do
+  [[ -f "${file}" ]] || stop_here "找不到 ${DEPLOY_DIR}/${file}（見手冊第 4 步）"
+done
+for entry in "${REQUIRED_NAMES[@]}"; do
+  file=${entry%%:*}
+  [[ -f "${file}" ]] || stop_here "找不到 ${file}（見 trial.env.example）"
   mode=$(stat -c '%a' "${file}")
   owner=$(stat -c '%u' "${file}")
-  [[ "${mode}" == 600 ]] || { echo "${file} 的權限是 ${mode}，要是 600（chmod 600 ${file}）" >&2; false; }
-  [[ "${owner}" == "$(id -u)" ]] || { echo "${file} 不是目前的使用者擁有的" >&2; false; }
+  [[ "${mode}" == 600 ]] || stop_here "${file} 的權限是 ${mode}，要是 600（chmod 600 ${file}）"
+  [[ "${owner}" == "$(id -u)" ]] || stop_here "${file} 不是目前的使用者擁有的"
+  for name in ${entry#*:}; do
+    # 只看「名稱=」後面有沒有東西；.env.migrate 的值包在單引號裡，空的單引號也算沒有值。
+    grep -Eq "^${name}=([^'[:space:]]|'[^']+')" "${file}" \
+      || stop_here "${file} 裡沒有 ${name}，或它的值是空的"
+  done
 done
-previous_tag=""
+# 擁有者與超級使用者的密碼不能進長駐容器讀的 .env.radar。
+if grep -Eq '^(RADAR_MIGRATION_DATABASE_URL|POSTGRES_PASSWORD|RADAR_OWNER_PASSWORD)=' .env.radar; then
+  stop_here ".env.radar 不能有 RADAR_MIGRATION_DATABASE_URL、POSTGRES_PASSWORD、RADAR_OWNER_PASSWORD（只放 .env.migrate、.env.db）"
+fi
 if [[ -f .env ]]; then
   previous_tag=$(sed -n 's/^RADAR_IMAGE_TAG=\([0-9a-f]\{40\}\)$/\1/p' .env)
 fi
 echo "目前的版本：${previous_tag:-（還沒有）}"
 echo "這次的版本：${SHA}"
 
-step "第 2 步：拉映像 ghcr.io/kevin930326/research-radar:${SHA}（與 cloudflared 的映像）"
+step "第 2 步：拉映像 ${IMAGE_REPOSITORY}:${SHA}（與 cloudflared 的映像）"
 compose_new pull api worker cloudflared
 
 step "第 3 步：確認 db 在跑而且健康"
@@ -84,49 +115,70 @@ compose_new up --detach --wait db
 
 step "第 4 步：radar migrate（擁有者角色）"
 (
-  set -a
-  # shellcheck disable=SC1091  # 主機上的秘密檔，repo 裡沒有。
-  . ./.env.migrate
-  set +a
-  [[ -n "${RADAR_MIGRATION_DATABASE_URL:-}" ]] || {
-    echo ".env.migrate 裡沒有 RADAR_MIGRATION_DATABASE_URL" >&2
+  # 外層 shell 萬一已經有這個變數，不能沿用（可能指到別的資料庫）。
+  unset RADAR_MIGRATION_DATABASE_URL
+  # 當文字讀（不用 `.` 執行秘密檔）：取最後一行「名稱='值'」的值。
+  RADAR_MIGRATION_DATABASE_URL=$(sed -n "s/^RADAR_MIGRATION_DATABASE_URL='\(.*\)'\$/\1/p" .env.migrate | tail -n 1)
+  export RADAR_MIGRATION_DATABASE_URL
+  # 只接受試用 compose 裡的 db、擁有者角色、radar 資料庫（不印值）。
+  [[ "${RADAR_MIGRATION_DATABASE_URL:-}" =~ ^postgresql://radar_owner:[^@/]+@db:5432/radar$ ]] || {
+    echo ".env.migrate 的 RADAR_MIGRATION_DATABASE_URL 要是 postgresql://radar_owner:<密碼>@db:5432/radar" >&2
     exit 1
   }
   compose_new run --rm --no-deps -T -e RADAR_MIGRATION_DATABASE_URL api radar migrate
-)
+) || stop_here "radar migrate 沒有完成（或 .env.migrate 的連線字串不對）"
 
 step "第 5 步：把版本寫進 .env"
 tmp_env=$(mktemp "${DEPLOY_DIR}/.env.XXXXXX")
 printf 'RADAR_IMAGE_TAG=%s\n' "${SHA}" > "${tmp_env}"
 chmod 644 "${tmp_env}"
 mv -f "${tmp_env}" .env
+tmp_env=""
 
-step "第 6 步：重啟 api、worker、cloudflared"
-compose up --detach --no-build --pull never api worker cloudflared
+step "第 6 步：用這個版本重啟 api、worker、cloudflared"
+compose_new up --detach --no-build --pull never api worker cloudflared
 
-step "第 7 步：等 /readyz 回 200（最多 ${READY_TIMEOUT_SECONDS} 秒）"
-ready() {
-  compose exec -T api python -c '
+step "第 7 步：等 /readyz 回 200、worker 在跑、Tunnel 連上（最多 ${READY_TIMEOUT_SECONDS} 秒）"
+api_ready() {
+  # 直接讀狀態碼，不跟著轉址走。
+  compose_new exec -T api python -c '
+import http.client
 import sys
-import urllib.error
-import urllib.request
 
 try:
-    with urllib.request.urlopen("http://127.0.0.1:8000/readyz", timeout=3) as response:
-        sys.exit(0 if response.status == 200 else 1)
-except (urllib.error.URLError, OSError):
+    connection = http.client.HTTPConnection("127.0.0.1", 8000, timeout=3)
+    connection.request("GET", "/readyz")
+    sys.exit(0 if connection.getresponse().status == 200 else 1)
+except OSError:
     sys.exit(1)
 ' >/dev/null 2>&1
 }
+running() {
+  [[ -n "$(compose_new ps --status running --quiet "$1")" ]]
+}
+tunnel_connected() {
+  compose_new logs --no-color cloudflared 2>/dev/null | grep -q 'Registered tunnel connection'
+}
 deadline=$((SECONDS + READY_TIMEOUT_SECONDS))
-until ready; do
+until api_ready && running worker && running cloudflared && tunnel_connected; do
   if ((SECONDS >= deadline)); then
-    echo "/readyz 沒有在 ${READY_TIMEOUT_SECONDS} 秒內回 200。看日誌：docker compose logs --tail 50 api" >&2
-    false
+    api_ready || echo "api 的 /readyz 沒有回 200：docker compose logs --tail 50 api" >&2
+    running worker || echo "worker 沒有在跑：docker compose logs --tail 50 worker" >&2
+    running cloudflared || echo "cloudflared 沒有在跑：docker compose logs --tail 50 cloudflared" >&2
+    tunnel_connected || echo "Tunnel 沒有連上（TUNNEL_TOKEN？）：docker compose logs --tail 50 cloudflared" >&2
+    stop_here "${READY_TIMEOUT_SECONDS} 秒內沒有全部就緒"
   fi
   sleep 2
 done
-echo "/readyz → 200"
+echo "/readyz → 200；worker、cloudflared 在跑；Tunnel 已連上"
+
+step "第 8 步：確認 api、worker 跑的是這個版本"
+for service in api worker; do
+  image=$(docker inspect --format '{{.Config.Image}}' "$(compose_new ps --quiet "${service}")")
+  [[ "${image}" == "${IMAGE_REPOSITORY}:${SHA}" ]] \
+    || stop_here "${service} 跑的映像是 ${image}，不是 ${IMAGE_REPOSITORY}:${SHA}"
+  echo "${service}：${image}"
+done
 
 trap - ERR
 echo

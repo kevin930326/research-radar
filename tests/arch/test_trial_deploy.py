@@ -83,7 +83,8 @@ def _seconds(value: str) -> float:
 
 
 def _without_comments(text: str) -> str:
-    return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+    # 只拿掉行首或空白後面的 `#` 註解；`$#`、`s#…#`、`[^#]`、`'^#'` 這類程式裡的 # 留著。
+    return "\n".join(re.sub(r"(^|\s)#.*", r"\1", line) for line in text.splitlines())
 
 
 def _env_example_names() -> list[str]:
@@ -166,8 +167,9 @@ def test_no_build_and_image_pinned(name: str) -> None:
     assert "build" not in service
     # 變數（含它的錯誤訊息）先換成佔位字，再看最後一段有沒有標籤。
     image = re.sub(r"\$\{[^}]*\}", "SHA", service["image"])
-    assert ":" in image.rsplit("/", 1)[-1], f"{name} 的映像要寫標籤"
-    assert not image.endswith(":latest"), image
+    tag = image.rsplit("/", 1)[-1].partition(":")[2]
+    assert tag, f"{name} 的映像要寫標籤"
+    assert tag.lower() != "latest", image
 
 
 @pytest.mark.parametrize("name", ["api", "worker"])
@@ -179,12 +181,14 @@ def test_app_image_is_ghcr_tagged_by_required_sha_variable(name: str) -> None:
 
 
 def test_only_interpolation_is_the_image_tag() -> None:
-    text = _without_comments(TRIAL_COMPOSE.read_text(encoding="utf-8"))
-    references = re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", text)
+    # `$$` 是 compose 的跳脫（容器裡的 shell 才展開），不算變數替換。
+    text = _without_comments(TRIAL_COMPOSE.read_text(encoding="utf-8")).replace("$$", "")
+    references = re.findall(r"\$(?:\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*)", text)
 
-    assert references, "api、worker 的映像要用變數指定 SHA"
-    assert set(references) == {TAG_VARIABLE}
-    assert f"${{{TAG_VARIABLE}:-" not in text, "不能有預設值"
+    assert len(references) >= 2, "api、worker 的映像要用變數指定 SHA"
+    # 每一處都是「沒設就失敗」的寫法：沒有 `$VAR`、`${VAR}`、`${VAR-…}`、`${VAR:-…}`、`${VAR:+…}`。
+    for reference in references:
+        assert re.fullmatch(rf"\$\{{{TAG_VARIABLE}:\?[^}}]+\}}", reference), reference
 
 
 def _pgvector_tag(image: str) -> tuple[tuple[int, ...], int]:
@@ -215,6 +219,18 @@ def test_no_trust_authentication_anywhere() -> None:
     assert "--auth-host=scram-sha-256" in initdb_args
 
 
+def test_db_healthcheck_requires_both_role_passwords() -> None:
+    test = _services()["db"]["healthcheck"]["test"]
+
+    assert test[0] == "CMD-SHELL"
+    command = test[1]
+    # 密碼從容器的環境變數給（$$ 跳脫），不寫在指令裡；兩個角色都有密碼才算健康。
+    assert 'PGPASSWORD="$$POSTGRES_PASSWORD"' in command
+    assert "--host 127.0.0.1" in command
+    assert "rolname IN ('radar_owner', 'radar_app') AND rolpassword IS NOT NULL" in command
+    assert command.rstrip().endswith("| grep -qx 2")
+
+
 def test_db_runs_shared_init_scripts_then_trial_passwords_read_only() -> None:
     volumes = _services()["db"]["volumes"]
     mounts = [v for v in volumes if "docker-entrypoint-initdb.d" in v]
@@ -240,6 +256,37 @@ def test_role_passwords_come_from_environment_only() -> None:
     assert re.search(r"PASSWORD\s+'", sql) is None
 
 
+def test_role_passwords_rejected_when_missing_short_or_reused() -> None:
+    sql = ROLE_PASSWORDS.read_text(encoding="utf-8")
+    branch = re.search(r"\\if :passwords_ok\n\\else\n(.*?)\n\\endif", sql, re.S)
+
+    assert r"\getenv postgres_password POSTGRES_PASSWORD" in sql
+    for variable in ("owner_password", "app_password", "postgres_password"):
+        assert f"length(btrim(:'{variable}')) >= 32" in sql
+    for first, second in (("owner", "app"), ("owner", "postgres"), ("app", "postgres")):
+        assert f":'{first}_password' <> :'{second}_password'" in sql
+    assert "AS passwords_ok \\gset" in sql
+    assert branch, "長度不夠時要走的分支不見了"
+    assert "RAISE EXCEPTION" in branch[1]
+    # 檢查要在 ALTER ROLE 前面。
+    assert sql.index("AS passwords_ok") < sql.index("ALTER ROLE radar_owner")
+
+
+def test_role_passwords_set_together_without_statement_logging() -> None:
+    sql = ROLE_PASSWORDS.read_text(encoding="utf-8")
+    first_secret = sql.index("\\getenv owner_password")
+
+    for setting in (
+        "SET log_statement = 'none';",
+        "SET log_min_error_statement = 'panic';",
+        "SET log_min_duration_statement = -1;",
+    ):
+        assert setting in sql
+        assert sql.index(setting) < first_secret
+    begin, commit = sql.index("BEGIN;"), sql.index("COMMIT;")
+    assert begin < sql.index("ALTER ROLE radar_owner") < sql.index("ALTER ROLE radar_app") < commit
+
+
 # --- 秘密與登入設定 -------------------------------------------------------------------------------
 
 
@@ -263,7 +310,7 @@ def test_connection_strings_not_in_environment(name: str) -> None:
     # DATABASE_URL 有密碼，只放 .env.radar；environment 的值會蓋掉它。擁有者的不進長駐的容器。
     assert "DATABASE_URL" not in environment
     assert "RADAR_MIGRATION_DATABASE_URL" not in environment
-    assert not any("PASSWORD" in key and key != "POSTGRES_HOST_AUTH_METHOD" for key in environment)
+    assert not any("PASSWORD" in key for key in environment)
 
 
 def test_api_runs_trial_fake_login() -> None:
@@ -271,6 +318,9 @@ def test_api_runs_trial_fake_login() -> None:
 
     assert environment["RADAR_ENVIRONMENT"] == "trial"
     assert environment["RADAR_FAKE_LOGIN"] == "true"
+    # 四個試用必填的值只放主機的 .env.radar；寫在 environment 會蓋掉主機上的值。
+    for field in TRIAL_AUTH_FIELDS:
+        assert env_name(field) not in environment
 
 
 def _trial_auth_environ(omit: str | None = None) -> dict[str, str]:
@@ -315,12 +365,25 @@ def test_env_template_lists_only_known_names_without_values() -> None:
 
 
 @pytest.mark.parametrize(
-    "path", [".env.db", ".env.cloudflared", ".env.migrate", "deploy/.env.radar", "deploy/.env.db"]
+    "path",
+    [
+        ".env.db",
+        ".env.cloudflared",
+        ".env.migrate",
+        "deploy/.env",
+        "deploy/.env.radar",
+        "deploy/.env.db",
+        "deploy/.env.cloudflared",
+        "deploy/.env.migrate",
+    ],
 )
 def test_host_secret_files_are_git_ignored(path: str) -> None:
     # 主機上的秘密檔萬一被複製進 repo 資料夾，也不會被 commit。
+    # 只看 repo 的 .gitignore（不讀個人的全域設定）。
     result = subprocess.run(
-        ["git", "check-ignore", "--no-index", "--quiet", path], cwd=ROOT, check=False
+        ["git", "-c", "core.excludesfile=/dev/null", "check-ignore", "--no-index", "--quiet", path],
+        cwd=ROOT,
+        check=False,
     )
 
     assert result.returncode == 0, path
@@ -339,37 +402,76 @@ def test_scripts_parse_and_are_executable(script: Path) -> None:
 
 @pytest.mark.parametrize("script", [RELEASE, SMOKE])
 def test_scripts_never_delete_volumes_or_build(script: Path) -> None:
-    code = _without_comments(script.read_text(encoding="utf-8"))
+    code = _without_comments(script.read_text(encoding="utf-8")).replace("--no-build", "")
 
-    for forbidden in ("down", "prune", "volume rm", "--volumes", " -v ", "build"):
-        assert forbidden not in code.replace("--no-build", ""), forbidden
+    for forbidden in (
+        r"\bdown\b",
+        r"\bprune\b",
+        r"\bbuild\b",
+        r"\bvolume\s+(rm|remove)\b",
+        r"--volumes\b",
+        r"\brm\b[^\n]*\s-[A-Za-z]*v[A-Za-z]*(\s|$)",
+    ):
+        assert re.search(forbidden, code) is None, forbidden
 
 
 @pytest.mark.parametrize(
-    "argument", ["latest", "e66c0b4", "E66C0B4C972D1F5B855396D9B1BE68B977B60F76"]
+    "arguments",
+    [
+        ["latest"],
+        ["e66c0b4"],
+        ["E66C0B4C972D1F5B855396D9B1BE68B977B60F76"],
+        [""],
+        [],
+        ["e66c0b4c972d1f5b855396d9b1be68b977b60f76", "e66c0b4c972d1f5b855396d9b1be68b977b60f76"],
+    ],
 )
-def test_release_rejects_anything_but_a_full_sha(argument: str) -> None:
+def test_release_rejects_anything_but_one_full_sha(arguments: list[str]) -> None:
     # 檢查在碰 docker 之前，所以這裡跑得到。
-    result = subprocess.run(["bash", str(RELEASE), argument], capture_output=True, check=False)
+    result = subprocess.run(["bash", str(RELEASE), *arguments], capture_output=True, check=False)
 
     assert result.returncode == 2
     assert "40" in result.stderr.decode()
 
 
 def test_release_passes_owner_url_by_name_only() -> None:
-    code = RELEASE.read_text(encoding="utf-8")
+    code = _without_comments(RELEASE.read_text(encoding="utf-8"))
 
     assert "-e RADAR_MIGRATION_DATABASE_URL api radar migrate" in code
-    assert "-e RADAR_MIGRATION_DATABASE_URL=" not in code
-    assert ". ./.env.migrate" in code
+    # 指令列上不帶值（不管 -e、--env、有沒有引號）。
+    for line in code.splitlines():
+        if "compose" in line:
+            assert re.search(r"RADAR_MIGRATION_DATABASE_URL\s*=", line) is None, line
+    # 秘密檔當文字讀，不用 `.`／source 執行。
+    assert re.search(r"(^|\s)(\.|source)\s+\S*\.env\.migrate", code, re.M) is None
 
 
-def test_smoke_checks_the_same_security_headers_as_the_api() -> None:
-    expected = list(json.loads(SECURITY_HEADERS.read_text(encoding="utf-8")))
+def test_smoke_checks_the_same_security_header_values_as_the_api() -> None:
+    expected = json.loads(SECURITY_HEADERS.read_text(encoding="utf-8"))
     block = re.search(r"SECURITY_HEADERS=\(\n(.*?)\n\)", SMOKE.read_text(encoding="utf-8"), re.S)
 
     assert block
-    assert block[1].split() == expected
+    lines = [re.fullmatch(r'\s*"(.*)"', line) for line in block[1].splitlines()]
+    assert all(lines), block[1]
+    actual = dict(line[1].split(": ", 1) for line in lines if line)
+    assert actual == expected
+
+
+def test_smoke_never_reads_curlrc_and_checks_access_before_sending_cookie() -> None:
+    code = _without_comments(SMOKE.read_text(encoding="utf-8"))
+    calls = re.findall(r"\bcurl\b[^\n]*", code)
+
+    assert calls
+    for call in calls:
+        assert call.startswith("curl -q "), call
+    paths = re.search(r"UNAUTHENTICATED_PATHS=\(([^)]*)\)", code)
+    assert paths
+    assert set(paths[1].split()) == {"/", "/healthz", "/api/v1/me", "/api/v1/auth/fake-login"}
+    assert "RADAR_SITE_ORIGIN" in code
+    # 轉址目標要整段是 <團隊>.cloudflareaccess.com。
+    assert r"^https://[a-z0-9-]+\.cloudflareaccess\.com(/|$)" in code
+    # 第 3 段沒有全部擋下時，不送 cookie。
+    assert code.index("ACCESS_BLOCKS=0") < code.index("access_curl()")
 
 
 # --- 部署目錄：crontab、compose 檔頭、手冊一致 -------------------------------------------
@@ -393,5 +495,167 @@ def test_manual_and_compose_header_use_the_same_deploy_directory() -> None:
 
     assert f"{DEPLOY_DIR}/compose.yaml" in header
     assert f"{DEPLOY_DIR}/compose.yaml" in manual
-    other_dirs = set(re.findall(r"/opt/[A-Za-z0-9._-]+", manual)) - {DEPLOY_DIR}
-    assert not other_dirs, other_dirs
+    # 手冊裡切進去的目錄與 compose 指定的目錄都是同一個
+    # （只看 `cd` 與 --project-directory 後面的路徑）。
+    used = set(re.findall(r"(?:\bcd|--project-directory)\s+(/[^\s&;`]+)", manual))
+    assert used == {DEPLOY_DIR}, used
+
+
+# --- release.sh 的行為（用假的 docker、stat 執行，不碰真的 Docker）-------------------------------
+
+OLD_SHA = "1" * 40
+NEW_SHA = "2" * 40
+FAKE_DOCKER = """#!/usr/bin/env bash
+echo "$*" >> "$FAKE_LOG"
+case "$*" in
+  *"radar migrate"*) exit "${FAKE_MIGRATE_EXIT:-0}" ;;
+  *" ps "*) echo fake-container ;;
+  inspect*) echo "${FAKE_IMAGE}" ;;
+  *" logs "*) echo "Registered tunnel connection" ;;
+esac
+exit 0
+"""
+# 主機是 Linux（GNU stat -c）；這裡換成假的，Mac 與 CI 都能跑。
+FAKE_STAT = """#!/usr/bin/env bash
+case "$2" in
+  %a) echo 600 ;;
+  %u) id -u ;;
+esac
+"""
+SECRET_CONTENT = {
+    ".env.db": "POSTGRES_PASSWORD=x\nRADAR_OWNER_PASSWORD=x\nRADAR_APP_PASSWORD=x\n",
+    ".env.radar": (
+        "DATABASE_URL=x\nRADAR_ADMIN_EMAIL=x\nRADAR_ACCESS_TEAM_DOMAIN=x\n"
+        "RADAR_ACCESS_AUDIENCE=x\nRADAR_SITE_ORIGIN=x\n"
+    ),
+    ".env.cloudflared": "TUNNEL_TOKEN=x\n",
+    ".env.migrate": "RADAR_MIGRATION_DATABASE_URL='postgresql://radar_owner:pw@db:5432/radar'\n",
+}
+INIT_FILES = (
+    "db-init/10-roles.sql",
+    "db-init/20-extensions.sql",
+    "db-init-trial/30-role-passwords.sql",
+)
+
+
+def _run_release(
+    tmp_path: Path,
+    *,
+    migrate_exit: int = 0,
+    image: str = f"{APP_IMAGE}:{NEW_SHA}",
+    overrides: dict[str, str] | None = None,
+    outer_owner_url: str | None = None,
+    remove: tuple[str, ...] = (),
+) -> tuple[subprocess.CompletedProcess[str], Path, list[str]]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in (("docker", FAKE_DOCKER), ("stat", FAKE_STAT)):
+        (bin_dir / name).write_text(body, encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / "release.sh").write_text(RELEASE.read_text(encoding="utf-8"), encoding="utf-8")
+    (deploy / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    (deploy / ".env").write_text(f"RADAR_IMAGE_TAG={OLD_SHA}\n", encoding="utf-8")
+    for name in INIT_FILES:
+        (deploy / name).parent.mkdir(exist_ok=True)
+        (deploy / name).write_text("-- test\n", encoding="utf-8")
+    for name, content in {**SECRET_CONTENT, **(overrides or {})}.items():
+        (deploy / name).write_text(content, encoding="utf-8")
+    for name in remove:
+        (deploy / name).unlink()
+    log = tmp_path / "docker.log"
+    log.write_text("", encoding="utf-8")
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "FAKE_LOG": str(log),
+        "FAKE_MIGRATE_EXIT": str(migrate_exit),
+        "FAKE_IMAGE": image,
+    }
+    if outer_owner_url is not None:
+        env["RADAR_MIGRATION_DATABASE_URL"] = outer_owner_url
+    result = subprocess.run(
+        ["bash", str(deploy / "release.sh"), NEW_SHA],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    return result, deploy, log.read_text(encoding="utf-8").splitlines()
+
+
+def _tag(deploy: Path) -> str:
+    return (deploy / ".env").read_text(encoding="utf-8")
+
+
+def _started_services(calls: list[str]) -> bool:
+    return any("up --detach --no-build" in call for call in calls)
+
+
+def test_release_success_writes_new_tag_after_migrate(tmp_path: Path) -> None:
+    result, deploy, calls = _run_release(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert _tag(deploy) == f"RADAR_IMAGE_TAG={NEW_SHA}\n"
+    migrate = next(i for i, call in enumerate(calls) if "radar migrate" in call)
+    start = next(i for i, call in enumerate(calls) if "up --detach --no-build" in call)
+    assert migrate < start
+    assert "-e RADAR_MIGRATION_DATABASE_URL api radar migrate" in calls[migrate]
+    assert "postgresql://" not in "\n".join(calls)
+
+
+def test_release_stops_without_new_tag_when_migrate_fails(tmp_path: Path) -> None:
+    result, deploy, calls = _run_release(tmp_path, migrate_exit=1)
+
+    assert result.returncode != 0
+    assert "第 4 步" in result.stderr
+    assert OLD_SHA in result.stderr
+    assert _tag(deploy) == f"RADAR_IMAGE_TAG={OLD_SHA}\n"
+    assert not _started_services(calls)
+
+
+def test_release_stops_when_a_required_setting_is_missing(tmp_path: Path) -> None:
+    result, deploy, calls = _run_release(
+        tmp_path, overrides={".env.cloudflared": "TUNNEL_TOKEN=\n"}
+    )
+
+    assert result.returncode != 0
+    assert "TUNNEL_TOKEN" in result.stderr
+    assert calls == []
+    assert _tag(deploy) == f"RADAR_IMAGE_TAG={OLD_SHA}\n"
+
+
+def test_release_refuses_owner_secrets_in_the_long_running_env_file(tmp_path: Path) -> None:
+    radar = SECRET_CONTENT[".env.radar"] + "RADAR_OWNER_PASSWORD=x\n"
+    result, _, calls = _run_release(tmp_path, overrides={".env.radar": radar})
+
+    assert result.returncode != 0
+    assert calls == []
+
+
+def test_release_ignores_outer_owner_url_and_checks_the_target(tmp_path: Path) -> None:
+    elsewhere = "RADAR_MIGRATION_DATABASE_URL='postgresql://radar_owner:pw@elsewhere:5432/radar'\n"
+    result, deploy, calls = _run_release(
+        tmp_path,
+        overrides={".env.migrate": elsewhere},
+        outer_owner_url="postgresql://radar_owner:pw@db:5432/radar",
+    )
+
+    assert result.returncode != 0
+    assert not any("radar migrate" in call for call in calls)
+    assert _tag(deploy) == f"RADAR_IMAGE_TAG={OLD_SHA}\n"
+
+
+def test_release_fails_when_running_image_is_not_the_new_sha(tmp_path: Path) -> None:
+    result, _, _ = _run_release(tmp_path, image=f"{APP_IMAGE}:{OLD_SHA}")
+
+    assert result.returncode != 0
+    assert "第 8 步" in result.stderr
+
+
+def test_release_stops_when_a_db_init_file_is_missing(tmp_path: Path) -> None:
+    result, _, calls = _run_release(tmp_path, remove=("db-init-trial/30-role-passwords.sql",))
+
+    assert result.returncode != 0
+    assert "30-role-passwords.sql" in result.stderr
+    assert calls == []

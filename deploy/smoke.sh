@@ -3,17 +3,21 @@
 #
 #   cd /opt/research-radar && ./smoke.sh https://<公開的主機名稱>
 #
-# 網址只當參數傳入，不寫進 repo。經過 Access 的檢查要用 Kevin 瀏覽器裡的 CF_Authorization cookie：
-# 先設環境變數 RADAR_SMOKE_ACCESS_COOKIE；沒設而且是在終端機執行時，會用不顯示輸入的提示問一次。
-# cookie 只經標準輸入交給 curl（不出現在指令列與程序清單），不印出來。
+# 網址只當參數傳入，不寫進 repo；要和 .env.radar 的 RADAR_SITE_ORIGIN 一字不差（避免把 cookie 送到別的主機）。
+# 經過 Access 的檢查要用 Kevin 瀏覽器裡的 CF_Authorization cookie：在終端機執行時，會用不顯示輸入的提示
+# 問一次（建議用這個）。環境變數 RADAR_SMOKE_ACCESS_COOKIE 只給非互動的情況用；不要在指令列直接寫
+# `RADAR_SMOKE_ACCESS_COOKIE=...`，會留在 shell 歷史裡。
+# cookie 只經標準輸入交給 curl（不出現在指令列與程序清單），不印出來；curl 一律加 -q，不讀使用者的 .curlrc。
 #
 # 檢查（全部做完才判斷；任何一項沒過，退出碼 1）：
 #  1. 四個容器在跑；沒有對主機開任何埠；api、worker 的記憶體上限是 350 MiB、400 MiB。
 #  2. 容器裡的 /healthz、/readyz 回 200。
-#  3. 經過 Tunnel、沒帶 Access 憑證的請求進不來（轉去 Access 登入頁，或 401／403）。
-#  4. 經過 Tunnel、帶 Access 憑證：/healthz、/readyz 回 200；/ 回前端外殼並帶六個安全標頭；
-#     /api/v1/not-found 回 404。
-#  5. crontab 裝了三個排程；最近一次 sweep 是 succeeded，而且最後的紀錄在 20 分鐘內（cron 每 15 分鐘排一次）。
+#  3. 經過 Tunnel、沒帶 Access 憑證：首頁、/healthz、/api/v1/me、假登入的入口都要被轉去
+#     *.cloudflareaccess.com 的登入頁。任何一個沒被轉走，第 4 段就不做（不送 cookie）。
+#  4. 經過 Tunnel、帶 Access 憑證：/healthz、/readyz 回 200；/ 回前端外殼，六個安全標頭的值和 api 的設定
+#     一字不差；/api/v1/not-found 回 404。
+#  5. 裝好的 crontab 和部署目錄裡的 crontab 一行一行相同；最近一次 sweep 是 succeeded，而且最後的紀錄在
+#     20 分鐘內（cron 每 15 分鐘排一次）。
 #  6. 印 api、worker 的實際記憶體（只印容器名稱與數字），抄進 PR 說明與 ADR-0003。
 set -Euo pipefail
 
@@ -21,14 +25,16 @@ DEPLOY_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 API_MEMORY_LIMIT_BYTES=$((350 * 1024 * 1024))
 WORKER_MEMORY_LIMIT_BYTES=$((400 * 1024 * 1024))
 SWEEP_MAX_AGE_MINUTES=20
-# 和 radar/entrypoints/api/security_headers.json 的鍵相同（tests/arch/test_trial_deploy.py 檢查）。
+# 沒帶 Access 憑證時一定要被擋的路徑：首頁、健康檢查、要登入的 API、假登入的入口。
+UNAUTHENTICATED_PATHS=(/ /healthz /api/v1/me /api/v1/auth/fake-login)
+# 和 radar/entrypoints/api/security_headers.json 一字不差（tests/arch/test_trial_deploy.py 檢查）。
 SECURITY_HEADERS=(
-  Content-Security-Policy
-  X-Content-Type-Options
-  Referrer-Policy
-  X-Frame-Options
-  Cross-Origin-Opener-Policy
-  Permissions-Policy
+  "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+  "X-Content-Type-Options: nosniff"
+  "Referrer-Policy: strict-origin-when-cross-origin"
+  "X-Frame-Options: DENY"
+  "Cross-Origin-Opener-Policy: same-origin"
+  "Permissions-Policy: camera=(), microphone=(), geolocation=()"
 )
 
 if [[ $# -ne 1 ]] || [[ ! "$1" =~ ^https://[a-z0-9.-]+(:[0-9]+)?$ ]]; then
@@ -36,9 +42,35 @@ if [[ $# -ne 1 ]] || [[ ! "$1" =~ ^https://[a-z0-9.-]+(:[0-9]+)?$ ]]; then
   exit 2
 fi
 URL=$1
+site_origin=$(sed -n 's/^RADAR_SITE_ORIGIN=//p' "${DEPLOY_DIR}/.env.radar" 2>/dev/null | tail -n 1)
+if [[ "${URL}" != "${site_origin}" ]]; then
+  echo "網址要和 .env.radar 的 RADAR_SITE_ORIGIN 一字不差（避免把 Access 的 cookie 送到別的主機）。" >&2
+  exit 2
+fi
 
 compose() {
   docker compose --project-directory "${DEPLOY_DIR}" "$@"
+}
+
+# 暫存檔（回應的標頭可能有 Set-Cookie）在任何情況結束都刪掉。
+shell_file=""
+headers_file=""
+cleanup() { rm -f "${shell_file}" "${headers_file}"; }
+trap cleanup EXIT
+
+# 容器裡直接讀 api 的狀態碼（不跟著轉址走，轉到別頁的 200 不算）。
+container_status() {
+  compose exec -T api python -c '
+import http.client
+import sys
+
+try:
+    connection = http.client.HTTPConnection("127.0.0.1", 8000, timeout=5)
+    connection.request("GET", sys.argv[1])
+    print(connection.getresponse().status)
+except OSError:
+    print("連不上")
+' "$1" 2>/dev/null || echo "連不上"
 }
 
 FAILED=0
@@ -53,12 +85,28 @@ for service in db api worker cloudflared; do
     fail "${service} 沒有在跑"
   fi
 done
-published=$(compose ps --format '{{.Service}} {{.Ports}}' | grep -e '->' || true)
-if [[ -z "${published}" ]]; then
-  pass "沒有對主機開任何埠"
+if ports=$(compose ps --format '{{.Service}} {{.Ports}}'); then
+  if [[ -z "${ports}" ]]; then
+    fail "docker compose ps 沒有列出任何容器"
+  elif grep -q -e '->' <<< "${ports}"; then
+    fail "有對主機開的埠：$(grep -e '->' <<< "${ports}" | tr '\n' ' ')"
+  else
+    pass "沒有對主機開任何埠"
+  fi
 else
-  fail "有對主機開的埠：${published}"
+  fail "docker compose ps 執行失敗，查不了埠"
 fi
+# 也直接看每個容器的設定：不能用主機的網路，也不能有埠對應。
+for service in db api worker cloudflared; do
+  container=$(compose ps --quiet "${service}")
+  network=$(docker inspect --format '{{.HostConfig.NetworkMode}} {{json .HostConfig.PortBindings}}' \
+    "${container}" 2>/dev/null || echo "查不到")
+  if [[ -n "${container}" && "${network}" != host* && "${network}" =~ \ (\{\}|null)$ ]]; then
+    pass "${service} 沒有用主機網路、沒有埠對應"
+  else
+    fail "${service} 的網路設定：${network}"
+  fi
+done
 check_memory_limit() {
   local service=$1 expected=$2 container actual
   container=$(compose ps --quiet "${service}")
@@ -74,49 +122,44 @@ check_memory_limit worker "${WORKER_MEMORY_LIMIT_BYTES}"
 
 echo "== 2. 容器裡的 /healthz、/readyz"
 for path in /healthz /readyz; do
-  status=$(compose exec -T api python -c '
-import sys
-import urllib.error
-import urllib.request
-
-try:
-    with urllib.request.urlopen("http://127.0.0.1:8000" + sys.argv[1], timeout=5) as response:
-        print(response.status)
-except urllib.error.HTTPError as exc:
-    print(exc.code)
-except (urllib.error.URLError, OSError):
-    print("連不上")
-' "${path}" 2>/dev/null || echo "連不上")
+  status=$(container_status "${path}")
   if [[ "${status}" == 200 ]]; then pass "容器裡 ${path} → 200"; else fail "容器裡 ${path} → ${status}"; fi
 done
 
 echo "== 3. 經過 Tunnel、沒帶 Access 憑證"
-read -r code redirect < <(curl --silent --output /dev/null --max-time 15 \
-  --write-out '%{http_code} %{redirect_url}\n' "${URL}/healthz" || echo "000 -")
-redirect_host=$(sed -E 's#^https://([^/:]+).*#\1#' <<< "${redirect:-}")
-if [[ "${code}" =~ ^30[1278]$ && "${redirect_host}" == *.cloudflareaccess.com ]]; then
-  pass "轉去 Access 登入頁（${code}）"
-elif [[ "${code}" == 401 || "${code}" == 403 ]]; then
-  pass "被擋下（${code}）"
-else
-  fail "沒帶 Access 憑證的請求回 ${code}（應該轉去 Access 登入頁或回 401／403）"
-fi
+ACCESS_BLOCKS=1
+for path in "${UNAUTHENTICATED_PATHS[@]}"; do
+  read -r code redirect < <(curl -q --silent --output /dev/null --max-time 15 \
+    --write-out '%{http_code} %{redirect_url}\n' "${URL}${path}" || echo "000 -")
+  # 轉址目標的主機名稱整段要是 <團隊>.cloudflareaccess.com（後面只能接 / 或結束）。
+  if [[ "${code}" =~ ^30[1278]$ && "${redirect:-}" =~ ^https://[a-z0-9-]+\.cloudflareaccess\.com(/|$) ]]; then
+    pass "${path} 被轉去 Access 登入頁（${code}）"
+  else
+    fail "${path} 沒有被轉去 Access 登入頁（回 ${code}）"
+    ACCESS_BLOCKS=0
+  fi
+done
 
 echo "== 4. 經過 Tunnel、帶 Access 憑證"
-cookie=${RADAR_SMOKE_ACCESS_COOKIE:-}
-if [[ -z "${cookie}" && -t 0 ]]; then
-  read -r -s -p "貼上瀏覽器的 CF_Authorization cookie 值（不會顯示）：" cookie
-  echo
-fi
-if [[ -z "${cookie}" ]]; then
-  fail "沒有提供 CF_Authorization cookie，經過 Access 的檢查沒做"
-elif [[ ! "${cookie}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  fail "CF_Authorization cookie 的格式不對（只會有英數字、點、底線、減號）"
+cookie=""
+if [[ "${ACCESS_BLOCKS}" -ne 1 ]]; then
+  fail "第 3 段沒有全部擋下，不送 cookie，這一段沒做"
 else
-  # cookie 寫進 curl 的設定（從標準輸入讀），不放在指令列。
+  cookie=${RADAR_SMOKE_ACCESS_COOKIE:-}
+  if [[ -z "${cookie}" && -t 0 ]]; then
+    read -r -s -p "貼上瀏覽器的 CF_Authorization cookie 值（不會顯示）：" cookie
+    echo
+  fi
+fi
+if [[ "${ACCESS_BLOCKS}" -eq 1 && -z "${cookie}" ]]; then
+  fail "沒有提供 CF_Authorization cookie，經過 Access 的檢查沒做"
+elif [[ "${ACCESS_BLOCKS}" -eq 1 && ! "${cookie}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  fail "CF_Authorization cookie 的格式不對（只會有英數字、點、底線、減號）"
+elif [[ "${ACCESS_BLOCKS}" -eq 1 ]]; then
+  # cookie 寫進 curl 的設定（從標準輸入讀），不放在指令列；-q 不讀使用者的 .curlrc。
   access_curl() {
     printf 'header = "Cookie: CF_Authorization=%s"\n' "${cookie}" \
-      | curl --config - --silent --max-time 15 "$@"
+      | curl -q --config - --silent --max-time 15 "$@"
   }
   access_status() {
     access_curl --output /dev/null --write-out '%{http_code}' "${URL}$1" || echo "000"
@@ -131,21 +174,34 @@ else
     --write-out '%{http_code}' "${URL}/" || echo "000")
   if [[ "${status}" == 200 ]] && grep -q 'id="root"' "${shell_file}"; then
     pass "/ → 200，是前端外殼"
+    for expected in "${SECURITY_HEADERS[@]}"; do
+      name=${expected%%: *}
+      # 標頭名稱不分大小寫、值一字不差（去掉行尾的 CR）。
+      actual=$(tr -d '\r' < "${headers_file}" | grep -i "^${name}: " | head -n 1 | cut -d' ' -f2-)
+      if [[ "${actual}" == "${expected#*: }" ]]; then
+        pass "${name} 正確"
+      else
+        fail "${name} 不對或沒有"
+      fi
+    done
   else
-    fail "/ → ${status}，或內容不是前端外殼"
+    # 不是 api 回的外殼（例如 cookie 過期被轉去登入頁），標頭不是 api 的，不檢查。
+    fail "/ → ${status}，或內容不是前端外殼；安全標頭沒檢查"
   fi
-  for header in "${SECURITY_HEADERS[@]}"; do
-    if grep -qi "^${header}:" "${headers_file}"; then pass "有 ${header}"; else fail "沒有 ${header}"; fi
-  done
-  rm -f "${shell_file}" "${headers_file}"
+  cleanup
   status=$(access_status /api/v1/not-found)
   if [[ "${status}" == 404 ]]; then pass "/api/v1/not-found → 404"; else fail "/api/v1/not-found → ${status}"; fi
 fi
 unset cookie RADAR_SMOKE_ACCESS_COOKIE
 
 echo "== 5. 排程與 worker"
-scheduled=$(crontab -l 2>/dev/null | grep -c -E '^[^#].*radar enqueue (sweep|weekly-update|poll-batches)$' || true)
-if [[ "${scheduled}" == 3 ]]; then pass "crontab 有三個排程"; else fail "crontab 的排程是 ${scheduled} 個，不是 3 個"; fi
+installed=$(crontab -l 2>/dev/null | grep --invert-match -e '^#' -e '^[[:space:]]*$' || true)
+expected_cron=$(grep --invert-match -e '^#' -e '^[[:space:]]*$' "${DEPLOY_DIR}/crontab" || true)
+if [[ -n "${expected_cron}" && "${installed}" == "${expected_cron}" ]]; then
+  pass "裝好的 crontab 和 ${DEPLOY_DIR}/crontab 相同（$(wc -l <<< "${installed}" | tr -d ' ') 行）"
+else
+  fail "裝好的 crontab 和 ${DEPLOY_DIR}/crontab 不一樣（crontab -l 看一下）"
+fi
 # 用 worker 自己的連線（容器裡的 DATABASE_URL）查佇列，不另外拿密碼。
 sweep=$(compose exec -T worker python -c '
 import os

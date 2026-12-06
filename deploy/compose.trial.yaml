@@ -49,9 +49,18 @@ services:
       - ./db-init/20-extensions.sql:/docker-entrypoint-initdb.d/20-extensions.sql:ro
       - ./db-init-trial/30-role-passwords.sql:/docker-entrypoint-initdb.d/30-role-passwords.sql:ro
     healthcheck:
-      # pg_isready 只問伺服器收不收連線，不登入，所以不用密碼。走 TCP：初始化期間的暫時伺服器
-      # 只開 Unix socket，這樣初始化腳本跑完才算健康。
-      test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "postgres", "--dbname", "radar"]
+      # 用 postgres 登入、確認 radar_owner 與 radar_app 都有密碼才算健康：初始化只做一半（例如
+      # 30-role-passwords.sql 失敗後容器重啟、映像跳過初始化）時一直是不健康，`up --wait db` 會失敗。
+      # 走 TCP：初始化期間的暫時伺服器只開 Unix socket，這樣初始化跑完才算健康。密碼從容器自己的
+      # 環境變數經 PGPASSWORD 給 psql（$$ 是 compose 的跳脫，容器裡的 shell 看到的是 $），
+      # 不出現在指令列。
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$POSTGRES_PASSWORD" psql --host 127.0.0.1 --username postgres --dbname radar
+          --no-psqlrc --tuples-only --no-align --command
+          "SELECT count(*) FROM pg_authid WHERE rolname IN ('radar_owner', 'radar_app') AND rolpassword IS NOT NULL"
+          | grep -qx 2
       interval: 2s
       timeout: 3s
       retries: 30

@@ -62,10 +62,12 @@ sudo k3s kubectl -n research-radar get svc
 預期看到：grobid（8070）與 postgres（5432）兩個 `ClusterIP`。把兩個 `CLUSTER-IP` 抄下來（第 3 步用）。
 
 ```sh
-ip -4 route
+ip -4 -o route | awk '$1 != "default" {print $1}' | python3 -c 'import ipaddress, sys; new = [ipaddress.ip_network(n) for n in ("172.31.250.0/24", "172.17.0.0/16")]; hits = [r.strip() for r in sys.stdin if r.strip() and any(ipaddress.ip_network(r.strip(), strict=False).overlaps(n) for n in new)]; print("重疊：" + " ".join(hits) if hits else "沒有重疊")'
 ```
 
-預期看到：沒有任何一行以 `172.31.250.` 開頭（compose 檔固定用 `172.31.250.0/24`）。有的話停下來告訴顧問。
+預期看到：`沒有重疊`（compose 檔固定用 `172.31.250.0/24`，Docker 預設的 `docker0` 用 `172.17.0.0/16`；
+`172.31.0.0/16` 這種涵蓋它們的大網段也會算進去）。
+有重疊就停下來告訴顧問。
 
 ### 2-2 加 Docker 的套件庫
 
@@ -146,7 +148,8 @@ sudo usermod -aG docker "$USER"
 預期看到：沒有輸出。**登出 SSH 再重新登入**才會生效；之後 `docker ps` 不用 sudo。
 注意：在 `docker` 群組裡等於有 root 的權限，只把 Kevin 自己的帳號加進去。
 
-- 第 2 步整個要退回（Docker 不要了）：
+- 第 2 步整個要退回（Docker 不要了）：先 `sudo systemctl disable --now docker.socket docker`，
+  `sudo gpasswd -d "$USER" docker`，再
   `sudo apt-get remove -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin`，
   再 `sudo rm /etc/apt/sources.list.d/docker.sources /etc/apt/keyrings/docker.asc`。然後做第 3 步的
   「不對的話」把 FORWARD 規則改回來。
@@ -187,7 +190,7 @@ sudo iptables -S FORWARD | head -3
 預期看到：第一行可能從 `ACCEPT` 變成 `-P FORWARD DROP`（Docker 改的）。上面四項都正常就沒關係。
 
 - 不對的話（Pod 不是 Running、GROBID 或 postgres 連不到、`getent` 查不到）：
-  1. 停掉 Docker：`sudo systemctl stop docker.socket docker`
+  1. 停掉 Docker，而且重開機也不自己起來：`sudo systemctl disable --now docker.socket docker`
   2. `~/forward-before.txt` 第一行原本是 `-P FORWARD ACCEPT` 的話，改回來：`sudo iptables -P FORWARD ACCEPT`
   3. 重做上面四項確認。
   - **不要重開機、不要動 k3s**（不要 restart、不要刪 Pod）。做完把畫面貼給顧問。
@@ -218,10 +221,10 @@ SHA=<部署的 SHA>
 預期看到：沒有輸出（SHA 不是秘密，只是版本號）。之後每一條都在同一個 SSH 視窗裡貼。
 
 ```sh
-for f in compose.trial.yaml release.sh smoke.sh crontab trial.env.example db-init/10-roles.sql db-init/20-extensions.sql db-init-trial/30-role-passwords.sql; do curl -fsSL -o "$f" "https://raw.githubusercontent.com/kevin930326/research-radar/$SHA/deploy/$f" || echo "下載失敗：$f"; done
+ok=1; for f in compose.trial.yaml release.sh smoke.sh crontab trial.env.example db-init/10-roles.sql db-init/20-extensions.sql db-init-trial/30-role-passwords.sql; do curl -q -fsSL -o "$f" "https://raw.githubusercontent.com/kevin930326/research-radar/$SHA/deploy/$f" || { echo "下載失敗：$f"; ok=0; }; done; [ "$ok" = 1 ] && echo 全部下載成功
 ```
 
-預期看到：沒有「下載失敗」。
+預期看到：`全部下載成功`。有「下載失敗」就重貼這一條（第一次部署，目錄裡還沒有別的東西）。
 
 ```sh
 mv compose.trial.yaml compose.yaml && chmod 755 release.sh smoke.sh && ls -lR
@@ -268,10 +271,11 @@ docker pull "ghcr.io/kevin930326/research-radar:$SHA" && docker image inspect --
 的值要用單引號包起來。
 
 ```sh
-cd /opt/research-radar && for f in .env.db .env.radar .env.cloudflared .env.migrate; do install -m 600 /dev/null "$f"; done && ls -l .env.*
+cd /opt/research-radar && for f in .env.db .env.radar .env.cloudflared .env.migrate; do [ -e "$f" ] || install -m 600 /dev/null "$f"; done && chmod 600 .env.db .env.radar .env.cloudflared .env.migrate && ls -l .env.*
 ```
 
-預期看到：四個檔都是 `-rw-------`、擁有者是 Kevin 的帳號、大小 0。
+預期看到：四個檔都是 `-rw-------`、擁有者是 Kevin 的帳號。第一次大小是 0；重貼這一條時，已經有的檔**不會被清空**
+（只建立還沒有的檔）。
 
 ```sh
 openssl rand -hex 32
@@ -303,10 +307,11 @@ Access 的兩個值、`RADAR_SITE_ORIGIN`、R2 的五個值，等第 6 步拿到
 - 檢查（只印名稱與值的長度，不印值）：
 
   ```sh
-  awk -F= '!/^#/ && NF {print FILENAME, $1, length($0) - length($1) - 1}' .env.db .env.radar .env.migrate
+  awk -F= '!/^#/ && /=/ {print FILENAME, $1, length($0) - length($1) - 1} !/^#/ && NF && !/=/ {print FILENAME, "第 " FNR " 行沒有等號"}' .env.db .env.radar .env.migrate
   ```
 
-  預期看到：每個名稱後面的數字都不是 0；`.env.db` 三個都是 64。
+  - 預期看到：每個名稱後面的數字都不是 0；`.env.db` 三個都是 64。不用的選填名稱（例如心跳網址）整行刪掉。
+  - 出現「沒有等號」：那一行貼錯了（可能是單獨貼了一個值），用 `nano` 修掉。
 - 寫錯了：重開 `nano` 改就好，這一步還沒有任何程式讀這些檔。
 
 ## 第 6 步：**等 Kevin 操作**：Cloudflare 後台（在瀏覽器）
@@ -322,6 +327,7 @@ Access 的兩個值、`RADAR_SITE_ORIGIN`、R2 的五個值，等第 6 步拿到
    `api:8000`。這個網址就是之後的 `https://<公開的主機名稱>`。
 3. **Access（只放行 Kevin）**：
    - Zero Trust → Settings → Authentication → Login methods：有 Google 就好，沒有就加 Google。
+   - 建 Application 時的登入方式（Authentication 分頁）**只勾 Google**，不要勾 One-time PIN 或其他方式。
    - Access → Applications → Add an application → Self-hosted → 網域填第 2 點的主機名稱 → Policy：
      Action `Allow`，Include 選 `Emails`，只填 Kevin 自己的 Google 帳號 → 存檔。
    - 抄回：這個 Application 的 **Application Audience (AUD) Tag** → `.env.radar` 的 `RADAR_ACCESS_AUDIENCE`；
@@ -344,10 +350,34 @@ cd /opt/research-radar && docker compose up -d --wait db
 ```
 
 - 預期看到：`Container radar-trial-db-1  Healthy`。
-- 不對的話：看 `docker compose logs db | tail -30`。看到 `RADAR_OWNER_PASSWORD 與 RADAR_APP_PASSWORD 都要設`
-  就是 `.env.db` 少了或太短。改好之後要讓 db 重新初始化：
-  `docker compose rm -sf db` 再 `docker volume rm radar-trial_db-data`。**只有這一步、資料庫剛建好還是空的
-  時候可以這樣做**；第 8 步搬完家之後絕對不要刪這個 volume。
+- 不對的話（一直不是 Healthy）：看 `docker compose logs db | tail -30`。看到
+  `RADAR_OWNER_PASSWORD 與 RADAR_APP_PASSWORD 都要設` 就是 `.env.db` 少了或太短；健康檢查要兩個角色都有密碼
+  才算健康，所以初始化只做一半時會一直不健康。這時照下面「第一次初始化失敗時」做，**不要直接刪資料卷**。
+
+### 第一次初始化失敗時（只有這種情況）
+
+PostgreSQL 映像的初始化只在資料卷是空的時候跑一次；失敗後要讓它重跑，只能刪掉這個資料卷。**先確認它真的是
+這一次剛建、從來沒有還原過資料**，三條都對才刪；任何一條不對就停下來找顧問。
+
+```sh
+docker volume inspect --format '{{.CreatedAt}}' radar-trial_db-data
+```
+
+預期看到：今天、幾分鐘前的時間（UTC）。不是今天剛建的就停。
+
+```sh
+docker compose exec db psql -U postgres -d radar -tAc "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')"
+```
+
+（會問 postgres 的密碼。）預期看到：`0`（沒有任何資料表＝還沒搬家）。不是 0 就停：**資料庫裡已經有資料，絕對不要刪**。
+
+確認上面兩條都對、而且第 8 步還沒做過，Kevin 自己決定要刪，才貼：
+
+```sh
+docker compose rm -sf db && docker volume rm radar-trial_db-data
+```
+
+改好 `.env.db` 之後回到第 7 步第一條重來。
 
 ```sh
 docker compose exec db psql -U postgres -d radar -c '\du' -c '\dx' -c "SELECT rolname, rolpassword IS NOT NULL AS has_password FROM pg_authid WHERE rolname IN ('postgres', 'radar_owner', 'radar_app') ORDER BY 1" -c 'SELECT type, user_name, auth_method FROM pg_hba_file_rules'
@@ -368,6 +398,9 @@ docker compose ps --format '{{.Name}} {{.Ports}}'
 
 預期看到：`radar-trial-db-1 5432/tcp`。只有 `5432/tcp`、沒有 `0.0.0.0:` 或 `->`，表示沒有對主機開埠。
 
+compose 的網路這時才建立，所以**再做一次第 3 步的四項 k3s 確認**（Pod、GROBID、postgres、`getent`）。
+不對的話照第 3 步的「不對的話」做（先 `docker compose stop db`）。
+
 ## 第 8 步：搬家（Mac → 試用主機）
 
 照 `docs/deploy/migrate-mac-to-trial.md` 做，裡面的部署目錄已經寫成 `/opt/research-radar`；`<試用主機>`
@@ -383,20 +416,31 @@ docker compose ps --format '{{.Name}} {{.Ports}}'
 
 ## 第 9 步：建管理者（在主機上）
 
-email 只打在指令上，不寫進任何檔。**指令最前面加一個空白**，Ubuntu 預設（`HISTCONTROL=ignoreboth`）就不會
-把它留在 shell 歷史。
+email 用不顯示的提示輸入一次、放在這個 SSH 視窗的變數裡，不寫進任何檔，也不會留在 shell 歷史。
 
 ```sh
- docker compose run --rm api radar members allow <Kevin 的 Google email> --name <顯示名稱>
+cd /opt/research-radar && read -r -s -p "Kevin 的 Google email（不會顯示）：" ADMIN_EMAIL && echo
+```
+
+預期看到：提示出現，貼上 email 按 Enter，畫面不顯示 email。
+
+```sh
+docker compose run --rm api radar members allow "$ADMIN_EMAIL" --name <顯示名稱>
 ```
 
 預期看到：`已加入允許名單：成員 ID …`（不會印 email）。
 
 ```sh
- docker compose run --rm api radar members set-admin <Kevin 的 Google email>
+docker compose run --rm api radar members set-admin "$ADMIN_EMAIL"
 ```
 
 - 預期看到：成功的訊息（不會印 email）。
+
+```sh
+unset ADMIN_EMAIL
+```
+
+- 預期看到：沒有輸出。
 - 不對的話：email 打錯就再 `allow` 一次正確的；打錯的那一位之後由顧問列為要處理的事，不要自己動資料庫。
 
 ## 第 10 步：起全部、裝 crontab、冒煙測試（在主機上）
@@ -405,7 +449,8 @@ email 只打在指令上，不寫進任何檔。**指令最前面加一個空白
 cd /opt/research-radar && ./release.sh "$SHA"
 ```
 
-- 預期看到：第 1～7 步依序跑完，最後 `換版完成：（第一次部署） → <SHA>`。第 4 步的 `radar migrate` 應該是
+- 預期看到：第 1～8 步依序跑完，最後 `換版完成：<SHA> → <SHA>`（第 4 步已經把同一個 SHA 寫進 `.env`，
+  所以前後一樣）。第 4 步的 `radar migrate` 應該是
   「沒有要做的遷移」（剛還原的結構已經是最新的）。
 - 不對的話：畫面會寫「停在第幾步」。資料庫不會被自動退回。把那段畫面貼給顧問；要先把服務停掉就
   `docker compose stop api worker cloudflared`（不要 `down`，db 不要停）。
@@ -431,7 +476,8 @@ Access，然後在開發者工具 → Application（或「儲存空間」）→ 
 ./smoke.sh https://<公開的主機名稱>
 ```
 
-（會問 cookie，貼上時不會顯示。）
+（會問 cookie，貼上時不會顯示。網址要和 `.env.radar` 的 `RADAR_SITE_ORIGIN` 一字不差，不然腳本直接停下，
+避免把 cookie 送到別的主機。）
 
 - 預期看到：每一項都是 `[過]`，最後 `冒煙測試通過。`；第 6 段印出 api、worker 的記憶體，例如
   `radar-trial-api-1 120MiB / 350MiB`。**把這兩行抄下來**（收尾的 PR 寫回 ADR-0003）。
@@ -447,9 +493,9 @@ Access，然後在開發者工具 → Application（或「儲存空間」）→ 
 | # | 項目 | 怎麼確認 |
 |---|---|---|
 | 1 | 設定只從環境變數讀，經 `radar/config.py` | compose 檔只用 `environment` 與 `env_file`；架構測試 `tests/arch/test_env_access.py` 守著 |
-| 2 | api、worker 無狀態，重啟不掉資料 | `docker compose restart api worker`，再跑一次 `./smoke.sh`，資料都還在 |
-| 3 | `/healthz`、`/readyz`；資料庫連不上時 `/readyz` 回未就緒 | 冒煙測試第 2、4 段；資料庫連不上回 503 由 CI 的冒煙測試守著（遷移前 503） |
-| 4 | 收到 SIGTERM 時工作做完或放回佇列 | `docker compose stop worker` → `docker compose logs worker | tail -5` 有「正常關機」→ `docker compose up -d worker` |
+| 2 | api、worker 無狀態，重啟不掉資料 | 先在瀏覽器記下系統首頁「收錄 N 篇」的數字 → `docker compose restart api worker` → `./smoke.sh https://<公開的主機名稱>` 通過、首頁數字一樣 |
+| 3 | `/healthz`、`/readyz`；資料庫連不上時 `/readyz` 回未就緒 | 冒煙測試第 2、4 段；資料庫連不上：`docker compose stop db` → `docker compose exec -T api python -c "import urllib.request,urllib.error;print(urllib.request.urlopen('http://127.0.0.1:8000/readyz').status)"` 印出 `HTTP Error 503` → `docker compose start db`（停 db 的這一兩分鐘網站會回未就緒） |
+| 4 | 收到 SIGTERM 時工作做完或放回佇列 | `docker compose stop worker` → `docker compose logs worker | tail -5` 有「正常關機」→ `docker inspect --format '{{.State.ExitCode}}' radar-trial-worker-1` 是 `0` → `docker compose up -d worker`；工作「做完或放回佇列」的行為由既有的整合測試守著（ADR-0004） |
 | 5 | 日誌只寫 stdout | `docker compose logs --tail 5 api` 看得到日誌；容器裡沒有日誌檔 |
 | 6 | 遷移與排程是獨立的 `radar` 指令，服務啟動時不自動跑 | `release.sh` 第 4 步另外跑 `radar migrate`；排程在 crontab |
 | 7 | 排程只經外部的 `radar enqueue` | `crontab -l` 三行都是 `radar enqueue` |
@@ -482,9 +528,19 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
 cd /opt/research-radar && SHA=<新的 SHA>
 ```
 
+先把新版的部署檔整套下載到暫存資料夾，**全部成功才換進來**；換之前把現在這一套留在 `previous/`，退回時用。
+
 ```sh
-for f in compose.trial.yaml release.sh smoke.sh crontab trial.env.example db-init/10-roles.sql db-init/20-extensions.sql db-init-trial/30-role-passwords.sql; do curl -fsSL -o "$f" "https://raw.githubusercontent.com/kevin930326/research-radar/$SHA/deploy/$f" || echo "下載失敗：$f"; done && mv compose.trial.yaml compose.yaml && chmod 755 release.sh smoke.sh
+rm -rf incoming && mkdir -p incoming/db-init incoming/db-init-trial && ok=1; for f in compose.trial.yaml release.sh smoke.sh crontab trial.env.example db-init/10-roles.sql db-init/20-extensions.sql db-init-trial/30-role-passwords.sql; do curl -q -fsSL -o "incoming/$f" "https://raw.githubusercontent.com/kevin930326/research-radar/$SHA/deploy/$f" || { echo "下載失敗：$f"; ok=0; }; done; [ "$ok" = 1 ] && echo 全部下載成功
 ```
+
+預期看到：`全部下載成功`。有「下載失敗」就停在這裡（現在跑著的那一套完全沒動），之後重貼這一條。
+
+```sh
+rm -rf previous && mkdir -p previous && cp -p compose.yaml release.sh smoke.sh crontab .env previous/ && cp -pr db-init db-init-trial previous/ && crontab -l > previous/crontab.installed && mv incoming/compose.trial.yaml incoming/compose.yaml && cp -p incoming/compose.yaml incoming/release.sh incoming/smoke.sh incoming/crontab incoming/trial.env.example . && cp -p incoming/db-init/* db-init/ && cp -p incoming/db-init-trial/* db-init-trial/ && chmod 755 release.sh smoke.sh && echo 已換成新版的部署檔
+```
+
+預期看到：`已換成新版的部署檔`。
 
 ```sh
 ./release.sh "$SHA"
@@ -498,14 +554,17 @@ for f in compose.trial.yaml release.sh smoke.sh crontab trial.env.example db-ini
 變更一律分三步做，上一版的程式在新的結構上還跑得動（ADR-0003 決定第 9 點）。不要用 `release.sh <舊的 SHA>`
 退回（它會用舊的程式跑 `radar migrate`）。
 
-```sh
-cd /opt/research-radar && nano .env
-```
-
-把 `RADAR_IMAGE_TAG=` 後面改成上一版的 SHA。
+換版前留在 `previous/` 的那一套（部署檔、`.env` 的版本、裝好的 crontab）整套放回去：
 
 ```sh
-docker compose up -d --no-build api worker
+cd /opt/research-radar && cp -p previous/compose.yaml previous/release.sh previous/smoke.sh previous/crontab previous/.env . && cp -p previous/db-init/* db-init/ && cp -p previous/db-init-trial/* db-init-trial/ && crontab previous/crontab.installed && cat .env
 ```
 
-預期看到：api、worker 重新建立；`./smoke.sh https://<公開的主機名稱>` 通過。
+預期看到：`RADAR_IMAGE_TAG=` 後面是上一版的 SHA。
+
+```sh
+docker compose up -d --no-build api worker cloudflared
+```
+
+預期看到：api、worker、cloudflared 重新建立；`./smoke.sh https://<公開的主機名稱>` 通過。
+第一次部署之後還沒有 `previous/`：那時要退回就是 `docker compose stop api worker cloudflared`（db 不要停）。
