@@ -51,6 +51,7 @@ PRD 預定的正式主機是 Azure for Students 的 1 GB 虛擬機，並規定 a
 2. **試用環境（2027-01 下旬，給同學試用）**
    - Oracle 主機跑**同一份** Compose，加上一個 `db` 容器（`pgvector/pgvector` 的 PostgreSQL 18 映像）。對外一樣走 Cloudflare Tunnel。
    - 這時還不用 k3s。Kustomize 與 k3s staging 是 PRD 4.16 的 Should（2027-03 底前），到時在同一台主機接上去（見「和 PRD 不一致的地方」）。
+   - 試用主機的 compose 檔、和主機上現有 k3s 並存的做法、秘密與資料庫密碼：見 ADR-0070（Story 3.19）。
 3. **應用程式不知道資料庫在哪裡，只認連線字串。** 資料庫有兩個角色、兩個連線字串：
    - 應用程式角色（`DATABASE_URL`）：api、worker 與一般的 CLI 指令用。它對人工判斷事件與稽核事件這兩張表沒有修改與刪除的權限。
    - 擁有者角色（`RADAR_MIGRATION_DATABASE_URL`）：只給 `radar migrate` 與 `radar restore` 用。

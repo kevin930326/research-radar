@@ -58,7 +58,7 @@ ADR-0004 已經決定：背景工作用 Procrastinate、四條佇列、`pdf` 佇
 6. **卡住的工作**：worker 每 10 秒向資料庫報到；`sweep` 把「執行中、但 worker 超過 `RADAR_WORKER_STALLED_SECONDS` 秒（預設 60）沒報到」的工作改回排隊（attempts 加一）。卡住的重試和工作失敗的重試算同一個上限 `RADAR_JOB_MAX_RETRIES`：attempts 已經到上限的改成 failed，不再排（每次執行都把 worker 弄掛的工作，例如記憶體爆掉，不會每 15 分鐘重來一次、一直佔著 `pdf` 鎖）。同一件事已經有一筆在排隊（排隊鎖衝突）時，卡住的那筆也改成 failed。查出來的清單只是候選：每一筆在改（重試或標成 failed）之前，都在同一個 SQL 敘述（同一個交易）裡用 `SELECT ... FOR UPDATE` 鎖住那一列、重新核對三件事——還在執行中且 attempts 和查出來時一樣；還掛在查出來時那個 worker 底下（或 worker 列已被刪掉）；掛的 worker 不是活著的（找不到 `RADAR_WORKER_STALLED_SECONDS` 秒內報到過的列）——全部成立才呼叫 Procrastinate 的 `procrastinate_retry_job_v2`／`procrastinate_finish_job_v1`，不成立就跳過這筆。兩輪 sweep 同時碰到同一筆時，後到的會等前一個交易結束再重新核對：工作列自己的欄位（status、attempts、worker_id）用最新的那一版，所以只有一個改得到它；但「掛的 worker 是不是活著」那一項讀的仍是這個敘述開始時的 `procrastinate_workers` 快照（見取捨）。沒有這一步時，兩輪 sweep 拿到同一份舊清單，第一輪重排、健康的 worker 接手後，第二輪仍會把它改回排隊（Procrastinate 3.11 的重試函式接受 `doing`），造成重複執行、突破重試上限、提早放掉 `pdf` 鎖（2026-11-14 Codex 審查 PR #41 第 1 條）。Procrastinate 的函式用 plpgsql 的 RAISE 回報狀態已經變了時，這筆一樣跳過；其他資料庫錯誤（例如連線斷了）照樣讓 sweep 失敗、不送心跳。
 7. **做完的紀錄全留**（`delete_jobs="never"`）；清理舊紀錄之後再做。
 8. **心跳**：`radar/adapters/heartbeat/` 用 httpx2 送 GET、stamina 重試（連線錯誤、429、5xx 才重試）；回應帶 `Retry-After`（秒數或 HTTP 日期）時，不超過 `RADAR_HEARTBEAT_RETRY_AFTER_MAX` 秒（預設 30）就照對方給的時間等；超過就停止這一輪、記成心跳失敗（和其他送不出去的情況一樣只記錯誤），不提早重送（見取捨）；沒帶就指數退避，從 `RADAR_HEARTBEAT_RETRY_WAIT_INITIAL` 秒（預設 1）開始、最多 `RADAR_HEARTBEAT_RETRY_WAIT_MAX` 秒（預設 10），次數 `RADAR_HEARTBEAT_ATTEMPTS`；每個排程一個網址 `RADAR_HEARTBEAT_URL_<排程>`，沒設就記警告不送；送失敗只記錯誤、不讓工作失敗；日誌不出現網址（網址本身就是通行證）。
-9. **排程只在 `deploy/crontab`**：每行是 `docker compose --project-directory /opt/research-radar exec -T worker radar enqueue <排程>`，在開著的 worker 容器裡執行（不另開容器）。arch 測試檢查它和 `JOBS` 裡有排程的工作一對一、worker 沒有 Procrastinate 週期任務。主機上的實際路徑由 Story 3.19 定，到時連同這個測試一起改。
+9. **排程只在 `deploy/crontab`**：每行是 `docker compose --project-directory /opt/research-radar exec -T worker radar enqueue <排程>`，在開著的 worker 容器裡執行（不另開容器）。arch 測試檢查它和 `JOBS` 裡有排程的工作一對一、worker 沒有 Procrastinate 週期任務。主機上的實際路徑由 Story 3.19 定，到時連同這個測試一起改。（3.19 定為 `/opt/research-radar`，測試不用改，見 ADR-0070。）
 
 ## 理由
 
@@ -78,7 +78,7 @@ ADR-0004 已經決定：背景工作用 Procrastinate、四條佇列、`pdf` 佇
 - **`pdf` 鎖放開要等下一次取工作**：前一個 `pdf` 工作做完後，下一個最多等 5 秒（Procrastinate 預設的取工作間隔）才開始。
 - **同步工作超過關機時限仍會跑完**：Docker 在 `stop_grace_period`（45 秒）後強制結束時，那個工作由 `sweep` 重試。工作要寫成可以重跑。
 - **工作紀錄會一直長**：`procrastinate_jobs` 與事件表沒有清理；要在紀錄變多之前加一個清理工作。
-- **crontab 的主機路徑是暫定的**：`/opt/research-radar` 是先放的，Story 3.19 定部署方式時再改。
+- **crontab 的主機路徑**：`/opt/research-radar` 原本是先放的；Story 3.19 定案沿用（ADR-0070）。
 - **cron 的每個 `radar enqueue` 都是 worker 容器裡一個完整的 Python 行程**，算在 worker 的 400 MiB 裡。實測的 227 MiB 峰值大多是兩個 CLI 行程；之後固定時間的排程可能和每 15 分鐘的 sweep 同一分鐘觸發，再碰上正在解析 PDF 的子行程，就會更接近上限。
 - **CLI 的 stdout 會出現 Procrastinate 的 JSON 日誌**（例如「Adding tasks from blueprint」），夾在給人看的訊息之間；cron 只看退出碼，不影響。
 

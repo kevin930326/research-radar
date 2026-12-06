@@ -3,8 +3,9 @@
 Story 3.18、ADR-0051。把 Mac 上的論文、三種 AI 產出、向量搬到試用主機的空資料庫；測試成員、
 文獻庫、判斷與稽核事件這些成員資料**不帶**（`--shared-only`：成員資料表只有結構、0 列）。
 
-這份文件只寫步驟，這個 Story 沒有在任何真的資料庫或物件儲存上執行過。試用主機的 compose 檔在
-Story 3.19 放進 `deploy/`；下面試用主機上的指令以那時的檔案為準。
+這份文件只寫步驟，這個 Story 沒有在任何真的資料庫或物件儲存上執行過。試用主機的 compose 檔是
+`deploy/compose.trial.yaml`，在主機上放成 `/opt/research-radar/compose.yaml`（Story 3.19、ADR-0070）；
+下面試用主機上的指令都在這個部署目錄裡跑。整個部署的順序見 `docs/deploy/trial-host.md`，這份是它的第 8 步。
 
 **標「Kevin 手動」的步驟都由 Kevin 自己做**，尤其是任何刪除：刪資料庫、刪物件、刪本機檔案、
 刪 Mac 上那一份真實資料。實作的 AI 不刪任何資料；`radar restore` 失敗時也不會自動刪任何東西。
@@ -25,7 +26,8 @@ Story 3.19 放進 `deploy/`；下面試用主機上的指令以那時的檔案�
    - 畫面上印的 `Public key: age1…` 是公鑰，填進 Mac 的 `.env.radar` 的 `RADAR_BACKUP_AGE_RECIPIENT`。
    - 試用主機之後的每晚備份（7.5）用同一把公鑰。
 2. **試用主機的資料庫（Kevin 手動）**：由管理者建好空的資料庫、`radar_owner` 與 `radar_app` 兩個角色、
-   `vector` 與 `pg_trgm` 兩個擴充套件（和 `deploy/db-init/` 的腳本一樣）。**不要先跑 `radar migrate`**：
+   `vector` 與 `pg_trgm` 兩個擴充套件（和 `deploy/db-init/` 的腳本一樣；試用主機的 `db` 第一次啟動時自動建，
+   見 `docs/deploy/trial-host.md` 第 7 步）。**不要先跑 `radar migrate`**：
    還原只接受沒有任何資料表的資料庫，結構會跟著備份一起還原。
 3. **版本**：試用主機的 PostgreSQL 與 pgvector 不能比 Mac 舊（`radar restore` 會檢查，不符就不執行）。
 4. **映像**：兩邊都用含 `pg_dump` 18 與 age 的映像（這個 Story 之後建的映像都有）。
@@ -63,7 +65,7 @@ Story 3.19 放進 `deploy/`；下面試用主機上的指令以那時的檔案�
 
    ```sh
    age --decrypt --identity ~/.config/age/radar-backup.agekey <下載的 .age 檔> \
-     | ssh <試用主機> 'set -a && . ~/radar-restore.env && set +a && cd <部署目錄> && docker compose run --rm -T -e RADAR_MIGRATION_DATABASE_URL api radar restore --expect-mode shared-only -'
+     | ssh <試用主機> 'set -a && . ~/radar-restore.env && set +a && cd /opt/research-radar && docker compose run --rm -T -e RADAR_MIGRATION_DATABASE_URL api radar restore --expect-mode shared-only -'
    ```
 
    - `-e` 後面只寫名稱，值從上一步的檔讀進來。
@@ -135,7 +137,7 @@ api 要能搜尋（找論文清單的 `q`），試用主機的 `.env.radar` 要�
 1. **匯入**（在 Mac 上執行；檔案內容經 SSH 的標準輸入串流給主機上的指令，主機的硬碟上不留檔）：
 
    ```sh
-   ssh <試用主機> 'cd <部署目錄> && docker compose exec -T api radar eval import-queries' \
+   ssh <試用主機> 'cd /opt/research-radar && docker compose exec -T api radar eval import-queries' \
      < <題目檔的路徑>.csv
    ```
 
@@ -151,7 +153,7 @@ api 要能搜尋（找論文清單的 `q`），試用主機的 `.env.radar` 要�
 2. **量測**（主機上不用放任何檔案）：
 
    ```sh
-   ssh <試用主機> 'cd <部署目錄> && docker compose exec -T api radar eval search --min-similarity 0.2 --min-similarity 0.3 --min-similarity 0.4'
+   ssh <試用主機> 'cd /opt/research-radar && docker compose exec -T api radar eval search --min-similarity 0.2 --min-similarity 0.3 --min-similarity 0.4'
    ```
 
    - 每題的查詢向量只算一次、多個下限共用：**正常成功、沒有重試時**，每題 `search` 送一次 Workers AI

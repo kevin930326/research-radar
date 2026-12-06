@@ -1,0 +1,152 @@
+# Oracle 試用主機用的 compose（Story 3.19、ADR-0070）。本機開發用的是根目錄的 compose.yaml。
+#
+# 放法：主機上整份放在 /opt/research-radar/compose.yaml（檔名改成 compose.yaml，deploy/crontab 的
+# `docker compose --project-directory /opt/research-radar` 才找得到）；db-init/、db-init-trial/
+# 照 repo 裡 deploy/ 底下的相對位置放。步驟見 docs/deploy/trial-host.md。
+# 不要在 Mac 上用這份起服務：Mac 上的 compose 專案放的是真實資料。
+#
+# 規則：
+# - 不對主機開任何埠（沒有 ports:）。對外只走 cloudflared 主動連出去的 Tunnel。
+# - 映像用 CI 推到 GHCR 的那一份，標籤是 git 的 commit SHA，不在主機上 build。
+#   整份唯一的變數替換是 RADAR_IMAGE_TAG：由 deploy/release.sh 寫進主機的 /opt/research-radar/.env
+#   （那個檔只放這一行，沒有秘密）。沒設就整份解析失敗，不會退回 latest。
+# - 秘密只放主機上權限 600 的檔，不進 repo：.env.radar（api、worker）、.env.db（db）、
+#   .env.cloudflared（cloudflared）。讀法是 format: raw：值原樣讀入、不做 $ 替換，所以值不加引號、
+#   同一行不寫註解（ADR-0024）。擁有者（radar_owner）的連線字串放 .env.migrate，只在 release.sh
+#   執行 radar migrate 時用 `-e RADAR_MIGRATION_DATABASE_URL` 傳進那一次的容器，不進長駐的容器。
+# - DATABASE_URL 不寫在 environment：它含 radar_app 的密碼，只放 .env.radar（environment 的值會蓋過
+#   env_file，寫了就會蓋掉有密碼的那一個）。
+# - 資料庫三個角色（postgres、radar_owner、radar_app）都要密碼，連線一律 scram-sha-256，沒有 trust。
+name: radar-trial
+
+x-logging: &logging
+  # 每個容器的日誌大小與份數上限，和 compose.yaml 相同（NFR-15、ADR-0003 決定第 10 點）。
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  db:
+    # 試用才有的新資料庫，不是主機上 k3s 裡那一個。版本和 compose.yaml 相同（不能比 Mac 舊，
+    # radar restore 會檢查）。
+    image: pgvector/pgvector:0.8.7-pg18-trixie
+    env_file:
+      # POSTGRES_PASSWORD、RADAR_OWNER_PASSWORD、RADAR_APP_PASSWORD（見 deploy/trial.env.example）。
+      - path: .env.db
+        required: true
+        format: raw
+    environment:
+      POSTGRES_DB: radar
+      # 本機與 TCP 連線都要密碼（不用映像預設的本機 trust）。
+      POSTGRES_INITDB_ARGS: "--auth-local=scram-sha-256 --auth-host=scram-sha-256"
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    volumes:
+      - db-data:/var/lib/postgresql
+      # 資料卷第一次初始化時依檔名順序執行：先在 shell 裡檢查三個密碼（試用才有）、建兩個角色、
+      # 建擴充套件（和本機、CI 同一份）、再設兩個角色的密碼（試用才有）。之後不會重跑。
+      - ./db-init-trial/05-check-passwords.sh:/docker-entrypoint-initdb.d/05-check-passwords.sh:ro
+      - ./db-init/10-roles.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro
+      - ./db-init/20-extensions.sql:/docker-entrypoint-initdb.d/20-extensions.sql:ro
+      - ./db-init-trial/30-role-passwords.sql:/docker-entrypoint-initdb.d/30-role-passwords.sql:ro
+    healthcheck:
+      # 用 postgres 登入、確認 radar_owner 與 radar_app 都有密碼才算健康：初始化只做一半（例如
+      # 05-check-passwords.sh 或 30-role-passwords.sql 失敗後容器重啟、映像跳過初始化）時一直是不健康，`up --wait db` 會失敗。
+      # 走 TCP：初始化期間的暫時伺服器只開 Unix socket，這樣初始化跑完才算健康。密碼從容器自己的
+      # 環境變數經 PGPASSWORD 給 psql（$$ 是 compose 的跳脫，容器裡的 shell 看到的是 $），
+      # 不出現在指令列。
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$POSTGRES_PASSWORD" psql --host 127.0.0.1 --username postgres --dbname radar
+          --no-psqlrc --tuples-only --no-align --command
+          "SELECT count(*) FROM pg_authid WHERE rolname IN ('radar_owner', 'radar_app') AND rolpassword IS NOT NULL"
+          | grep -qx 2
+      # 第一次初始化可能要一兩分鐘：start_period 內的失敗不算，期間每 2 秒查一次；之後每 10 秒查一次。
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 180s
+      start_interval: 2s
+    mem_limit: 1g
+    restart: unless-stopped
+    logging: *logging
+
+  api:
+    image: ghcr.io/kevin930326/research-radar:${RADAR_IMAGE_TAG:?RADAR_IMAGE_TAG 沒設：用 deploy/release.sh 部署}
+    command: ["python", "-m", "radar.entrypoints.api"]
+    env_file:
+      # DATABASE_URL（radar_app）、管理者 email、Access 的 team 網域與 audience、站台來源、
+      # 外部服務的金鑰（見 deploy/trial.env.example）。
+      - path: .env.radar
+        required: true
+        format: raw
+    environment:
+      RADAR_API_SHUTDOWN_GRACEFUL_TIMEOUT: "10"
+      # 試用環境＋假登入：只有 Access 的 team 網域與 audience、管理者 email、站台來源都設了才啟動，
+      # 每次假登入都驗 Cf-Access-Jwt-Assertion、只登入管理者（AR-65 選項 A、ADR-0046）。
+      RADAR_ENVIRONMENT: trial
+      RADAR_FAKE_LOGIN: "true"
+    depends_on:
+      db:
+        condition: service_healthy
+    # api 350m＋worker 400m＝750 MiB，和 compose.yaml 相同（AGENTS.md、ADR-0003）。
+    mem_limit: 350m
+    # 比 RADAR_API_SHUTDOWN_GRACEFUL_TIMEOUT 長，Docker 才不會在請求做完前強制關掉。
+    stop_grace_period: 20s
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+
+  worker:
+    image: ghcr.io/kevin930326/research-radar:${RADAR_IMAGE_TAG:?RADAR_IMAGE_TAG 沒設：用 deploy/release.sh 部署}
+    command: ["python", "-m", "radar.entrypoints.worker"]
+    env_file:
+      - path: .env.radar
+        required: true
+        format: raw
+    environment:
+      RADAR_WORKER_SHUTDOWN_GRACEFUL_TIMEOUT: "30"
+    depends_on:
+      db:
+        condition: service_healthy
+    # 750 MiB 的另一半，見 api 的 mem_limit 註解。
+    mem_limit: 400m
+    # 比 RADAR_WORKER_SHUTDOWN_GRACEFUL_TIMEOUT 長（ADR-0004）。
+    stop_grace_period: 45s
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+
+  cloudflared:
+    # Cloudflare Tunnel 的連線程式：從主機主動連到 Cloudflare，外面的請求經 Tunnel 進到 api:8000
+    # （公開的主機名稱與目的地在 Cloudflare 後台設定，Kevin 手動）。版本釘住，升級時改這裡。
+    image: cloudflare/cloudflared:2026.11.2
+    # --metrics：在 compose 的內部網路開 /ready（有連上 Cloudflare 才回 200），給 release.sh 確認
+    # Tunnel 現在連著；沒有 ports:，主機與外面都連不到。同一個網路的 api、worker、db 讀得到 /metrics 等診斷
+    # 資料（不含 token）；只有 api 被打進來時才有意義，接受。
+    command: ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:20241", "run"]
+    env_file:
+      # TUNNEL_TOKEN（Cloudflare 後台建 Tunnel 時給的 token）。
+      - path: .env.cloudflared
+        required: true
+        format: raw
+    depends_on:
+      - api
+    mem_limit: 128m
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+
+networks:
+  default:
+    ipam:
+      config:
+        # 固定網段，避開 k3s 的 10.42.0.0/16（Pod）與 10.43.0.0/16（Service）。
+        - subnet: 172.31.250.0/24
+
+volumes:
+  db-data:
