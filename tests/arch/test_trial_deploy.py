@@ -49,8 +49,8 @@ NON_SETTINGS_SECRETS = {
 TRIAL_AUTH_FIELDS = ("admin_email", "access_team_domain", "access_audience", "site_origin")
 TRIAL_AUTH_VALUES = {
     "admin_email": "admin@example.com",
-    "access_team_domain": "example.cloudflareaccess.com",
-    "access_audience": "0123456789abcdef",
+    "access_team_domain": "testteam.cloudflareaccess.com",
+    "access_audience": "test-audience",
     "site_origin": "https://radar.example.com",
 }
 
@@ -125,12 +125,10 @@ def test_log_limits_same_as_local_compose(name: str) -> None:
     assert _services()[name]["logging"] == local_logging
 
 
-@pytest.mark.parametrize(
-    ("name", "field"),
-    [("api", "api_shutdown_graceful_timeout"), ("worker", "worker_shutdown_graceful_timeout")],
-)
-def test_stop_grace_period_longer_than_graceful_timeout(name: str, field: str) -> None:
+@pytest.mark.parametrize("name", ["api", "worker"])
+def test_stop_grace_period_longer_than_graceful_timeout(name: str) -> None:
     service = _services()[name]
+    field = f"{name}_shutdown_graceful_timeout"
     graceful = _environment(service).get(env_name(field), Settings.model_fields[field].default)
 
     assert _seconds(service["stop_grace_period"]) > float(graceful)

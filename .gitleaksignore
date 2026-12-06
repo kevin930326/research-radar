@@ -6,3 +6,7 @@ c5d15bb83d3588a1da255377525f0ff501f29ef2:tests/unit/test_auth_settings.py:generi
 # generic-api-key 規則把它當成金鑰。之後的 commit 已把變數改名為 query_text。CI 掃整段歷史，不能改寫歷史，
 # 所以只放行那一個 commit 的那一行。
 364fb01b92eb726fccc274233ff96ede408a2693:tests/integration/test_paper_search_api.py:generic-api-key:714
+# Story 3.19 PR B 的第一個 commit dde1b04：試用部署的架構測試用了自己編的假 Access audience（0123456789abcdef），
+# 欄位名稱含 access，預設的 generic-api-key 規則把它當成金鑰。它不是秘密；之後的 commit 已改成和
+# tests/unit/test_auth_settings.py 同一套低熵的假值。CI 掃整段歷史，不能改寫歷史，所以只放行那一個 commit 的那一行。
+dde1b041d5f96f2a7c353f826c8baebb690ff7af:tests/arch/test_trial_deploy.py:generic-api-key:52
