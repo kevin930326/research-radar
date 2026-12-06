@@ -357,7 +357,7 @@ cd /opt/research-radar && docker compose up -d --wait db
 ### 第一次初始化失敗時（只有這種情況）
 
 PostgreSQL 映像的初始化只在資料卷是空的時候跑一次；失敗後要讓它重跑，只能刪掉這個資料卷。**先確認它真的是
-這一次剛建、從來沒有還原過資料**，下面四條都對才刪；任何一條不對就停下來找顧問。
+這一次剛建、從來沒有還原過資料**，下面五條都對才刪；任何一條不對就停下來找顧問。
 
 ```sh
 docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Name}}{{end}}{{end}}' "$(docker compose ps -a -q db)"
@@ -378,13 +378,19 @@ docker compose exec db psql -U postgres -d postgres -tAc "SELECT string_agg(datn
 （會問 postgres 的密碼。）預期看到：`postgres,radar`。多了別的資料庫就停。
 
 ```sh
-docker compose exec db psql -U postgres -d radar -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'"
+docker compose exec db psql -U postgres -d radar -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')"
 ```
 
-預期看到：`0`（radar 裡沒有任何資料表；第 8 步的還原會建出幾十張表）。不是 0 就停：**資料庫裡已經有資料，
-絕對不要刪**。
+預期看到：`0`（radar 裡除了擴充套件自己帶的東西，沒有任何資料表、檢視、序列；第 8 步的還原會建出幾十張表）。
+不是 0 就停：**資料庫裡已經有資料，絕對不要刪**。
 
-四條都對、而且第 8 步還沒做過，Kevin 自己決定要刪，才貼：
+```sh
+docker compose exec db psql -U postgres -d postgres -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')"
+```
+
+預期看到：`0`（postgres 這個資料庫裡也沒有任何人建的東西）。不是 0 就停，不要刪。
+
+五條都對、而且第 8 步還沒做過，Kevin 自己決定要刪，才貼：
 
 ```sh
 docker compose rm -sf db && docker volume rm radar-trial_db-data
@@ -578,12 +584,26 @@ rm -rf incoming && mkdir -p incoming/db-init incoming/db-init-trial && ok=1; for
 
 預期看到：`全部下載成功`。有「下載失敗」就停在這裡（現在跑著的那一套完全沒動），之後重貼這一條。
 
+先備份現在這一套。備份先寫進 `previous.tmp/`，全部複製成功才改名成 `previous/`，所以 `previous/` 存在就表示
+備份是完整的：
+
 ```sh
-[ ! -e previous ] || { echo "previous/ 還在：這一輪已經換過檔，重試就直接跑下面的 release.sh；要開始新的一輪，先確認上一輪成功再刪 previous/"; false; } && mkdir -p previous && cp -p compose.yaml release.sh smoke.sh crontab .env previous/ && cp -pr db-init db-init-trial previous/ && crontab -l > previous/crontab.installed && mv incoming/compose.trial.yaml incoming/compose.yaml && cp -p incoming/compose.yaml incoming/release.sh incoming/smoke.sh incoming/crontab incoming/trial.env.example . && cp -p incoming/db-init/* db-init/ && cp -p incoming/db-init-trial/* db-init-trial/ && chmod 755 release.sh smoke.sh && echo 已換成新版的部署檔
+[ ! -e previous ] || { echo "previous/ 已經是完整的備份：不要再貼這一條，接著貼下一條"; false; } && rm -rf previous.tmp && mkdir previous.tmp && cp -p compose.yaml release.sh smoke.sh crontab .env previous.tmp/ && cp -pr db-init db-init-trial previous.tmp/ && crontab -l > previous.tmp/crontab.installed && mv previous.tmp previous && echo 已備份到 previous/
+```
+
+- 預期看到：`已備份到 previous/`。
+- 看到「previous/ 已經是完整的備份」：這一輪之前已經備份過（例如換版失敗後重試），不要動 `previous/`，
+  直接貼下一條。
+- 中途出錯：`previous/` 不會出現（半成品留在 `previous.tmp/`，重貼這一條會先清掉）。
+
+再把新版換進來。這一條可以重貼（每次都從 `incoming/` 整套複製）；沒有完整的 `previous/` 就不會換：
+
+```sh
+[ -d previous ] && cp -p incoming/compose.trial.yaml compose.yaml && cp -p incoming/release.sh incoming/smoke.sh incoming/crontab incoming/trial.env.example . && cp -p incoming/db-init/* db-init/ && cp -p incoming/db-init-trial/* db-init-trial/ && chmod 755 release.sh smoke.sh && echo 已換成新版的部署檔
 ```
 
 - 預期看到：`已換成新版的部署檔`。
-- 看到「previous/ 還在」：這一輪之前已經換過檔，不要動 `previous/`，直接跑下一條。
+- 沒有任何輸出：還沒有 `previous/`，先貼上一條。
 
 ```sh
 ./release.sh "$SHA"
