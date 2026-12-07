@@ -16,10 +16,13 @@ Story 3.18、ADR-0051。把 Mac 上的論文、三種 AI 產出、向量搬到�
 
    ```sh
    mkdir -p ~/.config/age && chmod 700 ~/.config/age
-   age-keygen -o ~/.config/age/radar-backup.agekey
+   age-keygen -pq=false -o ~/.config/age/radar-backup.agekey
    chmod 600 ~/.config/age/radar-backup.agekey
    ```
 
+   - `-pq=false`：產生一般版（X25519）的金鑰。age 1.4 起不加這個參數會產生後量子金鑰（公鑰 `age1pq` 開頭、
+     大約 1,959 個字元），程式只收一般版的公鑰，api 的設定檢查會讓它起不來。分辨方式：一般版的公鑰
+     `age1` 開頭、共 62 個字元。舊版 age 沒有這個參數（會說不認得 `-pq`）時，拿掉它再跑一次。
    - 私鑰檔只放在 Mac（`~/.config/age/radar-backup.agekey`，另外備份到 Kevin 自己的密碼管理工具或
      離線的地方），不放主機、不進 repo、不貼到任何地方。`.gitignore` 排除 `*.agekey`，萬一複製進
      repo 資料夾也不會被 commit。

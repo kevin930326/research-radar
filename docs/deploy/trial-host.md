@@ -239,14 +239,12 @@ printf 'RADAR_IMAGE_TAG=%s\n' "$SHA" > .env && cat .env
 
 預期看到：`RADAR_IMAGE_TAG=` 加 40 碼 SHA。這個 `.env` 只放版本號，沒有秘密；之後由 `release.sh` 更新。
 
-### 4-1 能不能拉到映像（GHCR）——**等 Kevin 確認**
+### 4-1 能不能拉到映像（GHCR）
 
-2026-12-06 查到：GHCR 上 `kevin930326/research-radar` 這個套件不能匿名下載（是私有的）。二選一
-（見這一輪的決定題）：
+GHCR 上 `kevin930326/research-radar` 這個套件已由 Kevin 改成公開（ADR-0070），主機不用登入，直接做下一條。
+（2026-12-06 查到時是私有的。之後萬一改回私有，才需要下面的「主機登入」。）
 
-- **甲：把套件改成公開**（Kevin 在 GitHub 的 Packages 設定裡改；映像裡沒有秘密，原始碼本來就公開）。
-  改了之後主機不用登入，直接做下一條。
-- **乙：主機登入 GHCR**：在 GitHub 建一把只有 `read:packages` 權限、有到期日的 token，在主機上：
+- **主機登入 GHCR（只在套件是私有時）**：在 GitHub 建一把只有 `read:packages` 權限、有到期日的 token，在主機上：
 
   ```sh
   read -rs GHCR_TOKEN && printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u kevin930326 --password-stdin; unset GHCR_TOKEN
@@ -259,7 +257,7 @@ docker pull "ghcr.io/kevin930326/research-radar:$SHA" && docker image inspect --
 ```
 
 - 預期看到：下載完，最後一行 `arm64`。
-- 不對的話：`denied` 或 `unauthorized` 表示上面甲、乙都還沒做；`manifest unknown` 表示那個 SHA 的 CI
+- 不對的話：`denied` 或 `unauthorized` 表示套件不是公開的（照上面「主機登入」做，或請 Kevin 改回公開）；`manifest unknown` 表示那個 SHA 的 CI
   沒有推映像（回到「開始之前」重查）。
 - 第 4 步要退回：`rm -r /opt/research-radar` 底下這一步放的檔（目錄裡還沒有任何資料），
   `docker image rm "ghcr.io/kevin930326/research-radar:$SHA"`。
@@ -267,7 +265,7 @@ docker pull "ghcr.io/kevin930326/research-radar:$SHA" && docker image inspect --
 ## 第 5 步：建放秘密的檔（在主機上）
 
 四個檔、每個變數去哪裡拿，見 `/opt/research-radar/trial.env.example`（只有名稱，值是空的）。
-**用編輯器寫，不要用 `echo`**（會留在 shell 歷史）。值不加引號、同一行不寫註解；只有 `.env.migrate`
+**用編輯器寫，不要用 `echo` 寫值**（會留在 shell 歷史；下面「另一種寫法」的指令裡不寫值，不受這條限制）。值不加引號、同一行不寫註解；只有 `.env.migrate`
 的值要用單引號包起來。
 
 ```sh
@@ -276,6 +274,9 @@ cd /opt/research-radar && for f in .env.db .env.radar .env.cloudflared .env.migr
 
 預期看到：四個檔都是 `-rw-------`、擁有者是 Kevin 的帳號。第一次大小是 0；重貼這一條時，已經有的檔**不會被清空**
 （只建立還沒有的檔）。
+
+密碼與連線字串有兩種寫法，擇一：照下面用 `nano` 手抄，或用後面「另一種寫法（選填）」的兩條指令直接寫進檔、
+不經畫面。
 
 ```sh
 openssl rand -hex 32
@@ -301,8 +302,37 @@ nano .env.radar
 ```
 
 先寫 `DATABASE_URL=postgresql://radar_app:<RADAR_APP_PASSWORD 的值>@db:5432/radar`、`RADAR_ADMIN_EMAIL`
-（Kevin 的 Google 帳號，小寫）、OpenAlex、Anthropic、Workers AI、age 公鑰（和 Mac 的 `.env.radar` 同一組）。
+（Kevin 自己的 email，小寫；和第 6 步 Access 政策裡填的是同一個）、OpenAlex、Anthropic、Workers AI、age 公鑰
+（和 Mac 的 `.env.radar` 同一組）。
 Access 的兩個值、`RADAR_SITE_ORIGIN`、R2 的五個值，等第 6 步拿到再補。`.env.cloudflared` 也等第 6 步。
+
+### 另一種寫法（選填）：不經畫面產生密碼
+
+用這個寫法就跳過上面的 `openssl rand` 與三個 `nano`。密碼只放在括號裡那個子 shell 的變數裡，不顯示、不出現在
+指令列，所以不會進 shell 歷史；括號結束變數就消失。四個檔要先照本步第一條建好（權限 600）。
+
+```sh
+cd /opt/research-radar && ( umask 077; if [ -s .env.db ] || [ -s .env.migrate ] || grep -q '^DATABASE_URL=' .env.radar; then echo "已經有值，什麼都沒寫"; exit 1; fi; pg=$(openssl rand -hex 32) && owner=$(openssl rand -hex 32) && app=$(openssl rand -hex 32) && printf 'POSTGRES_PASSWORD=%s\nRADAR_OWNER_PASSWORD=%s\nRADAR_APP_PASSWORD=%s\n' "$pg" "$owner" "$app" > .env.db && printf "RADAR_MIGRATION_DATABASE_URL='postgresql://radar_owner:%s@db:5432/radar'\n" "$owner" > .env.migrate && { [ ! -s .env.radar ] || [ -z "$(tail -c 1 .env.radar)" ] || echo >> .env.radar; } && printf 'DATABASE_URL=postgresql://radar_app:%s@db:5432/radar\n' "$app" >> .env.radar && echo "寫好了：.env.db 三個密碼、.env.migrate、.env.radar 的 DATABASE_URL" )
+```
+
+- 預期看到：`寫好了：…`。`.env.db` 寫三個密碼；`.env.migrate` 與 `.env.radar` 的 `DATABASE_URL` 用同一組密碼
+  組好連線字串。
+- 看到 `已經有值，什麼都沒寫`：`.env.db`、`.env.migrate` 已經有內容，或 `.env.radar` 已經有 `DATABASE_URL`。
+  這條只在檔還是空的時候寫，不會蓋掉已有的值；要重來先問顧問。
+
+其他值用不顯示的提示一個一個輸入，附加到 `.env.radar` 的最後：
+
+```sh
+cd /opt/research-radar && ( umask 077; for name in RADAR_ADMIN_EMAIL RADAR_OPENALEX_API_KEY RADAR_ANTHROPIC_API_KEY RADAR_CLOUDFLARE_ACCOUNT_ID RADAR_CLOUDFLARE_API_TOKEN RADAR_BACKUP_AGE_RECIPIENT; do if grep -q "^$name=." .env.radar; then echo "$name 已經有了，跳過"; elif grep -q "^$name=" .env.radar; then echo "$name 那一行的值是空的，用 nano .env.radar 補"; else read -r -s -p "$name（不會顯示；沒有就直接按 Enter）：" value; echo; [ -z "$value" ] || { { [ ! -s .env.radar ] || [ -z "$(tail -c 1 .env.radar)" ] || echo >> .env.radar; } && printf '%s=%s\n' "$name" "$value" >> .env.radar; }; fi; done )
+```
+
+- 預期看到：每個名稱問一次，貼上值按 Enter（畫面不顯示）。已經有值的名稱印 `… 已經有了，跳過`；有這一行
+  但值是空的，印 `… 那一行的值是空的，用 nano .env.radar 補`；直接按 Enter 的不寫（之後重貼這一條會再問）。
+  `RADAR_ADMIN_EMAIL` 用小寫。
+- 第 6 步拿到的值也可以用同一條：把 `for name in` 後面的名稱整串換成
+  `RADAR_ACCESS_TEAM_DOMAIN RADAR_ACCESS_AUDIENCE RADAR_SITE_ORIGIN RADAR_OBJECT_STORE_ENDPOINT_URL RADAR_OBJECT_STORE_REGION RADAR_OBJECT_STORE_BUCKET RADAR_OBJECT_STORE_ACCESS_KEY_ID RADAR_OBJECT_STORE_SECRET_ACCESS_KEY`
+  （`TUNNEL_TOKEN` 放在另一個檔 `.env.cloudflared`，照第 6 步用 `nano` 寫）。
+- 貼錯了：用 `nano .env.radar` 改那一行。
 
 - 檢查（只印名稱與值的長度，不印值）：
 
@@ -310,7 +340,9 @@ Access 的兩個值、`RADAR_SITE_ORIGIN`、R2 的五個值，等第 6 步拿到
   awk -F= '/^#/ || !NF {next} $1 ~ /^[A-Z][A-Z0-9_]*$/ && /=/ {print FILENAME, $1, length($0) - length($1) - 1; next} {print FILENAME, "第 " FNR " 行格式不對"}' .env.db .env.radar .env.migrate
   ```
 
-  - 預期看到：每個名稱後面的數字都不是 0；`.env.db` 三個都是 64。不用的選填名稱（例如心跳網址）整行刪掉。
+  - 預期看到：每個名稱後面的數字都不是 0；`.env.db` 三個都是 64；`RADAR_BACKUP_AGE_RECIPIENT` 是 62（長很多、
+    `age1pq` 開頭的是後量子版的公鑰，程式不收，api 起不來；照 `migrate-mac-to-trial.md` 事前準備第 1 點重產一般版）。
+    不用的選填名稱（例如心跳網址）整行刪掉。
   - 出現「格式不對」：那一行貼錯了（可能是單獨貼了一個值），用 `nano` 修掉。這個檢查不會印出那一行的內容。
 - 寫錯了：重開 `nano` 改就好，這一步還沒有任何程式讀這些檔。
 
@@ -323,13 +355,13 @@ Access 的兩個值、`RADAR_SITE_ORIGIN`、R2 的五個值，等第 6 步拿到
    `radar-trial` → 環境選 Docker。畫面上的指令裡 `--token` 後面那一長串就是 token：
    - 抄進主機的 `.env.cloudflared`：一行 `TUNNEL_TOKEN=<token>`。
    - **不要**照畫面跑它給的 `docker run` 指令（我們用 compose 起）。
-2. **公開的主機名稱**：同一個 Tunnel 的 Public Hostname → 子網域＋網域 → Service 選 `HTTP`、URL 填
-   `api:8000`。這個網址就是之後的 `https://<公開的主機名稱>`。
+2. **公開的主機名稱**：Networking → Tunnels → 這個 Tunnel → Routes（以前的後台叫 Public Hostname）→ 新增
+   一條：子網域＋網域 → Service URL 填完整的 `http://api:8000`。這個網址就是之後的 `https://<公開的主機名稱>`。
 3. **Access（只放行 Kevin）**：
-   - Zero Trust → Settings → Authentication → Login methods：有 Google 就好，沒有就加 Google。
-   - 建 Application 時的登入方式（Authentication 分頁）**只勾 Google**，不要勾 One-time PIN 或其他方式。
-   - Access → Applications → Add an application → Self-hosted → 網域填第 2 點的主機名稱 → Policy：
-     Action `Allow`，Include 選 `Emails`，只填 Kevin 自己的 Google 帳號 → 存檔。
+   - 登入方式用哪一種都可以（One-time PIN、Cloudflare 帳號、Google……）：程式只驗 Access 簽的憑證與裡面的
+     email，不分登入方式（Kevin 2026-12-07 用 One-time PIN／Cloudflare 帳號登入，一樣通）。
+   - **重點是政策**：Access → Applications → Add an application → Self-hosted → 網域填第 2 點的主機名稱 → Policy：
+     Action `Allow`，Include 選 `Emails`，**只填 Kevin 自己的 email** → 存檔。
    - 抄回：這個 Application 的 **Application Audience (AUD) Tag** → `.env.radar` 的 `RADAR_ACCESS_AUDIENCE`；
      **team 網域**（Settings → Custom Pages 或 General 裡的 `<team>.cloudflareaccess.com`）→
      `RADAR_ACCESS_TEAM_DOMAIN`（不含 `https://`）；`RADAR_SITE_ORIGIN=https://<公開的主機名稱>`。
@@ -439,7 +471,7 @@ compose 的網路這時才建立，所以**再做一次第 3 步的四項 k3s �
 email 用不顯示的提示輸入一次、放在這個 SSH 視窗的變數裡，不寫進任何檔，也不會留在 shell 歷史。
 
 ```sh
-cd /opt/research-radar && read -r -s -p "Kevin 的 Google email（不會顯示）：" ADMIN_EMAIL && echo
+cd /opt/research-radar && read -r -s -p "Kevin 的 email（不會顯示）：" ADMIN_EMAIL && echo
 ```
 
 預期看到：提示出現，貼上 email 按 Enter，畫面不顯示 email。
@@ -483,13 +515,14 @@ crontab -l
 - 不對的話：已經有別的排程時，不要做下一條（會整份蓋掉），先告訴顧問。
 
 ```sh
-crontab /opt/research-radar/crontab && crontab -l | grep -c 'radar enqueue'
+crontab /opt/research-radar/crontab && crontab -l | grep --invert-match -e '^#' -e '^[[:space:]]*$' | grep -c 'radar enqueue'
 ```
 
-- 預期看到：`3`。
+- 預期看到：`3`（先去掉註解與空行再數，和 `smoke.sh` 第 5 段的比法一樣；直接數會把註解裡的 `radar enqueue`
+  也算進去，印 `4`）。
 - 要退回：`crontab -r`（只有這三行，刪掉就回到沒有排程）。
 
-等到**下一個 15 分鐘整點過後**（例如 10:15 過了），在瀏覽器打開 `https://<公開的主機名稱>`，用 Google 通過
+等到**下一個 15 分鐘整點過後**（例如 10:15 過了），在瀏覽器打開 `https://<公開的主機名稱>`，登入
 Access，然後在開發者工具 → Application（或「儲存空間」）→ Cookies 找到 `CF_Authorization`，複製它的值。
 
 ```sh
@@ -518,7 +551,7 @@ Access，然後在開發者工具 → Application（或「儲存空間」）→ 
 | 4 | 收到 SIGTERM 時工作做完或放回佇列 | 照表格下面「第 4 項：worker 正常關機」做；工作「做完或放回佇列」的行為由既有的整合測試守著（ADR-0004） |
 | 5 | 日誌只寫 stdout | `docker compose logs --tail 5 api` 看得到日誌；容器裡沒有日誌檔 |
 | 6 | 遷移與排程是獨立的 `radar` 指令，服務啟動時不自動跑 | `release.sh` 第 4 步另外跑 `radar migrate`；排程在 crontab |
-| 7 | 排程只經外部的 `radar enqueue` | `crontab -l` 三行都是 `radar enqueue` |
+| 7 | 排程只經外部的 `radar enqueue` | `crontab -l` 去掉註解與空行後三行，都是 `radar enqueue` |
 | 8 | CI 每個 commit 建出 amd64 與 arm64 的映像 | `docker buildx imagetools inspect "ghcr.io/kevin930326/research-radar:$SHA"` 列出 `linux/amd64` 與 `linux/arm64` |
 | 9 | 資料庫在叢集外，只靠連線字串 | `DATABASE_URL` 指向 compose 的 `db`，不是 k3s 裡那一個；k3s 沒有動 |
 

@@ -1,6 +1,6 @@
 # ADR-0070：試用主機用 Compose 和 k3s 並存；compose 檔、秘密、資料庫密碼、不開埠
 
-- 狀態：提議（並存是 Kevin 2026-12-06 的決定；秘密進容器的方式先照沿用 env_file 做，等 Kevin 確認）
+- 狀態：已接受（Kevin 2026-12-07）
 - 日期：2026-12-06
 - 對應：epics Story 3.19、AR-2、AR-32、AR-50、AR-58、AR-65；ADR-0003（部署拓撲）、ADR-0018（遷移與角色）、
   ADR-0019（worker 與佇列）、ADR-0023（compose 檔的位置）、ADR-0024（秘密進容器）、ADR-0046（假登入與
@@ -56,7 +56,7 @@ Kevin 2026-12-06 在主機上跑唯讀指令盤點（不寫主機名稱與 IP）
      `compose.yaml`「不做變數替換」的規則不變。
    - `db`、`cloudflared` 的映像釘版本標籤（`pgvector/pgvector:0.8.7-pg18-trixie`，和本機相同；
      `cloudflare/cloudflared:2026.11.2`）。
-3. **秘密先照 A（沿用 env_file）做**，等 Kevin 確認（見「待決定」）。四個檔都在部署目錄、權限 600、只有 Kevin
+3. **秘密照 A（沿用 env_file）**（Kevin 2026-12-07 確認，見「原本待決定的兩題」）。四個檔都在部署目錄、權限 600、只有 Kevin
    的帳號讀得到、不進 repo（`.gitignore` 的 `.env.*` 已經排除）：
    - `.env.radar`：api、worker。含 `DATABASE_URL`（radar_app 的密碼）、管理者 email、Access 的 team 網域與
      audience、站台來源、外部服務的金鑰。`DATABASE_URL` 不寫在 compose 的 `environment`（`environment` 會蓋掉
@@ -111,17 +111,26 @@ Kevin 2026-12-06 在主機上跑唯讀指令盤點（不寫主機名稱與 IP）
   東西），Kevin 自己決定才刪掉這個新的資料卷重來；搬完家之後絕對不刪。
 - **`ALTER ROLE … PASSWORD` 仍把兩個應用角色的明文密碼送進 PostgreSQL**：那個連線已經關掉所有 SQL 日誌，
   只有資料庫在那一刻發生 PANIC（最嚴重、會讓整個資料庫停下的錯誤）時，日誌才會附上那一句。要完全不送明文，
-  得在主機上先算好 SCRAM 驗證資料，多一套要維護的程式；列成待決定（SUMMARY），目前接受。
+  得在主機上先算好 SCRAM 驗證資料，多一套要維護的程式。**Kevin 2026-12-07 接受這點殘留**，不另做主機端先算雜湊。
 - **沒有在真的主機或 PostgreSQL 上跑過**：compose 檔、`release.sh`、`smoke.sh`、`05-check-passwords.sh`、`30-role-passwords.sql` 都只有
-  靜態檢查（`bash -n`、YAML 解析），`release.sh` 與 `05-check-passwords.sh` 另外在測試裡用假的指令跑過。本機沒有 `shellcheck`，沒跑。第一次部署時照手冊每一步的「預期看到」確認。
+  靜態檢查（`bash -n`、YAML 解析），`release.sh` 與 `05-check-passwords.sh` 另外在測試裡用假的指令跑過。本機沒有 `shellcheck`，沒跑。第一次部署時照手冊每一步的「預期看到」確認。（2026-12-07 已在主機上第一次部署，見「第一次部署的結果」。）
 - **cron 用 Kevin 帳號的 crontab**：要在 docker 群組裡才能 `docker compose exec`。
-- **GHCR 的映像目前是私有的**：主機要嘛登入（存一把 `read:packages` 的 token），要嘛 Kevin 把套件改成公開。
-  手冊兩種都寫，等 Kevin 決定。
+- **GHCR 的套件已由 Kevin 改成公開**：主機匿名下載映像，不用登入、不存 token。映像裡沒有秘密，原始碼本來就公開。
 
-## 待決定（Kevin）
+## 原本待決定的兩題（Kevin 2026-12-07 決定）
 
-- 秘密進容器沿用 env_file（A），或改 Docker secrets（B）。改 B 要另開 Story 改 `radar/config.py`。
-- GHCR 套件改公開，或主機登入。
+- 秘密進容器：**維持 env_file（A）**。不改 Docker secrets（B），`radar/config.py` 不用改。
+- GHCR：**套件已由 Kevin 改成公開**，主機不用登入。
+
+## 第一次部署的結果
+
+- 2026-12-07 完成（Kevin 照 `docs/deploy/trial-host.md` 做完第 1～11 步）。
+- db 初始化的三支腳本（`05-check-passwords.sh`、`10-roles.sql`／`20-extensions.sql`、`30-role-passwords.sql`）
+  第一次在真的 PostgreSQL 上跑，沒有錯。
+- k3s 的 Pod、GROBID、PostgreSQL、DNS 與 FORWARD 規則在裝 Docker 前後都對照過，沒有變；隔天 k3s 的每日備份
+  照常 Complete。
+- Access 的登入方式不限 Google：程式只驗 Access 簽的憑證與 email，用 One-time PIN／Cloudflare 帳號登入一樣通；
+  只放行 Kevin 靠的是政策的 Include 只填 Kevin 自己的 email。
 
 ## 名詞
 
