@@ -203,6 +203,7 @@ actual_hours:
   - {round: epic-4g, stories: "中文查詢先翻成英文再檢索：新工作 query_translate 與遷移 0027、翻譯與向量腿三種用法（PR 190、191，不是 Story；預設關，真實資料量過沒有淨進步、維持關著）", estimate_h: null, elapsed_h: 10.5, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
   - {round: "epic-4h～epic-4h4", stories: "4.2 搜尋框、4.3 找相似論文的前端、4.5 系統首頁兩步版，加上 PaperRow 補中文重點第一欄、清空鈕滑過底色、搜尋框 500 字上限（PR 193～197）", estimate_h: 9, elapsed_h: 49, kevin_h_low: 1.0, kevin_h_high: 1.0, rough: true}
   - {round: "epic-4h5＋epic-4h6", stories: "合併後收尾：更新 72 張 e2e 截圖並關掉兩處截圖動畫、補記 epic-4h 工時、4.2／4.3／4.5 改 done 與兩條驗收條件註記、清理 worktree 與分支（PR 200～202，不是 Story）", estimate_h: null, elapsed_h: 24, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
+  - {round: epic-3q, stories: "3.19 第一次部署：部署檔與手冊（PR 209、210）＋Kevin 在主機照手冊做完第 1～11 步", estimate_h: null, elapsed_h: 5, kevin_h_low: 2.0, kevin_h_high: 2.0, rough: true}
 
 generated: 11-14-2026 03:46
 last_updated: 11-17-2026 03:10
@@ -260,7 +261,7 @@ development_status:
   3-16-個人文獻庫的-api: done  # PR 98 已合併
   3-17-加入-移出與我的文獻庫-基本版: done  # PR 110 已合併
   3-18-備份與還原指令: done  # PR 100 已合併
-  3-19-部署到-oracle-試用主機-只有-kevin-連得進去: in-progress
+  3-19-部署到-oracle-試用主機-只有-kevin-連得進去: done
   3-20-主題-方法多選可以選任一個或同時符合: done  # 2026-11-27 新增（Kevin 2026-11-26 決定）；估計 3 h，後端 PR A、前端 PR B 一起看
   epic-3-retrospective: optional
 

@@ -20,7 +20,7 @@
 
 ## 決定
 
-本機與 CI 選 B；正式主機用什麼方式（C 或沿用 B）留到 Story 3.19 決定。（3.19 的試用主機先照沿用 env_file 做、等 Kevin 確認，見 ADR-0070。）
+本機與 CI 選 B；正式主機用什麼方式（C 或沿用 B）原本留到 Story 3.19 決定。**已決定：試用主機沿用 env_file**（Kevin 2026-12-07，見 ADR-0070）。
 
 1. `compose.yaml` 的 api、worker 加 `env_file: [{path: .env.radar, required: false, format: raw}]`；`db`、`rustfs` 不讀。`format: raw`（Codex 補審 C2 補上）讓 `.env.radar` 的值原樣讀入：沒有它時 compose 會對值做變數替換，`abc$SUFFIX` 會變成 `abc`、`${HOME}` 會取到主機的值。
 2. `compose.yaml` 的檔頭規則改成「只用這個 env_file、不做變數替換」。`environment` 裡寫的值（`DATABASE_URL` 等）比 `.env.radar` 優先，所以 `.env.radar` 蓋不掉容器內的資料庫連線。
@@ -37,7 +37,7 @@
 ## 取捨
 
 - **多一個要自己建的檔**：`.env` 給在主機上跑的指令（`radar migrate`、測試）用，`.env.radar` 給容器用；同一個值（例如 OpenAlex key）可能兩邊都要寫。接受，換到的是兩邊的範圍分得清楚。
-- **秘密仍是環境變數**：容器裡 `docker inspect`、`/proc/*/environ` 看得到。本機與 CI 接受；正式主機要不要改成 Docker secrets 在 3.19 決定。
+- **秘密仍是環境變數**：容器裡 `docker inspect`、`/proc/*/environ` 看得到。本機與 CI 接受；正式主機要不要改成 Docker secrets 原本留到 3.19 決定，已決定：試用主機沿用 env_file（Kevin 2026-12-07，見 ADR-0070）。
 - **要 Docker Compose 2.30 以上**：`env_file` 的 `path`／`required` 寫法是 2.24 才有的，`format: raw` 是 2.30 才有的；版本太舊時整個 compose 檔解析失敗，連 CI 只起 `db`、`rustfs` 那一步也會失敗。本機是 v5.6.0（在 scratchpad 用假值試過：`format: raw` 下 `RADAR_X=abc$SUFFIX`、`RADAR_Y=${HOME}` 原樣進容器；拿掉 `format: raw` 就變成 `abc` 與主機的家目錄）；CI runner 與正式主機的版本在 3.19 一起確認。
 - **`format: raw` 連引號與行尾註解也原樣保留**：`KEY="值"` 進容器的是含引號的 `"值"`，`KEY=值 # 說明` 的 `# 說明` 也算進值裡。所以 `.env.radar` 的值不加引號、同一行不寫註解（範本已寫明）；換到的是值裡的 `$` 不會被改寫，也不會取到主機或 `.env` 的值。
 - **沒有「啟動時拒絕擁有者連線字串」的防呆**：`.env.radar` 裡多放了 `RADAR_MIGRATION_DATABASE_URL` 時，api、worker 照樣起得來，只靠範本與這份 ADR 的警告。秘密的清單與隔離屬 Story 11.4，防呆留到那時一起做。
