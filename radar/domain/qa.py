@@ -9,23 +9,28 @@
   - 沒有摘要（沒有目前的摘要，或只有空白）的 → 「可能相關、但沒有摘要」清單（`NoAbstractPaper`，
     只有論文 ID、被引用次數、發表年份），照平均每年被引用次數排（`rank_no_abstract`），最多
     `no_abstract_limit` 篇；不送給模型、不放任何 AI 寫的字；
-  - 有摘要但來源不放行（例如 Semantic Scholar 的摘要）→ 兩堆都不進，只計數（`blocked_count`）。
+  - 有摘要但來源不放行（例如 Semantic Scholar 的摘要），或來源對應不到放行規則（資料列的來源值
+    程式不認得）→ 兩堆都不進，只計數（`blocked_count`）。
+  「空白」一律照 `member_text_characters.looks_blank`（空白與零寬連接）。送給模型的那幾篇，假設
+  原句先核對、再逐句試放行，過不了的那一句略過（摘要與那一篇照送）。
 - **送給模型的區塊**（`build_qa_blocks`）：每篇只有這一題的編號、目前的原文摘要、通過核對的假設
   原句；不送標題、作者、期刊、年份、DOI、論文 ID。問題放最後。每段各自包成 `<document>`、各自帶
   由資料列推出的來源（摘要照 `paper_abstract.source`；假設原句照它所在的那一段），閘門逐塊放行。
 - **假設原句的放行規則**（`verified_hypotheses`，顧問定）：只送有效研究模型
-  （`effective_research_model`）的假設原句，而且原句（正規化後）要是這篇論文**目前的摘要或目前的標題**（正規化後）的子字串；
-  照它所在的那一段的來源放行。對不上的（摘要更新過）不送。正規化只有 NFC 與空白縮成一個半形空白
-  （`validators/text_checks.normalize_text`，和擷取研究模型時存原句的正規化同一個）。
+  （`effective_research_model`）的假設原句，而且原句（正規化後）要是這篇論文**目前的摘要或目前的
+  標題**（正規化後）的子字串；照它所在的那一段的來源放行。對不上的（摘要更新過）不送。正規化只有
+  NFC 與空白縮成一個半形空白（`validators/text_checks.normalize_text`，和擷取研究模型時存原句的
+  正規化同一個）。
 - **第一行的路由標記**（`QaOutputParser`、`parse_qa_output`）：模型輸出當使用者輸入驗。第一行
-  （到第一個 `\\n` 為止）去掉頭尾的半形空白、tab、`\\r` 後，只接受 `answer`、`not_found`、
-  `research_question`，以及 `count_redirect` 或 `count_redirect <主題 key>`（一個半形空白，key
-  是小寫英文、數字、底線，最多 `TOPIC_KEY_MAX` 個字元）；大小寫、全形、多餘的字、空的第一行、超過
-  `ROUTE_LINE_MAX` 個字元都是失敗（`qa_route_invalid`）。`count_redirect` 的 key 不在設定的主題
-  清單裡時 key 是 None、路由照樣成立。`not_found`、`count_redirect`、`research_question` 第一行之後
-  的內容一律丟掉（結果裡拿不到）。`answer` 之後的文字是回答本文：不能只有空白（`qa_answer_empty`），
-  不能有控制字元、落單的代理字元、看不見的格式字元（換行、tab、`\\r` 除外；
-  `qa_answer_invalid_character`）。
+  （到第一個 `\\n` 為止；緊接在 `\\n` 前的一個 `\\r` 算換行的一部分，不算第一行的字）去掉頭尾的
+  半形空白與 tab 後，只接受 `answer`、`not_found`、`research_question`，以及 `count_redirect`
+  或 `count_redirect <主題 key>`（一個半形空白，key 是小寫英文、數字、底線，最多 `TOPIC_KEY_MAX`
+  個字元）；大小寫、全形、多餘的字、空的第一行、超過 `ROUTE_LINE_MAX` 個字元（不算換行前的那個
+  `\\r`）、其他地方的 `\\r`（行首、中間、沒有接 `\\n` 的）都是失敗（`qa_route_invalid`）。
+  `count_redirect` 的 key 不在設定的主題清單裡時 key 是 None、路由照樣成立。`not_found`、
+  `count_redirect`、`research_question` 第一行之後的內容一律丟掉（結果裡拿不到）。`answer` 之後的
+  文字是回答本文：不能只有空白（`qa_answer_empty`），不能有控制字元、落單的代理字元、看不見的格式
+  字元（換行、tab、`\\r` 除外；`qa_answer_invalid_character`）。
   出處 `[n]` 的驗證、扣住、丟掉是 Story 5.2 的事，這裡不看。
 - 解析器可以一段一段餵（`feed`，串流用）：第一行還沒收完時回「還不知道」，收完就決定；`finish` 是
   最後的結果，和整段一次餵（`parse_qa_output`）一定相同（`tests/unit/test_qa_route_parser.py`
@@ -37,7 +42,7 @@
 import re
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import StrEnum
 from fractions import Fraction
@@ -72,14 +77,15 @@ class QaRoute(StrEnum):
 MODEL_ROUTES: Final = frozenset(
     {QaRoute.ANSWER, QaRoute.NOT_FOUND, QaRoute.COUNT_REDIRECT, QaRoute.RESEARCH_QUESTION}
 )
-# 第一行（去頭尾空白前、不含換行）最多幾個字元：最長的合法寫法是 `count_redirect ` 加一個最長的
-# key（15 + 64 = 79），留一點空白的空間。超過就是失敗，不再往下收（模型不換行時不會一直累積）。
+# 第一行（去頭尾空白前、不含換行，也不含緊接在 `\n` 前的那個 `\r`）最多幾個字元：最長的合法寫法是
+# `count_redirect ` 加一個最長的 key（15 + 64 = 79），留一點空白的空間。超過就是失敗，不再往下收
+# （模型不換行時不會一直累積）。
 ROUTE_LINE_MAX: Final = 128
 # `count_redirect` 後面的主題 key 最多幾個字元（分類表的 key 寫法，`domain/taxonomy.KEY_PATTERN`）。
 TOPIC_KEY_MAX: Final = 64
-# 第一行頭尾可以去掉的字：半形空白、tab、`\r`（`\r\n` 換行）。其他看起來像空白的字（全形空白、
-# 控制字元）不去，留在行裡就對不上標記。
-_EDGE_SPACE: Final = " \t\r"
+# 第一行頭尾可以去掉的字：半形空白與 tab。`\r` 只有緊接在 `\n` 前的那一個算換行（`\r\n`）、先拿掉；
+# 其他地方的 `\r`、其他看起來像空白的字（全形空白、控制字元）不去，留在行裡就對不上標記。
+_EDGE_SPACE: Final = " \t"
 _ROUTE_LINE: Final = re.compile(
     r"(?P<route>answer|not_found|research_question)"
     rf"|count_redirect(?: (?P<key>[a-z][a-z0-9_]{{0,{TOPIC_KEY_MAX - 1}}}))?",
@@ -96,13 +102,26 @@ _BODY_ALLOWED: Final = frozenset({"\n", "\t", "\r"})
 class QaPaperSource:
     """一篇候選論文從資料列讀出來的內容（`repo/papers.list_qa_paper_sources`，提問者的 viewer）：
     標題、目前的摘要（`is_current` 的那一筆，沒有是 None）、發表年份、被引用次數。內容不進
-    `repr`。"""
+    `repr`。
+
+    `unknown_abstract_source`：目前的摘要有，但資料列上的來源值程式不認得（對應不到
+    `AbstractSource`）時是那個值，這時 `abstract` 是 None；這一篇算「不能送雲端」（只計數，TASK
+    岔路、審查 C7）。
+
+    Raises:
+        ValueError: `abstract` 與 `unknown_abstract_source` 同時有值。
+    """
 
     paper_id: uuid.UUID
     title: str = field(repr=False)
     abstract: CurrentAbstract | None = field(repr=False)
     publication_year: int | None
     cited_by_count: int | None
+    unknown_abstract_source: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.abstract is not None and self.unknown_abstract_source is not None:
+            raise ValueError("認得來源的摘要不會同時有不認得的來源")
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,16 +142,24 @@ class QaPaper:
     def __post_init__(self) -> None:
         if type(self.number) is not int or self.number < 1:
             raise ValueError("number 要是 ≥ 1 的整數")
-        if not self.abstract.content.strip():
+        if looks_blank(self.abstract.content):
             raise ValueError("送給模型的論文要有摘要")
 
 
 @dataclass(frozen=True, slots=True)
 class QaReference:
-    """編號表的一列：這一題的編號 → 論文 ID（Story 5.2 用它把 `[n]` 換成論文）。"""
+    """編號表的一列：這一題的編號 → 論文 ID（Story 5.2 用它把 `[n]` 換成論文）。
+
+    Raises:
+        ValueError: 編號不是 ≥ 1 的整數（布林不算）。
+    """
 
     number: int
     paper_id: uuid.UUID
+
+    def __post_init__(self) -> None:
+        if type(self.number) is not int or self.number < 1:
+            raise ValueError("number 要是 ≥ 1 的整數")
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,8 +187,8 @@ class QaCandidates:
 
 
 def abstract_cloud_ready(abstract: CurrentAbstract, policy: CloudPolicy) -> bool:
-    """這筆摘要不是空白、而且它的來源（照 `paper_abstract.source`）放行送雲端。"""
-    if not abstract.content.strip():
+    """這筆摘要不是空白（`looks_blank`）、而且它的來源（照 `paper_abstract.source`）放行送雲端。"""
+    if looks_blank(abstract.content):
         return False
     try:
         clear_for_cloud(
@@ -211,7 +238,8 @@ def split_candidates(
 ) -> QaCandidates:
     """照名次把候選分兩堆（見模組說明）。`ranked_ids` 是同一次 `retrieve` 的名次順序；`sources`、
     `hypotheses` 是同一個 viewer 讀的（讀不到的論文——檢索之後才變成看不到——兩堆都不進、不計數）。
-    `blocked_count` 數的是全部候選裡有摘要、但來源不放行的篇數。
+    `blocked_count` 數的是全部候選裡有摘要、但來源不放行（或對應不到放行規則）的篇數。送出的那幾篇
+    只留核對過、而且逐句放行得了的假設原句（`cloud_ready_hypotheses`）。
 
     Raises:
         ValueError: `paper_count` 不是正整數、`no_abstract_limit` 是負的。
@@ -231,8 +259,11 @@ def split_candidates(
         source = sources.get(paper_id)
         if source is None:
             continue
+        if source.unknown_abstract_source is not None:
+            blocked += 1
+            continue
         abstract = source.abstract
-        if abstract is None or not abstract.content.strip():
+        if abstract is None or looks_blank(abstract.content):
             no_abstract.append(
                 NoAbstractPaper(paper_id, source.cited_by_count, source.publication_year)
             )
@@ -241,14 +272,15 @@ def split_candidates(
             blocked += 1
             continue
         if len(papers) < paper_count:
+            paper = QaPaper(
+                number=len(papers) + 1,
+                paper_id=paper_id,
+                title=source.title,
+                abstract=abstract,
+                hypothesis_sentences=tuple(hypotheses.get(paper_id, ())),
+            )
             papers.append(
-                QaPaper(
-                    number=len(papers) + 1,
-                    paper_id=paper_id,
-                    title=source.title,
-                    abstract=abstract,
-                    hypothesis_sentences=tuple(hypotheses.get(paper_id, ())),
-                )
+                replace(paper, hypothesis_sentences=cloud_ready_hypotheses(paper, policy))
             )
     ranked = rank_no_abstract(no_abstract, current_year=current_year)
     return QaCandidates(
@@ -266,7 +298,7 @@ def verified_hypotheses(paper: QaPaper) -> tuple[tuple[str, ContentSource], ...]
     seen: set[str] = set()
     for sentence in paper.hypothesis_sentences:
         text = normalize_text(sentence)
-        if not text or text in seen:
+        if looks_blank(text) or text in seen:
             continue
         if text in abstract_text:
             source = abstract_source
@@ -277,6 +309,25 @@ def verified_hypotheses(paper: QaPaper) -> tuple[tuple[str, ContentSource], ...]
         seen.add(text)
         found.append((text, source))
     return tuple(found)
+
+
+def cloud_ready_hypotheses(paper: QaPaper, policy: CloudPolicy) -> tuple[str, ...]:
+    """這篇核對過（`verified_hypotheses`）、而且照它所在那一段的來源逐句放行得了的假設原句
+    （正規化後的字）。放行不了的那一句略過，不影響摘要與這一篇（審查 S2：一句壞掉不讓整題
+    `BLOCKED`）。閘門送出前還會逐塊再放行一次。"""
+    cleared: list[str] = []
+    for sentence, source in verified_hypotheses(paper):
+        try:
+            clear_for_cloud(
+                wrap_numbered_document(DocumentType.HYPOTHESIS, paper.number, sentence),
+                source,
+                None,
+                policy,
+            )
+        except CloudClearanceError:
+            continue
+        cleared.append(sentence)
+    return tuple(cleared)
 
 
 def build_qa_blocks(question: str, papers: Sequence[QaPaper]) -> tuple[LlmInputBlock, ...]:
@@ -291,7 +342,7 @@ def build_qa_blocks(question: str, papers: Sequence[QaPaper]) -> tuple[LlmInputB
         raise ValueError("至少要有一篇論文")
     if [paper.number for paper in papers] != list(range(1, len(papers) + 1)):
         raise ValueError("論文的編號要從 1 起連號")
-    if not question.strip():
+    if looks_blank(question):
         raise ValueError("問題不能只有空白")
     blocks: list[LlmInputBlock] = []
     for paper in papers:
@@ -370,7 +421,9 @@ class QaOutputParser:
     - `finish()`：輸出結束，回最後的結果（第一行沒有換行就結束時照那一行判定；`answer` 的本文只有
       空白就是 `qa_answer_empty`）。之後不能再 `feed`。
 
-    只累積第一行（最多 `ROUTE_LINE_MAX` 個字元，超過立刻判定失敗）與 `answer` 的本文。
+    只累積第一行（最多 `ROUTE_LINE_MAX` 個字元，再加一個可能是 `\\r\\n` 前半的 `\\r`；超過立刻判定
+    失敗，先算長度、不先接字串）與 `answer` 的本文。`\\r`、`\\n` 被切在兩段也一樣：還沒收到 `\\n`
+    時結尾的 `\\r` 先留著，下一段開頭是 `\\n` 才當換行。
     """
 
     def __init__(self, topic_keys: Iterable[str]) -> None:
@@ -395,11 +448,18 @@ class QaOutputParser:
         if self._decided is None:
             newline = chunk.find("\n")
             if newline < 0:
-                self._line += chunk
-                if len(self._line) > ROUTE_LINE_MAX:
+                length = len(self._line) + len(chunk)
+                last = chunk[-1:] if chunk else self._line[-1:]
+                # 還沒換行：長度只可能再多一個 `\r`（下一段開頭是 `\n` 時算換行）。
+                if length > ROUTE_LINE_MAX + 1 or (length > ROUTE_LINE_MAX and last != "\r"):
                     self._fail(ErrorCode.QA_ROUTE_INVALID)
+                    return QaStep(self._decided)
+                self._line += chunk
+                return QaStep(None)
+            if len(self._line) + newline > ROUTE_LINE_MAX + 1:
+                self._fail(ErrorCode.QA_ROUTE_INVALID)
                 return QaStep(self._decided)
-            self._decided = self._decide(self._line + chunk[:newline])
+            self._decided = self._decide(self._line + chunk[:newline], ended_by_newline=True)
             self._line = ""
             chunk = chunk[newline + 1 :]
         if self._decided.route is not QaRoute.ANSWER:
@@ -413,7 +473,7 @@ class QaOutputParser:
         if not self._finished:
             self._finished = True
             if self._decided is None:
-                self._decided = self._decide(self._line)
+                self._decided = self._decide(self._line, ended_by_newline=False)
                 self._line = ""
             if self._decided.route is QaRoute.ANSWER:
                 if self._body_has_text:
@@ -428,7 +488,10 @@ class QaOutputParser:
         self._body.clear()
         self._line = ""
 
-    def _decide(self, line: str) -> QaParse:
+    def _decide(self, line: str, *, ended_by_newline: bool) -> QaParse:
+        if ended_by_newline and line.endswith("\r"):
+            # `\r\n` 換行：只拿掉緊接在 `\n` 前的那一個 `\r`；其他地方的 `\r` 留著（對不上標記）。
+            line = line[:-1]
         if len(line) > ROUTE_LINE_MAX:
             return QaParse(None, failure=ErrorCode.QA_ROUTE_INVALID)
         match = _ROUTE_LINE.fullmatch(line.strip(_EDGE_SPACE))
@@ -494,7 +557,7 @@ class QaResult:
     - `cost_usd`：有記 `llm_call` 時的費用。
 
     Raises:
-        ValueError: 欄位組合不對。
+        ValueError: 欄位組合不對（含 `answer` 的本文看起來空白、`retrieval_only` 帶了計數或費用）。
     """
 
     route: QaRoute | None
@@ -512,12 +575,18 @@ class QaResult:
             raise ValueError("route 與 failure_reason 要剛好一個有值")
         if (self.route is QaRoute.ANSWER) != (self.answer_text is not None):
             raise ValueError("只有 answer 帶本文，而且一定要帶")
+        if self.answer_text is not None and looks_blank(self.answer_text):
+            raise ValueError("answer 的本文不能只有空白")
         if self.topic_key is not None and self.route is not QaRoute.COUNT_REDIRECT:
             raise ValueError("只有 count_redirect 能帶主題 key")
         if self.route is QaRoute.ANSWER and not self.references:
             raise ValueError("answer 一定有編號表")
         if self.route is QaRoute.RETRIEVAL_ONLY and (
-            self.references or self.no_abstract or self.provenance is not None
+            self.references
+            or self.no_abstract
+            or self.provenance is not None
+            or self.blocked_count != 0
+            or self.cost_usd is not None
         ):
             raise ValueError("retrieval_only 沒有檢索、沒有呼叫模型")
         if [reference.number for reference in self.references] != list(

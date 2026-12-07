@@ -7,11 +7,17 @@
   「在本資料庫範圍內未找到」（Kevin 2026-12-07）；繁體中文、臺灣慣用說法、構面。
 - **主題清單**（`## 主題`，每項一行 `- <key>：<definition>`）和 `config/taxonomy.yaml` 的主題依
   `key` 比對定義、一字不差（比照 `test_classify_prompt.py`）：分類表改了而 prompt 沒升版就失敗。
-- 範例是自己編的：標成虛構、沒有 DOI 與網址；範例的每個輸出用正式的解析函式解析得過，路由與 key
-  是範例要示範的那一個。
+- 範例是自己編的：標成虛構；**整份 prompt** 沒有 DOI 與網址（正則另外用反例證明抓得到，審查 U8）。
+  範例用 `### 範例 N` 分段（審查 U14），四種模型路由各有一個；每個輸出用正式的解析函式解析得過，
+  路由與 key 是範例要示範的那一個。
+- 主題清單的檢查另外用改過的 prompt 本文（少一行、多一行、重複、改 key、夾雜別的字）證明抓得到
+  （審查 U9）。
 """
 
 import re
+from collections.abc import Callable
+
+import pytest
 
 from radar.config import load_taxonomy
 from radar.domain import prompt_hashes
@@ -91,6 +97,27 @@ def test_topic_list_in_the_prompt_matches_the_taxonomy_exactly() -> None:
     assert not topic_list_problems(BODY, TAXONOMY)
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda body: body.replace("- erp：", "- erp_systems：", 1),  # 改 key
+        lambda body: body.replace("- erp：企業資源規劃", "- erp：改過的定義", 1),  # 改定義
+        lambda body: re.sub(r"^- health_it：.*\n", "", body, count=1, flags=re.M),  # 少一行
+        lambda body: body.replace("## 主題\n\n", "## 主題\n\n- made_up：虛構的主題。\n", 1),
+        lambda body: body.replace(
+            "## 主題\n\n",
+            "## 主題\n\n- erp：企業資源規劃（ERP）與其他企業系統的導入、使用、整合與成效。\n",
+            1,
+        ),  # 重複
+        lambda body: body.replace("- erp：", "這一行不是清單\n- erp：", 1),  # 夾雜別的字
+    ],
+)
+def test_topic_list_check_catches_a_changed_prompt_body(change: Callable[[str], str]) -> None:
+    changed = change(BODY)
+    assert changed != BODY
+    assert topic_list_problems(changed, TAXONOMY)
+
+
 def test_topic_list_check_catches_a_changed_or_missing_topic() -> None:
     data = TAXONOMY.model_dump()
     data["topics"] = [dict(item) for item in data["topics"]]
@@ -103,26 +130,72 @@ def test_topic_list_check_catches_a_changed_or_missing_topic() -> None:
     assert topic_list_problems(BODY, Taxonomy.model_validate(renamed))
 
 
+# DOI：前面不能是數字或句點（中文字緊接著 DOI 也抓得到，`\\b` 會漏）。
+DOI = re.compile(r"(?<![0-9.])10\.\d{4,9}/")
+# 網址：有協定的、`www.`、`//主機`、`mailto:`、常見網域結尾，以及「doi」這個字。
+URL = re.compile(
+    r"(?i)[a-z][a-z0-9+.-]*://|www\.|(?<![:/])//[a-z0-9]|mailto:|doi"
+    r"|\b[a-z0-9-]+\.(?:com|org|edu|gov|net|io|tw|ai|dev|info)\b"
+)
+
+
+def _has_doi_or_url(text: str) -> bool:
+    return DOI.search(text) is not None or URL.search(text) is not None
+
+
 def _examples() -> str:
     return BODY.split("## 範例", 1)[1]
 
 
-def test_examples_are_made_up_and_have_no_doi_or_url() -> None:
-    examples = _examples()
-    assert "虛構" in examples.splitlines()[0]
-    assert re.search(r"\b10\.\d{4,9}/", examples) is None
-    assert re.search(r"(?i)https?://|www\.|doi", examples) is None
+def test_the_whole_prompt_is_made_up_and_has_no_doi_or_url() -> None:
+    assert "虛構" in _examples().splitlines()[0]
+    assert not _has_doi_or_url(BODY)
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "見10.1234/misq.2024",
+        "(10.25300/MISQ/2024/1)",
+        "https://example.org/p",
+        "ftp://example.org/p",
+        "mailto:someone",
+        "//example.org/p",
+        "www.example",
+        "arxiv.org/abs/2401.00001",
+        "ssrn.com/abstract=123",
+        "example.tw",
+        "DOI: 見內文",
+    ],
+)
+def test_the_doi_and_url_check_catches_these(sample: str) -> None:
+    assert _has_doi_or_url(sample)
+
+
+def _example_sections() -> list[str]:
+    """`### 範例 N` 一段一段切（照標題，不靠「問題：」這種內文切）。"""
+    sections = re.split(r"^### 範例 (\d+)\n", _examples(), flags=re.M)
+    numbers = [int(number) for number in sections[1::2]]
+    assert numbers == list(range(1, len(numbers) + 1))
+    return sections[2::2]
 
 
 def test_every_example_output_parses_to_the_route_it_shows() -> None:
-    outputs = re.findall(r"輸出：\n\n(.*?)(?=\n\n問題：|\Z)", _examples(), re.DOTALL)
-    parsed = [parse_qa_output(output.strip("\n"), TOPIC_KEYS) for output in outputs]
+    outputs = []
+    for section in _example_sections():
+        head, output = section.split("輸出：\n\n", 1)
+        assert "問題：" in head
+        outputs.append(output.strip("\n"))
+    parsed = [parse_qa_output(output, TOPIC_KEYS) for output in outputs]
 
     assert [(item.route, item.topic_key) for item in parsed] == [
         (QaRoute.ANSWER, None),
+        (QaRoute.NOT_FOUND, None),
         (QaRoute.COUNT_REDIRECT, "erp"),
         (QaRoute.RESEARCH_QUESTION, None),
     ]
+    # 不是 answer 的範例只有那一行（示範「後面不要再寫任何字」）。
+    assert outputs[1:] == ["not_found", "count_redirect erp", "research_question"]
     answer = parsed[0].answer_text
     assert answer is not None
     assert "[1]" in answer

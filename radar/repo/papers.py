@@ -312,11 +312,16 @@ def find_paper_llm_source(
 def list_qa_paper_sources(
     viewer: Viewer, connection: Connection, paper_ids: Iterable[uuid.UUID]
 ) -> dict[uuid.UUID, QaPaperSource]:
-    """問答的候選論文（Story 5.1、ADR-0071）：`viewer` 看得到的這些論文的標題、目前的摘要
-    （`is_current` 的那一筆，沒有是 None）、發表年份、被引用次數（論文 id → 內容）。看不到、不存在
-    的不在結果裡。一整批一句查詢（不是每篇一句），問答一題的查詢次數不隨篇數增加。
+    """問答的候選論文（Story 5.1、ADR-0071）：`viewer` 看得到、**沒有被排除**（`excluded_reason`
+    是 NULL，和檢索的條件一樣）的這些論文的標題、目前的摘要（`is_current` 的那一筆，沒有是
+    None）、發表年份、被引用次數（論文 id → 內容）。看不到、被排除、不存在的不在結果裡。一整批一句
+    查詢（不是每篇一句），問答一題的查詢次數不隨篇數增加。
 
-    `viewer` 要傳提問的成員（`MemberViewer`），和檢索同一個身分（ADR-0002）。
+    目前摘要的來源值對應不到 `AbstractSource` 時（資料表的 CHECK 之外的值），那一篇的 `abstract`
+    是 None、`unknown_abstract_source` 是那個值（問答把它算成不能送雲端，審查 C7），不丟錯。
+
+    `viewer` 要傳提問的成員（`MemberViewer`），和檢索同一個身分（ADR-0002）。範圍（personal／lab／
+    tracked）不在這裡重驗：這些 ID 是同一個 viewer 剛檢索出來的（ADR-0071）。
     """
     wanted = sorted(set(paper_ids))
     if not wanted:
@@ -330,7 +335,8 @@ def list_qa_paper_sources(
                 " a.content AS abstract_content"
                 " FROM paper LEFT JOIN paper_abstract AS a"
                 " ON a.paper_id = paper.id AND a.is_current"
-                f" WHERE {visible} AND paper.id = ANY(CAST(:ids AS uuid[]))"
+                f" WHERE {visible} AND paper.excluded_reason IS NULL"
+                " AND paper.id = ANY(CAST(:ids AS uuid[]))"
             ),
             {"ids": wanted},
         )
@@ -344,18 +350,23 @@ def list_qa_paper_sources(
             # 目前的摘要一篇最多一筆（`uq_paper_abstract_current`）；多一筆是資料壞了。
             raise RuntimeError("一篇論文有不只一筆目前的摘要")
         abstract = None
+        unknown_source = None
         if row["abstract_id"] is not None:
-            abstract = CurrentAbstract(
-                id=row["abstract_id"],
-                source=AbstractSource(row["abstract_source"]),
-                content=row["abstract_content"],
-            )
+            try:
+                source = AbstractSource(row["abstract_source"])
+            except ValueError:
+                unknown_source = str(row["abstract_source"])
+            else:
+                abstract = CurrentAbstract(
+                    id=row["abstract_id"], source=source, content=row["abstract_content"]
+                )
         found[paper_id] = QaPaperSource(
             paper_id=paper_id,
             title=row["title"],
             abstract=abstract,
             publication_year=row["publication_year"],
             cited_by_count=row["cited_by_count"],
+            unknown_abstract_source=unknown_source,
         )
     return found
 

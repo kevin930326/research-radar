@@ -73,6 +73,6 @@ PROMPT_FILE_HASHES: dict[str, dict[int, tuple[str, str | None]]] = {
         1: ("5654836be9c2527b51ddaa169cd123bfa0294d0aad4e520f71432bba611d86b2", None),
     },
     "qa_answer": {
-        1: ("8465e87e87f4daecd04737f9c5ecba2259d683fd5dc82a4b58c6b76013be03d4", None),
+        1: ("596ed8629da4dc2425df9e0dcc7146841f5d353c810de27e10a7e7db64f34a1d", None),
     },
 }

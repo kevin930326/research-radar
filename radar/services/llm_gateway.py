@@ -148,6 +148,7 @@ from radar.domain.context_values import ContextValues
 from radar.domain.errors import ErrorCode
 from radar.domain.fingerprints import abstract_source_lock_key, input_sha256, run_lock_key
 from radar.domain.llm import (
+    TRUNCATED_STOP_REASONS,
     LlmBatchRequest,
     LlmBatchResult,
     LlmBatchResultKind,
@@ -877,7 +878,8 @@ def run_qa_answer_job(
        `domain/fingerprints.input_sha256`（全部區塊）。估輸入 token，超過上限 `TOO_LARGE`。
     4. 建 `running` 的 `derivation_run`（`paper_id` 空、`input_kind` 沿用 `query`）。
     5. 呼叫模型（不開著交易）。暫時性錯誤、設定錯 → run `failed`（各自的代碼）、回 `FAILED`。拒答、
-       截斷、格式不對 → 記帳（只存拒收的原因代碼）、run `failed`。
+       截斷、格式不對 → 記帳（只存拒收的原因代碼）、run `failed`。正常回傳但 `stop_reason` 是截斷
+       （`TRUNCATED_STOP_REASONS`）也當截斷（`llm_truncated`，帳照記、輸出不存）。
     6. 記 `llm_call`：**只記長度、費用、request ID、`stop_reason`；`output_text`、`raw_response`
        一律 NULL**（AD-13、ADR-0006：問答的原始回應不存帳本）。
     7. 解析第一行的路由標記（`domain/qa.parse_qa_output`，模型輸出當使用者輸入驗）：失敗 → run
@@ -976,7 +978,9 @@ def run_qa_answer_job(
         _fail_run(database, run_id, ErrorCode.LLM_GATEWAY_ERROR)
         raise
 
-    # 6. 記帳：不存輸出、不存原始回應（AD-13）。
+    # 6. 記帳：不存輸出、不存原始回應（AD-13）。provider 照理在截斷時丟 `LlmTruncatedError`；萬一
+    # 正常回傳、`stop_reason` 卻是截斷，一樣當截斷失敗（只存原因代碼，審查 S7）。
+    truncated = result.stop_reason in TRUNCATED_STOP_REASONS
     try:
         cost = _record_call(
             database,
@@ -988,13 +992,19 @@ def run_qa_answer_job(
             result.request_id,
             stop_reason=result.stop_reason,
             raw=None,
-            output=None,
+            output=(
+                SavedLlmOutput(text=None, reject_reason=ErrorCode.LLM_TRUNCATED)
+                if truncated
+                else None
+            ),
         )
     except Exception as error:
         return ran.error(error, cost=None)
     except BaseException:
         _try_fail_paperless_run(database, run_id)
         raise
+    if truncated:
+        return ran.failed(ErrorCode.LLM_TRUNCATED, called=True, cost=cost)
 
     # 7. 解析第一行的路由標記 → succeeded。
     try:

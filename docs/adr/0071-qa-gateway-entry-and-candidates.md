@@ -62,18 +62,33 @@ ADR-0006、ADR-0009 不能存在 `llm_call`（要跟著問答紀錄一起刪，F
    篇數增加。分堆照名次走：
    - 有摘要而且來源可以送雲端 → 前 `qa_paper_count`（12）篇送給模型。
    - 沒有摘要 → 「可能相關、但沒有摘要」清單。
-   - 有摘要但來源不能送雲端（例如 Semantic Scholar）→ 不送、不進清單，只計數（`blocked_count`）。
-   第一堆是空的 → 直接 `not_found`，不呼叫模型。
+   - 有摘要但來源不能送雲端（例如 Semantic Scholar），或資料列上的來源值程式不認得（對應不到
+     `AbstractSource`）→ 不送、不進清單，只計數（`blocked_count`），不讓整題中斷；不認得的來源值記進
+     日誌（審查 C7）。
+   第一堆是空的 → 直接 `not_found`，不呼叫模型。送出的那幾篇，假設原句核對之後再逐句試放行，過不了的
+   那一句略過，不影響摘要與那一篇（審查 S2）。「空白」一律照 `looks_blank`（空白與零寬連接）。
+   兩句補讀都和檢索一樣排除被排除的論文（`excluded_reason IS NULL`，審查 C3）。
 5. **沒有摘要的清單**：最多 5 篇；每筆只有論文 ID、被引用次數、發表年份，沒有任何 AI 寫的字，也不送模型。
    排序是平均每年被引用次數（被引用次數 ÷ max(今年 − 發表年份 ＋ 1, 1)）高的在前，年份或次數是空的排最後，
    同分照檢索名次；「今年」用台北時間，由服務層傳進 domain 的純函式。`retrieval_only` 不帶清單，其他路由與
    失敗都帶。
 6. **只檢索**：先看預算狀態（`get_budget_status(...).retrieval_only`），熔斷時不檢索、不呼叫模型、不寫 run。
    查完到呼叫之間預算剛好用完（閘門回「預算不准」）也回 `retrieval_only`。
-7. **路由解析**：第一行（去掉頭尾的半形空白、tab、CR）必須剛好是 `answer`、`not_found`、
+7. **路由解析**：第一行（緊接在換行前的一個 CR 算換行的一部分；再去掉頭尾的半形空白與 tab；其他地方的
+   CR 算失敗；長度上限 128 不算換行前的那個 CR，審查 C6、S1）必須剛好是 `answer`、`not_found`、
    `research_question`、`count_redirect` 或 `count_redirect <key>`；`key` 寫得出格式但不在主題清單內就不帶，
    格式不對整行算失敗。非回答的路由後面寫的內容一律丟掉；`answer` 的本文是空的或有控制字元算失敗。
-   解析器可以一段一段餵（給 5.2 的串流用），結果和一次餵完一樣（性質測試守著）。
+   解析器可以一段一段餵（給 5.2 的串流用），結果和一次餵完一樣（性質測試守著）。正常回傳、但
+   `stop_reason` 是截斷的回應也當截斷失敗（`llm_truncated`，帳照記、輸出不存；審查 S7）。
+8. **來源由資料列推出、閘門靠架構測試保證**（審查 C2）：閘門收的 `QaPaper` 型別誰都建得出來，所以
+   「來源不能由呼叫端自由指定」不靠型別，靠 `tests/arch/test_qa_source_construction.py`：正式程式裡建立
+   `QaPaper`、`QaPaperSource`、`CurrentAbstract` 的地方只准在 `domain/qa.py`（`QaPaper`）、
+   `repo/papers.py`（`QaPaperSource`、`CurrentAbstract`）與 `repo/embeddings.py`（`CurrentAbstract`
+   原本就有的建構處），都是從資料列組；也不准換名字 import 或指派給別的名字。掃不到的是
+   `dataclasses.replace(物件, …)`（看不出型別），正式程式現在只有 `domain/qa.py` 對 `QaPaper` 用它。
+9. **問答只能走自己的入口**（審查 C1）：舊入口 `run_paperless_text_job` 不改，它的工作清單仍含
+   `qa_answer`；`tests/arch/test_qa_answer_entry.py` 守住正式程式呼叫它時工作只能直接寫
+   `LlmTask.QUERY_TRANSLATE`，`qa_answer` 這個工作只准出現在登記它的地方與 `run_qa_answer_job` 裡面。
 
 ## 理由
 
@@ -91,6 +106,17 @@ ADR-0006、ADR-0009 不能存在 `llm_call`（要跟著問答紀錄一起刪，F
 - 正規化只處理 Unicode 與空白；標點或大小寫不同的原句也不送（寧可少送，不送沒放行的字）。
 - 兩個入口有幾行重複；之後若出現第三種互動式入口，再一起抽出共用的部分。
 - 這一輪只有服務與 domain，沒有端點；`QaSetup` 還沒接到 `bootstrap`，5.2 接端點時再接。
+- **補讀不重驗範圍**（審查 C3）：補讀用的是同一個 viewer 剛檢索出來的 ID，只重驗「看得到」與「沒有被
+  排除」，不重驗 personal／lab／tracked。檢索到補讀之間只有幾毫秒；這段時間內成員把一篇移出自己的文獻庫，
+  那一篇這一題仍可能被用到——成員本來就看得到它，不是外洩。
+- **「模型看不到論文 ID」的意思**（審查 C5）：指系統不另外附上書目與 ID（標題、作者、期刊、年份、DOI、
+  論文 ID 都不送）；摘要原文與使用者自己打的問題裡本來就有的字（例如摘要裡寫了 DOI）照送。模型寫的出處只
+  認 `[n]`，由 Story 5.2 查編號表驗證，文字裡的 DOI 造不出出處。
+- **查詢翻譯打開時，問答的檢索會先翻譯**（審查 C4）：`retrieve` 在 `query_translate` 打開時會先呼叫翻譯
+  （多一次模型呼叫；就算最後是 `not_found` 也已經花了這次）。翻譯那一條照 ADR-0068 會把譯文與原始回應
+  存進 `llm_call`，刪問答紀錄時刪不到它（ADR-0006 FR-31 那一段的例外）。現在翻譯預設關
+  （`retrieval.yaml` 的 `query_translate: false`），影響是 0；要不要讓問答的檢索不翻譯，等 Kevin 決定
+  （這一輪不改程式）。
 
 ## 名詞
 

@@ -61,6 +61,7 @@ from radar.domain.ai_outputs import (
 from radar.domain.fingerprints import input_sha256
 from radar.domain.judgments import JudgmentKind, JudgmentTarget, SummaryField
 from radar.domain.llm_schemas import EvidenceType, SupportLevel
+from radar.domain.member_text_characters import looks_blank
 from radar.domain.papers import PaperOrigin
 from radar.domain.processing import ProcessingFacts, plan_for
 from radar.domain.taxonomy import TaxonomyField
@@ -283,10 +284,13 @@ def list_effective_topic_keys(
 def list_effective_hypothesis_sentences(
     viewer: Viewer, connection: Connection, paper_ids: Iterable[uuid.UUID]
 ) -> dict[uuid.UUID, tuple[str, ...]]:
-    """這些論文（`viewer` 看得到的）**有效**研究模型（`effective_research_model`：人工值或
-    `active`，候選、已取代、被拒收的都不在 view 裡）的假設原句（論文 id → 照 `ordinal` 排的原句）。
-    沒有有效研究模型、或有效的那一筆沒有假設的論文不在結果裡。一整批一句查詢（問答用，Story 5.1、
-    ADR-0071；不是每篇一句）。
+    """這些論文（`viewer` 看得到、**沒有被排除**的——`excluded_reason` 是 NULL，和檢索的條件一樣）
+    **有效**研究模型（`effective_research_model`：人工值或 `active`，候選、已取代、被拒收的都不在
+    view 裡）的假設原句（論文 id → 照 `ordinal` 排的原句）。沒有有效研究模型、或有效的那一筆沒有
+    假設的論文不在結果裡。一整批一句查詢（問答用，Story 5.1、ADR-0071；不是每篇一句）。
+
+    只收字串、而且不是看起來空白的原句；`hypotheses` 不是陣列、元素不是物件、`sentence` 是 null 或
+    不是字串的都略過（不會變成 `"None"` 這種字，審查 S3）。
 
     原句是模型擷取、存的時候驗過的文字，這裡原樣回；送不送給模型由 `domain/qa.verified_hypotheses`
     核對（要是目前摘要或標題的子字串）。`viewer` 要傳提問的成員，和檢索同一個身分。
@@ -299,7 +303,8 @@ def list_effective_hypothesis_sentences(
         text(
             "SELECT e.paper_id, e.hypotheses"
             " FROM effective_research_model AS e JOIN paper ON paper.id = e.paper_id"
-            f" WHERE {visible} AND e.paper_id = ANY(CAST(:ids AS uuid[]))"
+            f" WHERE {visible} AND paper.excluded_reason IS NULL"
+            " AND e.paper_id = ANY(CAST(:ids AS uuid[]))"
         ),
         {"ids": wanted},
     )
@@ -309,7 +314,13 @@ def list_effective_hypothesis_sentences(
         if key in found:
             # 有效的研究模型一篇最多一筆（`find_ai_block` 用 one_or_none）；多一筆是資料壞了。
             raise RuntimeError("一篇論文有不只一筆有效的研究模型")
-        sentences = tuple(str(item["sentence"]) for item in hypotheses)
+        sentences = tuple(
+            item["sentence"]
+            for item in (hypotheses if isinstance(hypotheses, list) else ())
+            if isinstance(item, dict)
+            and isinstance(item.get("sentence"), str)
+            and not looks_blank(item["sentence"])
+        )
         if sentences:
             found[key] = sentences
     return found

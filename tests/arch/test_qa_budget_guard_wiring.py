@@ -8,7 +8,10 @@
 - 不能被拿去別處用（`functools.partial`、指派給別的名字），也不能 `import ... as` 換名字。
 - 閘門自己（`radar/services/llm_gateway.py`）定義它，不算。
 
-掃描函式另外用故意寫錯的原始碼證明抓得到。
+掃描函式另外用故意寫錯的原始碼證明抓得到（審查 U11 補了 `None`、別的 guard、沒呼叫的
+`BudgetGuard`、位置參數、模組屬性形式漏接）。「真的有一個呼叫的地方」用 AST 判斷（審查 U10：子字串
+連註解或字串都會過）。別名、`getattr` 這類繞法是全專案接線測試共有的限制，和既有的
+`test_budget_guard_wiring.py` 一致（triage U10）。
 """
 
 import ast
@@ -54,7 +57,21 @@ def test_every_qa_call_passes_budget_guard() -> None:
     assert wiring_problems(sources) == []
     # 掃描真的看得到閘門的定義，也真的有一個呼叫的地方（問答）。
     assert f"def {FUNCTION}(" in sources[GATEWAY]
-    assert f"{FUNCTION}(" in sources["radar/services/qa.py"]
+    assert call_sites(sources["radar/services/qa.py"]) >= 1
+
+
+def call_sites(source: str) -> int:
+    """原始碼裡真的呼叫 `run_qa_answer_job(...)` 的地方有幾個（AST；註解與字串不算）。"""
+    return sum(
+        1
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and _named(node.func, FUNCTION)
+    )
+
+
+def test_call_sites_ignore_comments_and_strings() -> None:
+    assert call_sites("# run_qa_answer_job(\nx = 'run_qa_answer_job(a)'\n") == 0
+    assert call_sites("llm_gateway.run_qa_answer_job(a, budget_allows=BudgetGuard(d, b))\n") == 1
 
 
 def test_scanner_catches_each_mistake() -> None:
@@ -86,6 +103,29 @@ def test_scanner_catches_each_mistake() -> None:
         "radar/services/alias.py": (
             "from radar.services.llm_gateway import run_qa_answer_job as run\n"
         ),
+        "radar/services/none_.py": (
+            "def f(a, d, p, c, q, ps, k):\n"
+            "    return run_qa_answer_job(a, d, p, c, q, ps, topic_keys=k, budget_allows=None)\n"
+        ),
+        "radar/services/other_guard.py": (
+            "def f(a, d, p, c, q, ps, k, b):\n"
+            "    return run_qa_answer_job(a, d, p, c, q, ps, topic_keys=k,"
+            " budget_allows=OtherGuard(d, b))\n"
+        ),
+        "radar/services/uncalled.py": (
+            "def f(a, d, p, c, q, ps, k):\n"
+            "    return run_qa_answer_job(a, d, p, c, q, ps, topic_keys=k,"
+            " budget_allows=BudgetGuard)\n"
+        ),
+        "radar/services/positional.py": (
+            "def f(a, d, p, c, q, ps, k, b):\n"
+            "    return run_qa_answer_job(a, d, p, c, q, ps, k, BudgetGuard(d, b))\n"
+        ),
+        "radar/services/module_attr.py": (
+            "from radar.services import llm_gateway\n"
+            "def f(a, d, p, c, q, ps, k):\n"
+            "    return llm_gateway.run_qa_answer_job(a, d, p, c, q, ps, topic_keys=k)\n"
+        ),
         # 不算：正確的寫法（直接名稱、模組屬性）、閘門自己、名字只是像。
         "radar/services/good.py": (
             "from radar.services.budget import BudgetGuard\n"
@@ -111,6 +151,11 @@ def test_scanner_catches_each_mistake() -> None:
         "radar/services/kwargs.py",
         "radar/services/lambda_.py",
         "radar/services/missing.py",
+        "radar/services/module_attr.py",
+        "radar/services/none_.py",
+        "radar/services/other_guard.py",
         "radar/services/partial.py",
+        "radar/services/positional.py",
+        "radar/services/uncalled.py",
         "radar/services/variable.py",
     ], problems

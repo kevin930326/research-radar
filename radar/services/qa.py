@@ -48,6 +48,9 @@ from radar.services.retrieval import MemberScope, RetrievalSetup, retrieve
 
 log = structlog.get_logger(__name__)
 
+# 日誌裡來源值最多記幾個字元（資料表的代碼本來就很短；萬一不是，也不讓日誌被灌爆）。
+_SOURCE_LOG_MAX = 40
+
 
 @dataclass(frozen=True)
 class QaSetup:
@@ -111,6 +114,18 @@ def answer_question(
     with database.read_only_snapshot_transaction() as connection:
         sources = list_qa_paper_sources(viewer, connection, ranked)
         hypotheses = list_effective_hypothesis_sentences(viewer, connection, ranked)
+
+    # 摘要的來源值對應不到放行規則的那幾篇算「不能送雲端」（只計數）；記下是哪幾種來源值（是資料表
+    # 的代碼、不是內容），讓人知道要補對應（TASK 岔路、審查 C7）。
+    unknown_sources = sorted(
+        {
+            source.unknown_abstract_source[:_SOURCE_LOG_MAX]
+            for source in sources.values()
+            if source.unknown_abstract_source is not None
+        }
+    )
+    if unknown_sources:
+        log.warning("問答：摘要來源對應不到放行規則", abstract_sources=unknown_sources)
 
     # 5. 分兩堆。「今年」照台北時間。
     candidates = split_candidates(
@@ -178,7 +193,10 @@ def answer_question(
                 provenance=provenance,
                 cost_usd=job.cost_usd,
             )
-    return _finished(result, facts, called=job.called, sent=len(candidates.papers))
+    # 日誌的 `sent_papers` 是真的送出去的篇數：沒有呼叫模型（擋下、太大、預算不准）就是 0
+    # （審查 C11）。
+    sent = len(candidates.papers) if job.called else 0
+    return _finished(result, facts, called=job.called, sent=sent)
 
 
 def _finished(
