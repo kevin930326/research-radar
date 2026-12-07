@@ -1,6 +1,8 @@
 """AI 區塊的判定：全專案只有 `find_ai_block` 一個函式（AD-30、ADR-0015、ADR-0035、Story 2.7）。
 另有 `list_effective_topic_keys`：標註抽樣讀有效主題（Story 2.13）；`list_disagreeing_paper_ids`：
-管理指令列出成員意見不同的論文（Story 3.11）；`find_summary_research_questions`：論文列一次讀一整頁
+管理指令列出成員意見不同的論文（Story 3.11）；`list_effective_hypothesis_sentences`：問答一次讀
+一整批候選論文的有效假設原句（Story 5.1、ADR-0071）；`find_summary_research_questions`：論文列
+一次讀一整頁
 「論文頁現在顯示的中文重點」的研究問題（epic-4h PR A），判定和 `find_ai_block` 共用同一段 SQL
 （`_zh_summary_columns`）、同一個 `plan_for` 與同一個列 → 區塊的判斷（`_zh_summary_block`）。
 讀有效值 view 的 SQL 只准放在這個模組（`tests/arch/test_ai_table_reads.py` 的 `VIEW_READERS`）。
@@ -276,6 +278,41 @@ def list_effective_topic_keys(
         {"field": TaxonomyField.TOPIC.value, "ids": wanted},
     )
     return {uuid.UUID(str(paper_id)): tuple(keys) for paper_id, keys in rows}
+
+
+def list_effective_hypothesis_sentences(
+    viewer: Viewer, connection: Connection, paper_ids: Iterable[uuid.UUID]
+) -> dict[uuid.UUID, tuple[str, ...]]:
+    """這些論文（`viewer` 看得到的）**有效**研究模型（`effective_research_model`：人工值或
+    `active`，候選、已取代、被拒收的都不在 view 裡）的假設原句（論文 id → 照 `ordinal` 排的原句）。
+    沒有有效研究模型、或有效的那一筆沒有假設的論文不在結果裡。一整批一句查詢（問答用，Story 5.1、
+    ADR-0071；不是每篇一句）。
+
+    原句是模型擷取、存的時候驗過的文字，這裡原樣回；送不送給模型由 `domain/qa.verified_hypotheses`
+    核對（要是目前摘要或標題的子字串）。`viewer` 要傳提問的成員，和檢索同一個身分。
+    """
+    wanted = sorted(set(paper_ids))
+    if not wanted:
+        return {}
+    visible = visible_papers(viewer, alias="paper")
+    rows = connection.execute(
+        text(
+            "SELECT e.paper_id, e.hypotheses"
+            " FROM effective_research_model AS e JOIN paper ON paper.id = e.paper_id"
+            f" WHERE {visible} AND e.paper_id = ANY(CAST(:ids AS uuid[]))"
+        ),
+        {"ids": wanted},
+    )
+    found: dict[uuid.UUID, tuple[str, ...]] = {}
+    for paper_id, hypotheses in rows:
+        key = uuid.UUID(str(paper_id))
+        if key in found:
+            # 有效的研究模型一篇最多一筆（`find_ai_block` 用 one_or_none）；多一筆是資料壞了。
+            raise RuntimeError("一篇論文有不只一筆有效的研究模型")
+        sentences = tuple(str(item["sentence"]) for item in hypotheses)
+        if sentences:
+            found[key] = sentences
+    return found
 
 
 def list_disagreeing_paper_ids(viewer: Viewer, connection: Connection) -> list[uuid.UUID]:

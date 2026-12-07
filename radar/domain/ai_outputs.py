@@ -14,7 +14,8 @@
   或來源（ADR-0029：不能讓自由輸入決定來源）。
 - 每段文字包成 `<document type="title|abstract">…</document>`，文字裡的 `</document` 先跳脫，
   文件內容沒辦法提早「關掉」標籤、假裝成文件外的指令。不屬於論文的查詢翻譯用同一個包法
-  （`type="query"`，epic-4g、ADR-0068）。
+  （`type="query"`，epic-4g、ADR-0068）。問答的論文多一個這一題的編號屬性
+  （`wrap_numbered_document`：`<document type="abstract" number="3">`，Story 5.1、ADR-0071）。
 """
 
 import math
@@ -588,8 +589,11 @@ class DocumentType(StrEnum):
 
     TITLE = "title"
     ABSTRACT = "abstract"
-    # 使用者打的查詢字（不屬於論文的工作，例如 `query_translate`；epic-4g、ADR-0068）
+    # 使用者打的查詢字（不屬於論文的工作，例如 `query_translate`；epic-4g、ADR-0068）。問答的問題
+    # 也用它（Story 5.1、ADR-0071）。
     QUERY = "query"
+    # 問答送出的假設原句（Story 5.1、ADR-0071）：帶這一題的論文編號（`wrap_numbered_document`）。
+    HYPOTHESIS = "hypothesis"
 
 
 @dataclass(frozen=True, slots=True)
@@ -643,6 +647,21 @@ def escape_document_text(text: str) -> str:
 def wrap_document(document_type: DocumentType, text: str) -> str:
     """包成 `<document type="…">…</document>`（先跳脫）。"""
     return f'<document type="{document_type.value}">{escape_document_text(text)}</document>'
+
+
+def wrap_numbered_document(document_type: DocumentType, number: int, text: str) -> str:
+    """問答用（Story 5.1、ADR-0071）：包成 `<document type="…" number="n">…</document>`（先跳脫），
+    `n` 是這一題的論文編號（1 起），模型寫出處時寫 `[n]`。論文 ID 不進文字。
+
+    Raises:
+        ValueError: `number` 不是 ≥ 1 的整數（布林不算）。
+    """
+    if type(number) is not int or number < 1:
+        raise ValueError("number 要是 ≥ 1 的整數")
+    return (
+        f'<document type="{document_type.value}" number="{number}">'
+        f"{escape_document_text(text)}</document>"
+    )
 
 
 _ESCAPED_CLOSING_TAG: Final = re.compile(r"&lt;(\s*/\s*document)", re.IGNORECASE)

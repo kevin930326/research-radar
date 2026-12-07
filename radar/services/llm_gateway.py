@@ -93,6 +93,11 @@ Batch 結果（Story 2.11、ADR-0043）：查狀態只經 `fetch_llm_batch`、�
 不記 `llm_result_pending`，沒有東西會接續這種 run），回 `FAILED` 並保留「呼叫過」與已記帳的費用，
 不丟出（呼叫端照原文繼續；評估的統計不少算）。provider 丟的非預期錯誤照 `run_llm_job` 原樣丟出。
 
+問答（Story 5.1、ADR-0071；工作 `qa_answer`）走另一個入口 `run_qa_answer_job`：順序同上，
+差在輸入是很多塊（每篇的摘要、通過核對的假設原句、問題，逐塊放行）、解析第一行的路由標記
+（`domain/qa.parse_qa_output`），以及 **`llm_call` 不存輸出與原始回應**（AD-13、ADR-0006）。
+不沿用 `run_paperless_text_job`：它只收一段使用者文字、會存輸出、錯誤代碼是翻譯的（ADR-0071）。
+
 預算檢查是「呼叫前看帳本＋尚未結束的 Batch 預留」（ADR-0041），帳在第 7 步才記，所以同時在途的
 呼叫彼此看不到（熔斷線與每個功能預算都一樣）：超支上限＝同時在途的呼叫數（worker 與所有呼叫閘門的
 CLI 等行程加起來）× 單次最大費用（約 0.042 美元；只在帳都記得進去、沒有工作打開
@@ -102,7 +107,7 @@ CLI 等行程加起來）× 單次最大費用（約 0.042 美元；只在帳都
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -167,6 +172,7 @@ from radar.domain.policy import (
 )
 from radar.domain.pricing import estimate_input_tokens, llm_call_cost
 from radar.domain.prompts import PromptIntegrityError
+from radar.domain.qa import QaPaper, QaParse, build_qa_blocks, parse_qa_output
 from radar.domain.taxonomy import Taxonomy
 from radar.domain.validators.research_model import ResearchModelValidator
 from radar.domain.viewer import SystemViewer, Viewer
@@ -210,6 +216,8 @@ __all__ = [
     "LlmJob",
     "OutputValidator",
     "PreparedLlmRequest",
+    "QaJobOutcome",
+    "QaJobResult",
     "TextJobOutcome",
     "TextJobResult",
     "claim_batch_run",
@@ -220,6 +228,7 @@ __all__ = [
     "prepare_llm_request",
     "run_llm_job",
     "run_paperless_text_job",
+    "run_qa_answer_job",
     "send_llm_batch",
 ]
 
@@ -810,6 +819,246 @@ def _try_fail_paperless_run(database: Database, run_id: uuid.UUID) -> None:
         _fail_run(database, run_id, ErrorCode.LLM_GATEWAY_ERROR)
     except Exception as cleanup:
         log.warning("出錯後把 derivation_run 改成 failed 也失敗", error_type=type(cleanup).__name__)
+
+
+class QaJobOutcome(StrEnum):
+    """`run_qa_answer_job` 的結果。"""
+
+    SUCCEEDED = "succeeded"  # run succeeded，帶解析好的路由（`QaParse`）
+    FAILED = "failed"  # 建了 run 之後失敗（run failed，帶原因代碼）
+    BLOCKED = "blocked"  # 放行擋下（沒寫列）
+    DEFERRED_BUDGET = "deferred_budget"  # 預算不准（沒寫列）
+    TOO_LARGE = "too_large"  # 預估輸入超過上限（沒寫列）
+
+
+@dataclass(frozen=True)
+class QaJobResult:
+    """一次 `run_qa_answer_job` 的結果。
+
+    - `parsed`：解析好的路由與本文（只有 `SUCCEEDED` 有；內容不進 `repr`）。
+    - `reason`：擋下或失敗的原因代碼（`SUCCEEDED`、`DEFERRED_BUDGET` 沒有）。
+    - `run_id`、`model`、`prompt_version`：有寫 `derivation_run` 時才有（來歷）。
+    - `called`：有沒有真的呼叫模型。
+    - `cost_usd`：有記 `llm_call` 時的費用。
+    """
+
+    outcome: QaJobOutcome
+    parsed: QaParse | None = field(default=None, repr=False)
+    reason: ErrorCode | None = None
+    run_id: uuid.UUID | None = None
+    model: str | None = None
+    prompt_version: int | None = None
+    called: bool = False
+    cost_usd: Decimal | None = None
+
+
+def run_qa_answer_job(
+    actor: Viewer,
+    database: Database,
+    provider: LlmProvider,
+    config: GatewayConfig,
+    question: str,
+    papers: Sequence[QaPaper],
+    *,
+    topic_keys: frozenset[str],
+    budget_allows: Callable[[LlmTask], bool],
+) -> QaJobResult:
+    """問答專用的入口（Story 5.1、ADR-0071；工作 `qa_answer`）：順序和 `run_paperless_text_job`
+    一樣（放行 → 預算 → prompt → 寫 run → 呼叫 → 記帳 → 驗證），差在這幾處：
+
+    1. 輸入是很多塊（`domain/qa.build_qa_blocks`）：每篇的摘要（來源照 `paper_abstract.source`）、
+       通過核對的假設原句（來源照它所在的那一段）、問題（`user_query`），**逐塊**
+       `clear_for_cloud`；
+       任何一塊擋下 → `BLOCKED`（呼叫端已經先篩過，這是保險）。來源由資料列推出，呼叫端不能指定。
+    2. 預算（`budget_allows`；正式程式一律傳 `BudgetGuard(...)`，
+       `tests/arch/test_qa_budget_guard_wiring.py` 守）→ 不准 `DEFERRED_BUDGET`：不讀 prompt、
+       不寫列。
+    3. prompt 是一般文字（不能有 `output_schema`），不給工具；`input_sha256` 照
+       `domain/fingerprints.input_sha256`（全部區塊）。估輸入 token，超過上限 `TOO_LARGE`。
+    4. 建 `running` 的 `derivation_run`（`paper_id` 空、`input_kind` 沿用 `query`）。
+    5. 呼叫模型（不開著交易）。暫時性錯誤、設定錯 → run `failed`（各自的代碼）、回 `FAILED`。拒答、
+       截斷、格式不對 → 記帳（只存拒收的原因代碼）、run `failed`。
+    6. 記 `llm_call`：**只記長度、費用、request ID、`stop_reason`；`output_text`、`raw_response`
+       一律 NULL**（AD-13、ADR-0006：問答的原始回應不存帳本）。
+    7. 解析第一行的路由標記（`domain/qa.parse_qa_output`，模型輸出當使用者輸入驗）：失敗 → run
+       `failed`（`qa_route_invalid` 等）；成功 → run `succeeded`、回解析結果。不寫任何 AI 結果表。
+
+    呼叫之後的非預期錯誤（記帳、解析、改 run 的交易失敗等，`Exception`）不丟出：run 盡量改
+    `failed`（`llm_gateway_error`），回 `FAILED`，保留 `called` 與已經記帳的 `cost_usd`。日誌不記
+    問題與回答的內容（NFR-15）。
+
+    Raises:
+        PermissionDeniedError: `actor` 不是系統工作（不碰資料庫）。
+        ValueError: `config.call_mode` 不是互動、`papers` 是空的（或編號不連號）、問題只有空白、
+            prompt 有 `output_schema`（都還沒寫任何列）。
+        PromptIntegrityError, PromptFormatError: prompt 檔或登記不對（還沒寫任何列）。
+        ValueError: 預算檢查的時鐘沒有時區（`BudgetGuard`；還沒寫任何列）。
+        Exception: 預算檢查讀帳本、建 run 的錯，provider 丟的非預期錯誤（run 已改 `failed`）原樣
+            丟出。
+    """
+    require(actor, Action.RUN_AI_JOBS, None)
+    task = LlmTask.QA_ANSWER
+    if config.call_mode is not CallMode.INTERACTIVE:
+        raise ValueError("run_qa_answer_job 只支援互動呼叫")
+
+    # 1. 組區塊（來源由資料列推出）並逐塊放行。
+    blocks = build_qa_blocks(question, papers)
+    try:
+        content = tuple(
+            clear_for_cloud(block.text, block.source, None, config.cloud_policy) for block in blocks
+        )
+    except CloudClearanceError as exc:
+        log.info("LLM 輸入放行擋下", task=task.value, source=exc.source.value, reason=exc.reason)
+        return QaJobResult(QaJobOutcome.BLOCKED, reason=exc.reason)
+
+    # 2. 預算。
+    if not budget_allows(task):
+        return QaJobResult(QaJobOutcome.DEFERRED_BUDGET)
+
+    # 3. prompt、指紋、請求、大小。
+    prompt = load_prompt(config.prompts_root, task)
+    if prompt.schema_class is not None:
+        raise ValueError("qa_answer 的 prompt 是一般文字，不能有 output_schema")
+    task_model = config.models.task_model(task)
+    model = task_model.model
+    fingerprint = input_sha256(blocks, task, taxonomy_version=None, context_values_version=None)
+    request = _build_request(prompt, model, content)
+    sent_texts = [system_prompt(request), *(cloud_text(item) for item in request.content)]
+    estimated = estimate_input_tokens(sent_texts, config.models.token_estimate)
+    if estimated > config.models.max_input_tokens and not task_model.allow_over_input_limit:
+        return QaJobResult(QaJobOutcome.TOO_LARGE, reason=ErrorCode.LLM_INPUT_TOO_LARGE)
+
+    # 4. 建 running 的 run（短交易，立刻 commit）。
+    with database.transaction() as connection:
+        run_id = create_paperless_derivation_run(
+            connection,
+            NewPaperlessRun(
+                task=task,
+                prompt_version=prompt.version,
+                prompt_sha256=prompt.sha256,
+                model=model,
+                input_sha256=fingerprint,
+                params=_run_params(prompt, task),
+                code_version=config.code_version,
+                call_mode=config.call_mode,
+                eval_run_id=None,
+            ),
+        )
+    ran = _QaRun(database, run_id, model, prompt.version)
+
+    # 5. 呼叫（不開著交易）。
+    try:
+        result = provider.complete(request)
+    except LlmTransientError as exc:
+        return ran.failed(exc.code, called=True, cost=None)
+    except LlmConfigurationError:
+        return ran.failed(ErrorCode.LLM_CONFIGURATION, called=True, cost=None)
+    except LlmRejectedError as exc:
+        # 只存拒收的原因代碼（不是內容）；原始回應不存。
+        try:
+            cost = _record_call(
+                database,
+                config,
+                run_id,
+                model,
+                exc.usage,
+                exc.response_id,
+                exc.request_id,
+                output=SavedLlmOutput(text=None, reject_reason=exc.code),
+            )
+        except Exception as error:
+            return ran.error(error, cost=None)
+        except BaseException:
+            _try_fail_paperless_run(database, run_id)
+            raise
+        return ran.failed(exc.code, called=True, cost=cost)
+    except BaseException:
+        _fail_run(database, run_id, ErrorCode.LLM_GATEWAY_ERROR)
+        raise
+
+    # 6. 記帳：不存輸出、不存原始回應（AD-13）。
+    try:
+        cost = _record_call(
+            database,
+            config,
+            run_id,
+            model,
+            result.usage,
+            result.response_id,
+            result.request_id,
+            stop_reason=result.stop_reason,
+            raw=None,
+            output=None,
+        )
+    except Exception as error:
+        return ran.error(error, cost=None)
+    except BaseException:
+        _try_fail_paperless_run(database, run_id)
+        raise
+
+    # 7. 解析第一行的路由標記 → succeeded。
+    try:
+        parsed = parse_qa_output(result.text, topic_keys)
+    except Exception as error:
+        return ran.error(error, cost=cost)
+    except BaseException:
+        _try_fail_paperless_run(database, run_id)
+        raise
+    if parsed.failure is not None:
+        return ran.failed(parsed.failure, called=True, cost=cost)
+    try:
+        with database.transaction() as connection:
+            update_derivation_run_succeeded(connection, run_id)
+    except Exception as error:
+        return ran.error(error, cost=cost)
+    except BaseException:
+        _try_fail_paperless_run(database, run_id)
+        raise
+    return QaJobResult(
+        QaJobOutcome.SUCCEEDED,
+        parsed=parsed,
+        run_id=run_id,
+        model=model,
+        prompt_version=prompt.version,
+        called=True,
+        cost_usd=cost,
+    )
+
+
+@dataclass(frozen=True)
+class _QaRun:
+    """建了 run 之後的收尾（問答）：改 `failed`、回帶來歷的 `FAILED`。"""
+
+    database: Database
+    run_id: uuid.UUID
+    model: str
+    prompt_version: int
+
+    def failed(self, reason: ErrorCode, *, called: bool, cost: Decimal | None) -> QaJobResult:
+        """照 `reason` 把 run 改成 `failed`；改 run 的交易失敗就照非預期的錯收尾。"""
+        try:
+            _fail_run(self.database, self.run_id, reason)
+        except Exception as error:
+            return self.error(error, cost=cost, called=called)
+        return self._result(reason, called=called, cost=cost)
+
+    def error(self, error: Exception, *, cost: Decimal | None, called: bool = True) -> QaJobResult:
+        """呼叫之後出了非預期的錯：盡量把 run 改成 `failed`（`llm_gateway_error`），保留有沒有呼叫與
+        已經記帳的費用。例外訊息可能含連線資訊或內容，只記類別名稱。"""
+        log.error("問答的閘門呼叫之後出了非預期的錯", error_type=type(error).__name__)
+        _try_fail_paperless_run(self.database, self.run_id)
+        return self._result(ErrorCode.LLM_GATEWAY_ERROR, called=called, cost=cost)
+
+    def _result(self, reason: ErrorCode, *, called: bool, cost: Decimal | None) -> QaJobResult:
+        return QaJobResult(
+            QaJobOutcome.FAILED,
+            reason=reason,
+            run_id=self.run_id,
+            model=self.model,
+            prompt_version=self.prompt_version,
+            called=called,
+            cost_usd=cost,
+        )
 
 
 def expire_stale_runs(actor: Viewer, database: Database, older_than: timedelta) -> int:
@@ -1456,10 +1705,12 @@ def _record_call(
     *,
     stop_reason: str | None = None,
     raw: Mapping[str, Any] | None = None,
-    output: SavedLlmOutput,
+    output: SavedLlmOutput | None,
 ) -> Decimal | None:
     """自己的短交易記一筆 `llm_call`（連同存下的輸出），回這次的費用（依送出的模型計價）。沒有
     usage 時不記、回 None（這時沒有東西可接續，之後出錯就是 `llm_gateway_error`）。
+
+    `output` 是 None 時不存輸出（問答：`output_text`、`output_reject_reason` 都是 NULL，AD-13）。
 
     原始回應存不進 jsonb（例如含 NUL、NaN）時改存 NULL，帳照記；接續只用 `output`，不看原始回應。
     """

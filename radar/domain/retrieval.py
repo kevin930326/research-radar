@@ -10,6 +10,8 @@
   - 權重只收字串（YAML 的浮點數會失真）或 `Decimal`（同一份設定 `model_dump` 再驗回來時），0 到
     `MAX_LEG_WEIGHT`、最多 `LEG_WEIGHT_DECIMALS` 位小數，存成去掉尾端 0 的寫法（`"1.0"` 和 `"1"`
     是同一個值）；兩個都是 0 不收。權重 0＝沒有那條腿（見 `repo/retrieval.search_papers`）。
+  - 問答（Story 5.1、ADR-0071）：`qa_candidate_count`（一題檢索幾篇候選，預設 30）、
+    `qa_no_abstract_limit`（「可能相關、但沒有摘要」最多幾篇，預設 5）。
   - 中文查詢先翻成英文（epic-4g、ADR-0068）：`query_translate`（開關，預設關）、
     `query_translate_timeout_seconds`（翻譯的總時限，含重試；只收字串或 `Decimal`）、`vector_query`
     （向量腿用原文、英文或兩個都查，`VectorQuery`）。關著時其他兩個值不看。
@@ -166,6 +168,11 @@ class RetrievalConfig(BaseModel):
     query_translate: bool = Field(default=False, strict=True)
     query_translate_timeout_seconds: TranslateTimeout = Decimal("1.5")
     vector_query: VectorQuery = VectorQuery.ORIGINAL
+    # 問答（Story 5.1、ADR-0071）：一題檢索幾篇候選（照名次分成「有摘要、送給模型」與「沒有摘要」
+    # 兩堆）、「可能相關、但沒有摘要」的清單最多幾篇。預設 30、5；候選篇數實際用時不超過
+    # `max_results`（`services/qa.py` 取兩者比較小的）。
+    qa_candidate_count: int = Field(default=30, ge=1, le=200, strict=True)
+    qa_no_abstract_limit: int = Field(default=5, ge=0, le=50, strict=True)
 
     @model_validator(mode="after")
     def _some_leg_counts(self) -> Self:
