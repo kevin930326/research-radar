@@ -203,7 +203,10 @@ else
   fail "裝好的 crontab 和 ${DEPLOY_DIR}/crontab 不一樣（crontab -l 看一下）"
 fi
 # 用 worker 自己的連線（容器裡的 DATABASE_URL）查佇列，不另外拿密碼。
-sweep=$(compose exec -T worker python -c '
+# 程式用加引號的 here-doc 從標準輸入交給 Python：bash 不展開裡面的任何字，SQL 的引號原樣送到。
+# 出錯時只印例外的類別名稱（例外的訊息可能帶連線字串）；Python 的錯誤輸出也不印。
+latest_sweep() {
+  compose exec -T worker python - "${SWEEP_MAX_AGE_MINUTES}" 2>/dev/null <<'PYTHON'
 import os
 import sys
 
@@ -220,10 +223,22 @@ query = """
      ORDER BY j.id DESC
      LIMIT 1
 """
-with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=5) as connection:
-    row = connection.execute(query, (int(sys.argv[1]), "sweep")).fetchone()
+try:
+    connection = psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=5)
+except Exception as error:
+    print(f"連不上資料庫（{type(error).__name__}）")
+    sys.exit()
+try:
+    with connection:
+        row = connection.execute(query, (int(sys.argv[1]), "sweep")).fetchone()
+except Exception as error:
+    print(f"查詢出錯（{type(error).__name__}）")
+    sys.exit()
 print("沒有紀錄" if row is None else f"{row[0]} {'recent' if row[1] else 'old'}")
-' "${SWEEP_MAX_AGE_MINUTES}" 2>/dev/null || echo "查不到")
+PYTHON
+}
+sweep=$(latest_sweep) || sweep="worker 容器裡的查詢沒有跑完（docker compose exec 或 Python 本身出錯）"
+[[ -n "${sweep}" ]] || sweep="查詢沒有任何輸出（程式可能沒有經標準輸入送進 worker 容器）"
 if [[ "${sweep}" == "succeeded recent" ]]; then
   pass "最近一次 sweep 是 succeeded，在 ${SWEEP_MAX_AGE_MINUTES} 分鐘內"
 else

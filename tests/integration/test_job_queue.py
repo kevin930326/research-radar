@@ -33,6 +33,7 @@ from radar.entrypoints.worker.main import worker_options
 from radar.repo.db import Database
 from radar.services.sweep import SweepResult, sweep
 from tests.database import APP_ROLE, ROOT, TestDatabase, head_revision, migrate
+from tests.smoke_support import run_smoke, sweep_line
 
 BIN = Path(sys.executable).parent
 FROZEN_SQL = ROOT / "migrations" / "procrastinate" / "schema-3.11.0.sql"
@@ -395,6 +396,42 @@ def test_sweep_requeues_only_stuck_rows_once(migrated_fresh: TestDatabase) -> No
     assert job["args"] == {"probe_item_id": str(stuck[0])}
     assert job["queueing_lock"] == f"identify_probe:{stuck[0]}"
     assert heartbeat.sent == ["sweep", "sweep"]
+
+
+def test_trial_smoke_finds_the_latest_finished_sweep(
+    migrated_fresh: TestDatabase, tmp_path: Path
+) -> None:
+    """`deploy/smoke.sh` 第 5 段（Story 3.19）：真的 smoke.sh 經真的 bash，查詢由真的 psycopg 在
+    真的 PostgreSQL 上、用 worker 的連線（radar_app）跑（`tests/smoke_support.py`）。"""
+    with psycopg.connect(migrated_fresh.admin_url, autocommit=True) as admin:
+        [(finished,)] = admin.execute(
+            "INSERT INTO procrastinate_jobs (queue_name, task_name, queueing_lock)"
+            " VALUES ('maintenance', 'sweep', 'sweep') RETURNING id"
+        ).fetchall()
+        # 照 worker 的順序 todo → doing → succeeded；事件由 Procrastinate 的觸發器寫。
+        for status in ("doing", "succeeded"):
+            admin.execute(
+                "UPDATE procrastinate_jobs SET status = %s WHERE id = %s", (status, finished)
+            )
+        # 比它新、還在排隊的 sweep 不算。
+        admin.execute(
+            "INSERT INTO procrastinate_jobs (queue_name, task_name, queueing_lock)"
+            " VALUES ('maintenance', 'sweep', 'sweep')"
+        )
+
+    _, section = run_smoke(tmp_path / "recent", database_url=migrated_fresh.app_url)
+
+    assert sweep_line(section) == "  [過] 最近一次 sweep 是 succeeded，在 20 分鐘內"
+
+    with psycopg.connect(migrated_fresh.admin_url, autocommit=True) as admin:
+        admin.execute(
+            "UPDATE procrastinate_events SET at = at - interval '1 hour' WHERE job_id = %s",
+            (finished,),
+        )
+
+    _, section = run_smoke(tmp_path / "old", database_url=migrated_fresh.app_url)
+
+    assert sweep_line(section).startswith("  [沒過] 最近一次 sweep：succeeded old（")
 
 
 # 正式的 worker（main()），sweep 的登記清單換成測試狀態表 probe_item，並登記它要排入的工作
