@@ -15,7 +15,8 @@
 5. 照名次分兩堆（`domain/qa.split_candidates`）：有可送雲端的摘要的前 `qa_paper_count` 篇編號
    1…n 送給模型；沒有摘要的進「可能相關、但沒有摘要」清單（最多 `qa_no_abstract_limit` 篇，照平均
    每年被引用次數排）；有摘要但來源不放行的只計數。
-6. 送給模型的一篇都沒有 → `not_found`，不呼叫模型（沒有摘要的清單照樣帶）。
+6. 送給模型的一篇都沒有 → `not_found`，不呼叫問答模型（沒有摘要的清單照樣帶；查詢翻譯打開時，
+   檢索那一步可能已經呼叫過翻譯模型，ADR-0071）。
 7. 經閘門的問答專用入口（`llm_gateway.run_qa_answer_job`，`SystemViewer` 呼叫——閘門只給系統工作，
    和翻譯同一個組合；預算檢查 `BudgetGuard(...)`），解析第一行的路由標記，組成結果。閘門回預算不准
    （查完預算到呼叫之間剛好用完）→ `retrieval_only`（不帶清單）；擋下、太大、失敗 → 失敗（帶原因
@@ -138,7 +139,7 @@ def answer_question(
         current_year=now.astimezone(DATA_TIMEZONE).year,
     )
 
-    # 6. 沒有可以送的論文：找不到，不呼叫模型。
+    # 6. 沒有可以送的論文：找不到，不呼叫問答模型。
     if not candidates.papers:
         return _finished(
             QaResult(

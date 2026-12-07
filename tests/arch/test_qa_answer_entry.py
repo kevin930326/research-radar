@@ -71,6 +71,19 @@ def _qa_entry_nodes(tree: ast.Module) -> set[int]:
     return inside
 
 
+def _exported_names(tree: ast.Module) -> set[int]:
+    """閘門 `__all__ = [...]` 裡字串常值的節點 id。"""
+    exported: set[int] = set()
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and any(_named(target, "__all__") for target in node.targets)
+            and isinstance(node.value, ast.List | ast.Tuple)
+        ):
+            exported.update(id(item) for item in node.value.elts if isinstance(item, ast.Constant))
+    return exported
+
+
 def entry_problems(sources: Mapping[str, str]) -> list[str]:
     """`sources`（相對路徑 → 原始碼）裡違反上面兩條規則的地方。"""
     problems: list[str] = []
@@ -82,14 +95,24 @@ def entry_problems(sources: Mapping[str, str]) -> list[str]:
             if isinstance(node, ast.Call) and _named(node.func, TEXT_JOB)
         }
         allowed_nodes = _qa_entry_nodes(tree) if relative == GATEWAY else set()
+        exported = _exported_names(tree) if relative == GATEWAY else set()
         for node in ast.walk(tree):
             line = getattr(node, "lineno", 0)
             if isinstance(node, ast.Call) and _named(node.func, TEXT_JOB):
                 problem = _text_job_problem(node)
                 if problem is not None:
                     problems.append(f"{relative}:{line}：{TEXT_JOB}(...) {problem}")
-            elif relative != GATEWAY and _named(node, TEXT_JOB) and id(node) not in called:
+            elif _named(node, TEXT_JOB) and id(node) not in called:
+                # 閘門自己也不例外（Codex 複查：閘門裡先指派給別的名字再呼叫）。
                 problems.append(f"{relative}:{line}：{TEXT_JOB} 只能直接呼叫，不能拿去別處用")
+            elif (
+                isinstance(node, ast.Constant)
+                and node.value == TEXT_JOB
+                and id(node) not in exported
+            ):
+                # 用字串取函式（`getattr(模組, "run_paperless_text_job")`）看不出工作是什麼
+                # （Codex 複查）。只放過閘門 `__all__` 裡的那一個。
+                problems.append(f"{relative}:{line}：{TEXT_JOB} 不能用字串取用")
             elif isinstance(node, ast.ImportFrom):
                 for alias in node.names:
                     if alias.name == TEXT_JOB and alias.asname not in (None, TEXT_JOB):
@@ -159,8 +182,15 @@ def test_scanner_catches_each_mistake() -> None:
         "radar/services/mentions_value.py": "TASK = 'qa_answer'\n",
         # 閘門裡、問答入口以外的地方也不行。
         GATEWAY: (
+            '__all__ = ["run_paperless_text_job", "run_qa_answer_job"]\n'
             "def run_qa_answer_job():\n    task = LlmTask.QA_ANSWER\n"
             "def other():\n    task = LlmTask.QA_ANSWER\n"
+            # 閘門裡先指派給別的名字（Codex 複查）。
+            "run = run_paperless_text_job\n"
+        ),
+        # 用字串取函式（Codex 複查）。
+        "radar/services/getattr_entry.py": (
+            "job = getattr(llm_gateway, 'run_paperless_text_job')\n"
         ),
         # 不算：翻譯的正確寫法（位置參數、關鍵字、模組屬性）、登記的地方、SQL 字串裡的字。
         "radar/services/good.py": (
@@ -179,8 +209,10 @@ def test_scanner_catches_each_mistake() -> None:
 
     assert sorted(problem.split(":")[0] for problem in problems) == [
         "radar/services/alias.py",
+        "radar/services/getattr_entry.py",
         "radar/services/keyword_task.py",
         "radar/services/kwargs.py",
+        "radar/services/llm_gateway.py",
         "radar/services/llm_gateway.py",
         "radar/services/mentions.py",
         "radar/services/mentions_value.py",
