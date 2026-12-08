@@ -1,0 +1,659 @@
+{
+  "description": "情境 15：主題交叉（topic_pair ai×erp，key_a 是字母在前的 ai）。只讀 topic_pair 列；同一格另有 topic ai、erp 的列（篇數＝total）不可混進來。情境 3 的版本選 misq、as_of 台北 2026-03-01：組合篇數和 3 號檔的 ai 相同，成長量 (0+0.2+0.3+0.4)/3 − (0+0.1+0.2)/2＝0.14999999999999997，series 與 3 號檔相同。情境 9 的版本選 isr、as_of 台北 2026-08-01：isr 2026 沒有論文（jmis 有但沒選）→ current_year_empty，成長量 (0+0.3+0.4+0.5)/3 − (0+0.1+0.2+0.3)/3＝0.19999999999999993，series 與 9 號檔相同。（2026-12-08 改：空年的對照值寫 null，不寫 0，見 epic-9a SUMMARY 的決定一。）",
+  "params": {
+    "timezone": "Asia/Taipei",
+    "tracking_start_year": 2020,
+    "current_year_cutoff": "07-01",
+    "growth_window_years": 3,
+    "baseline_years": 3,
+    "low_coverage_threshold": 0.5
+  },
+  "journals": [
+    "misq"
+  ],
+  "rows": [
+    {
+      "journal": "misq",
+      "year": 2020,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2020,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 1
+    },
+    {
+      "journal": "misq",
+      "year": 2020,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2020,
+      "dim": "topic",
+      "key_a": "erp",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2021,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2021,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 2
+    },
+    {
+      "journal": "misq",
+      "year": 2021,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2021,
+      "dim": "topic",
+      "key_a": "erp",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2023,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 2
+    },
+    {
+      "journal": "misq",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "erp",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2024,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 3
+    },
+    {
+      "journal": "misq",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "erp",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2025,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 4
+    },
+    {
+      "journal": "misq",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "erp",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2020,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2020,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 1
+    },
+    {
+      "journal": "isr",
+      "year": 2020,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2021,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2021,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 2
+    },
+    {
+      "journal": "isr",
+      "year": 2021,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2022,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2022,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 3
+    },
+    {
+      "journal": "isr",
+      "year": 2022,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2023,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 3
+    },
+    {
+      "journal": "isr",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2024,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 4
+    },
+    {
+      "journal": "isr",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2025,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 5
+    },
+    {
+      "journal": "isr",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "jmis",
+      "year": 2026,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 5
+    },
+    {
+      "journal": "jmis",
+      "year": 2026,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 5
+    }
+  ],
+  "cases": [
+    {
+      "name": "情境 3 的組合版：成長",
+      "as_of": "2026-03-01T00:00:00Z",
+      "journals": [
+        "misq"
+      ],
+      "call": "growth",
+      "subjects": [
+        {
+          "dim": "topic_pair",
+          "keys": [
+            "ai",
+            "erp"
+          ]
+        }
+      ],
+      "mode": "pooled",
+      "expected": [
+        {
+          "subject": {
+            "dim": "topic_pair",
+            "keys": [
+              "ai",
+              "erp"
+            ]
+          },
+          "growth": 0.14999999999999997,
+          "reason": null,
+          "later": {
+            "years": [
+              2023,
+              2024,
+              2025
+            ],
+            "usedYears": [
+              2023,
+              2024,
+              2025
+            ],
+            "average": 0.3,
+            "reason": null
+          },
+          "earlier": {
+            "years": [
+              2020,
+              2021,
+              2022
+            ],
+            "usedYears": [
+              2020,
+              2021
+            ],
+            "average": 0.15000000000000002,
+            "reason": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "情境 3 的組合版：series",
+      "as_of": "2026-03-01T00:00:00Z",
+      "journals": [
+        "misq"
+      ],
+      "call": "series",
+      "subject": {
+        "dim": "topic_pair",
+        "keys": [
+          "ai",
+          "erp"
+        ]
+      },
+      "mode": "pooled",
+      "expected": {
+        "reason": null,
+        "points": [
+          {
+            "year": 2020,
+            "total": 10,
+            "count": 1,
+            "share": 0.1,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": 1.5000000000000002
+          },
+          {
+            "year": 2021,
+            "total": 10,
+            "count": 2,
+            "share": 0.2,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": 1.5000000000000002
+          },
+          {
+            "year": 2022,
+            "total": 0,
+            "count": 0,
+            "share": null,
+            "reason": "empty_year",
+            "journalsAveraged": null,
+            "baseline": null
+          },
+          {
+            "year": 2023,
+            "total": 10,
+            "count": 2,
+            "share": 0.2,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": 1.5000000000000002
+          },
+          {
+            "year": 2024,
+            "total": 10,
+            "count": 3,
+            "share": 0.3,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": 1.5000000000000002
+          },
+          {
+            "year": 2025,
+            "total": 10,
+            "count": 4,
+            "share": 0.4,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": 1.5000000000000002
+          },
+          {
+            "year": 2026,
+            "total": 0,
+            "count": 0,
+            "share": null,
+            "reason": "empty_year",
+            "journalsAveraged": null,
+            "baseline": null
+          }
+        ],
+        "baselineShare": 0.15000000000000002,
+        "baselineReason": null,
+        "baselineYears": [
+          2020,
+          2021
+        ]
+      }
+    },
+    {
+      "name": "情境 9 的組合版：年份",
+      "as_of": "2026-08-01T00:00:00Z",
+      "journals": [
+        "isr"
+      ],
+      "call": "years",
+      "expected": {
+        "asOfDate": "2026-08-01",
+        "currentYear": 2026,
+        "years": [
+          2020,
+          2021,
+          2022,
+          2023,
+          2024,
+          2025,
+          2026
+        ],
+        "currentYearStatus": "current_year_empty",
+        "lastYear": 2025
+      }
+    },
+    {
+      "name": "情境 9 的組合版：成長",
+      "as_of": "2026-08-01T00:00:00Z",
+      "journals": [
+        "isr"
+      ],
+      "call": "growth",
+      "subjects": [
+        {
+          "dim": "topic_pair",
+          "keys": [
+            "ai",
+            "erp"
+          ]
+        }
+      ],
+      "mode": "pooled",
+      "expected": [
+        {
+          "subject": {
+            "dim": "topic_pair",
+            "keys": [
+              "ai",
+              "erp"
+            ]
+          },
+          "growth": 0.19999999999999993,
+          "reason": null,
+          "later": {
+            "years": [
+              2023,
+              2024,
+              2025
+            ],
+            "usedYears": [
+              2023,
+              2024,
+              2025
+            ],
+            "average": 0.39999999999999997,
+            "reason": null
+          },
+          "earlier": {
+            "years": [
+              2020,
+              2021,
+              2022
+            ],
+            "usedYears": [
+              2020,
+              2021,
+              2022
+            ],
+            "average": 0.20000000000000004,
+            "reason": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "情境 9 的組合版：series",
+      "as_of": "2026-08-01T00:00:00Z",
+      "journals": [
+        "isr"
+      ],
+      "call": "series",
+      "subject": {
+        "dim": "topic_pair",
+        "keys": [
+          "ai",
+          "erp"
+        ]
+      },
+      "mode": "pooled",
+      "expected": {
+        "reason": null,
+        "points": [
+          {
+            "year": 2020,
+            "total": 10,
+            "count": 1,
+            "share": 0.1,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": 2.0000000000000004
+          },
+          {
+            "year": 2021,
+            "total": 10,
+            "count": 2,
+            "share": 0.2,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": 2.0000000000000004
+          },
+          {
+            "year": 2022,
+            "total": 10,
+            "count": 3,
+            "share": 0.3,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": 2.0000000000000004
+          },
+          {
+            "year": 2023,
+            "total": 10,
+            "count": 3,
+            "share": 0.3,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": 2.0000000000000004
+          },
+          {
+            "year": 2024,
+            "total": 10,
+            "count": 4,
+            "share": 0.4,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": 2.0000000000000004
+          },
+          {
+            "year": 2025,
+            "total": 10,
+            "count": 5,
+            "share": 0.5,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": 2.0000000000000004
+          },
+          {
+            "year": 2026,
+            "total": 0,
+            "count": 0,
+            "share": null,
+            "reason": "empty_year",
+            "journalsAveraged": null,
+            "baseline": null
+          }
+        ],
+        "baselineShare": 0.20000000000000004,
+        "baselineReason": null,
+        "baselineYears": [
+          2020,
+          2021,
+          2022
+        ]
+      }
+    }
+  ]
+}

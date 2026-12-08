@@ -1,0 +1,803 @@
+{
+  "description": "情境 23：追蹤起始年 2023，as_of 台北 2026-03-01，選 j01–j14。每本每年 4 篇；ai j01–j13 各 1 篇（0.25）、j14 2 篇（0.5）；j14 2024 沒有論文。期刊等權：2023、2025 (0+0.25×13 本依序相加+0.5)/14＝0.26785714285714285，journalsAveraged 14；2024 (0+0.25×13 本依序相加)/13＝0.25，journalsAveraged 13；2026 空年 0。全部一起算：2023、2025 15/56、2024 13/52，journalsAveraged 都是 null。基準（兩種模式相同）(0+15/56+13/52+15/56)/3＝0.26190476190476186；對照值＝基準×total（56、52、56、0）。（2026-12-08 改：空年的對照值寫 null，不寫 0，見 epic-9a SUMMARY 的決定一。）",
+  "params": {
+    "timezone": "Asia/Taipei",
+    "tracking_start_year": 2023,
+    "current_year_cutoff": "07-01",
+    "growth_window_years": 3,
+    "baseline_years": 3,
+    "low_coverage_threshold": 0.5
+  },
+  "journals": [
+    "j01",
+    "j02",
+    "j03",
+    "j04",
+    "j05",
+    "j06",
+    "j07",
+    "j08",
+    "j09",
+    "j10",
+    "j11",
+    "j12",
+    "j13",
+    "j14"
+  ],
+  "rows": [
+    {
+      "journal": "j01",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j01",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j02",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j02",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j03",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j03",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j04",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j04",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j05",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j05",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j06",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j06",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j07",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j07",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j08",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j08",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j09",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j09",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j10",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j10",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j11",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j11",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j12",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j12",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j13",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j13",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j14",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j14",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "j01",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j01",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j02",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j02",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j03",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j03",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j04",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j04",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j05",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j05",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j06",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j06",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j07",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j07",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j08",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j08",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j09",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j09",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j10",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j10",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j11",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j11",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j12",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j12",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j13",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j13",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j01",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j01",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j02",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j02",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j03",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j03",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j04",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j04",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j05",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j05",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j06",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j06",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j07",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j07",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j08",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j08",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j09",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j09",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j10",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j10",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j11",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j11",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j12",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j12",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j13",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j13",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "j14",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "j14",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 2
+    }
+  ],
+  "cases": [
+    {
+      "name": "期刊等權：算進平均的期刊數",
+      "as_of": "2026-03-01T00:00:00Z",
+      "call": "series",
+      "subject": {
+        "dim": "topic",
+        "key": "ai"
+      },
+      "mode": "journal_equal",
+      "expected": {
+        "reason": null,
+        "points": [
+          {
+            "year": 2023,
+            "total": 56,
+            "count": 15,
+            "share": 0.26785714285714285,
+            "reason": null,
+            "journalsAveraged": 14,
+            "baseline": 14.666666666666664
+          },
+          {
+            "year": 2024,
+            "total": 52,
+            "count": 13,
+            "share": 0.25,
+            "reason": null,
+            "journalsAveraged": 13,
+            "baseline": 13.619047619047617
+          },
+          {
+            "year": 2025,
+            "total": 56,
+            "count": 15,
+            "share": 0.26785714285714285,
+            "reason": null,
+            "journalsAveraged": 14,
+            "baseline": 14.666666666666664
+          },
+          {
+            "year": 2026,
+            "total": 0,
+            "count": 0,
+            "share": null,
+            "reason": "empty_year",
+            "journalsAveraged": 0,
+            "baseline": null
+          }
+        ],
+        "baselineShare": 0.26190476190476186,
+        "baselineReason": null,
+        "baselineYears": [
+          2023,
+          2024,
+          2025
+        ]
+      }
+    },
+    {
+      "name": "全部一起算：不回期刊數",
+      "as_of": "2026-03-01T00:00:00Z",
+      "call": "series",
+      "subject": {
+        "dim": "topic",
+        "key": "ai"
+      },
+      "mode": "pooled",
+      "expected": {
+        "reason": null,
+        "points": [
+          {
+            "year": 2023,
+            "total": 56,
+            "count": 15,
+            "share": 0.26785714285714285,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": 14.666666666666664
+          },
+          {
+            "year": 2024,
+            "total": 52,
+            "count": 13,
+            "share": 0.25,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": 13.619047619047617
+          },
+          {
+            "year": 2025,
+            "total": 56,
+            "count": 15,
+            "share": 0.26785714285714285,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": 14.666666666666664
+          },
+          {
+            "year": 2026,
+            "total": 0,
+            "count": 0,
+            "share": null,
+            "reason": "empty_year",
+            "journalsAveraged": null,
+            "baseline": null
+          }
+        ],
+        "baselineShare": 0.26190476190476186,
+        "baselineReason": null,
+        "baselineYears": [
+          2023,
+          2024,
+          2025
+        ]
+      }
+    }
+  ]
+}

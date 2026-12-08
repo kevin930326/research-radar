@@ -1,0 +1,152 @@
+{
+  "description": "情境 22：as_of 台北 2026-12-15，當年度 2026。misq 2027 2 篇、isr 2029 1 篇、jmis 2028 5 篇。選 isr、misq：N＝2+1＝3，最早 2027、最晚 2029；查詢條件 journal [isr, misq]、year 2027 到 2029 每一年 [2027, 2028, 2029]（2028 沒有論文也列）。選的期刊有重複（isr、misq、isr）時查詢條件去掉重複、照傳進來的順序：[isr, misq]。只選 jmis：N＝5、year [2028]。只選 jes（沒有論文）：null。",
+  "params": {
+    "timezone": "Asia/Taipei",
+    "tracking_start_year": 2020,
+    "current_year_cutoff": "07-01",
+    "growth_window_years": 3,
+    "baseline_years": 3,
+    "low_coverage_threshold": 0.5
+  },
+  "journals": [
+    "isr",
+    "misq"
+  ],
+  "rows": [
+    {
+      "journal": "misq",
+      "year": 2026,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2026,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 6
+    },
+    {
+      "journal": "misq",
+      "year": 2027,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "isr",
+      "year": 2029,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "jmis",
+      "year": 2028,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 5
+    }
+  ],
+  "cases": [
+    {
+      "name": "N",
+      "as_of": "2026-12-15T00:00:00Z",
+      "journals": [
+        "isr",
+        "misq"
+      ],
+      "call": "later",
+      "expected": {
+        "count": 3,
+        "earliestYear": 2027,
+        "latestYear": 2029
+      }
+    },
+    {
+      "name": "查詢條件",
+      "as_of": "2026-12-15T00:00:00Z",
+      "journals": [
+        "isr",
+        "misq"
+      ],
+      "call": "later_filter",
+      "expected": {
+        "journal": [
+          "isr",
+          "misq"
+        ],
+        "year": [
+          2027,
+          2028,
+          2029
+        ]
+      }
+    },
+    {
+      "name": "查詢條件：期刊去掉重複",
+      "as_of": "2026-12-15T00:00:00Z",
+      "journals": [
+        "isr",
+        "misq",
+        "isr"
+      ],
+      "call": "later_filter",
+      "expected": {
+        "journal": [
+          "isr",
+          "misq"
+        ],
+        "year": [
+          2027,
+          2028,
+          2029
+        ]
+      }
+    },
+    {
+      "name": "只選 jmis：N",
+      "as_of": "2026-12-15T00:00:00Z",
+      "journals": [
+        "jmis"
+      ],
+      "call": "later",
+      "expected": {
+        "count": 5,
+        "earliestYear": 2028,
+        "latestYear": 2028
+      }
+    },
+    {
+      "name": "只選 jmis：查詢條件",
+      "as_of": "2026-12-15T00:00:00Z",
+      "journals": [
+        "jmis"
+      ],
+      "call": "later_filter",
+      "expected": {
+        "journal": [
+          "jmis"
+        ],
+        "year": [
+          2028
+        ]
+      }
+    },
+    {
+      "name": "沒有這種論文",
+      "as_of": "2026-12-15T00:00:00Z",
+      "journals": [
+        "jes"
+      ],
+      "call": "later_filter",
+      "expected": null
+    }
+  ]
+}

@@ -41,6 +41,7 @@
     "eslint": "10.15.0",
     "eslint-plugin-i18next": "6.1.5",
     "eslint-plugin-react-hooks": "7.1.1",
+    "fast-check": "4.11.0",
     "orval": "8.47.0",
     "playwright-core": "1.65.0",
     "tailwindcss": "4.3.5",

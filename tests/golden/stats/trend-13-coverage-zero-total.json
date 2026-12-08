@@ -1,0 +1,126 @@
+{
+  "description": "情境 13（既有的 coverageTable）：門檻 0.5，追蹤起始年 2024，as_of 台北 2025-03-01 → 年份欄 2024、2025。misq 2025 沒有列、isr 2024 有一列 total n=0 → 這兩格總篇數 0：ratio null、reason empty_year、low false（算不出來不套偏低）。misq 2024 1/4＝0.25 < 0.5 → low true；isr 2025 2/2＝1。全部 3/6＝0.5。",
+  "params": {
+    "timezone": "Asia/Taipei",
+    "tracking_start_year": 2024,
+    "current_year_cutoff": "07-01",
+    "growth_window_years": 3,
+    "baseline_years": 3,
+    "low_coverage_threshold": 0.5
+  },
+  "journals": [
+    "misq",
+    "isr"
+  ],
+  "rows": [
+    {
+      "journal": "misq",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "misq",
+      "year": 2024,
+      "dim": "with_abstract",
+      "key_a": null,
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "isr",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 0
+    },
+    {
+      "journal": "isr",
+      "year": 2024,
+      "dim": "with_abstract",
+      "key_a": null,
+      "key_b": null,
+      "n": 0
+    },
+    {
+      "journal": "isr",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "isr",
+      "year": 2025,
+      "dim": "with_abstract",
+      "key_a": null,
+      "key_b": null,
+      "n": 2
+    }
+  ],
+  "cases": [
+    {
+      "name": "總篇數 0 的格子不套偏低",
+      "as_of": "2025-03-01T00:00:00Z",
+      "call": "coverage",
+      "expected": {
+        "years": [
+          2024,
+          2025
+        ],
+        "currentYear": 2025,
+        "rows": [
+          {
+            "journal": "misq",
+            "cells": [
+              {
+                "year": 2024,
+                "total": 4,
+                "withAbstract": 1,
+                "ratio": 0.25,
+                "reason": null,
+                "low": true
+              },
+              {
+                "year": 2025,
+                "total": 0,
+                "withAbstract": 0,
+                "ratio": null,
+                "reason": "empty_year",
+                "low": false
+              }
+            ]
+          },
+          {
+            "journal": "isr",
+            "cells": [
+              {
+                "year": 2024,
+                "total": 0,
+                "withAbstract": 0,
+                "ratio": null,
+                "reason": "empty_year",
+                "low": false
+              },
+              {
+                "year": 2025,
+                "total": 2,
+                "withAbstract": 2,
+                "ratio": 1,
+                "reason": null,
+                "low": false
+              }
+            ]
+          }
+        ],
+        "total": 6,
+        "withAbstract": 3,
+        "ratio": 0.5
+      }
+    }
+  ]
+}
