@@ -227,6 +227,7 @@ def upgrade() -> None:
     ).one()
     (Path(__file__).parents[2] / "settings.txt").write_text(" ".join(values), encoding="utf-8")
     op.execute("CREATE TABLE guard_probe_before (id int)")
+    (Path(__file__).parents[2] / "created.txt").write_text("ok", encoding="utf-8")
     op.execute("ALTER TABLE paper ADD COLUMN guard_probe int")
 """
 
@@ -294,7 +295,8 @@ def test_migration_gives_up_when_another_connection_holds_a_lock(
     assert isinstance(error, MigrationLockTimeoutError), error
     assert "有別的連線拿著" in str(error)
     assert fresh_database.revisions() == {HEAD}
-    # 卡住之前建的表也跟著整個交易退回。
+    # 卡住之前真的建了表（進度標記），而它跟著整個交易退回。
+    assert (tmp_path / "created.txt").exists()
     assert not fresh_database.has_table("guard_probe_before")
     assert not _has_probe_column(fresh_database)
 
@@ -401,6 +403,14 @@ def test_concurrent_migrations_run_each_version_once(
     fresh_database: TestDatabase, tmp_path: Path
 ) -> None:
     migrate(fresh_database)
+    # 伺服器的預設隔離級別改成 REPEATABLE READ：遷移的連線仍是 READ COMMITTED，第二個拿到遷移鎖後
+    # 讀得到第一個 commit 的版本（03-M1；拿掉 READ COMMITTED 時第二個會重做同一版）。
+    with connect_admin() as admin:
+        admin.execute(
+            sql.SQL("ALTER DATABASE {} SET default_transaction_isolation = {}").format(
+                sql.Identifier(fresh_database.name), sql.Literal("repeatable read")
+            )
+        )
     _scripts_with_next(tmp_path, GATED_NEXT)
     # CLI 啟動時也檢查 prompt 登記（工作目錄下的 prompts/），指回 repo 的。
     (tmp_path / "prompts").symlink_to(ROOT / "prompts", target_is_directory=True)
@@ -463,6 +473,9 @@ def test_second_migration_gives_up_on_the_migration_lock(
             tmp_path, fresh_database.owner_url, extra_env={"RADAR_MIGRATION_LOCK_TIMEOUT": "1"}
         )
         second_out, second_err = second.communicate(timeout=CONDITION_DEADLINE_SECONDS)
+        # 第一個在 upgrade() 裡除了遷移鎖之外什麼鎖都還沒拿（alembic_version 還沒改），所以第二個
+        # 等不到的只可能是遷移鎖；放行前版本還是舊的。
+        version_before_release = fresh_database.revisions()
         (tmp_path / "gate").touch()
         first_out, first_err = first.communicate(timeout=CONDITION_DEADLINE_SECONDS)
     finally:
@@ -473,6 +486,7 @@ def test_second_migration_gives_up_on_the_migration_lock(
                 process.wait()
 
     assert second is not None
+    assert version_before_release == {HEAD}
     assert second.returncode == 1, second_out + second_err
     assert "有別人拿著鎖" in second_err
     assert not _leaked_connection_details(fresh_database.owner_url, second_out + second_err)
