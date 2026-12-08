@@ -3,11 +3,13 @@
 - 例子：`[n]` 在表裡 → 出處段；不在表裡、格式不對 → 丟掉、計數；`[sic]` 這類照一般文字；扣住上限
   12（表內編號測 12／13 字元的交界、滿 12 後接 `[`）；沒等到 `]`；換行；`[` 切在兩段之間；`[[1]]`、
   `[1][2]`、`[1, 2]`、`[01]`、`[0]`、`[-1]`、全形數字與全形括號、超長數字、兩位數編號、空編號表；
-  丟掉之後前後拼成出處的寫法（`[[99]99]`，審查 C1）。
+  丟掉之後前後拼成出處的寫法（`[[99]99]`，審查 C1）；防拼接的扣住只在數字期間，後面合法的出處照常
+  認得（`[[99]2項發現 [1]`，審查 N2）。
 - 性質（hypothesis）：任意切法（含逐字切）得到同樣的段落與計數；輸出的出處編號一定在編號表裡（編號表
   也是隨機的，含空表與兩位數）；有效的出處一定認得出來；全部片段的原文接起來＝輸入、丟掉的片段形狀
-  正確；把文字段接起來（跳過丟掉的段）任何地方都沒有 `[` 接數字。產生器直接組有效、表外、未閉合、
-  超長的出處片段，再混進會出事的單字。
+  正確（防拼接丟掉的只有數字，最多再帶一個 `]`）；把文字段接起來（跳過丟掉的段）任何地方都沒有 `[`
+  接數字；丟掉一段之後接著的合法 `[n]` 不會被前面的垃圾吃掉（審查 N2）。產生器直接組有效、表外、
+  未閉合、超長、丟掉之後接數字與其他字的出處片段，再混進會出事的單字。
 資料全是測試自己編的。
 """
 
@@ -182,6 +184,16 @@ def test_bracket_right_after_a_full_hold() -> None:
         # 出處段把文字隔開：`[[1]]` 的行為不變，出處後面的數字照一般文字。
         (["[[1]]"], (["[", (1, PAPER_1), "]"], 0)),
         (["[[1][99]9]"], (["[", (1, PAPER_1), "9]"], 1)),
+        # 防拼接的扣住只在數字期間（審查 N2）：遇到不是數字也不是 `]` 的字，只丟掉扣住的數字，
+        # 這個字照一般文字；後面合法的 `[1]` 照常是出處。
+        (["[[99]2項發現 [1]"], (["[項發現 ", (1, PAPER_1)], 2)),
+        (list("[[99]2項發現 [1]"), (["[項發現 ", (1, PAPER_1)], 2)),
+        (["[[99]2", "項發現 [", "1]"], (["[項發現 ", (1, PAPER_1)], 2)),
+        # 接著的字是 `[`：扣住的數字丟掉，那個 `[` 重新開始扣。
+        (["[[99]2[1]"], (["[", (1, PAPER_1)], 2)),
+        (["[[99]23[1] 後"], (["[", (1, PAPER_1), " 後"], 2)),
+        # 超過上限之後接一般文字：照舊丟掉（上限算進已送出的 `[`），文字照常。
+        (["[[99]" + "9" * HOLD_LIMIT + "項 [2]"], (["[項 ", (2, PAPER_2)], 3)),
     ],
 )
 def test_text_around_a_dropped_citation_never_forms_one(
@@ -241,7 +253,11 @@ _TABLES = st.dictionaries(_NUMBERS, st.sampled_from([PAPER_1, PAPER_2, PAPER_3])
 
 @st.composite
 def _fragment(draw: st.DrawFn, table: dict[int, uuid.UUID]) -> str:
-    kind = draw(st.sampled_from(["valid", "outside", "unclosed", "overlong", "chars", "nested"]))
+    kind = draw(
+        st.sampled_from(
+            ["valid", "outside", "unclosed", "overlong", "chars", "nested", "nested_then"]
+        )
+    )
     if kind == "valid" and table:
         return f"[{draw(st.sampled_from(sorted(table)))}]"
     if kind == "outside":
@@ -256,6 +272,10 @@ def _fragment(draw: st.DrawFn, table: dict[int, uuid.UUID]) -> str:
         )
     if kind == "nested":
         return f"[[{draw(st.integers(0, 99))}]{draw(st.integers(0, 99))}]"
+    if kind == "nested_then":
+        # 丟掉一段之後接數字、再接別的字（審查 N2）。
+        digits = "".join(draw(st.lists(st.sampled_from("0129"), max_size=HOLD_LIMIT + 2)))
+        return f"[[{draw(st.integers(0, 99))}]{digits}{draw(_CHARS)}"
     return "".join(draw(st.lists(_CHARS, max_size=6)))
 
 
@@ -334,8 +354,11 @@ def test_pieces_cover_the_input_and_dropped_text_never_leaks(
             if source.startswith("["):
                 assert len(source) <= HOLD_LIMIT + 1
             else:
-                # 接在已送出的 `[` 後面的數字（審查 C1）：前面最近的非丟掉片段是以 `[` 結尾的文字。
-                assert source[0].isdigit()
+                # 接在已送出的 `[` 後面的數字（審查 C1）：前面最近的非丟掉片段是以 `[` 結尾的文字；
+                # 丟掉的只有數字，最多再帶收尾的 `]`（審查 N2）。
+                digits = source.removesuffix("]")
+                assert digits
+                assert all(char.isdigit() for char in digits), source
                 assert len(source) <= HOLD_LIMIT
                 assert isinstance(previous, TextPiece)
                 assert previous.text.endswith("[")
@@ -357,3 +380,27 @@ def test_text_segments_never_contain_a_citation_shape(
             for index, char in enumerate(segment[:-1]):
                 if char == "[":
                     assert not segment[index + 1].isdigit(), segment
+
+
+_SEPARATORS = st.sampled_from(["", " ", "項", "a", ",", "-", "\n", "\r", "［", "]"])
+_PLAIN = st.text(alphabet="說法 文a,-", max_size=4)
+
+
+@settings(max_examples=600, deadline=None)
+@given(table=_TABLES.filter(bool), data=st.data())
+def test_a_valid_citation_after_dropped_junk_is_still_recognised(
+    table: dict[int, uuid.UUID], data: st.DataObject
+) -> None:
+    # 審查 N2：丟掉一段（`[[表外]`）、再接一串數字與任一個不是數字的字之後，後面合法的 `[n]` 一定
+    # 變成出處，不會被前面防拼接的扣住吃掉。
+    numbers = data.draw(st.lists(st.sampled_from(sorted(table)), min_size=1, max_size=4))
+    parts: list[str] = []
+    for number in numbers:
+        outside = data.draw(st.integers(0, 999).filter(lambda n: n not in table))
+        digits = "".join(data.draw(st.lists(st.sampled_from("0129"), max_size=HOLD_LIMIT + 3)))
+        separator = data.draw(_SEPARATORS)
+        parts.append(f"[[{outside}]{digits}{separator}{data.draw(_PLAIN)}[{number}]")
+    text = "".join(parts)
+    chunks = list(text) if data.draw(st.booleans()) else [text]
+    pieces, _ = _pieces(chunks, table)
+    assert [piece.number for piece in pieces if isinstance(piece, CitationPiece)] == numbers

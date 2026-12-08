@@ -8,7 +8,7 @@
   `LlmResult`，或丟有型別的錯誤。替身也走同一個函式，所以兩邊丟的是同一批類別。Batch 結果匯入
   沒有 `LlmRequest`，用同一套判讀的 `interpret_message`（Story 2.11）。
 - `LlmStreamEvent`（`LlmStreamOpened`、`LlmStreamStarted`、`LlmStreamText`、`LlmStreamUsage`、
-  `LlmStreamFinished`）：串流時 provider 依序給的事件（Story 5.2、ADR-0072）。
+  `LlmStreamProgress`、`LlmStreamFinished`）：串流時 provider 依序給的事件（Story 5.2、ADR-0072）。
 - `LlmBatchStatus`（含 `BatchRequestCounts`）、`LlmBatchResult`：查批次狀態與下載結果時 adapter
   回的中立形狀（Story 2.11）。
 - 錯誤分三大類（2.2 的閘門只看類別）：
@@ -706,6 +706,13 @@ class LlmStreamUsage:
 
 
 @dataclass(frozen=True, slots=True)
+class LlmStreamProgress:
+    """沒有內容的進度：供應商送了一個沒有東西要交的事件（Anthropic 的 `ping`、區塊開關、不認得的
+    事件），或開串流的重試之前。只是把控制權交回呼叫端，讓閘門有機會看取消旗標、關掉串流（審查 C2、
+    ADR-0072）。"""
+
+
+@dataclass(frozen=True, slots=True)
 class LlmStreamFinished:
     """串流正常結束：整段的判讀結果（和 `complete` 回的同一種 `LlmResult`，`raw` 是 None）。"""
 
@@ -713,7 +720,12 @@ class LlmStreamFinished:
 
 
 type LlmStreamEvent = (
-    LlmStreamOpened | LlmStreamStarted | LlmStreamText | LlmStreamUsage | LlmStreamFinished
+    LlmStreamOpened
+    | LlmStreamStarted
+    | LlmStreamText
+    | LlmStreamUsage
+    | LlmStreamProgress
+    | LlmStreamFinished
 )
 
 

@@ -912,7 +912,8 @@ def run_qa_answer_job(
     `on_step`（在呼叫端的執行緒裡、不開著交易）。`on_step` 回 False＝呼叫端不要了（瀏覽器離開）。
     `client_left`（可以不給）是呼叫端的取消旗標（瀏覽器離開時變 True）：開串流之前看一次（已經離開
     → run `failed`（`qa_client_disconnected`）、不呼叫、不記帳），之後**每收到一個事件**（不管有沒有
-    東西要送給瀏覽器）都看。下面幾種情況**立刻停止向模型要字**（關掉 provider 的串流）：
+    東西要送給瀏覽器；含 provider 為 `ping`、重試之前交的 `LlmStreamProgress`）都看。下面幾種情況
+    **立刻停止向模型要字**（關掉 provider 的串流、不再重試）：
     - 路由判定是 `research_question`（ADR-0006：讀到第一行就停）→ run `succeeded`；
     - 判定變成失敗（第一行不合法、本文有不收的字元）→ run `failed`（那個代碼）；
     - `on_step` 回 False 或 `client_left()` 是 True → run `failed`（`qa_client_disconnected`）。
@@ -1227,8 +1228,10 @@ def _stream_qa_call(
                     ledger.started = event
                 elif isinstance(event, LlmStreamUsage):
                     ledger.latest = event.usage
-                else:
+                elif isinstance(event, LlmStreamText):
                     ledger.received.append(event.text)
+                # `LlmStreamProgress`（供應商的 `ping`、重試之前）沒有內容，只是讓這裡看旗標
+                # （審查 C2）。
                 if client_left():
                     stopped, failure = STREAM_STOPPED_CLIENT_LEFT, ErrorCode.QA_CLIENT_DISCONNECTED
                     break

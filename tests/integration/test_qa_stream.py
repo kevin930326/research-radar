@@ -25,6 +25,9 @@
   `on_answer`；串流的連線開了卻拿不到用量、中途斷掉、結尾沒有累計用量時照估的記（假 HTTP 回應）；
   取得串流物件時就丟錯、run 不留在 `running`；表列的終止分支（空白回答、拒答、截斷、開串流前失敗、
   正常結束）核對 SSE、帳本與 run；provider 交出的原始回應不進帳本。
+- 第二輪修正（審查 C2、O2、O3）：真的 Anthropic adapter＋假 HTTP，瀏覽器離開之後供應商只送 `ping`
+  → 下一個 `ping` 就停止要字、照估的記帳；開串流的重試之間離開 → 不再重試、不記帳；端點的斷線測試
+  等到取消旗標真的設了才往下；檢索完、交給閘門前離開也記「問答：結束」。
 
 模型一律是假的（`FakeLlmProvider`），prompt 用 repo 裡真的 `prompts/qa_answer/v1.md`；標題、摘要、
 問題、回答、向量都是測試自己編的。同步用假模型的計數與事件，不固定等幾秒。
@@ -41,8 +44,11 @@ from typing import Any
 
 import anyio
 import anyio.from_thread
+import anyio.lowlevel
 import anyio.to_thread
+import httpx2
 import pytest
+import stamina
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 from structlog.testing import capture_logs
@@ -1258,7 +1264,7 @@ def test_leaving_before_the_model_is_called_records_nothing(
 def test_leaving_before_composing_creates_no_run(
     db: TestDatabase, database: Database, owner: MemberViewer, tracked: list[uuid.UUID]
 ) -> None:
-    # 檢索之後、交給閘門之前就離開：不建 run、不呼叫模型。
+    # 檢索之後、交給閘門之前就離開：不建 run、不呼叫模型；日誌照樣有「問答：結束」（審查 O3）。
     llm = replies(fake_completion(ANSWER))
     recorder = Recorder(db)
     left = threading.Event()
@@ -1269,21 +1275,28 @@ def test_leaving_before_composing_creates_no_run(
             left.set()
         return sent
 
-    completed = stream_question(
-        owner,
-        database,
-        qa_setup(llm),
-        question=QUESTION,
-        scope=RetrievalScope.TRACKED,
-        emit=emit,
-        client_left=left.is_set,
-        on_answer=recorder.on_answer,
-    )
+    with capture_logs() as logs:
+        completed = stream_question(
+            owner,
+            database,
+            qa_setup(llm),
+            question=QUESTION,
+            scope=RetrievalScope.TRACKED,
+            emit=emit,
+            client_left=left.is_set,
+            on_answer=recorder.on_answer,
+        )
 
     assert completed is None
     assert llm.requests == []
     assert qa_runs(db) == []
     assert qa_ledger(db) == []
+    # 審查 O3：這條路也記一筆「問答：結束」（瀏覽器離開、沒呼叫；不含問題）。
+    (finished,) = finished_logs(logs)
+    assert finished["client_left"] is True
+    assert finished["failure_reason"] == "qa_client_disconnected"
+    assert (finished["called"], finished["outcome"], finished["sent_papers"]) == (False, None, 0)
+    assert QUESTION not in repr(logs)
 
 
 async def drive_until(
@@ -1342,7 +1355,11 @@ async def drive_until(
 
 
 def test_leaving_through_the_endpoint_while_no_event_is_sent_returns_the_slot(
-    db: TestDatabase, database: Database, owner: MemberViewer, tracked: list[uuid.UUID]
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    tracked: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # 審查 C2：直接驅動 ASGI；非回答路由送完 `route` 之後瀏覽器離開（`receive` 收到
     # `http.disconnect`），工作執行緒下一段就停、名額還回來（上限 1，第二題照常回 200）。
@@ -1350,26 +1367,42 @@ def test_leaving_through_the_endpoint_while_no_event_is_sent_returns_the_slot(
         [fake_completion(f"not_found\n{LONG_TEXT}"), fake_completion(ANSWER)],
         stream_chunk_size=4,
     )
+    flags: list[Callable[[], bool]] = []
+    original = stream_question
+
+    def capture_flag(*args: Any, **kwargs: Any) -> Any:
+        flags.append(kwargs["client_left"])  # 端點交給服務層的取消旗標
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr("radar.services.qa.stream_question", capture_flag)
     api = api_for(database, owner, qa_setup(llm), max_streams=1)
     exchange = Exchange()
     delivered = anyio.Event()
     leave_at = 6
+    seen_before_next_chunk: list[bool] = []
 
     async def leave_and_wait() -> None:
         exchange.leave.set()
         with anyio.fail_after(WAIT_LIMIT):
             await delivered.wait()
+            # 等到取消旗標真的設了才回去（不靠事件迴圈處理的先後順序，審查 O2）：每圈讓出一次，
+            # 讓收到斷線的那一步做完。
+            while not flags[0]():
+                await anyio.lowlevel.checkpoint()
 
     def on_chunk(count: int) -> None:
         if count == leave_at:
-            # 工作執行緒自己等到 `receive` 真的交出了 `http.disconnect` 才往下。
+            # 工作執行緒自己等到 `receive` 真的交出了 `http.disconnect`、旗標也設了才往下。
             anyio.from_thread.run(leave_and_wait)
+            seen_before_next_chunk.append(flags[0]())
 
     llm.on_stream_chunk = on_chunk
 
     anyio.run(drive_until, api.app, api.tokens["owner"], exchange, delivered)
 
     events = events_of(bytes(exchange.received))
+    assert len(flags) == 1
+    assert seen_before_next_chunk == [True]
     assert exchange.status == 200
     assert names(events) == ["status", "status", "route"]
     assert llm.streamed_chunks == leave_at
@@ -1701,3 +1734,109 @@ def test_the_ledger_with_a_real_adapter_and_fake_http(
             assert (input_tokens, output_tokens) == (1234, 42)
             assert (stop_reason, response_id, reject) == ("end_turn", "msg_stream_0001", None)
     assert qa_runs(db)[0][2] == ("succeeded" if ending is None else "failed")
+
+
+# --- 第二輪修正：供應商只送 `ping`、重試之間離開（審查 C2） -------------------------------------
+
+
+def test_only_pings_after_leaving_still_stop_asking_the_model(
+    db: TestDatabase, database: Database, owner: MemberViewer, tracked: list[uuid.UUID]
+) -> None:
+    # 收到第一段字之後瀏覽器離開，供應商接著只送 `ping`（最多 200 個）：閘門在下一個 `ping` 就拿回
+    # 控制權、關掉串流，照估的記帳（舊寫法 adapter 自己略過 `ping`，要讀到 `message_delta` 才停）。
+    left = threading.Event()
+    pings = 200
+    pulled: list[bytes] = []
+    closed: list[bool] = []
+
+    def body() -> Iterator[bytes]:
+        try:
+            for part in (_start(), _block_start(0), _delta(0, "answer\n部分的回答")):
+                pulled.append(part)
+                yield part
+            left.set()  # 瀏覽器這時離開；之後供應商只送 `ping`
+            for _ in range(pings):
+                pulled.append(PING)
+                yield PING
+            for part in (_message_delta(output_tokens=999), STOP):
+                pulled.append(part)
+                yield part
+        finally:
+            closed.append(True)
+
+    http = HttpRecorder(lambda: _stream_response(body()))
+    recorder = Recorder(db)
+    setup = qa_setup(_provider(http))
+
+    completed = stream_question(
+        owner,
+        database,
+        setup,
+        question=QUESTION,
+        scope=RetrievalScope.TRACKED,
+        emit=recorder.emit,
+        client_left=left.is_set,
+        on_answer=recorder.on_answer,
+    )
+
+    assert completed is None
+    assert len(http.requests) == 1
+    assert closed == [True]
+    # 只讀到第一個 `ping` 左右（解碼器一次可能多讀一塊），沒有讀完 200 個。
+    assert pulled.count(PING) <= 2
+    assert kinds(recorder.timeline) == [
+        "QaStatusEvent",
+        "QaStatusEvent",
+        "QaRouteEvent",
+        "QaTextSegment",
+    ]
+    assert qa_runs(db) == [(None, "query", "failed", "qa_client_disconnected")]
+    ((input_tokens, output_tokens, stop_reason, response_id, request_id, reject, raw_saved),) = (
+        http_calls(db)
+    )
+    token_estimate = setup.gateway.models.token_estimate
+    # 輸入是 `message_start` 的確切數字；輸出照收到的字估（沒有讀到結尾的 999）。
+    assert (input_tokens, stop_reason) == (1234, "stream_stopped_client_left")
+    assert output_tokens == estimate_input_tokens(["answer\n部分的回答"], token_estimate)
+    assert (response_id, request_id, reject, raw_saved) == (
+        "msg_stream_0001",
+        "req_stream_0001",
+        None,
+        None,
+    )
+
+
+def test_leaving_between_retries_does_not_retry(
+    db: TestDatabase, database: Database, owner: MemberViewer, tracked: list[uuid.UUID]
+) -> None:
+    # 開串流第一次失敗（529、會重試）的同時瀏覽器離開：adapter 在重試之前交回控制權，閘門看到旗標就
+    # 關掉，不送第二次；供應商沒收下請求、沒有用量，不記帳。
+    left = threading.Event()
+
+    def overloaded_then_leave() -> httpx2.Response:
+        left.set()
+        return httpx2.Response(529, json={"type": "error", "error": {"type": "overloaded_error"}})
+
+    http = HttpRecorder(
+        overloaded_then_leave, lambda: _stream_response(b"".join(_ok_parts(["answer\nA"])))
+    )
+    recorder = Recorder(db)
+
+    # 退避不真的等（stamina 的測試模式；次數照 provider 的設定）。
+    with stamina.set_testing(True, attempts=100, cap=True):
+        completed = stream_question(
+            owner,
+            database,
+            qa_setup(_provider(http)),
+            question=QUESTION,
+            scope=RetrievalScope.TRACKED,
+            emit=recorder.emit,
+            client_left=left.is_set,
+            on_answer=recorder.on_answer,
+        )
+
+    assert completed is None
+    assert len(http.requests) == 1
+    assert qa_ledger(db) == []
+    assert qa_runs(db) == [(None, "query", "failed", "qa_client_disconnected")]
+    assert kinds(recorder.timeline) == ["QaStatusEvent", "QaStatusEvent"]  # 沒有 error

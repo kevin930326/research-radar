@@ -9,7 +9,8 @@
   送事件拿到 False、停下；回應等它做完才結束；名額還回來。`emit` 等 ASGI 的 `send()` 做完才回
   （隔著全站中介層也一樣；第一個 `status` 還沒送出去時不會往下做）。名額在回應的 `__call__` 裡拿，
   端點回了回應卻沒被呼叫時不會漏。工作執行緒丟非預期的例外：只送 `internal_error`。很久沒有事件時
-  送註解行。
+  送註解行。伺服器的 `send()` 丟錯（保持連線的註解行或事件）：回應在時限內結束、不會卡住事件迴圈、
+  等斷線的工作跟著收掉、名額還回來，同一個 app 的下一題照常（審查 N1）。
 - `openapi.json`：200 是 `text/event-stream`＋六種事件的目錄，錯誤回應是
   `application/problem+json`，`QaAnswer` 在 components 裡、和 Pydantic 產生的一樣；事件名稱表
   ＝目錄的欄位。
@@ -17,6 +18,7 @@
 失敗上限（`WAIT_LIMIT`，回歸時以斷言失敗結束、不會整輪掛住）。
 """
 
+import ctypes
 import json
 import threading
 import uuid
@@ -590,6 +592,122 @@ def test_keep_alive_comment_when_nothing_happens() -> None:
 
     assert KEEP_ALIVE in exchange.received
     assert [name for name, _ in parse_events(bytes(exchange.received))] == ["status", "done"]
+
+
+def _abandoned_response(app: Any) -> Any:
+    """用 app 自己的端點函式建一個回應（和 app 共用同一份名額），之後直接呼叫它的 ASGI 介面——不經過
+    全站中介層，`send()` 丟的錯會直接到回應這一層（正式伺服器依實作可能這樣丟）。"""
+    ask_question = _endpoint(app.routes, "ask_question")
+    return ask_question(
+        body=QaQuestionBody(question="信任會影響忠誠度嗎？", scope="lab"), member=MEMBER
+    )
+
+
+def _failing_send(failed: threading.Event) -> Callable[[dict[str, Any]], Any]:
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body":
+            failed.set()
+            raise OSError("連線斷了（模擬）")
+
+    return send
+
+
+class _EventLoopStuck(BaseException):
+    """看門狗丟進卡住的那條執行緒、把空轉的事件迴圈拉出來用（只在回歸時出現）。"""
+
+
+def _finishes_in_time(target: Callable[[], object]) -> bool:
+    """在另一條執行緒跑 `target`，等它結束（上限 `WAIT_LIMIT`）。事件迴圈空轉時 `fail_after` 打斷
+    不了它（沒有等待點），所以從外面等；逾時就對那條執行緒丟 `_EventLoopStuck`，讓它和它的工作執行緒
+    收掉（不留卡住的執行緒讓整輪掛住），回 False。"""
+    done = threading.Event()
+    caught: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            target()
+        except BaseException as error:  # 回歸時的例外留給斷言報，不讓執行緒把它印成未處理
+            caught.append(error)
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    if done.wait(WAIT_LIMIT):
+        thread.join(WAIT_LIMIT)
+        if caught:
+            raise caught[0]
+        return True
+    assert thread.ident is not None
+    ctypes.pythonapi.PyThreadState_SetAsyncExc(
+        ctypes.c_ulong(thread.ident), ctypes.py_object(_EventLoopStuck)
+    )
+    done.wait(WAIT_LIMIT)
+    return False
+
+
+def test_a_failed_keep_alive_send_does_not_hang_the_event_loop() -> None:
+    # 審查 N1：保持連線的註解行送失敗之後，舊寫法的 `keep_alive` 不停地重試、中間沒有等待點，
+    # 事件迴圈卡死，工作執行緒收尾了回應也結束不了。這裡保持連線的間隔很短，工作執行緒等送失敗
+    # 之後才收尾。
+    send_failed = threading.Event()
+    seen: list[bool] = []
+
+    def late(_emit: QaEmit, _client_left: QaClientLeft) -> None:
+        seen.append(send_failed.wait(WAIT_LIMIT))
+
+    qa = FakeQa(produce=late, max_streams=1, keep_alive_seconds=0.001)
+    app = _app(qa.routes())
+    response = _abandoned_response(app)
+
+    async def receive() -> dict[str, Any]:
+        await anyio.sleep_forever()
+        raise AssertionError("不會到這裡")
+
+    finished = _finishes_in_time(
+        lambda: anyio.run(response, {"type": "http"}, receive, _failing_send(send_failed))
+    )
+
+    assert finished, "回應沒有在時限內結束（事件迴圈卡住）"
+    assert seen == [True]
+    # 名額還回來了（上限 1）：同一個 app 的下一題照常。
+    assert _post(TestClient(app, base_url=ORIGIN), BODY).status_code == 200
+
+
+def test_a_failed_event_send_also_stops_waiting_for_disconnect() -> None:
+    # 審查 N1：事件送失敗時，等斷線（讀 `receive()`）與保持連線的工作也一起收掉，不等工作執行緒做完
+    # 才收；回應等工作執行緒收尾後結束，名額還回來。
+    send_failed = threading.Event()
+    receive_cancelled = threading.Event()
+    seen: list[bool] = []
+
+    def produce(emit: QaEmit, client_left: QaClientLeft) -> None:
+        seen.append(emit(QaStatusEvent(code="searching")))
+        seen.append(client_left())
+        # 收尾之前先等「等斷線的工作」被取消（舊寫法要等這裡做完才取消，會等到上限、記 False）。
+        seen.append(receive_cancelled.wait(WAIT_LIMIT))
+
+    qa = FakeQa(produce=produce, max_streams=1)
+    app = _app(qa.routes())
+    response = _abandoned_response(app)
+
+    async def receive() -> dict[str, Any]:
+        try:
+            await anyio.sleep_forever()
+        except anyio.get_cancelled_exc_class():
+            receive_cancelled.set()
+            raise
+        raise AssertionError("不會到這裡")
+
+    async def scenario() -> None:
+        with anyio.fail_after(WAIT_LIMIT * 2):
+            await response({"type": "http"}, receive, _failing_send(send_failed))
+
+    anyio.run(scenario)
+
+    assert send_failed.is_set()
+    assert seen == [False, True, True]
+    assert _post(TestClient(app, base_url=ORIGIN), BODY).status_code == 200
 
 
 # --- openapi.json ---------------------------------------------------------------------------

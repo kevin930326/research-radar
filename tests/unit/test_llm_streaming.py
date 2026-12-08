@@ -11,7 +11,9 @@ Anthropic adapter（`httpx2.MockTransport`＋手寫的 SSE 本文，一個請求
 - 請求本體和 `complete` 一樣，只多 `"stream": true`；不給工具。
 - 拿到回應標頭先送 `LlmStreamOpened`（帶 request ID）；`message_start` 的輸入 token 是確切的；
   `text_delta` 一段一段回；思考區塊不送；`message_delta` 送 `LlmStreamUsage`（累計用量），它與
-  `stop_reason` 用在結尾的判讀；`ping`、不認得的事件略過。
+  `stop_reason` 用在結尾的判讀；`ping`、區塊開關、不認得的事件各交一個 `LlmStreamProgress`（審查
+  C2：只收到 `ping` 時呼叫端也拿得回控制權、可以 `close()`；開串流的重試之前也交一個，呼叫端關掉就
+  不再重試）。
 - 中途的 `error` 事件、沒等到 `message_stop`、中途讀取逾時與連線斷掉（`ReadTimeout`、
   `RemoteProtocolError`）、事件形狀不對（含 `message_stop` 的資料、`content_block_stop` 之後同一個
   區塊又來字）、拒答、截斷各丟對應的錯誤；錯誤帶 request ID、訊息不帶內容、回應都關掉了。
@@ -43,6 +45,7 @@ from radar.domain.llm import (
     LlmStreamEvent,
     LlmStreamFinished,
     LlmStreamOpened,
+    LlmStreamProgress,
     LlmStreamStarted,
     LlmStreamText,
     LlmStreamUsage,
@@ -533,6 +536,78 @@ def test_anthropic_stream_retries_only_while_opening() -> None:
     events = list(_provider(recorder).stream_complete(_request()))
 
     assert len(recorder.requests) == 2
+    assert _texts(events) == ["answer\nA"]
+
+
+def test_anthropic_stream_hands_back_control_on_every_provider_event() -> None:
+    # 審查 C2：每個供應商事件都交一個事件出去；沒有內容的（`ping`、區塊開關、不認得的）交進度。
+    recorder = Recorder(lambda: _stream_response(_body(*_ok_parts(["answer\nA", "B"]))))
+
+    events = list(_provider(recorder).stream_complete(_request()))
+
+    assert [type(event).__name__ for event in events] == [
+        "LlmStreamOpened",
+        "LlmStreamStarted",
+        "LlmStreamProgress",  # ping
+        "LlmStreamProgress",  # content_block_start（空的文字）
+        "LlmStreamText",
+        "LlmStreamText",
+        "LlmStreamProgress",  # content_block_stop
+        "LlmStreamProgress",  # 不認得的事件
+        "LlmStreamUsage",
+        "LlmStreamFinished",
+    ]
+
+
+def test_anthropic_stream_can_be_closed_while_only_pings_arrive() -> None:
+    # 審查 C2：收到字之後供應商只送 `ping`（最多 200 個）：呼叫端在下一個 `ping` 就拿回控制權、
+    # 關掉串流，不會一路讀到 `message_delta`。
+    pings = 200
+    body = Body(
+        [
+            _start(),
+            _block_start(0),
+            _delta(0, "answer\n部分"),
+            *([PING] * pings),
+            _message_delta(),
+            STOP,
+        ]
+    )
+    provider = _provider(Recorder(lambda: _stream_response(iter(body))))
+    stream = provider.stream_complete(_request())
+    seen: list[str] = []
+    left = False
+    for event in stream:
+        seen.append(type(event).__name__)
+        if isinstance(event, LlmStreamText):
+            left = True  # 這時瀏覽器離開
+        elif left:
+            break
+    stream.close()
+
+    assert seen[-2:] == ["LlmStreamText", "LlmStreamProgress"]
+    assert body.closed
+    # 只讀到第一個 `ping` 左右（解碼器一次可能多讀一塊），沒有讀完 200 個。
+    assert body.pulled < 10
+
+
+def test_anthropic_stream_hands_back_control_before_each_retry() -> None:
+    # 審查 C2：開串流失敗、要重試之前先交一個進度；呼叫端這時關掉就不再重試。
+    overloaded = httpx2.Response(529, json={"type": "error", "error": {"type": "overloaded_error"}})
+    recorder = Recorder(overloaded, lambda: _stream_response(_body(*_ok_parts(["answer\nA"]))))
+    stream = _provider(recorder).stream_complete(_request())
+
+    first = next(stream)
+    stream.close()
+
+    assert isinstance(first, LlmStreamProgress)
+    assert len(recorder.requests) == 1
+    # 對照：不關掉就照常重試、收完（第一個事件是重試前的進度）。
+    again = Recorder(overloaded, lambda: _stream_response(_body(*_ok_parts(["answer\nA"]))))
+    events = list(_provider(again).stream_complete(_request()))
+    assert len(again.requests) == 2
+    assert isinstance(events[0], LlmStreamProgress)
+    assert isinstance(events[1], LlmStreamOpened)
     assert _texts(events) == ["answer\nA"]
 
 

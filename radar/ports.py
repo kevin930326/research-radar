@@ -76,10 +76,13 @@ class LlmProvider(Protocol):
 
         事件依序是：一個 `LlmStreamOpened`（連線開好、供應商收下請求）→ 一個 `LlmStreamStarted` →
         零到多個 `LlmStreamText`，中間可以夾 `LlmStreamUsage`（累計用量）→ 一個 `LlmStreamFinished`
-        （整段照 `complete` 的規則判讀）。呼叫端中途不想要了就 `close()` 這個 generator：實作要
-        關掉連線、不再向供應商要字。
+        （整段照 `complete` 的規則判讀）。任何地方（含 `LlmStreamOpened` 之前）都可以夾
+        `LlmStreamProgress`：供應商送了沒有內容的事件（例如 `ping`）、或開串流的重試之前，實作要
+        交一個出來，讓呼叫端有機會看取消旗標（替身可以不送）。呼叫端中途不想要了就 `close()` 這個
+        generator：實作要關掉連線、不再向供應商要字（也不再重試）。
 
-        連線層的重試只在第一個事件之前做（和 `complete` 同一套規則）；開始收字之後出錯不重試。
+        連線層的重試只在 `LlmStreamOpened` 之前做（和 `complete` 同一套規則）；開始收字之後出錯
+        不重試。
 
         Raises:
             NotCloudSafeError, TypeError, ValueError: 同 `complete`（第一次取事件時、送出任何請求

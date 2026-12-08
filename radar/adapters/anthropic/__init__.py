@@ -33,7 +33,9 @@
   之後同一個索引再來字是格式不對）；`message_delta` → `LlmStreamUsage`（累計用量），並記下最後的
   `stop_reason`；`message_stop`（資料驗過）之後照 `interpret_completion` 判讀、回
   `LlmStreamFinished`。`message_stop` 前沒有 `message_delta` → 不帶 usage 的格式不對（開始時的
-  數字不當確切值，閘門改用估的）。`ping` 與不認得的事件略過；`error` 事件 → 限流是
+  數字不當確切值，閘門改用估的）。沒有東西要交的事件（`ping`、區塊開關、思考的字、不認得的事件）
+  交一個 `LlmStreamProgress`，開串流的每次重試之前也交一個：閘門每收到一個事件都看取消旗標，供應商
+  只送 `ping` 時也停得下來（審查 C2）。`error` 事件 → 限流是
   `LlmRateLimitedError`、其餘 `LlmServerError`；沒等到 `message_stop` 就斷了、中途讀取逾時或連線
   錯誤 → `LlmConnectionError`／`LlmTimeoutError`。開始收事件之後的錯誤都帶 request ID。呼叫端
   `close()` 這個 generator 時關掉回應（不再讀，連線跟著斷，供應商就停止生成）。
@@ -97,6 +99,7 @@ from radar.domain.llm import (
     LlmStreamEvent,
     LlmStreamFinished,
     LlmStreamOpened,
+    LlmStreamProgress,
     LlmStreamStarted,
     LlmStreamText,
     LlmStreamUsage,
@@ -721,6 +724,10 @@ class AnthropicLlmProvider:
             wait_max=self._retry_wait_max,
             wait_jitter=self._retry_wait_jitter,
         ):
+            if attempt.num > 1:
+                # 重試之前（退避等完之後）交回控制權：呼叫端看到取消旗標就 `close()`，不再重試
+                # （審查 C2）。
+                yield LlmStreamProgress()
             with attempt:
                 stream = self._open_stream(checked)
         with stream:
@@ -768,11 +775,13 @@ class AnthropicLlmProvider:
         try:
             for sse in anthropic.Stream.raw_events(response):
                 event = sse.event
+                # 每個供應商事件都交一個事件出去；沒有東西要交的（`ping` 等）交進度（審查 C2）。
+                out: LlmStreamEvent = LlmStreamProgress()
                 if event is None or event == "ping":
-                    continue
-                if event == "error":
+                    pass
+                elif event == "error":
                     raise _stream_error_event(sse.data, request_id)
-                if started is None:
+                elif started is None:
                     if event != "message_start":
                         raise LlmMalformedResponseError(
                             "串流的第一個事件不是 message_start", request_id=request_id
@@ -784,7 +793,7 @@ class AnthropicLlmProvider:
                         model=start.model,
                         usage=start.usage.to_domain(),
                     )
-                    yield started
+                    out = started
                 elif event == "content_block_start":
                     block = _stream_event(_BlockStart, sse.data, event, request_id)
                     if block.content_block.type == "text":
@@ -792,7 +801,7 @@ class AnthropicLlmProvider:
                         open_blocks.add(block.index)
                         if block.content_block.text:
                             texts.append(block.content_block.text)
-                            yield LlmStreamText(block.content_block.text)
+                            out = LlmStreamText(block.content_block.text)
                 elif event == "content_block_delta":
                     piece = _stream_event(_BlockDelta, sse.data, event, request_id)
                     if piece.delta.type == "text_delta" and piece.index in text_blocks:
@@ -806,16 +815,17 @@ class AnthropicLlmProvider:
                             )
                         if piece.delta.text:
                             texts.append(piece.delta.text)
-                            yield LlmStreamText(piece.delta.text)
+                            out = LlmStreamText(piece.delta.text)
                 elif event == "content_block_stop":
                     stopped = _stream_event(_BlockStop, sse.data, event, request_id)
                     open_blocks.discard(stopped.index)
                 elif event == "message_delta":
                     delta = _stream_event(_MessageDelta, sse.data, event, request_id)
-                    yield LlmStreamUsage(delta.merged_usage(started.usage))
+                    out = LlmStreamUsage(delta.merged_usage(started.usage))
                 elif event == "message_stop":
                     _stream_event(_MessageStop, sse.data, event, request_id)
                     break
+                yield out
             else:
                 raise LlmConnectionError("串流沒有等到 message_stop 就結束", request_id=request_id)
         except LlmError as failure:

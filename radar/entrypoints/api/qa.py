@@ -18,6 +18,7 @@
   `send()` 做完（或失敗）才往下（所以第一個 `status` 真的送出去之前不會開始檢索）。另一個工作讀
   `receive()`，收到 `http.disconnect` 就設一個工作執行緒看得到的取消旗標（並打斷正在送的那一個
   事件）；服務層與閘門每收到一段都看這個旗標，停止向模型要字並記帳；回應等工作執行緒做完收尾才結束。
+  送事件或保持連線的註解行失敗也當成離開（設旗標、收掉等斷線與保持連線的工作，審查 N1）。
   同時串流的名額在回應自己的 `__call__` 裡拿、在同一個 `try`／`finally` 還（ADR-0072）。
 - 這裡不判斷看不看得到論文：檢索與讀候選都用提問者的 viewer（`services/qa`）。日誌不記問題、回答、
   出處（NFR-15）。一定要在 `mount_web` 之前裝。
@@ -232,6 +233,8 @@ class _Channel:
       回（中間隔著全站中介層時，多交一塊空的本文，等事件真的到最外層）；回 False＝瀏覽器已經離開。
     - `left`：取消旗標（`threading.Event`）。收到 `http.disconnect`、送事件失敗、回應被取消時設
       起來，並打斷正在送的那一個事件；工作執行緒隨時看得到（沒有事件要送時也一樣）。
+    - `serving`：`_serve` 那一組工作（等斷線、保持連線）的取消範圍；`leave()` 也一起取消它，送事件
+      失敗之後不留還在跑的工作（審查 N1）。
     - 送事件與保持連線的註解行用同一把鎖，一次只送一個。
     """
 
@@ -239,14 +242,17 @@ class _Channel:
         self._send = send
         self._lock = anyio.Lock()
         self._sending: anyio.CancelScope | None = None
+        self.serving: anyio.CancelScope | None = None
         self.left = threading.Event()
         self.last_sent = anyio.current_time()
 
     def leave(self) -> None:
-        """設取消旗標，打斷正在送的事件（在事件迴圈裡呼叫）。"""
+        """設取消旗標，打斷正在送的事件，並收掉 `_serve` 那一組工作（在事件迴圈裡呼叫）。"""
         self.left.set()
         if self._sending is not None:
             self._sending.cancel()
+        if self.serving is not None:
+            self.serving.cancel()
 
     async def deliver(self, data: bytes) -> bool:
         """送一塊本文；送完回 True，瀏覽器已經離開或送失敗回 False。"""
@@ -297,8 +303,8 @@ class QaEventStreamResponse(StreamingResponse):
     - 一開始在 `__call__` 裡拿同時串流的名額，拿不到就丟 429（全站的錯誤處理轉成 problem，還沒送任何
       東西）；拿到之後不管怎麼結束都在同一個 `finally` 還（請求在 `__call__` 之前就被取消時不會拿，
       不會漏，審查 A6）。
-    - 收到 `http.disconnect` 或回應被取消：設取消旗標，再**等工作執行緒做完**（閘門停止要字、記帳、
-      改 run）才結束；不會留下還在跑的執行緒。
+    - 收到 `http.disconnect`、送東西失敗或回應被取消：設取消旗標、收掉等斷線與保持連線的工作，再
+      **等工作執行緒做完**（閘門停止要字、記帳、改 run）才結束；不會留下還在跑的執行緒。
     - `produce` 丟了非預期的例外：只送 `error`（`internal_error`，不帶訊息），日誌只記類別。
     - 很久（`keep_alive_seconds`）沒有送東西時送 SSE 的註解行。
     """
@@ -365,29 +371,39 @@ class QaEventStreamResponse(StreamingResponse):
             channel.emit(QaErrorEvent.for_code(ErrorCode.INTERNAL_ERROR))
 
     async def _serve(self, receive: Receive, channel: _Channel, finished: anyio.Event) -> None:
-        """工作執行緒做完、或瀏覽器離開時回來；期間很久沒有送東西就送註解行。"""
+        """工作執行緒做完、瀏覽器離開或送東西失敗時回來；期間很久沒有送東西就送註解行。
+
+        `channel.leave()`（收到斷線、送事件或註解行失敗）會取消這一組；每個迴圈每一圈都有等待點。
+        """
         async with anyio.create_task_group() as group:
 
             async def watch_disconnect() -> None:
                 while True:
                     message = await receive()
                     if message["type"] == "http.disconnect":
-                        channel.leave()
-                        group.cancel_scope.cancel()
+                        channel.leave()  # 連這一組一起取消
                         return
 
             async def keep_alive() -> None:
                 while True:
                     idle = anyio.current_time() - channel.last_sent
                     if idle >= self._keep_alive:
-                        await channel.deliver(KEEP_ALIVE)
+                        if not await channel.deliver(KEEP_ALIVE):
+                            # 瀏覽器已經離開或送失敗：不再送。不能回頭再試——`deliver` 看到旗標
+                            # 就直接回 False、中間沒有等待點，會變成卡住整個事件迴圈的空轉
+                            # （審查 N1）。
+                            return
                         continue
                     await anyio.sleep(self._keep_alive - idle)
 
-            group.start_soon(watch_disconnect)
-            group.start_soon(keep_alive)
-            await finished.wait()
-            group.cancel_scope.cancel()
+            channel.serving = group.cancel_scope
+            try:
+                group.start_soon(watch_disconnect)
+                group.start_soon(keep_alive)
+                await finished.wait()
+                group.cancel_scope.cancel()
+            finally:
+                channel.serving = None
 
 
 async def _no_body() -> Any:

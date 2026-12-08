@@ -450,11 +450,17 @@ class _QaStream:
                 return None
             return self._done(QaCompleted(answer, None, None), no_abstract)
 
-        if not self.send(QaStatusEvent(code="composing")):
-            return None
         references = {item.number: item.paper_id for item in candidates.references()}
         self.citations = CitationFilter(references)
-        if not self.still_connected():
+        if not self.send(QaStatusEvent(code="composing")) or not self.still_connected():
+            # 檢索完、交給閘門之前就離開：不建 run、不呼叫；照樣記一筆「問答：結束」（審查 O3）。
+            self._finished_log(
+                None,
+                facts,
+                called=False,
+                candidates=candidates,
+                reason=ErrorCode.QA_CLIENT_DISCONNECTED,
+            )
             return None
 
         job = run_qa_answer_job(
