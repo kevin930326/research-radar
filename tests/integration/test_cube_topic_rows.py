@@ -328,8 +328,9 @@ def test_only_the_current_abstract_decides_whether_labels_are_public(
 def test_the_pair_query_uses_c_collation(
     database: Database, history_seeded: dict[str, uuid.UUID]
 ) -> None:
-    # SQL 少了 COLLATE "C" 時，資料庫照 en_US 會給 (ea, e_z)，CountedPairCell 建不起來
-    # （丟 ValueError）。
+    # 測試資料庫是 en_US。WHERE 的比較少了 COLLATE "C"：組合變成 (ea, e_z)，CountedPairCell
+    # 建不起來（丟 ValueError）。ORDER BY 少了 COLLATE "C"：組合內容對，但 (a, ea) 排到
+    # (a, e_z) 前面，最後的斷言失敗。
     viewer = MemberViewer(member_id=uuid.uuid4(), is_admin=False)
     with database.read_only_snapshot_transaction() as connection:
         cells = list_cube_topic_pair_counts(viewer, connection)
