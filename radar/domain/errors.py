@@ -142,6 +142,14 @@ class ErrorCode(StrEnum):
     # 原文的向量重查一次（Codex 複查 H2'）
     QUERY_TRANSLATE_BOTH_QUERY_TIMEOUT = "query_translate_both_query_timeout"
 
+    # 問答（`radar/domain/qa.py`、`llm_gateway.run_qa_answer_job`，Story 5.1、ADR-0071）：模型輸出
+    # 當使用者輸入驗。記在 `derivation_run.failure_reason`（帳照記）。
+    # 第一行不是四個路由標記之一（空的、只有換行、太長、大小寫或全形不對、多了別的字都算）
+    QA_ROUTE_INVALID = "qa_route_invalid"
+    QA_ANSWER_EMPTY = "qa_answer_empty"  # 第一行是 answer，後面卻沒有任何文字
+    # 回答裡有控制字元、落單的代理字元或看不見的格式字元（換行與 tab 除外）
+    QA_ANSWER_INVALID_CHARACTER = "qa_answer_invalid_character"
+
     # Batch 送出（`radar/services/llm_batches.py`，Story 2.9、ADR-0041）
     # 送出前重建請求，和規劃時記的 run 鍵對不上（摘要、prompt 版本、模型或設定版本變了，或論文
     # 沒了）：那筆 run 改 failed、不送（`derivation_run.failure_reason`）；整批都對不上時批次

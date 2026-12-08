@@ -8,6 +8,7 @@ LLM 工作的 prompt 檔（AD-8、ADR-0009 第 3 步、ADR-0030）。目前的�
 | `classify` | v2 | `ClassificationOutput` | 主題與方法分類（Story 2.5、ADR-0033；v2 換成分類表第 2 版的清單：主題 19 個、方法 9 個）；分類清單寫死在模板裡，要和 `config/taxonomy.yaml` 一字不差（`tests/unit/test_classify_prompt.py`）；清單外的標籤由 `radar/domain/validators/classification.py` 丟掉並計數 |
 | `extract_model` | v3 | `ResearchModelOutput` | 研究模型擷取（Story 2.6、ADR-0034；v2 改規則 5 的量級寫法與規則 7 的結果原文，ADR-0039；v3 規則 3 的 `label_zh` 加台灣慣用說法）；情境值清單寫死在模板裡，要和 `config/context_values.yaml` 一字不差（`tests/unit/test_extract_model_prompt.py`）；內容的驗證在 `radar/domain/validators/research_model.py` |
 | `query_translate` | v1 | （一般文字） | 中文查詢翻成英文的學術檢索用語（epic-4g、ADR-0068）；只輸出一行，查詢字由閘門包成 `<document type="query">…</document>`；輸出的驗證在 `radar/domain/query_translation.py`（只取第一行、長度、控制字元、要大部分是拉丁字母） |
+| `qa_answer` | v1 | （一般文字） | 問答（Story 5.1、ADR-0071）：第一行只寫路由標記（`answer`、`not_found`、`count_redirect [主題 key]`、`research_question`），`answer` 之後是每個說法後面寫 `[n]` 的回答；論文由閘門包成 `<document type="abstract|hypothesis" number="n">…</document>`、問題包成 `<document type="query">…</document>`；主題清單寫死在模板裡，要和 `config/taxonomy.yaml` 一字不差（`tests/unit/test_qa_prompt.py`）；輸出的解析在 `radar/domain/qa.py` |
 
 prompt 的範例一律用自己編的假論文或假查詢（不取自評估的測試組，不放 DOI、網址）。
 

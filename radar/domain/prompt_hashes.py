@@ -16,7 +16,7 @@
 v2 換成分類表第 2 版的清單）、
 `extract_model` v3（Story 2.6、ADR-0034；v2 改規則 5 的量級寫法與規則 7 的結果原文，0-A、
 ADR-0039；v3 的 label_zh 加台灣慣用說法）、`query_translate` v1（epic-4g、ADR-0068；一般文字、
-沒有 schema）。
+沒有 schema）、`qa_answer` v1（Story 5.1、ADR-0071；一般文字、沒有 schema，第一行是路由標記）。
 """
 
 # 工作代碼 → 目前用的版本。
@@ -25,6 +25,7 @@ CURRENT_PROMPT_VERSIONS: dict[str, int] = {
     "classify": 2,
     "extract_model": 3,
     "query_translate": 1,
+    "qa_answer": 1,
 }
 
 # 工作代碼 → 版本 → (整個 prompt 檔的 SHA-256, 凍結的輸出 schema 字串的 SHA-256)；
@@ -70,5 +71,8 @@ PROMPT_FILE_HASHES: dict[str, dict[int, tuple[str, str | None]]] = {
     },
     "query_translate": {
         1: ("5654836be9c2527b51ddaa169cd123bfa0294d0aad4e520f71432bba611d86b2", None),
+    },
+    "qa_answer": {
+        1: ("596ed8629da4dc2425df9e0dcc7146841f5d353c810de27e10a7e7db64f34a1d", None),
     },
 }
