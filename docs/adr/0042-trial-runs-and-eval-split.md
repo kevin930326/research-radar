@@ -1,6 +1,6 @@
 # ADR-0042：只對指定的論文跑 AI（`radar runs trial`）與調整組／測試組切分
 
-- 狀態：提議
+- 狀態：已接受（PR #77 合併）
 - 日期：2026-11-16
 - 對應：Story 2.10；AR-62（全庫前先看 20 篇、改提示詞後並排看）；PRD FR-41「切分」（R9：用正規化後 DOI 的雜湊固定切分）、PRD 待確認第 12 項；AD-8（閘門是唯一呼叫模型的地方）、AD-30（`plan_for`）；ADR-0009、ADR-0030（閘門、`should_run`、接續）、ADR-0031（預算、熔斷、`radar costs`）、ADR-0041（`llm_job`、保守上限 `max_call_cost`）
 
