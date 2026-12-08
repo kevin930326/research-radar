@@ -23,7 +23,7 @@
   路徑；`retrieve` 只記長度與有沒有中文）。
 - 這裡只做形狀轉換（論文列用 `domain/contracts.PaperRow`），條件的驗證在
   `domain/paper_list.parse_paper_list_filters`，看不看得到在 repo 的查詢裡。
-- `GET /api/v1/cube`：計數方塊（Story 3.15、ADR-0062）：`total` 與 `with_abstract` 的計數、
+- `GET /api/v1/cube`：計數方塊（Story 3.15、9.2、ADR-0062、ADR-0074）：六種列的計數、
   `params`、`snapshot`，只有計數、不給比例（AD-19）。要登入（沒登入 401），帶 `no-store`；內容是
   實驗室看得到的算數論文的篇數，每位成員看到的一樣，所以不比對 `X-Radar-Expected-Member`。和論文
   清單裝在一起：計數方塊的每一格都要能用論文清單查出相同篇數（AD-19「點得回去」）。
@@ -405,9 +405,10 @@ def install_paper_list_routes(
 
     @router.get("/cube")
     def cube(request: Request, response: Response) -> CubeResponse:
-        """計數方塊：每本追蹤期刊每一年算數的論文篇數（`total`）與其中有摘要的篇數
-        （`with_abstract`），加上規則用到的設定值（`params`）與目前已發佈的快照（還沒有是 null）。
-        只有計數，比例由前端算。沒登入 401。"""
+        """計數方塊：每本追蹤期刊每一年算數的論文篇數（`total`）、其中有摘要的篇數
+        （`with_abstract`）、還沒分類的篇數（`pending_classification`）、每個主題（`topic`）、
+        每兩個主題的組合（`topic_pair`）、每個方法（`method`）的篇數，加上規則用到的設定值
+        （`params`）與目前已發佈的快照（還沒有是 null）。只有計數，比例由前端算。沒登入 401。"""
         member = current_member(request, auth_routes)
         found = routes.load_cube(member.viewer)
         response.headers.update(NO_STORE)

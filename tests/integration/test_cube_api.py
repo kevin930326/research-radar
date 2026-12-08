@@ -2,6 +2,9 @@
 
 - 成員版 `GET /api/v1/cube` 和同一份資料匯出的示範站 `cube.json` 的計數與 `params` 一樣（兩邊同一個
   查詢、同一個形狀），快照編號也一樣；60 篇的範例資料合計 60 篇、其中 51 篇有摘要。
+- 主題類四種列（`pending_classification`、`topic`、`topic_pair`、`method`，Story 9.2、ADR-0074）：
+  示範站只算分類標籤公開的論文；成員版扣掉標籤不公開的那幾篇（測試自己用 SQL 找、自己算它們佔的
+  列）之後，和示範站逐列相等，而且範例資料裡至少有一列兩邊真的不同。
 - 還沒有已發佈的快照：`snapshot` 是 null、`rows` 是空的。
 - 沒登入、停用（移出允許名單）的成員、不是成員（沒有這個 session）都是 401 `not_authenticated`、
   `no-store`，而且沒有讀計數。
@@ -12,6 +15,7 @@
 
 import json
 import uuid
+from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,7 +27,13 @@ from fastapi.testclient import TestClient
 from radar.adapters.fake.login import pick_member_identity
 from radar.domain.auth_settings import AuthSettings, Environment
 from radar.domain.contracts import CubeResponse
-from radar.domain.demo_export import CUBE_FILE, PREVIEW_DIR, data_file_path
+from radar.domain.demo_export import (
+    CUBE_FILE,
+    DEMO_LABEL_ABSTRACT_SOURCES,
+    PREVIEW_DIR,
+    data_file_path,
+)
+from radar.domain.taxonomy import UNCLASSIFIED
 from radar.domain.viewer import MemberViewer, SystemViewer
 from radar.entrypoints.api.app import create_app
 from radar.entrypoints.api.auth import SESSION_COOKIE, build_auth_routes
@@ -98,6 +108,58 @@ def _cube(client: TestClient, token: str | None) -> Any:
     return client.get("/api/v1/cube", headers=headers)
 
 
+# 每一格都有、兩邊整份相等的兩種列；其餘四種是主題類（示範站只算分類標籤公開的論文）。
+BASE_DIMS = frozenset({"total", "with_abstract"})
+
+
+def _base_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [row for row in rows if row["dim"] in BASE_DIMS]
+
+
+def _topic_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [row for row in rows if row["dim"] not in BASE_DIMS]
+
+
+def _row_key(row: dict[str, Any]) -> tuple[str, int, str, str | None, str | None]:
+    return (row["journal"], row["year"], row["dim"], row["key_a"], row["key_b"])
+
+
+def _hidden_label_rows(db: TestDatabase) -> Counter[tuple[str, int, str, str | None, str | None]]:
+    """分類標籤不公開的算數論文（目前的摘要來源不在 `DEMO_LABEL_ABSTRACT_SOURCES`）在成員版主題類
+    列裡佔的篇數。測試自己從 view 讀、自己展開，不經過 `repo/stats.py`。"""
+    keys = {journal.issn_l: journal.key for journal in demo_setup().journals.journals}
+    sources = sorted(source.value for source in DEMO_LABEL_ABSTRACT_SOURCES)
+    papers = execute(
+        db,
+        "SELECT c.id, c.journal_issn_l, c.publication_year FROM counted_paper AS c"
+        " JOIN paper_abstract AS a ON a.paper_id = c.id AND a.is_current"
+        " WHERE NOT a.source = ANY(%s)",
+        sources,
+    )
+    hidden: Counter[tuple[str, int, str, str | None, str | None]] = Counter()
+    for paper_id, issn_l, year in papers:
+        fields = dict(
+            execute(
+                db,
+                "SELECT field, keys FROM effective_classification WHERE paper_id = %s",
+                paper_id,
+            )
+        )
+        journal = keys[issn_l]
+        topics = sorted(set(fields.get("topic") or []))
+        for key in topics:
+            hidden[(journal, year, "topic", key, None)] += 1
+        for key in sorted(set(fields.get("method") or [])):
+            hidden[(journal, year, "method", key, None)] += 1
+        paired = [key for key in topics if key != UNCLASSIFIED]
+        for position, key_a in enumerate(paired):
+            for key_b in paired[position + 1 :]:
+                hidden[(journal, year, "topic_pair", key_a, key_b)] += 1
+        if not topics:
+            hidden[(journal, year, "pending_classification", None, None)] += 1
+    return hidden
+
+
 def test_member_cube_matches_the_demo_cube(
     db: TestDatabase, database: Database, tmp_path: Path
 ) -> None:
@@ -118,11 +180,46 @@ def test_member_cube_matches_the_demo_cube(
     assert response.status_code == 200, response.text
     assert response.headers["cache-control"] == "no-store"
     member = response.json()
-    assert member["rows"] == demo["rows"]
+    assert _base_rows(member["rows"]) == _base_rows(demo["rows"])
     assert member["params"] == demo["params"]
     assert member["snapshot"] == demo["snapshot"] == {"number": 2, "as_of": "2026-11-16T03:00:00Z"}
     assert sum(row["n"] for row in member["rows"] if row["dim"] == "total") == 60
     assert sum(row["n"] for row in member["rows"] if row["dim"] == "with_abstract") == 51
+
+
+def test_member_topic_rows_without_hidden_labels_match_the_demo_row_by_row(
+    db: TestDatabase, database: Database, tmp_path: Path
+) -> None:
+    snapshots = publish_snapshots(db)
+    seed_papers(db, database, preview_specs(), snapshots=snapshots)
+    run = queue_demo_export(SYSTEM, database)
+    result = run_demo_export(
+        SYSTEM, database, demo_setup(), run.id, tmp_path, clock=lambda: EXPORTED_AT
+    )
+    assert result is not None
+    demo = json.loads(
+        (tmp_path / PREVIEW_DIR / data_file_path(result.export_id, CUBE_FILE)).read_bytes()
+    )
+    client, token = _client(database)
+    member = _cube(client, token).json()
+    hidden = _hidden_label_rows(db)
+
+    # 成員版的每一列扣掉標籤不公開的那幾篇；扣到 0 的列示範站不列（0 篇不產生列）。
+    expected = [
+        {**row, "n": row["n"] - hidden[_row_key(row)]}
+        for row in _topic_rows(member["rows"])
+        if row["n"] - hidden[_row_key(row)] > 0
+    ]
+    member_keys = {_row_key(row) for row in _topic_rows(member["rows"])}
+
+    assert {"pending_classification", "topic", "topic_pair", "method"} <= {
+        row["dim"] for row in member["rows"]
+    }
+    assert set(hidden) <= member_keys  # 扣的每一列成員版都有（不是扣了不存在的列）
+    assert _topic_rows(demo["rows"]) == expected
+    # 排除真的有被測到：至少有一列兩邊的數字不同。
+    assert any(hidden[_row_key(row)] > 0 for row in _topic_rows(member["rows"]))
+    assert _topic_rows(demo["rows"]) != _topic_rows(member["rows"])
 
 
 def test_no_published_snapshot_yet(database: Database) -> None:

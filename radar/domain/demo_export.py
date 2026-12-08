@@ -65,6 +65,7 @@ from radar.domain.contracts import (
 from radar.domain.papers import AbstractSource
 from radar.domain.policy import PublisherExclusions
 from radar.domain.snapshot import DATA_TIMEZONE
+from radar.domain.taxonomy import UNCLASSIFIED
 
 # --- 目錄與檔名 ---------------------------------------------------------------------------------
 
@@ -736,17 +737,26 @@ class DemoTaxonomy(BaseModel):
     names: DisplayNames
 
 
-# 示範站的計數方塊只有這兩種列（Story 1.10 的定義；ADR-0062）。
-_DEMO_CUBE_DIMS: Final = (CubeDim.TOTAL, CubeDim.WITH_ABSTRACT)
-_DEMO_CUBE_DIM_VALUES: Final = frozenset(dim.value for dim in _DEMO_CUBE_DIMS)
+# 示範站的計數方塊：每一格一定有 total、with_abstract 兩種列（Story 1.10 的定義；ADR-0062），另外
+# 可以有主題類的四種列（Story 9.2、ADR-0074：只算分類標籤公開的論文；篇數都大於 0、不超過那一格的
+# `total`）。
+_DEMO_CUBE_KEYED_DIMS: Final = frozenset(
+    {CubeDim.PENDING_CLASSIFICATION, CubeDim.TOPIC, CubeDim.TOPIC_PAIR, CubeDim.METHOD}
+)
+_DEMO_CUBE_KNOWN_DIM_VALUES: Final = frozenset(dim.value for dim in CubeDim)
+# 一列在一格裡的身分：（種類, key_a, key_b）。
+_RowKey = tuple[str, str | None, str | None]
 
 
 class DemoCube(BaseModel):
-    """`cube.json`：計數方塊（Story 3.15、AD-19、ADR-0062），和成員版 `CubeResponse` 同一個形狀，
-    多 `export_id`。只有計數、不給比例；比例由前端的 `web/src/stats/` 算。
+    """`cube.json`：計數方塊（Story 3.15、9.2、AD-19、ADR-0062、ADR-0074），和成員版 `CubeResponse`
+    同一個形狀，多 `export_id`。只有計數、不給比例；比例由前端的 `web/src/stats/` 算。
 
     - `rows`：每個有論文的（期刊, 年份）剛好一列 `total`（大於 0）與一列 `with_abstract`（不超過
-      `total`），沒有其他種類的列，不重複。
+      `total`）；另外可以有 `pending_classification`、`topic`、`topic_pair`、`method`（只算分類
+      標籤公開的論文）。同一格的同一列（種類加 key）不重複；主題類的列篇數大於 0、不超過那一格的
+      `total`，而且那一格一定有 `total`；`topic_pair` 的兩個主題都不是 `unclassified`（`key_a`
+      排在 `key_b` 前面由 `CubeRow` 檢查），篇數不超過兩個主題各自的 `topic` 列（兩列都要有）。
     - `params`：規則用到的設定值（`TrendParams`）。
     """
 
@@ -759,21 +769,36 @@ class DemoCube(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> Self:
-        counts: dict[tuple[str, int], dict[CubeDim, int]] = {}
+        counts: dict[tuple[str, int], dict[_RowKey, int]] = {}
         for row in self.rows:
-            if row.dim not in _DEMO_CUBE_DIMS:
-                raise ValueError("cube.json 只有 total 與 with_abstract 兩種列")
             cell = counts.setdefault((row.journal, row.year), {})
-            if row.dim in cell:
+            key = (row.dim.value, row.key_a, row.key_b)
+            if key in cell:
                 raise ValueError("同一個期刊、年份的同一種列不能重複")
-            cell[row.dim] = row.n
+            if row.dim in _DEMO_CUBE_KEYED_DIMS and row.n == 0:
+                raise ValueError("主題、方法、主題組合、還沒分類的列篇數要大於 0")
+            if row.dim is CubeDim.TOPIC_PAIR and UNCLASSIFIED in (row.key_a, row.key_b):
+                raise ValueError("主題組合不含 unclassified")
+            cell[key] = row.n
+        total_key: _RowKey = (CubeDim.TOTAL.value, None, None)
+        abstract_key: _RowKey = (CubeDim.WITH_ABSTRACT.value, None, None)
         for cell in counts.values():
-            if set(cell) != set(_DEMO_CUBE_DIMS):
+            if total_key not in cell or abstract_key not in cell:
                 raise ValueError("每個期刊、年份都要有 total 與 with_abstract")
-            if cell[CubeDim.TOTAL] == 0:
+            total = cell[total_key]
+            if total == 0:
                 raise ValueError("沒有論文的期刊、年份不列")
-            if cell[CubeDim.WITH_ABSTRACT] > cell[CubeDim.TOTAL]:
+            if cell[abstract_key] > total:
                 raise ValueError("with_abstract 不能比 total 多")
+            for (dim, key_a, key_b), n in cell.items():
+                if dim in (total_key[0], abstract_key[0]):
+                    continue
+                if n > total:
+                    raise ValueError(f"{dim} 的篇數不能比 total 多")
+                if dim == CubeDim.TOPIC_PAIR.value:
+                    topics = [cell.get((CubeDim.TOPIC.value, key, None)) for key in (key_a, key_b)]
+                    if any(topic is None or n > topic for topic in topics):
+                        raise ValueError("主題組合的篇數不能比兩個主題各自的篇數多")
         return self
 
 
@@ -918,6 +943,8 @@ def model_for_path(path: str) -> type[BaseModel] | None:
 DEMO_OPENAPI_TITLE: Final = "Research Radar 示範站資料檔"
 # 資料檔格式的版本：改了任何一個白名單模型的形狀就加一。
 # 2：加了 `cube.json`（Story 3.15）。
+# （Story 9.2 的 `cube.json` 多了 `pending_classification`、`topic`、`topic_pair`、`method` 四種列：
+# 列的形狀（`CubeRow`）與檔案的欄位都沒變，只是列的種類變多，所以不加一；ADR-0074。）
 DEMO_FORMAT_VERSION: Final = "2"
 
 
@@ -1147,6 +1174,11 @@ def check_demo_files(
        索引有的格子 `cube.json` 都有、反過來也是（`cube.json` 多一格也失敗，就算那格是 0 篇）；
        每一格剛好一列 `total`、一列 `with_abstract`，重複的列、其他種類的列、不是整數（含布林）或
        負的篇數都失敗；兩個檔的快照編號與匯出編號相同。直接看 JSON，不經過模型（`_cube_problems`）。
+       主題類的四種列（Story 9.2、ADR-0074）也逐列重算：只看索引裡分類標籤公開的論文
+       （`classification_state` 不是 null；是 null 的＝標籤不公開，不算主題也不算還沒分類）——
+       `topic`、`method` 是 `topics`／`methods` 有那個 key 的篇數，`topic_pair` 是同時有兩個主題
+       （都不是 `unclassified`）的篇數，`pending_classification` 是 `topics` 是 null 或空的篇數；
+       0 篇的不列。只有一邊有的列也算不同。
        失敗原因裡的期刊只印 `journal_keys`（設定檔的期刊代號）裡有的，其他的只印第幾格，不回顯檔裡
        的值。
     8. `manifest.json` 列的檔和實際要寫的檔（`manifest.json` 以外）剛好是同一批：列了卻沒有、認得的
@@ -1218,14 +1250,16 @@ def _cube_problems(files: Mapping[str, bytes], journal_keys: frozenset[str]) -> 
             if cube.get(key) != index.get(key):
                 problems.append(f"{cube_path}：{key} 和 {PAPERS_INDEX_FILE} 不同")
         expected = _index_cells(index)
-        found = _cube_cells(cube)
-        if expected is None or isinstance(found, str):
-            reason = "欄位的形狀不對" if expected is None else found
+        parsed = _cube_cells(cube)
+        if expected is None or isinstance(parsed, str):
+            reason = "欄位的形狀不對" if expected is None else parsed
             problems.append(f"{cube_path}：無法和 {PAPERS_INDEX_FILE} 對照重算（{reason}）")
             continue
+        expected_cells, expected_keyed = expected
+        found, found_keyed = parsed
         # 雙向核對：只有一邊有的格子也算不同（就算那格是 0 篇），不拿 0 補缺的那一邊。
-        for position, cell in enumerate(sorted(set(expected) | set(found)), start=1):
-            want = expected.get(cell)
+        for position, cell in enumerate(sorted(set(expected_cells) | set(found)), start=1):
+            want = expected_cells.get(cell)
             got = found.get(cell)
             if want == got:
                 continue
@@ -1245,6 +1279,9 @@ def _cube_problems(files: Mapping[str, bytes], journal_keys: frozenset[str]) -> 
             problems.append(
                 f"{cube_path}：{where} {year} 的計數和 {PAPERS_INDEX_FILE} 重算的不同（{detail}）"
             )
+        problems.extend(
+            _keyed_problems(cube_path, expected_keyed, found_keyed, journal_keys=journal_keys)
+        )
         index_ids = index.get("id")
         total = sum(count for count, _ in found.values())
         if isinstance(index_ids, list) and total != len(index_ids):
@@ -1344,62 +1381,181 @@ def _json_object(content: bytes) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _index_cells(index: Mapping[str, Any]) -> dict[_Cell, tuple[int, int]] | None:
-    """索引的（期刊, 年份）→（篇數, 有摘要的篇數）；沒有期刊或年份（null）的論文不算進任何一格。
+# 主題類的一列：（（期刊代號, 年份）, （種類, key_a, key_b））→ 篇數。
+_KeyedCounts = dict[tuple[_Cell, _RowKey], int]
 
-    期刊不是字串也不是 null、年份不是整數（布林不算）也不是 null、`has_abstract` 不是布林時，整份
-    算形狀不對（回傳 None），不默默略過。
+
+def _keyed_problems(
+    cube_path: str,
+    expected: _KeyedCounts,
+    found: _KeyedCounts,
+    *,
+    journal_keys: frozenset[str],
+) -> list[str]:
+    """主題類四種列的逐列核對（雙向：只有一邊有的列也算不同）。原因裡只印種類（認得的那六種之一）、
+    年份、篇數與設定檔的期刊代號；key 是檔裡的值，不印（ADR-0061 的日誌限制）。"""
+    problems: list[str] = []
+    ordered = sorted(
+        set(expected) | set(found),
+        key=lambda item: (item[0], item[1][0], item[1][1] or "", item[1][2] or ""),
+    )
+    for position, item in enumerate(ordered, start=1):
+        want = expected.get(item)
+        got = found.get(item)
+        if want == got:
+            continue
+        (journal, year), (dim, _, _) = item
+        where = journal if journal in journal_keys else f"第 {position} 列（期刊不在設定檔）"
+        if got is None:
+            detail = f"cube.json 沒有這一列，{PAPERS_INDEX_FILE} 有 {want} 篇"
+        elif want is None:
+            detail = f"{PAPERS_INDEX_FILE} 沒有這一列，cube.json 列了 {got} 篇"
+        else:
+            detail = f"{got}／{want}"
+        problems.append(
+            f"{cube_path}：{where} {year} 的 {dim} 列和 {PAPERS_INDEX_FILE} 重算的不同（{detail}）"
+        )
+    return problems
+
+
+def _key_list(value: object) -> frozenset[str] | None:
+    """索引的 `topics`／`methods` 一格：null 或空陣列是沒有 key；不是字串的陣列回 None
+    （形狀不對）。"""
+    if value is None:
+        return frozenset()
+    if not isinstance(value, list) or not all(isinstance(key, str) for key in value):
+        return None
+    return frozenset(value)
+
+
+def _index_cells(
+    index: Mapping[str, Any],
+) -> tuple[dict[_Cell, tuple[int, int]], _KeyedCounts] | None:
+    """索引的（期刊, 年份）→（篇數, 有摘要的篇數），以及主題類四種列的篇數；沒有期刊或年份（null）的
+    論文不算進任何一格。
+
+    主題類只算分類標籤公開的論文（`classification_state` 不是 null，ADR-0074）：`topics` 的每個
+    key 一列 `topic`、每兩個不是 `unclassified` 的主題一列 `topic_pair`（字母順序在前的放
+    `key_a`）、`methods` 的每個 key 一列 `method`；`topics` 是 null 或空的算
+    `pending_classification`。
+
+    期刊不是字串也不是 null、年份不是整數（布林不算）也不是 null、`has_abstract` 不是布林、
+    `classification_state` 不是字串也不是 null、`topics`／`methods` 不是 null 也不是字串陣列時，
+    整份算形狀不對（回傳 None），不默默略過。
     """
     journals, years, abstracts = index.get("journal"), index.get("year"), index.get("has_abstract")
-    if not (isinstance(journals, list) and isinstance(years, list) and isinstance(abstracts, list)):
+    states, topics, methods = (
+        index.get("classification_state"),
+        index.get("topics"),
+        index.get("methods"),
+    )
+    if not (
+        isinstance(journals, list)
+        and isinstance(years, list)
+        and isinstance(abstracts, list)
+        and isinstance(states, list)
+        and isinstance(topics, list)
+        and isinstance(methods, list)
+    ):
         return None
-    if not len(journals) == len(years) == len(abstracts):
+    if len({len(column) for column in (journals, years, abstracts, states, topics, methods)}) != 1:
         return None
     cells: dict[_Cell, tuple[int, int]] = {}
-    for journal, year, has_abstract in zip(journals, years, abstracts, strict=True):
+    keyed: _KeyedCounts = {}
+    for journal, year, has_abstract, state, paper_topics, paper_methods in zip(
+        journals, years, abstracts, states, topics, methods, strict=True
+    ):
         if not isinstance(has_abstract, bool):
             return None
         if journal is not None and not isinstance(journal, str):
             return None
         if year is not None and type(year) is not int:
             return None
+        if state is not None and not isinstance(state, str):
+            return None
+        topic_keys, method_keys = _key_list(paper_topics), _key_list(paper_methods)
+        if topic_keys is None or method_keys is None:
+            return None
         if journal is None or year is None:
             continue
-        total, with_abstract = cells.get((journal, year), (0, 0))
-        cells[(journal, year)] = (total + 1, with_abstract + (1 if has_abstract is True else 0))
-    return cells
+        cell = (journal, year)
+        total, with_abstract = cells.get(cell, (0, 0))
+        cells[cell] = (total + 1, with_abstract + (1 if has_abstract is True else 0))
+        if state is None:
+            continue  # 分類標籤不公開：不算主題、也不算還沒分類
+        rows: list[_RowKey] = [(CubeDim.TOPIC.value, key, None) for key in topic_keys]
+        rows += [(CubeDim.METHOD.value, key, None) for key in method_keys]
+        paired = sorted(key for key in topic_keys if key != UNCLASSIFIED)
+        rows += [
+            (CubeDim.TOPIC_PAIR.value, key_a, key_b)
+            for position, key_a in enumerate(paired)
+            for key_b in paired[position + 1 :]
+        ]
+        if not topic_keys:
+            rows.append((CubeDim.PENDING_CLASSIFICATION.value, None, None))
+        for row in rows:
+            keyed[(cell, row)] = keyed.get((cell, row), 0) + 1
+    return cells, keyed
 
 
-def _cube_cells(cube: Mapping[str, Any]) -> dict[_Cell, tuple[int, int]] | str:
-    """`cube.json` 的（期刊, 年份）→（`total`, `with_abstract`）；形狀不對時回傳原因（不含檔裡的
-    值）。
+# 每一種列的 key：不帶 key 的三種、只有 key_a 的兩種、兩個都有的一種（同 `CubeRow`）。
+_NO_KEY_DIM_VALUES: Final = frozenset(
+    {CubeDim.TOTAL.value, CubeDim.WITH_ABSTRACT.value, CubeDim.PENDING_CLASSIFICATION.value}
+)
+_KEY_A_DIM_VALUES: Final = frozenset({CubeDim.TOPIC.value, CubeDim.METHOD.value})
+
+
+def _row_keys_ok(dim: str, key_a: object, key_b: object) -> bool:
+    if dim in _NO_KEY_DIM_VALUES:
+        return key_a is None and key_b is None
+    if dim in _KEY_A_DIM_VALUES:
+        return isinstance(key_a, str) and key_a != "" and key_b is None
+    return isinstance(key_a, str) and isinstance(key_b, str) and "" < key_a < key_b
+
+
+def _cube_cells(
+    cube: Mapping[str, Any],
+) -> tuple[dict[_Cell, tuple[int, int]], _KeyedCounts] | str:
+    """`cube.json` 的（期刊, 年份）→（`total`, `with_abstract`），以及主題類四種列的篇數；形狀不對時
+    回傳原因（不含檔裡的值）。
 
     和 `DemoCube` 的規則各自檢查一次（這裡不經過模型）：每一格剛好一列 `total`、一列
-    `with_abstract`；其他種類的列、重複的列、缺其中一種列、年份或篇數不是整數（布林不算）、篇數是
-    負的，都算形狀不對。
+    `with_abstract`；認不得的種類、key 的形狀和種類對不上（`topic_pair` 要 `key_a` 排在 `key_b`
+    前面）、重複的列（同一格、同一種、同樣的 key）、缺 `total` 或 `with_abstract`（只有主題類的列也
+    算）、年份或篇數不是整數（布林不算）、篇數是負的，都算形狀不對。
     """
     rows = cube.get("rows")
     if not isinstance(rows, list):
         return "rows 不是陣列"
-    seen: dict[_Cell, dict[str, int]] = {}
+    seen: dict[_Cell, dict[_RowKey, int]] = {}
     for row in rows:
         if not isinstance(row, dict):
             return "有一列不是物件"
         journal, year, dim, n = row.get("journal"), row.get("year"), row.get("dim"), row.get("n")
         if not isinstance(journal, str) or type(year) is not int or type(n) is not int or n < 0:
             return "有一列的期刊、年份或篇數形狀不對"
-        if dim not in _DEMO_CUBE_DIM_VALUES:
-            return "有 total、with_abstract 以外的列"
+        if dim not in _DEMO_CUBE_KNOWN_DIM_VALUES:
+            return "有認不得的種類的列"
+        key_a, key_b = row.get("key_a"), row.get("key_b")
+        if not _row_keys_ok(dim, key_a, key_b):
+            return "有一列的 key 和種類對不上"
         cell = seen.setdefault((journal, year), {})
-        if dim in cell:
+        row_key = (dim, key_a, key_b)
+        if row_key in cell:
             return "同一格的同一種列重複"
-        cell[dim] = n
+        cell[row_key] = n
     cells: dict[_Cell, tuple[int, int]] = {}
+    keyed: _KeyedCounts = {}
+    total_key: _RowKey = (CubeDim.TOTAL.value, None, None)
+    abstract_key: _RowKey = (CubeDim.WITH_ABSTRACT.value, None, None)
     for key, cell in seen.items():
-        if set(cell) != set(_DEMO_CUBE_DIM_VALUES):
+        if total_key not in cell or abstract_key not in cell:
             return "有一格缺 total 或 with_abstract 的列"
-        cells[key] = (cell[CubeDim.TOTAL.value], cell[CubeDim.WITH_ABSTRACT.value])
-    return cells
+        cells[key] = (cell[total_key], cell[abstract_key])
+        for row_key, n in cell.items():
+            if row_key not in (total_key, abstract_key):
+                keyed[(key, row_key)] = n
+    return cells, keyed
 
 
 def _full_content_problems(
