@@ -455,6 +455,8 @@
 - **等鎖上限（`lock_timeout`）**：一句 SQL 排隊等鎖最多等多久，超過就放棄；遷移設 5 秒，免得一直等、把後面的線上讀寫都堵住（ADR-0018 更新段）。
 - **遷移鎖**：每次遷移一開始拿的一把交易級 advisory lock；兩個人同時遷移時，第二個排在後面，等第一個做完再看版本，不會重做同一版（ADR-0018 更新段）。
 - **`current_user`**：PostgreSQL 裡「現在是用哪個角色在執行」；遷移要求它就是擁有者角色 `radar_owner`。
+- **`session_user`**：PostgreSQL 裡「這條連線是用哪個帳號登入的」；`SET ROLE` 改得了 `current_user`、改不了它。遷移要求兩個都是 `radar_owner`。
+- **READ COMMITTED**：PostgreSQL 預設的交易隔離級別，每一句查詢都看得到別人已經 commit 的資料；遷移的連線固定用它，排在遷移鎖後面的第二個遷移才讀得到第一個做完的版本。
 - **超級使用者（superuser）**：資料庫裡什麼都能做的帳號；正式環境的託管資料庫不會給，所以平常的流程不能依賴它。本機的超級使用者是 `postgres`。
 - **擴充套件（extension）**：裝進 PostgreSQL 的附加功能，例如 pgvector、pg_trgm；要先由管理者在資料庫裡建立才能用。
 - **trusted extension**：PostgreSQL 標示「一般擁有者也可以自己安裝」的擴充套件；`pg_trgm` 是，`vector` 不是，所以本專案由管理者建、遷移只檢查。
