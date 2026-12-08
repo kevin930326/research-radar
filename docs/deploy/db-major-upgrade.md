@@ -16,8 +16,9 @@ ADR-0073。試用主機的 db 映像現在是 PostgreSQL 18（`deploy/compose.tr
 
 ## 大綱
 
-1. **先停寫入**：先拿掉排程（`crontab -r`，之後用 `previous/crontab.installed` 裝回），再停 api、worker、
-   cloudflared（db 不要停、不要 `down`、不要刪資料卷）。先停再備份，備份之後才不會有新的寫入漏掉。
+1. **先停寫入**：先把目前的排程存一份（`crontab -l > crontab.before-upgrade`，確認檔案有內容）再拿掉
+   （`crontab -r`），再停 api、worker、cloudflared（db 不要停、不要 `down`、不要刪資料卷）。先停再備份，備份
+   之後才不會有新的寫入漏掉。第 6 步換版後用 `crontab crontab.before-upgrade` 裝回，`crontab -l` 確認。
 2. **備份**：worker 停著，用一次性的容器跑 `radar backup`（預設模式、含成員資料；確切的指令演練時定），確認
    物件儲存的 `backup/` 有新的 `.age` 檔，記下印出的筆數。
 3. **新的資料卷**：compose 檔的 db 換成新大版本的映像，資料卷**換一個新名字**（舊的資料卷原封不動留著，

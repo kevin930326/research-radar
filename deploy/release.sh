@@ -54,7 +54,7 @@ on_error() {
   echo "資料庫沒有自動退回。服務要退回上一版，照 docs/deploy/trial-host.md「退回上一版」做。" >&2
   [[ -z "${previous_tag}" ]] || echo "上一版的 SHA：${previous_tag}" >&2
   [[ -z "${worker_stopped}" ]] \
-    || echo "注意：worker 在第 4 步停掉了、還沒重啟，排程（含每晚備份）都不會跑。處理完上面的錯誤就重跑 release.sh；要退回上一版就照「退回上一版」做，最後用 docker compose ps worker 確認它在跑。" >&2
+    || echo "注意：第 4 步停過 worker（或停到一半），還沒用新版本重啟：worker 可能停著，排程（含每晚備份）就不會跑。先用 docker compose ps worker 看它在不在跑；處理完上面的錯誤就重跑 release.sh，要退回上一版就照「退回上一版」做。" >&2
   [[ -z "${tmp_env}" ]] || rm -f "${tmp_env}"
   exit "${status}"
 }
@@ -91,11 +91,12 @@ compose_new() {
 
 # 從映像名稱讀 PostgreSQL 的大版本，只認兩種完整的寫法（可以帶 docker.io/ 前綴）：pgvector 的映像
 # （pgvector/pgvector:<版本>-pg18-<發行版>）與官方映像（postgres:18、postgres:18.1、postgres:18-trixie）。
-# 別的名稱、別的標籤寫法、帶 digest（@sha256:…）的都讀不出、印空字串，由呼叫的地方停下（多擋一次）。
+# 大版本只認 10 以上（9.x 的大版本是前兩段，這台主機也不會用）。別的名稱、別的標籤寫法、帶 digest
+# （@sha256:…）的都讀不出、印空字串，由呼叫的地方停下（多擋一次）。
 postgres_major() {
-  if [[ "$1" =~ ^(docker\.io/)?pgvector/pgvector:[0-9][0-9.]*-pg([0-9]+)-[a-z0-9]+$ ]]; then
-    echo "${BASH_REMATCH[2]}"
-  elif [[ "$1" =~ ^(docker\.io/)?(library/)?postgres:([0-9]+)(\.[0-9]+)?(-[a-z0-9]+)?$ ]]; then
+  if [[ "$1" =~ ^(docker\.io/)?pgvector/pgvector:[0-9]+(\.[0-9]+)*-pg([1-9][0-9]+)-[a-z0-9]+$ ]]; then
+    echo "${BASH_REMATCH[3]}"
+  elif [[ "$1" =~ ^(docker\.io/)?(library/)?postgres:([1-9][0-9]+)(\.[0-9]+)?(-[a-z0-9]+)?$ ]]; then
     echo "${BASH_REMATCH[3]}"
   fi
 }
@@ -122,8 +123,9 @@ for entry in "${REQUIRED_NAMES[@]}"; do
     else
       pattern="^${name}=[^'[:space:]]"
     fi
-    # 同一個名稱寫了好幾行時 compose 用最後一行，所以看最後一行（前面有值、最後一行空的也擋）。
-    grep -E "^${name}=" "${file}" | tail -n 1 | grep -Eq "${pattern}" \
+    # 同一個名稱寫了好幾行時 compose 用最後一行，所以看最後一行（前面有值、最後一行空的也擋）；行首的
+    # 空白也算同一個名稱。.env.migrate 的最後一行格式不對也擋（第 4 步只讀格式對的那一行，寧可多擋）。
+    grep -E "^[[:space:]]*${name}=" "${file}" | tail -n 1 | sed 's/^[[:space:]]*//' | grep -Eq "${pattern}" \
       || stop_here "${file} 裡沒有 ${name}、它的值是空的，或引號不對（見 trial.env.example）"
   done
 done
@@ -170,13 +172,14 @@ step "第 4 步：停 worker、radar migrate（擁有者角色）"
 worker_was_running=$(compose_new ps --quiet --status running worker)
 worker_stopped=1
 compose_new stop worker
-# `if ! ( … )` 讓子 shell 裡的 set -e 不作用：每一步都自己檢查（讀不到值時下面的格式檢查會擋下），
-# 最後一個指令 radar migrate 的退出碼就是整個子 shell 的退出碼。
+# `if ! ( … )` 讓子 shell 裡的 set -e 不作用，所以讀值與格式檢查都明寫失敗就 exit 1；最後一個指令
+# radar migrate 的退出碼就是整個子 shell 的退出碼。
 if ! (
   # 外層 shell 萬一已經有這個變數，不能沿用（可能指到別的資料庫）。
   unset RADAR_MIGRATION_DATABASE_URL
   # 當文字讀（不用 `.` 執行秘密檔）：取最後一行「名稱='值'」的值。
-  RADAR_MIGRATION_DATABASE_URL=$(sed -n "s/^RADAR_MIGRATION_DATABASE_URL='\(.*\)'\$/\1/p" .env.migrate | tail -n 1)
+  RADAR_MIGRATION_DATABASE_URL=$(sed -n "s/^RADAR_MIGRATION_DATABASE_URL='\(.*\)'\$/\1/p" .env.migrate | tail -n 1) \
+    || { echo "讀不到 .env.migrate 的 RADAR_MIGRATION_DATABASE_URL" >&2; exit 1; }
   export RADAR_MIGRATION_DATABASE_URL
   # 只接受試用 compose 裡的 db、擁有者角色、radar 資料庫（不印值）。
   [[ "${RADAR_MIGRATION_DATABASE_URL:-}" =~ ^postgresql://radar_owner:[^@/]+@db:5432/radar$ ]] || {

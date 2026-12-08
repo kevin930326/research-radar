@@ -49,9 +49,11 @@ class _Stream:
     def __init__(self, data: bytes, *, fail_at_end: bool) -> None:
         self._data = io.BytesIO(data)
         self._fail_at_end = fail_at_end
+        self.delivered = 0
 
     def read(self, size: int = -1, /) -> bytes:
         chunk = self._data.read(size)
+        self.delivered += len(chunk)
         # 資料全部交出去之後、讀到結尾那一次才失敗（像 pg_dump 輸出完才以非 0 結束）。
         if self._fail_at_end and not chunk:
             raise BackupToolError("pg_dump", "失敗（退出碼 1）")
@@ -67,16 +69,19 @@ class _FakeDump:
     def __init__(self, *, fail_at_end: bool = False) -> None:
         self.fail_at_end = fail_at_end
         self.requests: list[DumpRequest] = []
+        self.streams: list[_Stream] = []
 
     @contextmanager
     def __call__(self, request: DumpRequest) -> Iterator[Reader[bytes]]:
         self.requests.append(request)
-        yield _Stream(request.header + FAKE_DUMP, fail_at_end=self.fail_at_end)
+        stream = _Stream(request.header + FAKE_DUMP, fail_at_end=self.fail_at_end)
+        self.streams.append(stream)
+        yield stream
 
 
 @dataclass
 class _OrderedStore(FakeObjectStore):
-    """記下每次存檔當下已經送出的心跳（確認上傳完成之後才送）；`fail_with` 時上傳丟這個例外。"""
+    """記下每次存檔完成當下已經送出的心跳（確認上傳完成之後才送）；`fail_with` 時上傳丟這個例外。"""
 
     beats: list[str] = field(default_factory=list)
     beats_at_upload: list[list[str]] = field(default_factory=list)
@@ -85,8 +90,8 @@ class _OrderedStore(FakeObjectStore):
     def put(self, key: str, data: bytes, *, content_type: str) -> None:
         if self.fail_with is not None:
             raise self.fail_with
-        self.beats_at_upload.append(list(self.beats))
         super().put(key, data, content_type=content_type)
+        self.beats_at_upload.append(list(self.beats))
 
 
 def _backup_parts(
@@ -131,7 +136,7 @@ def test_backup_task_uploads_a_full_backup_then_sends_the_backup_heartbeat(
     assert key.startswith("backup/")
     assert key.endswith("-full.radar-backup.age")
     assert store.objects[key].endswith(FAKE_DUMP)
-    # 存檔的當下還沒送任何心跳；上傳完成之後才送。
+    # 存檔完成的當下還沒送任何心跳；上傳完成之後才送。
     assert store.beats_at_upload == [[]]
     assert _heartbeats(parts) == ["backup"]
 
@@ -146,7 +151,9 @@ def test_backup_task_failing_at_the_end_sends_no_heartbeat_and_leaves_no_object(
     with pytest.raises(BackupToolError):
         _task(parts, BACKUP_DATABASE.name)()
 
-    assert len(dump.requests) == 1
+    # 資料已經交給上傳端（讀到結尾才失敗），但沒有留下物件、沒有送心跳。
+    [stream] = dump.streams
+    assert stream.delivered > len(FAKE_DUMP)
     assert store.objects == {}
     assert _heartbeats(parts) == []
 
@@ -200,8 +207,10 @@ def test_backup_task_store_setup_error_keeps_only_the_error_type(
 def test_backup_task_store_config_error_is_raised_as_is(
     db: TestDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    error = ConfigError(["沒有設定 RADAR_OBJECT_STORE_BUCKET"])
+
     def unset_store(settings: object) -> FakeObjectStore:
-        raise ConfigError(["沒有設定 RADAR_OBJECT_STORE_BUCKET"])
+        raise error
 
     dump = _FakeDump()
     parts = _backup_parts(
@@ -216,7 +225,8 @@ def test_backup_task_store_config_error_is_raised_as_is(
     with pytest.raises(ConfigError) as caught:
         _task(parts, BACKUP_DATABASE.name)()
 
-    assert "RADAR_OBJECT_STORE_BUCKET" in str(caught.value)
+    # 原樣往上丟：就是建物件儲存時丟的那一個（不換成只有類別名稱的錯誤）。
+    assert caught.value is error
     assert dump.requests == []
     assert _heartbeats(parts) == []
 

@@ -36,6 +36,7 @@ LOGGER = " 2>&1 | logger -t radar-cron"
 # 並照那份手冊搬資料：release.sh 會在動任何容器之前擋下大版本不同的換版。
 TRIAL_POSTGRES_MAJOR = 18
 PG18 = "pgvector/pgvector:0.8.7-pg18-trixie"
+BACKUP_URL = "https://hc-ping.example/test-backup"
 
 
 def _cron_commands() -> list[str]:
@@ -229,7 +230,9 @@ def test_release_stops_at_step_1_without_a_heartbeat_url(tmp_path: Path, name: s
     [
         "RADAR_HEARTBEAT_URL_BACKUP=\n",
         # 同一個名稱寫了兩行：compose 用最後一行（空的），前面那一行有值也不算。
-        "RADAR_HEARTBEAT_URL_BACKUP=https://hc-ping.example/test-backup\nRADAR_HEARTBEAT_URL_BACKUP=\n",
+        f"RADAR_HEARTBEAT_URL_BACKUP={BACKUP_URL}\nRADAR_HEARTBEAT_URL_BACKUP=\n",
+        # 最後一行行首有空白也算同一個名稱。
+        f"RADAR_HEARTBEAT_URL_BACKUP={BACKUP_URL}\n RADAR_HEARTBEAT_URL_BACKUP=\n",
     ],
 )
 def test_release_stops_when_the_last_heartbeat_line_is_empty(tmp_path: Path, extra: str) -> None:
@@ -275,6 +278,8 @@ def test_release_stops_before_touching_containers_when_the_db_major_changes(
         (PG18, "postgres:18@sha256:0123456789abcdef"),
         ("postgres:19-alpine-pg18-alternate", PG18),
         (PG18, "registry.example/db:1-pg18-custom"),
+        # 9.x 的大版本是前兩段（9.5、9.6），不認。
+        ("postgres:9.5", "postgres:9.6"),
     ],
 )
 def test_release_stops_when_a_db_major_cannot_be_read(
@@ -344,7 +349,7 @@ def test_release_brings_the_old_worker_back_when_migration_fails(tmp_path: Path)
     assert "已把換版前的 worker 容器開回（沒換版本）" in result.stderr
     assert "有別的連線拿著鎖" in result.stderr
     # 開回了：不再提醒「worker 停著」。
-    assert "worker 在第 4 步停掉了" not in result.stderr
+    assert "第 4 步停過 worker" not in result.stderr
     assert _index(calls, "radar migrate") < _index(calls, " start worker")
     # 開回的是停掉的那個容器（start 不重建），不是用新版本重建（up）。
     assert not any("up --detach --no-build" in call for call in calls)
@@ -356,7 +361,7 @@ def test_release_does_not_start_a_worker_that_was_not_running(tmp_path: Path) ->
 
     assert result.returncode != 0
     assert "換版前 worker 就沒有在跑，沒有開回" in result.stderr
-    assert "worker 在第 4 步停掉了" not in result.stderr
+    assert "第 4 步停過 worker" not in result.stderr
     assert not any(" start worker" in call for call in calls)
 
 
@@ -366,7 +371,7 @@ def test_release_says_how_to_start_the_worker_when_it_cannot_come_back(tmp_path:
     assert result.returncode != 0
     assert "worker 開不回來，請執行：" in result.stderr
     assert "docker compose start worker" in result.stderr
-    assert "worker 在第 4 步停掉了" in result.stderr
+    assert "第 4 步停過 worker" in result.stderr
 
 
 def test_release_warns_that_the_worker_is_stopped_when_stopping_it_fails(tmp_path: Path) -> None:
@@ -374,7 +379,7 @@ def test_release_warns_that_the_worker_is_stopped_when_stopping_it_fails(tmp_pat
 
     assert result.returncode != 0
     assert "第 4 步" in result.stderr
-    assert "worker 在第 4 步停掉了、還沒重啟" in result.stderr
+    assert "第 4 步停過 worker" in result.stderr
     assert not any("radar migrate" in call for call in calls)
     assert (deploy / ".env").read_text(encoding="utf-8") == f"RADAR_IMAGE_TAG={OLD_SHA}\n"
 
@@ -385,7 +390,7 @@ def test_release_warns_that_the_worker_is_stopped_when_restarting_fails(tmp_path
 
     assert result.returncode != 0
     assert "第 6 步" in result.stderr
-    assert "worker 在第 4 步停掉了、還沒重啟" in result.stderr
+    assert "第 4 步停過 worker" in result.stderr
     assert (deploy / ".env").read_text(encoding="utf-8") == f"RADAR_IMAGE_TAG={NEW_SHA}\n"
 
 
@@ -395,4 +400,4 @@ def test_release_does_not_warn_about_the_worker_once_it_is_restarted(tmp_path: P
 
     assert result.returncode != 0
     assert "第 8 步" in result.stderr
-    assert "worker 在第 4 步停掉了" not in result.stderr
+    assert "第 4 步停過 worker" not in result.stderr
