@@ -244,7 +244,7 @@ def retry_stalled_jobs(
     （attempts 加一），回傳重試了幾個。
 
     - `JobSpec.retry_when_stalled` 是 False 的工作不改回排隊，直接改成 failed（例如每晚備份：
-      worker 在備份途中被砍，不在半夜重跑，等下一晚；ADR-0072）。判斷「卡住」只看 worker
+      worker 在備份途中被砍，不在半夜重跑，等下一晚；ADR-0073）。判斷「卡住」只看 worker
       有沒有報到，不看工作跑了多久，所以正常在跑的長工作（worker 還在報到）不會被當成卡住。
 
     - 查出來的清單只是候選：每一筆在改之前都鎖住重新核對（`_LOCK_IF_STILL_STALLED`），

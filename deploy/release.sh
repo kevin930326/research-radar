@@ -15,9 +15,10 @@
 #   容器、不出現在指令列、不印出來。
 # - 映像的標籤只在 migrate 成功之後才寫進 .env；在那之前失敗，.env 不動。
 # - db 的映像換了 PostgreSQL 大版本（或讀不出大版本）就在動任何容器之前停下：新大版本的映像讀不了
-#   舊大版本的資料目錄，db 會起不來（ADR-0072；換大版本照 docs/deploy/db-major-upgrade.md）。
-# - 遷移前先停 worker（舊版的程式不在遷移途中讀寫）；遷移失敗時把同一個 worker 容器（舊版本）開回來。
-#   遷移是單一交易，失敗時結構沒變，舊版 worker 可以照常跑（ADR-0072）。
+#   舊大版本的資料目錄，db 會起不來（ADR-0073；換大版本照 docs/deploy/db-major-upgrade.md）。
+# - 遷移前先停 worker（舊版的程式不在遷移途中讀寫，也不拿著表的鎖讓遷移等）；遷移失敗時把同一個 worker
+#   容器（舊版本）開回來，換版前本來就沒在跑的不開。遷移是單一交易，失敗時結構沒變，舊版 worker 可以照常跑。
+#   遷移等鎖最多約 5 秒（ADR-0018 的更新）：等不到就整個退回、照上面開回 worker（ADR-0073）。
 # -E：函式與子 shell 裡的失敗也會觸發下面的 ERR 處理。
 set -Eeuo pipefail
 
@@ -28,7 +29,7 @@ STEP="開始之前"
 previous_tag=""
 tmp_env=""
 # 每個秘密檔一定要有、而且不能是空值的變數（「檔名:名稱 名稱…」；只檢查名稱與有沒有值，不印值）。
-# 四個排程的心跳網址也是必填（ADR-0072）：排程沒跑或跑失敗時，監看服務才會通知。
+# 四個排程的心跳網址也是必填（ADR-0073）：排程沒跑或跑失敗時，監看服務才會通知。
 REQUIRED_NAMES=(
   ".env.db:POSTGRES_PASSWORD RADAR_OWNER_PASSWORD RADAR_APP_PASSWORD"
   ".env.radar:DATABASE_URL RADAR_ADMIN_EMAIL RADAR_ACCESS_TEAM_DOMAIN RADAR_ACCESS_AUDIENCE RADAR_SITE_ORIGIN RADAR_HEARTBEAT_URL_SWEEP RADAR_HEARTBEAT_URL_WEEKLY_UPDATE RADAR_HEARTBEAT_URL_POLL_BATCHES RADAR_HEARTBEAT_URL_BACKUP"
@@ -81,11 +82,6 @@ compose() {
 # 這一次指定的 SHA 蓋過 .env 與外層 shell 裡的標籤；寫進 .env 是 migrate 成功之後才做。
 compose_new() {
   RADAR_IMAGE_TAG="${SHA}" compose "$@"
-}
-
-# 上一版的標籤（遷移失敗、把舊版 worker 開回來時用）。
-compose_old() {
-  RADAR_IMAGE_TAG="${previous_tag}" compose "$@"
 }
 
 # 從映像名稱讀 PostgreSQL 的大版本：pgvector 的映像（pgvector/pgvector:<版本>-pg18-trixie）或官方
@@ -159,6 +155,8 @@ compose_new up --detach --wait db
 
 step "第 4 步：停 worker、radar migrate（擁有者角色）"
 # 先停 worker：舊版的程式不在遷移途中讀寫（停的是容器，遷移失敗時把同一個容器開回來）。
+# 先記下換版前 worker 有沒有在跑：沒在跑的（第一次部署、Kevin 自己停的）遷移失敗時也不開。
+worker_was_running=$(compose_new ps --quiet --status running worker)
 compose_new stop worker
 if ! (
   # 外層 shell 萬一已經有這個變數，不能沿用（可能指到別的資料庫）。
@@ -173,15 +171,16 @@ if ! (
   }
   compose_new run --rm --no-deps -T -e RADAR_MIGRATION_DATABASE_URL api radar migrate
 ); then
-  # 遷移是單一交易，失敗時結構沒變：把舊版本的 worker 開回來（.env 還是舊版本）。
-  if [[ -z "${previous_tag}" ]]; then
-    worker_note="這是第一次部署，沒有舊版本的 worker 要開回。"
-  elif compose_old start worker; then
-    worker_note="worker 已用舊版本（${previous_tag}）開回。"
+  # 遷移是單一交易，失敗時結構沒變：把剛才停掉的 worker 開回來（.env 還是舊版本）。`start` 只把停著的
+  # 同一個容器開回來、不換映像，所以開回來的仍是換版前的版本。
+  if [[ -z "${worker_was_running}" ]]; then
+    worker_note="換版前 worker 就沒有在跑，沒有開回。"
+  elif compose_new start worker; then
+    worker_note="worker 已用舊版本（${previous_tag:-換版前的版本}）開回。"
   else
     worker_note="worker 開不回來，請執行：cd ${DEPLOY_DIR} && docker compose start worker"
   fi
-  stop_here "radar migrate 沒有完成（或 .env.migrate 的連線字串不對）。${worker_note}"
+  stop_here "radar migrate 沒有完成（或 .env.migrate 的連線字串不對）。${worker_note}看到「遷移等不到鎖」就等別的連線（例如每晚備份）結束，再重跑一次 release.sh。"
 fi
 
 step "第 5 步：把版本寫進 .env"

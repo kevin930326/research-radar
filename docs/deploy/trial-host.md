@@ -342,7 +342,8 @@ cd /opt/research-radar && ( umask 077; for name in RADAR_ADMIN_EMAIL RADAR_OPENA
 
   - 預期看到：每個名稱後面的數字都不是 0；`.env.db` 三個都是 64；`RADAR_BACKUP_AGE_RECIPIENT` 是 62（長很多、
     `age1pq` 開頭的是後量子版的公鑰，程式不收，api 起不來；照 `migrate-mac-to-trial.md` 事前準備第 1 點重產一般版）。
-    不用的選填名稱（例如心跳網址）整行刪掉。
+    不用的選填名稱整行刪掉。四個心跳網址（`RADAR_HEARTBEAT_URL_…`）是**必填**，少一個 `release.sh` 就不換版：
+    照下面「設定心跳監看」拿到網址再補。
   - 出現「格式不對」：那一行貼錯了（可能是單獨貼了一個值），用 `nano` 修掉。這個檢查不會印出那一行的內容。
 - 寫錯了：重開 `nano` 改就好，這一步還沒有任何程式讀這些檔。
 
@@ -464,11 +465,14 @@ compose 的網路這時才建立，所以**再做一次第 3 步的四項 k3s �
   `install -m 600 /opt/research-radar/.env.migrate ~/radar-restore.env`（第 5 步最後照那份的說明刪掉）。
 - 那份第 4 步執行時，api、worker 都還沒起（第 7 步只起了 db），符合「沒有別的程式連著」。
 - 那份第 6 步的 `radar migrate`，由下面第 10 步的 `release.sh` 做；第 7 步（`raw/` 複製到 R2）照做；
-  第 8 步（確認）在第 10 步之後做；第 9 步（Mac 刪真實資料）**第 10 步全部通過之後才做**。
+  第 8 步（確認）在第 10 步之後做；第 9 步（Mac 刪真實資料）**要等試用主機第一次每晚備份成功、而且
+  還原演練過一次才做**（見那份第 9 步、下面「設定心跳監看」；ADR-0073），第 10 步通過還不夠。
 
 ## 第 9 步：建管理者（在主機上）
 
-email 用不顯示的提示輸入一次、放在這個 SSH 視窗的變數裡，不寫進任何檔，也不會留在 shell 歷史。
+email 不寫進 repo。這裡用不顯示的提示輸入一次、放在這個 SSH 視窗的變數裡，不會留在 shell 歷史；
+執行下面兩條時會以參數傳給 `docker compose run`，那幾秒主機上的 `ps` 與臨時容器的設定看得到，和
+`.env.radar` 裡的 `RADAR_ADMIN_EMAIL` 是同一份。
 
 ```sh
 cd /opt/research-radar && read -r -s -p "Kevin 的 email（不會顯示）：" ADMIN_EMAIL && echo
@@ -518,9 +522,10 @@ crontab -l
 crontab /opt/research-radar/crontab && crontab -l | grep --invert-match -e '^#' -e '^[[:space:]]*$' | grep -c 'radar enqueue'
 ```
 
-- 預期看到：`3`（先去掉註解與空行再數，和 `smoke.sh` 第 5 段的比法一樣；直接數會把註解裡的 `radar enqueue`
-  也算進去，印 `4`）。
-- 要退回：`crontab -r`（只有這三行，刪掉就回到沒有排程）。
+- 預期看到：`4`（sweep、weekly-update、poll-batches、backup；先去掉註解與空行再數，和 `smoke.sh` 第 5 段的
+  比法一樣；直接數會把註解裡的 `radar enqueue` 也算進去，印 `5`）。
+- 要退回：`crontab -r`（只有這四行，刪掉就回到沒有排程）。
+- 每一行的輸出都接到系統日誌（`logger -t radar-cron`），看法見下面「設定心跳監看」的「排程的紀錄」。
 
 等到**下一個 15 分鐘整點過後**（例如 10:15 過了），在瀏覽器打開 `https://<公開的主機名稱>`，登入
 Access，然後在開發者工具 → Application（或「儲存空間」）→ Cookies 找到 `CF_Authorization`，複製它的值。
@@ -551,7 +556,7 @@ Access，然後在開發者工具 → Application（或「儲存空間」）→ 
 | 4 | 收到 SIGTERM 時工作做完或放回佇列 | 照表格下面「第 4 項：worker 正常關機」做；工作「做完或放回佇列」的行為由既有的整合測試守著（ADR-0004） |
 | 5 | 日誌只寫 stdout | `docker compose logs --tail 5 api` 看得到日誌；容器裡沒有日誌檔 |
 | 6 | 遷移與排程是獨立的 `radar` 指令，服務啟動時不自動跑 | `release.sh` 第 4 步另外跑 `radar migrate`；排程在 crontab |
-| 7 | 排程只經外部的 `radar enqueue` | `crontab -l` 去掉註解與空行後三行，都是 `radar enqueue` |
+| 7 | 排程只經外部的 `radar enqueue` | `crontab -l` 去掉註解與空行後四行，都是 `radar enqueue`（輸出接 `logger -t radar-cron`） |
 | 8 | CI 每個 commit 建出 amd64 與 arm64 的映像 | `docker buildx imagetools inspect "ghcr.io/kevin930326/research-radar:$SHA"` 列出 `linux/amd64` 與 `linux/arm64` |
 | 9 | 資料庫在叢集外，只靠連線字串 | `DATABASE_URL` 指向 compose 的 `db`，不是 k3s 裡那一個；k3s 沒有動 |
 
@@ -640,6 +645,61 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
 
 ---
 
+## 設定心跳監看（Kevin 手動；Healthchecks.io）
+
+每個排程跑成功才向監看服務報到一次（心跳）；該報到卻沒報到，監看服務寄信通知 Kevin。試用主機上四個心跳網址
+都是必填（ADR-0073）：少一個 `release.sh` 第 1 步就停下、什麼都不動。程式不建也不改監看服務的設定，這一段
+全部由 Kevin 在瀏覽器裡做。網址本身就是通行證：只放進主機的 `.env.radar`，不貼到任何地方（包括對話）。
+
+1. 在 Healthchecks.io 建四個檢查（Kevin 自己的帳號），週期與寬限時間：
+
+   | 檢查名稱 | 週期（Period） | 寬限（Grace） | 對應的設定名稱 |
+   |---|---|---|---|
+   | `backup` | 1 天 | 2 小時 | `RADAR_HEARTBEAT_URL_BACKUP` |
+   | `sweep` | 15 分鐘 | 15 分鐘 | `RADAR_HEARTBEAT_URL_SWEEP` |
+   | `poll-batches` | 15 分鐘 | 15 分鐘 | `RADAR_HEARTBEAT_URL_POLL_BATCHES` |
+   | `weekly-update` | 7 天 | 6 小時 | `RADAR_HEARTBEAT_URL_WEEKLY_UPDATE` |
+
+   - `poll-batches` 在有批次卡在「需要處理」時也不報到（ADR-0004），收到通知時先看 `radar batches` 的狀態。
+   - 帳號記進 FR-46 的帳號與秘密清單：只記「有這個帳號、四個網址放在主機的 `.env.radar`」，不記網址。
+
+2. 把四個網址放進主機的 `.env.radar`（在主機上；用不顯示的提示輸入，和第 5 步同一種寫法）：
+
+   ```sh
+   cd /opt/research-radar && ( umask 077; for name in RADAR_HEARTBEAT_URL_BACKUP RADAR_HEARTBEAT_URL_SWEEP RADAR_HEARTBEAT_URL_POLL_BATCHES RADAR_HEARTBEAT_URL_WEEKLY_UPDATE; do if grep -q "^$name=." .env.radar; then echo "$name 已經有了，跳過"; elif grep -q "^$name=" .env.radar; then echo "$name 那一行的值是空的，用 nano .env.radar 補"; else read -r -s -p "$name（不會顯示）：" value; echo; [ -z "$value" ] || { { [ ! -s .env.radar ] || [ -z "$(tail -c 1 .env.radar)" ] || echo >> .env.radar; } && printf '%s=%s\n' "$name" "$value" >> .env.radar; }; fi; done ) && chmod 600 .env.radar && ls -l .env.radar
+   ```
+
+   - 預期看到：每個名稱問一次，貼上網址按 Enter（畫面不顯示）；最後 `.env.radar` 是 `-rw-------`。
+   - 檢查（只印名稱與長度）：`awk -F= '/^RADAR_HEARTBEAT_URL_/ {print $1, length($0) - length($1) - 1}' .env.radar`，
+     四個名稱都在、長度都不是 0。
+   - 網址要到下一次換版（`release.sh` 會重建 api、worker）才會被讀到；不換版時用
+     `docker compose up -d --no-build --force-recreate api worker` 讓它們重讀設定。
+
+3. **排程的紀錄**：crontab 每一行的輸出都接到 `logger -t radar-cron`，進主機的系統日誌：
+
+   ```sh
+   journalctl -t radar-cron --since "1 hour ago" --no-pager | tail -20
+   ```
+
+   - 預期看到：每 15 分鐘 sweep、poll-batches 各一兩行（`radar enqueue` 印的「已排入」之類）。
+   - 接了 logger 之後，cron 看到的是 logger 的結果：**排程指令本身失敗，cron 不會知道**。失敗要靠「心跳沒到」
+     （Healthchecks.io 寄信）來發現；這裡的紀錄只是讓你回頭看失敗的原因（例如 worker 沒在跑時，
+     `docker compose exec` 會印 `service "worker" is not running`）。
+   - 工作本身做得怎樣（例如備份上傳了哪個鍵、筆數）在 worker 的日誌：`docker compose logs --since 1h worker`。
+
+4. **第一次啟用每晚備份**：換版、裝好新的 crontab 之後，手動觸發一次，確認備份與心跳都通：
+
+   ```sh
+   cd /opt/research-radar && docker compose exec -T worker radar enqueue backup
+   ```
+
+   - 預期看到：`已排入`之類的一行。幾分鐘後 `docker compose logs --since 30m worker | grep 備份完成` 看得到
+     「備份完成」與物件的鍵（`backup/<時間>-full.radar-backup.age`）、論文數；R2 的 `backup/` 多一個檔；
+     Healthchecks.io 的 `backup` 變綠。
+   - 備份跑的期間另開一個視窗貼幾次 `docker stats --no-stream`，記下 worker 最高的 `MEM USAGE`（上限
+     400MiB）。超過 300MiB 就先停下來告訴顧問。
+   - 失敗時：worker 日誌會有「備份失敗」或錯誤類別；備份**不會自動重試**（等下一晚），`backup` 心跳不會到。
+
 ## 之後每次換版（在主機上）
 
 ```sh
@@ -687,9 +747,14 @@ rm -rf incoming && mkdir -p incoming/db-init incoming/db-init-trial && ok=1; for
 ./release.sh "$SHA"
 ```
 
-- 預期看到：第 1～8 步依序跑完，最後 `換版完成：<舊 SHA> → <新 SHA>`。
+- 預期看到：第 1～8 步依序跑完，最後 `換版完成：<舊 SHA> → <新 SHA>`。第 4 步會先停 worker 再遷移
+  （ADR-0073）。
 - 不對的話：畫面會寫「停在第幾步」與上一版的 SHA。重試就重貼這一條（不要再貼上面的備份）；要退回就照下面
   「退回上一版」做。
+  - 看到「遷移等不到鎖」：有別的連線拿著資料表的鎖（例如每晚備份正在跑，台北 02:00 開始）。遷移已經整個
+    退回、worker 已照訊息用舊版本開回，**不用做別的**；等那個連線結束（備份跑完）再重貼這一條。
+  - 看到「db 映像的 PostgreSQL 大版本不同」或「讀不出 db 映像的 PostgreSQL 大版本」：什麼容器都沒動。
+    不要硬換，照 `docs/deploy/db-major-upgrade.md` 找顧問。
 
 `crontab` 這次有改的話（`diff crontab previous/crontab` 有輸出）才貼：
 

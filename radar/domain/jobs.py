@@ -111,7 +111,7 @@ POLL_BATCHES = JobSpec("poll_batches", Queue.AI, schedule="poll-batches", lock="
 # `demo_export` 這把鎖，同時只跑一個。
 RUN_DEMO_EXPORT = JobSpec("run_demo_export", Queue.MAINTENANCE, lock="demo_export")
 
-# 每晚備份（Story 7.5 拆出的那一段、ADR-0051、ADR-0072）：cron 每天台北 02:00 排入
+# 每晚備份（Story 7.5 拆出的那一段、ADR-0051、ADR-0073）：cron 每天台北 02:00 排入
 # `backup_database`，做 `radar backup` 的預設模式（含成員資料，不是 `--shared-only`），
 # 加密串流上傳到物件儲存的 `backup/`，成功才送 `backup` 心跳。帶 `backup` 這把鎖，同時只跑一個；
 # 不重試（工作失敗與 worker 不在了都不重跑，等下一晚、由心跳的「該報到沒報到」通知 Kevin）。

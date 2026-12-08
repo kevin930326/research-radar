@@ -280,7 +280,7 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
             )
 
     def backup_database_job() -> None:
-        # 每晚備份（ADR-0072）：cron 每天台北 02:00 排入。做的就是 `radar backup` 的預設模式（含成員
+        # 每晚備份（ADR-0073）：cron 每天台北 02:00 排入。做的就是 `radar backup` 的預設模式（含成員
         # 資料、不是 --shared-only），用應用程式角色（DATABASE_URL，ADR-0051 決定 1）；pg_dump → age
         # → 物件儲存的 backup/ 全程串流，不把備份放進記憶體或暫存檔。上傳完成才送 backup 心跳；任何
         # 失敗都不送（Kevin 因此收到「該報到沒報到」），也不重試（見登記處）。
@@ -424,7 +424,7 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
     register_job(
         app, POLL_BATCHES, poll_batches_job, max_retries=0, retry_wait=settings.job_retry_wait
     )
-    # 每晚備份不做工作層的重試（ADR-0072）：寧可少一晚，也不要在半夜一直重跑把主機記憶體吃光；
+    # 每晚備份不做工作層的重試（ADR-0073）：寧可少一晚，也不要在半夜一直重跑把主機記憶體吃光；
     # worker 在備份途中不在了也一樣（sweep 照 JobSpec.retry_when_stalled 改成 failed、不重排）。
     # 下一晚的 cron 會再排一次；沒送出的心跳會通知 Kevin。
     register_job(
