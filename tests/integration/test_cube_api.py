@@ -216,6 +216,8 @@ def test_member_topic_rows_without_hidden_labels_match_the_demo_row_by_row(
         row["dim"] for row in member["rows"]
     }
     assert set(hidden) <= member_keys  # 扣的每一列成員版都有（不是扣了不存在的列）
+    # 成員版每一列都不少於要扣的篇數（少算的列扣成負數，不能因為「不大於 0」就被略過）。
+    assert all(row["n"] >= hidden[_row_key(row)] for row in _topic_rows(member["rows"]))
     assert _topic_rows(demo["rows"]) == expected
     # 排除真的有被測到：至少有一列兩邊的數字不同。
     assert any(hidden[_row_key(row)] > 0 for row in _topic_rows(member["rows"]))

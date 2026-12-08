@@ -8,7 +8,8 @@
   沒有分類產出、主題的有效值是空陣列，都算還沒分類；被排除、還沒算進快照的論文不算。
 - 示範站只算分類標籤公開的論文：目前的摘要來自 Semantic Scholar 的兩篇（一篇有主題、一篇還沒分類）
   不算主題、也不算還沒分類，但照樣算進 `total`、`with_abstract`。
-- 每一格的等式（數「有主題的篇數」與「標籤不公開的篇數」用測試自己的 SQL，不經過 `repo/stats.py`）：
+- 每一格的等式（「有主題的篇數」用測試自己的 SQL 數，不經過 `repo/stats.py`；「標籤不公開的篇數」
+  用下面手算的 `HIDDEN`）：
   成員版 `total` ＝ 有主題的 ＋ `pending_classification`；示範站再加標籤不公開的篇數。
 - 列的排序固定（`build_cube_rows` 的說明）。
 """
@@ -71,6 +72,16 @@ SPECS = [
     # 主題的有效值是空陣列（正常流程不會有：AI 與人工修正都至少一個主題；資料庫不擋，所以照
     # 「沒有主題 key」算）。
     PaperSpec("topics_empty", 9, issn_l=ISR, year=2023, topics=()),
+    # 那一格只有它一篇、標籤不公開：示範站的主題、方法列從 1 扣到 0，整列不產生。
+    PaperSpec(
+        "hidden_alone",
+        13,
+        issn_l=ISR,
+        year=2024,
+        abstract=False,
+        s2_abstract=True,
+        topics=("erp",),
+    ),
     PaperSpec("title_only", 10, issn_l=ISR, year=2022, abstract=False, license=None),
     # 不算數的（都有分類）：被排除、還沒算進任何已發佈的快照。
     PaperSpec(
@@ -102,6 +113,10 @@ MEMBER: dict[Cell, int] = {
     ("isr", 2023, "with_abstract", None, None): 2,
     ("isr", 2023, "pending_classification", None, None): 2,
     ("isr", 2023, "method", "survey_sem", None): 1,
+    ("isr", 2024, "total", None, None): 1,
+    ("isr", 2024, "with_abstract", None, None): 1,
+    ("isr", 2024, "topic", "erp", None): 1,
+    ("isr", 2024, "method", "survey_sem", None): 1,
 }
 # 示範站：標籤不公開的 hidden_labels（misq 2023：e_commerce、erp、組合、survey_sem）與
 # hidden_labels_pending（isr 2023：還沒分類）不算主題類；total、with_abstract 照算。
@@ -113,8 +128,11 @@ DEMO: dict[Cell, int] = {
     ("misq", 2023, "method", "survey_sem", None): 4,
     ("isr", 2023, "pending_classification", None, None): 1,
 }
+# hidden_alone（isr 2024）：成員版的主題、方法列在示範站整列不見。
+del DEMO[("isr", 2024, "topic", "erp", None)]
+del DEMO[("isr", 2024, "method", "survey_sem", None)]
 # 每一格「標籤不公開」的篇數（示範站的等式用）。
-HIDDEN = {("misq", 2023): 1, ("isr", 2023): 1}
+HIDDEN = {("misq", 2023): 1, ("isr", 2023): 1, ("isr", 2024): 1}
 
 
 @pytest.fixture

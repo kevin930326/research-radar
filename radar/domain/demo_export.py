@@ -698,6 +698,14 @@ class DemoPapersIndex(BaseModel):
         for position in self.classification_provenance:
             if position is not None and position >= len(self.provenances):
                 raise ValueError("classification_provenance 超出對照表")
+        # `classification_state` 是 null＝標籤不公開（ADR-0061）：同一篇的標籤欄一定也是 null。
+        # 計數方塊的重算靠這一點把它排除在主題類的列之外（ADR-0074），所以在這裡擋，
+        # 不只信組檔的程式。
+        for position, state in enumerate(self.classification_state):
+            if state is None and any(
+                getattr(self, name)[position] is not None for name in _LABEL_COLUMNS
+            ):
+                raise ValueError("classification_state 是 null 的論文不能有標籤欄的值")
         return self
 
 
@@ -714,6 +722,14 @@ _INDEX_COLUMNS: Final = (
     "has_abstract",
     "has_full_content",
     "is_new_this_week",
+)
+# 標籤不公開（`classification_state` 是 null）時一定是 null 的欄。
+_LABEL_COLUMNS: Final = (
+    "classification_provenance",
+    "topics",
+    "methods",
+    "topics_verified",
+    "methods_verified",
 )
 
 
@@ -743,7 +759,9 @@ class DemoTaxonomy(BaseModel):
 _DEMO_CUBE_KEYED_DIMS: Final = frozenset(
     {CubeDim.PENDING_CLASSIFICATION, CubeDim.TOPIC, CubeDim.TOPIC_PAIR, CubeDim.METHOD}
 )
-_DEMO_CUBE_KNOWN_DIM_VALUES: Final = frozenset(dim.value for dim in CubeDim)
+# 示範站收的種類明確列出來（白名單）：`CubeDim` 以後多一種成員版才有的列，示範站不會自動放行。
+_DEMO_CUBE_DIMS: Final = frozenset({CubeDim.TOTAL, CubeDim.WITH_ABSTRACT}) | _DEMO_CUBE_KEYED_DIMS
+_DEMO_CUBE_KNOWN_DIM_VALUES: Final = frozenset(dim.value for dim in _DEMO_CUBE_DIMS)
 # 一列在一格裡的身分：（種類, key_a, key_b）。
 _RowKey = tuple[str, str | None, str | None]
 
@@ -755,8 +773,9 @@ class DemoCube(BaseModel):
     - `rows`：每個有論文的（期刊, 年份）剛好一列 `total`（大於 0）與一列 `with_abstract`（不超過
       `total`）；另外可以有 `pending_classification`、`topic`、`topic_pair`、`method`（只算分類
       標籤公開的論文）。同一格的同一列（種類加 key）不重複；主題類的列篇數大於 0、不超過那一格的
-      `total`，而且那一格一定有 `total`；`topic_pair` 的兩個主題都不是 `unclassified`（`key_a`
-      排在 `key_b` 前面由 `CubeRow` 檢查），篇數不超過兩個主題各自的 `topic` 列（兩列都要有）。
+      `total`，而且那一格一定有 `total`；`pending_classification` 加上任一個 `topic` 不超過
+      `total`；`topic_pair` 的兩個主題都不是 `unclassified`（`key_a` 排在 `key_b` 前面由 `CubeRow`
+      檢查），篇數不超過兩個主題各自的 `topic` 列（兩列都要有）。只收這六種列（`_DEMO_CUBE_DIMS`）。
     - `params`：規則用到的設定值（`TrendParams`）。
     """
 
@@ -773,6 +792,8 @@ class DemoCube(BaseModel):
         for row in self.rows:
             cell = counts.setdefault((row.journal, row.year), {})
             key = (row.dim.value, row.key_a, row.key_b)
+            if row.dim not in _DEMO_CUBE_DIMS:
+                raise ValueError("示範站不收這種列")
             if key in cell:
                 raise ValueError("同一個期刊、年份的同一種列不能重複")
             if row.dim in _DEMO_CUBE_KEYED_DIMS and row.n == 0:
@@ -790,11 +811,16 @@ class DemoCube(BaseModel):
                 raise ValueError("沒有論文的期刊、年份不列")
             if cell[abstract_key] > total:
                 raise ValueError("with_abstract 不能比 total 多")
+            # 還沒分類的論文沒有任何主題，所以和每一個主題的論文都不重疊（方法不算：有方法、
+            # 沒有主題的論文兩邊都算）。
+            pending = cell.get((CubeDim.PENDING_CLASSIFICATION.value, None, None), 0)
             for (dim, key_a, key_b), n in cell.items():
                 if dim in (total_key[0], abstract_key[0]):
                     continue
                 if n > total:
                     raise ValueError(f"{dim} 的篇數不能比 total 多")
+                if dim == CubeDim.TOPIC.value and pending + n > total:
+                    raise ValueError("還沒分類加上任一個主題的篇數不能比 total 多")
                 if dim == CubeDim.TOPIC_PAIR.value:
                     topics = [cell.get((CubeDim.TOPIC.value, key, None)) for key in (key_a, key_b)]
                     if any(topic is None or n > topic for topic in topics):
@@ -1172,7 +1198,7 @@ def check_demo_files(
     4. （計數方塊的部分，Story 3.15）`cube.json` 的每一格用 `papers-index.json` 重算：每個（期刊,
        年份）的 `total` 等於索引裡那一格的篇數、`with_abstract` 等於其中 `has_abstract` 為真的篇數，
        索引有的格子 `cube.json` 都有、反過來也是（`cube.json` 多一格也失敗，就算那格是 0 篇）；
-       每一格剛好一列 `total`、一列 `with_abstract`，重複的列、其他種類的列、不是整數（含布林）或
+       每一格剛好一列 `total`、一列 `with_abstract`，重複的列、不認得種類的列、不是整數（含布林）或
        負的篇數都失敗；兩個檔的快照編號與匯出編號相同。直接看 JSON，不經過模型（`_cube_problems`）。
        主題類的四種列（Story 9.2、ADR-0074）也逐列重算：只看索引裡分類標籤公開的論文
        （`classification_state` 不是 null；是 null 的＝標籤不公開，不算主題也不算還沒分類）——
@@ -1510,7 +1536,9 @@ def _row_keys_ok(dim: str, key_a: object, key_b: object) -> bool:
         return key_a is None and key_b is None
     if dim in _KEY_A_DIM_VALUES:
         return isinstance(key_a, str) and key_a != "" and key_b is None
-    return isinstance(key_a, str) and isinstance(key_b, str) and "" < key_a < key_b
+    if dim == CubeDim.TOPIC_PAIR.value:
+        return isinstance(key_a, str) and isinstance(key_b, str) and "" < key_a < key_b
+    return False
 
 
 def _cube_cells(
@@ -1534,7 +1562,7 @@ def _cube_cells(
         journal, year, dim, n = row.get("journal"), row.get("year"), row.get("dim"), row.get("n")
         if not isinstance(journal, str) or type(year) is not int or type(n) is not int or n < 0:
             return "有一列的期刊、年份或篇數形狀不對"
-        if dim not in _DEMO_CUBE_KNOWN_DIM_VALUES:
+        if not isinstance(dim, str) or dim not in _DEMO_CUBE_KNOWN_DIM_VALUES:
             return "有認不得的種類的列"
         key_a, key_b = row.get("key_a"), row.get("key_b")
         if not _row_keys_ok(dim, key_a, key_b):

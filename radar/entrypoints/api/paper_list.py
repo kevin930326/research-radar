@@ -26,7 +26,8 @@
 - `GET /api/v1/cube`：計數方塊（Story 3.15、9.2、ADR-0062、ADR-0074）：六種列的計數、
   `params`、`snapshot`，只有計數、不給比例（AD-19）。要登入（沒登入 401），帶 `no-store`；內容是
   實驗室看得到的算數論文的篇數，每位成員看到的一樣，所以不比對 `X-Radar-Expected-Member`。和論文
-  清單裝在一起：計數方塊的每一格都要能用論文清單查出相同篇數（AD-19「點得回去」）。
+  清單裝在一起：計數方塊的每一格都要能用論文清單查出相同篇數（AD-19「點得回去」）；
+  `pending_classification` 例外，論文清單沒有「還沒分類」這個條件（ADR-0074 決定 5）。
 - 處理函式的名稱就是 operationId（`list_papers`、`cube`，全站唯一）。一定要在 `mount_web` 之前裝。
 """
 

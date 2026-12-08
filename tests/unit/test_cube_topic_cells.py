@@ -87,6 +87,8 @@ def test_build_cube_rows_puts_the_new_kinds_in_cube_dim_order() -> None:
     # 輸入順序打亂；同一格重複的加總。
     pair_cells = [
         CountedPairCell(MISQ_ISSN, 2020, "erp", "health_it", 1),
+        # key_a 相同、key_b 不同，輸入時 key_b 大的在前：守住第二個 key 的排序。
+        CountedPairCell(MISQ_ISSN, 2020, "e_commerce", "health_it", 4),
         CountedPairCell(MISQ_ISSN, 2020, "e_commerce", "erp", 1),
         CountedPairCell(MISQ_ISSN, 2020, "e_commerce", "erp", 1),
     ]
@@ -106,6 +108,7 @@ def test_build_cube_rows_puts_the_new_kinds_in_cube_dim_order() -> None:
         ("misq", "topic", "e_commerce", None, 2),
         ("misq", "topic", "erp", None, 3),
         ("misq", "topic_pair", "e_commerce", "erp", 2),
+        ("misq", "topic_pair", "e_commerce", "health_it", 4),
         ("misq", "topic_pair", "erp", "health_it", 1),
         ("misq", "method", "survey_sem", None, 2),
         ("isr", "total", None, None, 2),
@@ -199,6 +202,7 @@ def _replace(position: int, row: dict[str, Any]) -> list[dict[str, Any]]:
         [*GOOD_CELL, _row("topic_pair", 1, "erp", "health_it")],
         [*GOOD_CELL, _row("topic", 1, "erp", year=2025)],
         [*GOOD_CELL, _row("pending_classification", 1, year=2025)],
+        _replace(2, _row("pending_classification", 2)),
     ],
     ids=[
         "主題篇數比 total 多",
@@ -212,6 +216,7 @@ def _replace(position: int, row: dict[str, Any]) -> list[dict[str, Any]]:
         "組合的主題沒有 topic 列",
         "有主題卻沒有 total 的格",
         "有還沒分類卻沒有 total 的格",
+        "還沒分類加主題比 total 多",
     ],
 )
 def test_demo_cube_rejects_bad_topic_rows(rows: list[dict[str, Any]]) -> None:
@@ -380,6 +385,8 @@ def test_a_hidden_paper_counted_in_the_index_changes_the_recount() -> None:
             lambda data: data["rows"].append({**_first(data, "topic"), "year": 1999}),
             "有一格缺 total 或 with_abstract 的列",
         ),
+        (lambda data: _first(data, "topic").update(dim=["topic"]), "有認不得的種類的列"),
+        (lambda data: _first(data, "topic").update(dim={"topic": 1}), "有認不得的種類的列"),
     ],
     ids=[
         "topic 帶 key_b",
@@ -388,6 +395,8 @@ def test_a_hidden_paper_counted_in_the_index_changes_the_recount() -> None:
         "還沒分類帶 key",
         "主題列重複",
         "只有主題列的格",
+        "種類是陣列",
+        "種類是物件",
     ],
 )
 def test_topic_row_shapes_fail_the_recount(change: Callable[[Any], None], reason: str) -> None:
@@ -402,10 +411,76 @@ def test_a_planted_key_is_never_echoed() -> None:
     def plant(data: dict[str, Any]) -> None:
         _first(data, "topic")["key_a"] = secret
 
-    problems = _cube_problems(_edit(_files(), CUBE, plant))
+    edited = _edit(_files(), CUBE, plant)
+    problems = _cube_problems(edited)
 
-    assert problems
+    assert _recount_only(edited)  # 重算這條路真的有走到
     assert all(secret not in problem for problem in problems)
+
+
+def test_a_planted_key_in_the_index_is_never_echoed() -> None:
+    secret = "secret_member_note"
+
+    def plant(data: dict[str, Any]) -> None:
+        position = data["topics"].index(next(t for t in data["topics"] if t))
+        data["topics"][position] = [*data["topics"][position], secret]
+        data["methods"][position] = [secret]
+
+    edited = _edit(_files(), INDEX, plant)
+
+    assert _recount_only(edited)
+    assert all(secret not in problem for problem in _cube_problems(edited))
+
+
+def _public_position(data: dict[str, Any], match: Callable[[Any], bool]) -> int:
+    return next(
+        position
+        for position, (state, topics) in enumerate(
+            zip(data["classification_state"], data["topics"], strict=True)
+        )
+        if state is not None and match(topics)
+    )
+
+
+def test_the_recount_leaves_unclassified_out_of_pairs() -> None:
+    # 不正常的資料：一篇公開論文的主題同時有別的主題和 unclassified。重算的 topic 列會多一篇
+    # unclassified（方塊沒改，所以對不上），但不會產生含 unclassified 的組合。
+    def add_unclassified(data: dict[str, Any]) -> None:
+        position = _public_position(
+            data, lambda topics: bool(topics) and "unclassified" not in topics
+        )
+        data["topics"][position] = [*data["topics"][position], "unclassified"]
+
+    problems = _recount_only(_edit(_files(), INDEX, add_unclassified))
+
+    assert any(" 的 topic 列和 papers-index.json 重算的不同" in problem for problem in problems)
+    assert not any(" 的 topic_pair 列" in problem for problem in problems)
+
+
+def test_an_empty_topic_list_counts_as_pending_like_null() -> None:
+    # 還沒分類的論文：topics 是 null 改成空陣列，重算結果一樣。
+    def empty(data: dict[str, Any]) -> None:
+        data["topics"][_public_position(data, lambda topics: topics is None)] = []
+
+    assert _recount_only(_edit(_files(), INDEX, empty)) == []
+
+
+def test_a_hidden_paper_made_public_without_topics_changes_pending() -> None:
+    # 標籤不公開的論文只把 classification_state 改成非 null（topics 仍是 null）：
+    # 重算多一篇還沒分類。
+    def reveal(data: dict[str, Any]) -> None:
+        data["classification_state"][data["classification_state"].index(None)] = "pending_batch"
+
+    problems = _recount_only(_edit(_files(), INDEX, reveal))
+
+    assert any(" 的 pending_classification 列" in problem for problem in problems)
+
+
+def test_the_demo_cube_whitelist_names_every_kind_on_purpose() -> None:
+    # 示範站收的種類明確列出來；CubeDim 多一種時這條會紅，要決定示範站收不收。
+    from radar.domain.demo_export import _DEMO_CUBE_DIMS
+
+    assert set(_DEMO_CUBE_DIMS) == set(CubeDim)
 
 
 @pytest.mark.parametrize("column", ["classification_state", "topics", "methods"])
@@ -416,3 +491,31 @@ def test_a_badly_shaped_classification_column_fails_the_recount(column: str) -> 
     problems = _recount_only(_edit(_files(), INDEX, plant))
 
     assert f"{CUBE}：無法和 papers-index.json 對照重算（欄位的形狀不對）" in problems
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("classification_provenance", 0),
+        ("topics", ["erp"]),
+        ("methods", ["survey_sem"]),
+        ("topics_verified", True),
+        ("methods_verified", False),
+    ],
+)
+def test_a_hidden_paper_with_labels_in_the_index_is_rejected(column: str, value: Any) -> None:
+    # 標籤不公開（classification_state 是 null）的論文在索引裡帶了標籤欄的值，cube.json 不變：
+    # 重算照樣略過它（方塊對得上），所以要由索引的白名單模型擋下，而且原因不印那個值。
+    def leak(data: dict[str, Any]) -> None:
+        data[column][data["classification_state"].index(None)] = value
+
+    files = _edit(_files(), INDEX, leak)
+    ids = [uuid.UUID(paper_id) for paper_id in json.loads(_files()[INDEX])["id"]]
+    problems = check_demo_files(
+        files, full_paper_ids=ids, forbidden=[], eligible_paper_ids=ids, journal_keys=JOURNAL_KEYS
+    )
+
+    assert f"{INDEX}：不符合白名單模型 DemoPapersIndex" in [p.split("（")[0] for p in problems]
+    assert _recount_only(files) == []
+    planted = value if isinstance(value, list) else []
+    assert all(key not in problem for key in planted for problem in problems)
