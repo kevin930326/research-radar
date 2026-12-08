@@ -106,7 +106,7 @@ CLI 等行程加起來）× 單次最大費用（約 0.042 美元；只在帳都
 
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from decimal import Decimal
@@ -158,8 +158,12 @@ from radar.domain.llm import (
     LlmRejectedError,
     LlmRequest,
     LlmResult,
+    LlmStreamEvent,
+    LlmStreamFinished,
+    LlmStreamOpened,
     LlmStreamStarted,
     LlmStreamText,
+    LlmStreamUsage,
     LlmTransientError,
     LlmUsage,
     frozen_schema_json,
@@ -175,7 +179,7 @@ from radar.domain.policy import (
     clear_for_cloud,
     cloud_text,
 )
-from radar.domain.pricing import TokenEstimate, estimate_input_tokens, llm_call_cost
+from radar.domain.pricing import estimate_input_tokens, llm_call_cost
 from radar.domain.prompts import PromptIntegrityError
 from radar.domain.qa import (
     QaOutputParser,
@@ -876,6 +880,7 @@ def run_qa_answer_job(
     topic_keys: frozenset[str],
     budget_allows: Callable[[LlmTask], bool],
     on_step: Callable[[QaStep], bool] | None = None,
+    client_left: Callable[[], bool] | None = None,
 ) -> QaJobResult:
     """問答專用的入口（Story 5.1、ADR-0071；工作 `qa_answer`）：順序和 `run_paperless_text_job`
     一樣（放行 → 預算 → prompt → 寫 run → 呼叫 → 記帳 → 驗證），差在這幾處：
@@ -905,15 +910,21 @@ def run_qa_answer_job(
     **串流模式**（`on_step` 有給，Story 5.2、ADR-0072）：1～4 步完全一樣；第 5 步改用
     `provider.stream_complete`，邊收邊餵 `domain/qa.QaOutputParser`，每收到一段就把 `QaStep` 交給
     `on_step`（在呼叫端的執行緒裡、不開著交易）。`on_step` 回 False＝呼叫端不要了（瀏覽器離開）。
-    下面幾種情況**立刻停止向模型要字**（關掉 provider 的串流）：
+    `client_left`（可以不給）是呼叫端的取消旗標（瀏覽器離開時變 True）：開串流之前看一次（已經離開
+    → run `failed`（`qa_client_disconnected`）、不呼叫、不記帳），之後**每收到一個事件**（不管有沒有
+    東西要送給瀏覽器）都看。下面幾種情況**立刻停止向模型要字**（關掉 provider 的串流）：
     - 路由判定是 `research_question`（ADR-0006：讀到第一行就停）→ run `succeeded`；
     - 判定變成失敗（第一行不合法、本文有不收的字元）→ run `failed`（那個代碼）；
-    - `on_step` 回 False → run `failed`（`qa_client_disconnected`）。
-    中途停掉或收字途中出錯時，**帳一定記**：輸入 token 用串流開始時供應商給的確切數字；輸出 token
-    取「開始時的數字」與「已收到的字照 `estimate_input_tokens` 估」的大者（寧可多記，ADR-0072）；
-    `stop_reason` 記成 `STREAM_STOP_REASONS` 的值（代表數字是估的）。正常收完時照供應商最後的累計
-    用量記，解析結果以 `parser.finish()` 為準。`on_step` 是 None 時走原本的 `provider.complete`
-    （5.1 的行為一字不改）。`on_step` 丟的例外：記帳（估的）、run 改 `failed`、原樣丟出。
+    - `on_step` 回 False 或 `client_left()` 是 True → run `failed`（`qa_client_disconnected`）。
+    串流的連線開好之後（`LlmStreamOpened`）中途停掉或出錯，**帳一定記**（寧可多記，ADR-0072）：
+    - 輸入 token：最近一次累計用量（`LlmStreamUsage`）或 `message_start` 的確切數字；兩個都沒有
+      （連線開了、`message_start` 還沒到）時用送出前的估計。
+    - 輸出 token：「最近一次累計用量」「開始時的數字」「已收到的字照 `estimate_input_tokens`
+      估」三者取最大。
+    - `stop_reason` 記成 `STREAM_STOP_REASONS` 的值（代表數字是估的）；request ID 有就留。
+    正常收完時照供應商最後的累計用量記，解析結果以 `parser.finish()` 為準。`on_step` 是 None 時走
+    原本的 `provider.complete`（5.1 的行為一字不改）。`on_step` 或 provider 丟的非預期例外（含
+    取得串流物件時就丟的）：記帳（估的）、run 改 `failed`、原樣丟出。
 
     Raises:
         PermissionDeniedError: `actor` 不是系統工作（不碰資料庫）。
@@ -977,7 +988,15 @@ def run_qa_answer_job(
     # 5'. 串流模式（Story 5.2）：呼叫、記帳、解析都在 `_stream_qa_call`。
     if on_step is not None:
         return _stream_qa_call(
-            database, provider, config, request, ran, topic_keys=topic_keys, on_step=on_step
+            database,
+            provider,
+            config,
+            request,
+            ran,
+            topic_keys=topic_keys,
+            on_step=on_step,
+            client_left=client_left if client_left is not None else _never_left,
+            estimated_input=estimated,
         )
 
     # 5. 呼叫（不開著交易）。
@@ -1083,30 +1102,43 @@ STREAM_STOP_REASONS = frozenset(
 )
 
 
-def _estimated_usage(
-    started: LlmStreamStarted, received: Sequence[str], estimate: TokenEstimate
-) -> LlmUsage:
-    """串流中途停掉時記帳用的用量：輸入照開始時的確切數字；輸出取開始時的數字與已收到的字估出來的
-    大者（估法和估輸入同一個：UTF-8 位元組 ÷ `bytes_per_token` ＋ `overhead_tokens`，寧可多記）。"""
-    output = max(started.usage.output_tokens, estimate_input_tokens(received, estimate))
-    return replace(started.usage, output_tokens=output)
+def _never_left() -> bool:
+    return False
 
 
 @dataclass
 class _QaStreamLedger:
-    """串流模式的記帳：記得串流開始時的用量與 ID、已收到的字，中途停掉時照它們估。"""
+    """串流模式的記帳：記得連線開好沒有、開始時的用量與 ID、最近一次的累計用量、已收到的字，中途停掉
+    時照它們估（見 `run_qa_answer_job` 的說明）。"""
 
     database: Database
     config: GatewayConfig
     ran: _QaRun
+    estimated_input: int
+    opened: LlmStreamOpened | None = None
     started: LlmStreamStarted | None = None
+    latest: LlmUsage | None = None
     received: list[str] = field(default_factory=list)
 
     def estimate(self) -> LlmUsage | None:
-        """中途停掉時的用量（還沒開始就是 None：沒有東西可記）。"""
-        if self.started is None:
+        """中途停掉時的用量（連線還沒開好就是 None：供應商沒收下請求，沒有東西可記）。"""
+        if self.opened is None and self.started is None:
             return None
-        return _estimated_usage(self.started, self.received, self.config.models.token_estimate)
+        known = [usage for usage in (self.latest, self._started_usage()) if usage is not None]
+        received = estimate_input_tokens(self.received, self.config.models.token_estimate)
+        output = max([received, *(usage.output_tokens for usage in known)])
+        if not known:
+            # 連線開了、`message_start` 還沒到：輸入用送出前的估計（審查 C4）。
+            return LlmUsage(input_tokens=self.estimated_input, output_tokens=output)
+        return replace(known[0], output_tokens=output)
+
+    def _started_usage(self) -> LlmUsage | None:
+        return self.started.usage if self.started is not None else None
+
+    def request_id(self) -> str | None:
+        if self.started is not None and self.started.request_id is not None:
+            return self.started.request_id
+        return self.opened.request_id if self.opened is not None else None
 
     def record_estimate(
         self, stop_reason: str, *, reject_reason: ErrorCode | None = None
@@ -1120,7 +1152,7 @@ class _QaStreamLedger:
             self.ran.model,
             self.estimate(),
             started.response_id if started is not None else None,
-            started.request_id if started is not None else None,
+            self.request_id(),
             stop_reason=stop_reason,
             raw=None,
             output=(
@@ -1167,25 +1199,41 @@ def _stream_qa_call(
     *,
     topic_keys: frozenset[str],
     on_step: Callable[[QaStep], bool],
+    client_left: Callable[[], bool],
+    estimated_input: int,
 ) -> QaJobResult:
     """`run_qa_answer_job` 串流模式的第 5～7 步（見那裡的說明）。run 已經建好；這裡不開著交易呼叫
     模型，記帳與改 run 各自用短交易。"""
+    if client_left():
+        # 瀏覽器在開串流之前就離開：不呼叫、不記帳。
+        return ran.failed(ErrorCode.QA_CLIENT_DISCONNECTED, called=False, cost=None)
     parser = QaOutputParser(topic_keys)
-    ledger = _QaStreamLedger(database, config, ran)
-    events = provider.stream_complete(request)
+    ledger = _QaStreamLedger(database, config, ran, estimated_input)
+    events: Generator[LlmStreamEvent] | None = None
     finished: LlmResult | None = None
     stopped: str | None = None
     failure: ErrorCode | None = None
     try:
         try:
+            # 取得串流物件也在錯誤處理裡（包裝器可能在回 generator 之前就丟，審查 C8）。
+            events = provider.stream_complete(request)
             for event in events:
-                if isinstance(event, LlmStreamStarted):
-                    ledger.started = event
-                    continue
-                if not isinstance(event, LlmStreamText):
+                if isinstance(event, LlmStreamFinished):
                     finished = event.result
                     continue
-                ledger.received.append(event.text)
+                if isinstance(event, LlmStreamOpened):
+                    ledger.opened = event
+                elif isinstance(event, LlmStreamStarted):
+                    ledger.started = event
+                elif isinstance(event, LlmStreamUsage):
+                    ledger.latest = event.usage
+                else:
+                    ledger.received.append(event.text)
+                if client_left():
+                    stopped, failure = STREAM_STOPPED_CLIENT_LEFT, ErrorCode.QA_CLIENT_DISCONNECTED
+                    break
+                if not isinstance(event, LlmStreamText):
+                    continue
                 step = parser.feed(event.text)
                 decided = step.decided
                 if decided is not None and decided.failure is not None:
@@ -1199,7 +1247,8 @@ def _stream_qa_call(
                     break
         finally:
             # 停止向模型要字：關掉 provider 的串流（連線跟著關）。
-            events.close()
+            if events is not None:
+                events.close()
     except LlmError as exc:
         return _qa_stream_failed(ledger, exc)
     except BaseException:
@@ -1248,9 +1297,9 @@ def _stream_qa_call(
 
 
 def _qa_stream_failed(ledger: _QaStreamLedger, exc: LlmError) -> QaJobResult:
-    """串流時 provider 丟了 `LlmError`：結束時判讀不過（拒答、截斷、格式不對，帶確切用量）照那個
-    用量記；其他（收字途中出錯、形狀不對）照估的記，開始之前就失敗、沒有用量時不記。拒收只存原因
-    代碼。run 改 failed（那個錯誤的代碼）。"""
+    """串流時 provider 丟了 `LlmError`：結束時判讀不過（拒答、截斷，帶供應商結尾的累計用量）照那個
+    用量記；其他（收字途中出錯、形狀不對、結尾沒有累計用量）照估的記；連線還沒開好就失敗（沒有用量）
+    不記（和 5.1 一樣）。拒收只存原因代碼。run 改 failed（那個錯誤的代碼）。"""
     ran = ledger.ran
     reject_reason = exc.code if isinstance(exc, LlmRejectedError) else None
     try:

@@ -7,8 +7,8 @@
 - `Completion`：adapter 從供應商的回應取出的中立形狀；`interpret_completion` 把它判讀成
   `LlmResult`，或丟有型別的錯誤。替身也走同一個函式，所以兩邊丟的是同一批類別。Batch 結果匯入
   沒有 `LlmRequest`，用同一套判讀的 `interpret_message`（Story 2.11）。
-- `LlmStreamEvent`（`LlmStreamStarted`、`LlmStreamText`、`LlmStreamFinished`）：串流時 provider 依序
-  給的事件（Story 5.2、ADR-0072）。
+- `LlmStreamEvent`（`LlmStreamOpened`、`LlmStreamStarted`、`LlmStreamText`、`LlmStreamUsage`、
+  `LlmStreamFinished`）：串流時 provider 依序給的事件（Story 5.2、ADR-0072）。
 - `LlmBatchStatus`（含 `BatchRequestCounts`）、`LlmBatchResult`：查批次狀態與下載結果時 adapter
   回的中立形狀（Story 2.11）。
 - 錯誤分三大類（2.2 的閘門只看類別）：
@@ -671,10 +671,18 @@ def interpret_message(completion: Completion, *, expects_json: bool) -> LlmResul
 
 
 @dataclass(frozen=True, slots=True)
+class LlmStreamOpened:
+    """串流的連線開好了（供應商回了 200 與回應標頭，還沒讀任何事件）：從這一刻起供應商已經收下請求、
+    可能開始算錢，之後不管怎麼結束帳都要記（ADR-0072；還沒有用量時閘門照送出前的估計記）。"""
+
+    request_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class LlmStreamStarted:
-    """串流的第一個事件（供應商的 `message_start`）：回應 ID、request ID、模型，以及開始時回報的
-    用量。`usage.input_tokens` 是確切的輸入 token 數；`usage.output_tokens` 只是開始時的數字
-    （中途停掉時，閘門用它與已收到的字估輸出，取大的；ADR-0072）。"""
+    """供應商的 `message_start`：回應 ID、request ID、模型，以及開始時回報的用量。
+    `usage.input_tokens` 是確切的輸入 token 數；`usage.output_tokens` 只是開始時的數字（中途停掉時，
+    閘門用它、最近一次的 `LlmStreamUsage` 與已收到的字估輸出，取最大的；ADR-0072）。"""
 
     response_id: str
     request_id: str | None
@@ -690,13 +698,23 @@ class LlmStreamText:
 
 
 @dataclass(frozen=True, slots=True)
+class LlmStreamUsage:
+    """供應商中途回報的**累計**用量（Anthropic 的 `message_delta`；它沒給的欄位沿用開始時的數字）。
+    串流沒有正常收完時，閘門用最近一次的這個數字（和已收到的字估出來的取大者）記帳。"""
+
+    usage: LlmUsage
+
+
+@dataclass(frozen=True, slots=True)
 class LlmStreamFinished:
     """串流正常結束：整段的判讀結果（和 `complete` 回的同一種 `LlmResult`，`raw` 是 None）。"""
 
     result: LlmResult
 
 
-type LlmStreamEvent = LlmStreamStarted | LlmStreamText | LlmStreamFinished
+type LlmStreamEvent = (
+    LlmStreamOpened | LlmStreamStarted | LlmStreamText | LlmStreamUsage | LlmStreamFinished
+)
 
 
 # --- Batch 的狀態與結果（Story 2.11、ADR-0043） -------------------------------------------------

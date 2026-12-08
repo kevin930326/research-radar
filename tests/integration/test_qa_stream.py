@@ -20,19 +20,28 @@
 - 給 5.3 的接點 `on_answer`：正常結束時在 `done` 之前拿到完整的 `QaAnswer`；失敗、離開時不叫。
 - 權限框架登記的 `POST /api/v1/qa`（`tests/permissions/cases.py`）：用框架的登記、送法與「打到登記
   的端點」核對，判定換成串流版（框架的換人測試只收 404 或 JSON 空清單，見 ADR-0072）。
+- 修正輪（審查 C2～C4、C6、C8、C10～C12）：瀏覽器在沒有事件可送時離開（非回答路由送完 `route`、
+  第一行還沒收完、出處扣住中）也停止要字、帳有記、名額還回來；最後一段文字之後、`done` 之前離開不叫
+  `on_answer`；串流的連線開了卻拿不到用量、中途斷掉、結尾沒有累計用量時照估的記（假 HTTP 回應）；
+  取得串流物件時就丟錯、run 不留在 `running`；表列的終止分支（空白回答、拒答、截斷、開串流前失敗、
+  正常結束）核對 SSE、帳本與 run；provider 交出的原始回應不進帳本。
 
 模型一律是假的（`FakeLlmProvider`），prompt 用 repo 裡真的 `prompts/qa_answer/v1.md`；標題、摘要、
 問題、回答、向量都是測試自己編的。同步用假模型的計數與事件，不固定等幾秒。
 """
 
 import json
+import threading
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any
 
 import anyio
+import anyio.from_thread
+import anyio.to_thread
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
@@ -53,17 +62,26 @@ from radar.domain.contracts import (
     QaTextSegment,
 )
 from radar.domain.errors import ErrorCode
-from radar.domain.llm import LlmServerError
+from radar.domain.llm import (
+    LlmRequest,
+    LlmServerError,
+    LlmStreamEvent,
+    LlmStreamFinished,
+    LlmTimeoutError,
+    system_prompt,
+)
 from radar.domain.paper_list import PaperListFilters, PaperListScope
 from radar.domain.papers import PaperOrigin
+from radar.domain.pricing import estimate_input_tokens
 from radar.domain.qa import QaRoute
 from radar.domain.retrieval import RetrievalConfig, RetrievalScope
 from radar.domain.viewer import MemberViewer, SystemViewer
 from radar.entrypoints.api.app import create_app
-from radar.entrypoints.api.auth import SESSION_COOKIE, build_auth_routes
+from radar.entrypoints.api.auth import EXPECTED_MEMBER_HEADER, SESSION_COOKIE, build_auth_routes
 from radar.entrypoints.api.main import install_api_routes
 from radar.entrypoints.api.qa import EVENT_NAMES, build_qa_routes
 from radar.repo.db import Database
+from radar.repo.llm_ledger import create_paperless_derivation_run
 from radar.services import query_translation
 from radar.services.members import allow_member
 from radar.services.qa import QaCompleted, QaEventPayload, QaSetup, answer_question, stream_question
@@ -87,6 +105,7 @@ from tests.integration.test_qa import (
     qa_runs,
     qa_setup,
     replies,
+    sent_texts,
     tables_containing,
     tracked,
     whole_request,
@@ -118,13 +137,30 @@ from tests.permissions.framework import (
     Member,
     PermissionContext,
     assert_reached,
+    response_texts,
+)
+from tests.unit.test_anthropic_adapter import Recorder as HttpRecorder
+from tests.unit.test_llm_streaming import (
+    PING,
+    STOP,
+    Body,
+    _block_start,
+    _delta,
+    _message_delta,
+    _ok_parts,
+    _provider,
+    _start,
+    _stream_response,
 )
 
 # fixture 從 test_retrieval、test_qa 借來
 __all__ = ["bare", "database", "db", "other", "owner", "published", "tracked"]
 
 EVENT_MODELS: dict[str, type[BaseModel]] = {name: model for model, name in EVENT_NAMES.items()}
+# 瀏覽器只收這六種事件（這個檔自己寫死，不跟著正式碼的名稱表走，審查 A23）。
+SIX_EVENTS = frozenset({"route", "status", "text", "citation", "done", "error"})
 QA_PATH = "/api/v1/qa"
+WAIT_LIMIT = 10.0  # 這個檔自己的等待上限（秒）：回歸時以斷言失敗結束、不會整輪掛住
 LONG_TEXT = "很長的回答，一段接一段。" * 60  # 沒有方括號：每段都會變成一個 `text` 事件
 
 
@@ -144,6 +180,7 @@ def events_of(raw: bytes) -> list[tuple[str, Any]]:
         assert name_line.startswith("event: ")
         assert data_line.startswith("data: ")
         name = name_line.removeprefix("event: ")
+        assert name in SIX_EVENTS, name
         assert name in EVENT_MODELS, name
         payload = EVENT_MODELS[name].model_validate(json.loads(data_line.removeprefix("data: ")))
         events.append((name, payload))
@@ -176,7 +213,14 @@ class StreamApi:
     """真的 app（正式的 `install_api_routes`）＋問答路由（`build_qa_routes`，用指定的 `QaSetup`），
     用假登入拿兩位成員的 session。"""
 
-    def __init__(self, database: Database, setup: QaSetup, *, members: dict[str, uuid.UUID]):
+    def __init__(
+        self,
+        database: Database,
+        setup: QaSetup,
+        *,
+        members: dict[str, uuid.UUID],
+        max_streams: int = 4,
+    ):
         settings = AuthSettings(environment=Environment.DEVELOPMENT, fake_login=True)
         self.app = create_app(readiness_check=lambda: True)
         install_api_routes(
@@ -187,7 +231,7 @@ class StreamApi:
             paper_routes=paper_routes(database),
             library_routes=library_routes(database),
             paper_list_routes=paper_list_routes(database),
-            qa_routes=build_qa_routes(database, setup, max_streams=4),
+            qa_routes=build_qa_routes(database, setup, max_streams=max_streams),
         )
         self.client = TestClient(self.app, base_url="https://testserver")
         self.tokens = {name: self._log_in(member_id) for name, member_id in members.items()}
@@ -204,23 +248,45 @@ class StreamApi:
         assert name_value == SESSION_COOKIE
         return rest.split(";", 1)[0]
 
-    def ask(
-        self, who: str, question: str = QUESTION, scope: str = "tracked"
-    ) -> tuple[bytes, list[tuple[str, Any]]]:
-        """`who` 問一題，回（原始位元組, 驗過的事件）。"""
+    def post(self, who: str, question: str, scope: str, headers: dict[str, str]) -> Any:
         self.client.cookies.clear()
-        response = self.client.post(
+        return self.client.post(
             QA_PATH,
             json={"question": question, "scope": scope},
-            headers={"Origin": DEV_ORIGIN, "Cookie": f"{SESSION_COOKIE}={self.tokens[who]}"},
+            headers={
+                "Origin": DEV_ORIGIN,
+                "Cookie": f"{SESSION_COOKIE}={self.tokens[who]}",
+                **headers,
+            },
         )
+
+    def ask(
+        self,
+        who: str,
+        question: str = QUESTION,
+        scope: str = "tracked",
+        headers: dict[str, str] | None = None,
+    ) -> tuple[bytes, list[tuple[str, Any]]]:
+        """`who` 問一題，回（原始位元組, 驗過的事件）。"""
+        response = self.post(who, question, scope, headers or {})
         assert response.status_code == 200, response.text
         assert response.headers["content-type"].startswith("text/event-stream")
         return response.content, events_of(response.content)
 
 
-def api_for(database: Database, owner: MemberViewer, setup: QaSetup) -> StreamApi:
-    return StreamApi(database, setup, members={"owner": owner.member_id})
+def api_for(
+    database: Database, owner: MemberViewer, setup: QaSetup, *, max_streams: int = 4
+) -> StreamApi:
+    return StreamApi(database, setup, members={"owner": owner.member_id}, max_streams=max_streams)
+
+
+def finished_logs(logs: list[Any]) -> list[Any]:
+    """「問答：結束」那幾筆（先確認真的接到了那幾次請求的日誌，負向斷言才算數，審查 A20）。"""
+    return [entry for entry in logs if entry.get("event") == "問答：結束"]
+
+
+def test_event_names_are_exactly_the_six() -> None:
+    assert set(EVENT_MODELS) == SIX_EVENTS
 
 
 # --- FR-29 與 answer ----------------------------------------------------------------------------
@@ -338,7 +404,8 @@ def test_another_member_never_reaches_my_private_paper_through_the_stream(
     )
     secrets = (abstract_canary, hypothesis_canary, str(private), str(private_bare))
 
-    with capture_logs() as logs:
+    # 乙的三次請求另外收日誌（審查 C10、A19）：完整的秘密（金絲雀與兩篇私人論文的 ID）都不能在裡面。
+    with capture_logs() as other_logs:
         for scope, (references, listed) in expected.items():
             raw, events = api.ask("other", scope=scope)
             for needle in secrets:
@@ -347,20 +414,60 @@ def test_another_member_never_reaches_my_private_paper_through_the_stream(
             assert cited <= references, scope
             assert cited, scope
             assert {item.paper_id for item in only_done(events).no_abstract} == listed, scope
-        # 對照：甲自己用 personal 問，拿得到自己的私人論文（出處與沒有摘要的清單）。
+    assert len(finished_logs(other_logs)) == 3  # 真的接到了乙那三次的日誌
+    for needle in secrets:
+        assert needle not in repr(other_logs), needle
+    # 對照：甲自己用 personal 問，拿得到自己的私人論文（出處與沒有摘要的清單）。
+    with capture_logs() as own_logs:
         own_raw, own_events = api.ask("owner", scope="personal")
     assert {item.paper_id for item in payloads(own_events, QaCitationSegment)} == {private}
     assert {item.paper_id for item in only_done(own_events).no_abstract} == {private_bare}
     assert str(private).encode() in own_raw
+    assert len(finished_logs(own_logs)) == 1
+    for needle in secrets:
+        assert needle not in repr(own_logs), needle  # 日誌不記出處（甲自己的也一樣）
+    # 甲問的那一次，摘要與假設原句的金絲雀確實送給了模型（換人那三次都沒有；審查 A24）。
     for needle in (abstract_canary, hypothesis_canary):
-        assert needle not in repr(logs)
-    # 甲問的那一次，摘要的金絲雀確實送給了模型（換人那三次沒有）。
-    assert [abstract_canary in whole_request(request) for request in llm.requests] == [
-        False,
-        False,
-        False,
-        True,
-    ]
+        assert [needle in whole_request(request) for request in llm.requests] == [
+            False,
+            False,
+            False,
+            True,
+        ], needle
+
+
+def test_another_member_cannot_ask_as_me_with_the_expected_member_header(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    # 審查 C10：乙的 session 帶甲的 `X-Radar-Expected-Member` → 開串流之前就拒絕（409），不檢索、
+    # 不呼叫模型。
+    embedding = QueryVectors()
+    llm = replies(fake_completion(ANSWER))
+    api = StreamApi(
+        database,
+        qa_setup(llm, embedding=embedding),
+        members={"owner": owner.member_id, "other": other.member_id},
+    )
+
+    response = api.post(
+        "other", QUESTION, "personal", {EXPECTED_MEMBER_HEADER: str(owner.member_id)}
+    )
+
+    assert response.status_code == 409
+    assert response.headers["content-type"] == "application/problem+json"
+    assert response.json()["code"] == "member_changed"
+    assert embedding.queries == []
+    assert llm.requests == []
+    assert qa_runs(db) == []
+    # 對照：乙帶自己的 ID 照常問得到。
+    _, events = api.ask(
+        "other", scope="tracked", headers={EXPECTED_MEMBER_HEADER: str(other.member_id)}
+    )
+    assert only_done(events).grounded
 
 
 # --- 路由 -------------------------------------------------------------------------------------
@@ -399,6 +506,7 @@ def test_non_answer_routes_send_route_then_done_and_none_of_the_model_text(
         raw, events = api_for(database, owner, qa_setup(llm)).ask("owner")
 
     assert b"canary-qa-stream-dropped" not in raw
+    assert len(finished_logs(logs)) == 1  # 真的接到了這次請求的日誌
     assert "canary-qa-stream-dropped" not in repr(logs)
     assert names(events) == ["status", "status", "route", "done"]
     assert payloads(events, QaRouteEvent) == [QaRouteEvent(route=route, topic_key=key)]
@@ -481,7 +589,8 @@ def test_invalid_output_ends_with_an_error_and_no_done(
 def test_a_model_error_midway_ends_with_an_error_and_no_done(
     db: TestDatabase, database: Database, owner: MemberViewer, tracked: list[uuid.UUID]
 ) -> None:
-    llm = FakeLlmProvider([fake_completion(f"answer\n{LONG_TEXT}")], stream_chunk_size=6)
+    canary = "canary-qa-stream-midway-3b8c"
+    llm = FakeLlmProvider([fake_completion(f"answer\n{canary} {LONG_TEXT}")], stream_chunk_size=6)
     llm.stream_error_after = (4, LlmServerError("供應商送了錯誤事件（測試）", status=529))
 
     _, events = api_for(database, owner, qa_setup(llm)).ask("owner")
@@ -496,6 +605,8 @@ def test_a_model_error_midway_ends_with_an_error_and_no_done(
     assert (input_tokens, stop_reason) == (100, "stream_stopped_error")
     assert output_tokens > 1
     assert cost > 0
+    assert qa_calls(db) == [(None, None, None, "req_fake_0001")]
+    assert tables_containing(db, canary) == []
 
 
 # --- 中途停掉 ---------------------------------------------------------------------------------
@@ -610,6 +721,7 @@ def test_research_question_stops_after_the_first_line(
     assert (input_tokens, stop_reason) == (100, "stream_stopped_after_route")
     assert output_tokens >= 1
     assert cost > 0
+    assert qa_calls(db) == [(None, None, None, "req_fake_0001")]
     assert tables_containing(db, "canary-qa-stream-rq") == []
 
 
@@ -632,14 +744,20 @@ def test_the_answer_reaches_the_browser_but_not_the_database_or_the_logs(
         )
 
     assert answer_canary in streamed_text(events)  # 對照：回答真的送到瀏覽器（切成幾段）
+    assert question_canary in whole_request(llm.requests[0])  # 對照：問題真的送進了請求
     assert question_canary.encode() not in raw
     assert only_done(events).grounded
     assert qa_calls(db) == [(None, None, None, "req_fake_0001")]
     assert qa_ledger(db)[0][3] == "end_turn"  # 正常收完：照供應商的用量
+    # 對照：`tables_containing` 真的掃得到 `llm_call`（寫進去的 request ID 找得到）。
+    assert "llm_call" in tables_containing(db, "req_fake_0001")
     assert tables_containing(db, answer_canary) == []
     assert tables_containing(db, question_canary) == []
     assert answer_canary not in repr(logs)
     assert question_canary not in repr(logs)
+    # 送出的出處（論文 ID）也不進日誌（NFR-15，審查 A19）。
+    assert [item.paper_id for item in payloads(events, QaCitationSegment)] == [tracked[0]]
+    assert str(tracked[0]) not in repr(logs)
     assert set(seen_transactions) == {0}
     (finished,) = [entry for entry in logs if entry["event"] == "問答：結束"]
     assert (finished["outcome"], finished["grounded"], finished["client_left"]) == (
@@ -951,9 +1069,12 @@ def test_the_registered_qa_case_hides_my_private_paper_from_another_member(
         as_other = ctx.send(ctx.other, case.endpoint, request)
     assert_reached(as_other, case.endpoint, "成員 B ")
     assert as_other.response.status_code == 200
+    assert len(finished_logs(logs)) == 1  # 真的接到了這次請求的日誌（審查 A20）
     raw = as_other.response.content
+    texts = response_texts(as_other.response)  # 本文與每個標頭（審查 A22）
     for secret in (CANARY, owner.token, str(private)):
         assert secret.encode() not in raw, secret
+        assert not any(secret in text for text in texts), secret
         assert secret not in repr(logs), secret
     other_events = events_of(raw)
     assert names(other_events) == ["status", "route", "done"]  # B 的文獻庫是空的
@@ -967,3 +1088,616 @@ def test_the_registered_qa_case_hides_my_private_paper_from_another_member(
     assert [(item.number, item.paper_id) for item in cited] == [(1, private)]
     assert only_done(owner_events).dropped_citations == 1
     assert CANARY in whole_request(llm.requests[0])  # A 的摘要確實送給了模型（對照有效）
+
+
+# --- 修正輪：沒有事件可送時離開（審查 C2、C3） -------------------------------------------------
+
+
+def left_at(llm: FakeLlmProvider, chunk: int) -> threading.Event:
+    """模型交出第 `chunk` 段時設「瀏覽器離開了」的旗標（只設一次）。"""
+    left = threading.Event()
+
+    def on_chunk(count: int) -> None:
+        if count == chunk:
+            left.set()
+
+    llm.on_stream_chunk = on_chunk
+    return left
+
+
+def ask_until_left(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    llm: FakeLlmProvider,
+    left: threading.Event,
+    recorder: Recorder | None = None,
+) -> tuple[QaCompleted | None, Recorder]:
+    recorder = recorder or Recorder(db)
+    completed = stream_question(
+        owner,
+        database,
+        qa_setup(llm),
+        question=QUESTION,
+        scope=RetrievalScope.TRACKED,
+        emit=recorder.emit,
+        client_left=left.is_set,
+        on_answer=recorder.on_answer,
+    )
+    return completed, recorder
+
+
+def kinds(timeline: list[object]) -> list[str]:
+    return [type(item).__name__ for item in timeline]
+
+
+def assert_stopped_because_left(db: TestDatabase) -> None:
+    assert qa_runs(db) == [(None, "query", "failed", "qa_client_disconnected")]
+    ((input_tokens, output_tokens, cost, stop_reason),) = qa_ledger(db)
+    assert (input_tokens, stop_reason) == (100, "stream_stopped_client_left")
+    assert output_tokens >= 1
+    assert cost > 0
+    assert qa_calls(db) == [(None, None, None, "req_fake_0001")]
+
+
+@pytest.mark.parametrize(
+    ("output", "chunk_size", "leave_at", "sent"),
+    [
+        # 非回答路由送完 `route` 之後：後面的字都丟掉、沒有事件可送（第一行在第 3 段收完）。
+        (
+            f"not_found\n{LONG_TEXT}",
+            4,
+            6,
+            ["QaStatusEvent", "QaStatusEvent", "QaRouteEvent"],
+        ),
+        # 第一行還沒收完。
+        (f"answer\n{LONG_TEXT}", 1, 3, ["QaStatusEvent", "QaStatusEvent"]),
+        # 出處扣住中（第 11 段是 `[`，第 12 段的 `1` 一到就停）。
+        (
+            "answer\n信任 [1]。" + LONG_TEXT,
+            1,
+            12,
+            ["QaStatusEvent", "QaStatusEvent", "QaRouteEvent"] + ["QaTextSegment"] * 3,
+        ),
+    ],
+    ids=["after-route", "first-line", "citation-held"],
+)
+def test_leaving_when_nothing_is_being_sent_still_stops_asking_the_model(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    tracked: list[uuid.UUID],
+    output: str,
+    chunk_size: int,
+    leave_at: int,
+    sent: list[str],
+) -> None:
+    llm = FakeLlmProvider([fake_completion(output)], stream_chunk_size=chunk_size)
+    left = left_at(llm, leave_at)
+
+    completed, recorder = ask_until_left(db, database, owner, llm, left)
+
+    assert completed is None
+    assert llm.streamed_chunks == leave_at  # 旗標一設，下一段就不要了
+    assert llm.streams_stopped_early == 1
+    assert kinds(recorder.timeline) == sent  # 沒有 done、error、on_answer
+    assert_stopped_because_left(db)
+
+
+class LeaveOnLastText(Recorder):
+    """送出最後一段文字（以 `last` 結尾）時，瀏覽器跟著離開；這一次送出本身成功。"""
+
+    def __init__(self, db: TestDatabase, last: str) -> None:
+        super().__init__(db)
+        self.last = last
+        self.left = threading.Event()
+
+    def emit(self, payload: QaEventPayload) -> bool:
+        if self.left.is_set():
+            return False
+        sent = super().emit(payload)
+        if isinstance(payload, QaTextSegment) and payload.text.endswith(self.last):
+            self.left.set()
+        return sent
+
+
+def test_leaving_after_the_last_text_does_not_call_on_answer(
+    db: TestDatabase, database: Database, owner: MemberViewer, tracked: list[uuid.UUID]
+) -> None:
+    # 審查 C3：最後一段文字送出之後、`done` 之前離開，模型正常結束：不叫 `on_answer`、不送 `done`；
+    # 已經花的錢照確切用量記。
+    llm = replies(fake_completion("answer\n信任 [1] 結尾的話"))
+    recorder = LeaveOnLastText(db, "話")  # 最後一段文字可能被切開，看最後一個字
+
+    completed, _ = ask_until_left(db, database, owner, llm, recorder.left, recorder)
+
+    assert completed is None
+    sent = kinds(recorder.timeline)
+    assert sent[:3] == ["QaStatusEvent", "QaStatusEvent", "QaRouteEvent"]
+    assert set(sent[3:]) == {"QaTextSegment", "QaCitationSegment"}  # 沒有 done、沒有 on_answer
+    assert sent.count("QaCitationSegment") == 1
+    last = recorder.timeline[-1]
+    assert isinstance(last, QaTextSegment)
+    assert last.text.endswith("話")
+    assert recorder.left.is_set()
+    assert qa_runs(db) == [(None, "query", "succeeded", None)]
+    ((input_tokens, output_tokens, _, stop_reason),) = qa_ledger(db)
+    assert (input_tokens, output_tokens, stop_reason) == (100, 20, "end_turn")
+
+
+def test_leaving_before_the_model_is_called_records_nothing(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    tracked: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 閘門建好 run 之後、開串流之前離開：不呼叫模型、不記帳，run 標成瀏覽器離開。
+    llm = replies(fake_completion(ANSWER))
+    left = threading.Event()
+
+    def create_then_leave(*args: Any, **kwargs: Any) -> Any:
+        run_id = create_paperless_derivation_run(*args, **kwargs)
+        left.set()
+        return run_id
+
+    monkeypatch.setattr(
+        "radar.services.llm_gateway.create_paperless_derivation_run", create_then_leave
+    )
+
+    completed, recorder = ask_until_left(db, database, owner, llm, left)
+
+    assert completed is None
+    assert left.is_set()
+    assert llm.requests == []
+    assert qa_ledger(db) == []
+    assert qa_runs(db) == [(None, "query", "failed", "qa_client_disconnected")]
+    assert kinds(recorder.timeline) == ["QaStatusEvent", "QaStatusEvent"]  # 沒有 error
+
+
+def test_leaving_before_composing_creates_no_run(
+    db: TestDatabase, database: Database, owner: MemberViewer, tracked: list[uuid.UUID]
+) -> None:
+    # 檢索之後、交給閘門之前就離開：不建 run、不呼叫模型。
+    llm = replies(fake_completion(ANSWER))
+    recorder = Recorder(db)
+    left = threading.Event()
+
+    def emit(payload: QaEventPayload) -> bool:
+        sent = recorder.emit(payload)
+        if payload == QaStatusEvent(code="composing"):
+            left.set()
+        return sent
+
+    completed = stream_question(
+        owner,
+        database,
+        qa_setup(llm),
+        question=QUESTION,
+        scope=RetrievalScope.TRACKED,
+        emit=emit,
+        client_left=left.is_set,
+        on_answer=recorder.on_answer,
+    )
+
+    assert completed is None
+    assert llm.requests == []
+    assert qa_runs(db) == []
+    assert qa_ledger(db) == []
+
+
+async def drive_until(
+    app: Any,
+    token: str,
+    exchange: Exchange,
+    delivered: anyio.Event,
+    *,
+    first_body: Callable[[], Any] | None = None,
+) -> None:
+    """`drive` 的變形：`receive` 交出 `http.disconnect` 時設 `delivered`；`first_body` 在第一塊本文
+    送到時被等（模擬伺服器暫時送不出去）。"""
+    payload = json.dumps({"question": QUESTION, "scope": "tracked"}).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "https",
+        "path": QA_PATH,
+        "raw_path": QA_PATH.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"testserver"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(payload)).encode()),
+            (b"origin", DEV_ORIGIN.encode()),
+            (b"cookie", f"{SESSION_COOKIE}={token}".encode()),
+        ],
+        "client": ("testclient", 50000),
+        "server": ("testserver", 443),
+    }
+    bodies = 0
+
+    async def receive() -> dict[str, Any]:
+        if not exchange.body_sent:
+            exchange.body_sent = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        await exchange.leave.wait()
+        delivered.set()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal bodies
+        if message["type"] == "http.response.start":
+            exchange.status = message["status"]
+        elif message["type"] == "http.response.body":
+            if message.get("body") and bodies == 0 and first_body is not None:
+                await first_body()
+            bodies += 1
+            exchange.received.extend(message.get("body", b""))
+
+    with anyio.fail_after(WAIT_LIMIT):
+        await app(scope, receive, send)
+
+
+def test_leaving_through_the_endpoint_while_no_event_is_sent_returns_the_slot(
+    db: TestDatabase, database: Database, owner: MemberViewer, tracked: list[uuid.UUID]
+) -> None:
+    # 審查 C2：直接驅動 ASGI；非回答路由送完 `route` 之後瀏覽器離開（`receive` 收到
+    # `http.disconnect`），工作執行緒下一段就停、名額還回來（上限 1，第二題照常回 200）。
+    llm = FakeLlmProvider(
+        [fake_completion(f"not_found\n{LONG_TEXT}"), fake_completion(ANSWER)],
+        stream_chunk_size=4,
+    )
+    api = api_for(database, owner, qa_setup(llm), max_streams=1)
+    exchange = Exchange()
+    delivered = anyio.Event()
+    leave_at = 6
+
+    async def leave_and_wait() -> None:
+        exchange.leave.set()
+        with anyio.fail_after(WAIT_LIMIT):
+            await delivered.wait()
+
+    def on_chunk(count: int) -> None:
+        if count == leave_at:
+            # 工作執行緒自己等到 `receive` 真的交出了 `http.disconnect` 才往下。
+            anyio.from_thread.run(leave_and_wait)
+
+    llm.on_stream_chunk = on_chunk
+
+    anyio.run(drive_until, api.app, api.tokens["owner"], exchange, delivered)
+
+    events = events_of(bytes(exchange.received))
+    assert exchange.status == 200
+    assert names(events) == ["status", "status", "route"]
+    assert llm.streamed_chunks == leave_at
+    assert llm.streams_stopped_early == 1
+    assert_stopped_because_left(db)
+
+    llm.on_stream_chunk = None
+    _, again = api.ask("owner")
+    assert names(again)[-1] == "done"
+
+
+def test_retrieval_waits_until_the_first_status_is_really_sent(
+    db: TestDatabase, database: Database, owner: MemberViewer, tracked: list[uuid.UUID]
+) -> None:
+    # 審查 C5：伺服器送第一塊本文（`searching`）時卡住一陣子；這段期間不准開始檢索。
+    first_sent = threading.Event()
+    seen: list[bool] = []
+
+    class Vectors(QueryVectors):
+        def embed_query(self, text: Any) -> list[float]:
+            seen.append(first_sent.is_set())
+            return super().embed_query(text)
+
+    async def pause() -> None:
+        # 讓出很多次（每次都繞一趟執行緒池）：工作執行緒若沒在等，這段期間就會去檢索。
+        for _ in range(20):
+            await anyio.to_thread.run_sync(lambda: None)
+        first_sent.set()
+
+    llm = replies(fake_completion(ANSWER))
+    api = api_for(database, owner, qa_setup(llm, embedding=Vectors()))
+    exchange = Exchange()
+
+    anyio.run(
+        partial(drive_until, first_body=pause),
+        api.app,
+        api.tokens["owner"],
+        exchange,
+        anyio.Event(),
+    )
+
+    assert names(events_of(bytes(exchange.received)))[-1] == "done"
+    assert seen == [True]
+
+
+# --- 修正輪：終止分支表（審查 C11） ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reply", "ending", "run", "ledger", "call"),
+    [
+        (
+            fake_completion("answer\n   "),
+            ("error", "qa_answer_empty"),
+            ("failed", "qa_answer_empty"),
+            [(100, 20, "end_turn")],
+            [(None, None, None, "req_fake_0001")],
+        ),
+        (
+            fake_completion("不行", stop_reason="refusal"),
+            ("error", "llm_refusal"),
+            ("failed", "llm_refusal"),
+            [(100, 20, None)],
+            [(None, "llm_refusal", None, "req_fake_0001")],
+        ),
+        (
+            fake_completion("answer\n很長的回答", stop_reason="max_tokens"),
+            ("error", "llm_truncated"),
+            ("failed", "llm_truncated"),
+            [(100, 20, None)],
+            [(None, "llm_truncated", None, "req_fake_0001")],
+        ),
+        (
+            LlmTimeoutError("開串流時逾時（測試）"),
+            ("error", "llm_timeout"),
+            ("failed", "llm_timeout"),
+            [],
+            [],
+        ),
+        (
+            fake_completion(ANSWER),
+            ("done", None),
+            ("succeeded", None),
+            [(100, 20, "end_turn")],
+            [(None, None, None, "req_fake_0001")],
+        ),
+    ],
+    ids=["blank-answer", "refusal", "truncated", "failed-before-open", "normal"],
+)
+def test_every_ending_through_the_endpoint(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    tracked: list[uuid.UUID],
+    reply: Any,
+    ending: tuple[str, str | None],
+    run: tuple[str, str | None],
+    ledger: list[tuple[int, int, str | None]],
+    call: list[tuple[Any, ...]],
+) -> None:
+    llm = replies(reply)
+
+    _, events = api_for(database, owner, qa_setup(llm)).ask("owner")
+
+    last_name, last_code = ending
+    assert names(events)[-1] == last_name
+    assert names(events).count("done") + names(events).count("error") == 1
+    if last_name == "error":
+        assert payloads(events, QaErrorEvent) == [QaErrorEvent(code=last_code)]
+    assert qa_runs(db) == [(None, "query", *run)]
+    rows = qa_ledger(db)
+    assert [(row[0], row[1], row[3]) for row in rows] == ledger  # 確切用量（不是起始或估的）
+    assert all(row[2] > 0 for row in rows)
+    assert qa_calls(db) == call
+
+
+# --- 修正輪：原始回應不進帳本（審查 C12） ------------------------------------------------------
+
+
+class RawCanaryProvider:
+    """包住替身：結束事件交出帶原始回應金絲雀的 `LlmResult`（替身自己會把 `raw` 清掉）。"""
+
+    def __init__(self, inner: FakeLlmProvider, canary: str) -> None:
+        self.inner = inner
+        self.canary = canary
+
+    def complete(self, request: LlmRequest) -> Any:
+        return self.inner.complete(request)
+
+    def stream_complete(self, request: LlmRequest) -> Generator[LlmStreamEvent]:
+        for event in self.inner.stream_complete(request):
+            if isinstance(event, LlmStreamFinished):
+                event = LlmStreamFinished(replace(event.result, raw={"made_up": self.canary}))
+            yield event
+
+
+def test_the_raw_response_never_reaches_the_ledger(
+    db: TestDatabase, database: Database, owner: MemberViewer, tracked: list[uuid.UUID]
+) -> None:
+    canary = "canary-qa-stream-raw-9e42"
+    provider = RawCanaryProvider(replies(fake_completion(ANSWER)), canary)
+
+    with capture_logs() as logs:
+        _, events = api_for(database, owner, qa_setup(provider)).ask("owner")
+
+    assert names(events)[-1] == "done"
+    assert qa_calls(db) == [(None, None, None, "req_fake_0001")]
+    assert tables_containing(db, canary) == []
+    assert len(finished_logs(logs)) == 1
+    assert canary not in repr(logs)
+
+
+# --- 修正輪：取得串流物件就出錯（審查 C8） -----------------------------------------------------
+
+
+class FailingProvider:
+    """`stream_complete` 在回 generator 之前（`eager`）或第一次取事件時丟 `error`。"""
+
+    def __init__(self, error: Exception, *, eager: bool) -> None:
+        self.error = error
+        self.eager = eager
+        self.calls = 0
+
+    def complete(self, request: LlmRequest) -> Any:
+        raise AssertionError("問答走串流，不該呼叫 complete")
+
+    def stream_complete(self, request: LlmRequest) -> Iterator[LlmStreamEvent]:
+        self.calls += 1
+        if self.eager:
+            raise self.error
+        return self._lazy()
+
+    def _lazy(self) -> Generator[LlmStreamEvent]:
+        raise self.error
+        yield  # 讓這個函式是 generator
+
+
+@pytest.mark.parametrize("eager", [True, False], ids=["on-call", "on-first-event"])
+@pytest.mark.parametrize(
+    ("error", "code", "failure"),
+    [
+        (LlmServerError("供應商出錯（測試）", status=529), "llm_server_error", "llm_server_error"),
+        (RuntimeError("非預期的錯（測試）"), "internal_error", None),
+    ],
+    ids=["llm-error", "unexpected"],
+)
+def test_a_provider_failing_before_any_event_does_not_leave_the_run_running(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    tracked: list[uuid.UUID],
+    error: Exception,
+    code: str,
+    failure: str | None,
+    eager: bool,
+) -> None:
+    provider = FailingProvider(error, eager=eager)
+
+    _, events = api_for(database, owner, qa_setup(provider)).ask("owner")
+
+    assert provider.calls == 1
+    assert names(events) == ["status", "status", "error"]
+    assert payloads(events, QaErrorEvent) == [QaErrorEvent(code=code)]
+    ((status, reason),) = [(row[2], row[3]) for row in qa_runs(db)]
+    assert status == "failed"
+    if failure is not None:
+        assert reason == failure
+    assert qa_ledger(db) == []  # 連線沒開：沒有東西可記
+
+
+# --- 修正輪：真的 Anthropic adapter＋假 HTTP 回應的記帳（審查 C4、C6、A2） --------------------
+
+
+class RequestSpy:
+    """包住 provider，記下閘門送出的 `LlmRequest`（算送出前的輸入估計用）。"""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self.requests: list[LlmRequest] = []
+
+    def complete(self, request: LlmRequest) -> Any:
+        raise AssertionError("問答走串流，不該呼叫 complete")
+
+    def stream_complete(self, request: LlmRequest) -> Iterator[LlmStreamEvent]:
+        self.requests.append(request)
+        return self.inner.stream_complete(request)  # type: ignore[no-any-return]
+
+
+def http_calls(db: TestDatabase) -> list[tuple[Any, ...]]:
+    return execute(
+        db,
+        "SELECT c.input_tokens, c.output_tokens, c.stop_reason, c.response_id, c.request_id,"
+        " c.output_reject_reason, c.raw_response"
+        " FROM llm_call c JOIN derivation_run r ON r.id = c.run_id"
+        " WHERE r.task = 'qa_answer' ORDER BY c.created_at, c.id",
+    )
+
+
+LONG_PIECE = "answer\n" + "很長的回答。" * 50
+
+
+@pytest.mark.parametrize(
+    ("parts", "ending", "expected"),
+    [
+        # 連線開了（200），只送了 `ping` 就斷：輸入用送出前的估計、輸出照收到的字估（審查 C4）。
+        ([PING], "llm_connection_error", "opened-only"),
+        # 收到 `message_delta`（累計 500）之後、`message_stop` 之前斷：用最近一次的累計數
+        # （審查 C6）。
+        (
+            [
+                _start(),
+                _block_start(0),
+                _delta(0, "answer\n部分"),
+                _message_delta(output_tokens=500),
+            ],
+            "llm_connection_error",
+            "latest-delta",
+        ),
+        # 有 `message_stop`、沒有 `message_delta`：開始時的輸出 1 不當確切值，照收到的字估
+        # （審查 A2）。
+        (
+            [_start(), _block_start(0), _delta(0, LONG_PIECE), STOP],
+            "llm_malformed_response",
+            "no-delta",
+        ),
+        # 正常：照 `message_start` 的輸入與 `message_delta` 的輸出。
+        (_ok_parts(["answer\n信任", "提高 [1]", "。"]), None, "normal"),
+    ],
+    ids=["opened-only", "latest-delta", "no-delta", "normal"],
+)
+def test_the_ledger_with_a_real_adapter_and_fake_http(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    tracked: list[uuid.UUID],
+    parts: list[bytes],
+    ending: str | None,
+    expected: str,
+) -> None:
+    body = Body(parts)
+    recorder = HttpRecorder(lambda: _stream_response(iter(body)))
+    spy = RequestSpy(_provider(recorder))
+    setup = qa_setup(spy)
+
+    _, events = api_for(database, owner, setup).ask("owner")
+
+    assert len(recorder.requests) == 1
+    assert body.closed
+    if ending is None:
+        assert names(events)[-1] == "done"
+    else:
+        assert payloads(events, QaErrorEvent) == [QaErrorEvent(code=ending)]
+    (request,) = spy.requests
+    token_estimate = setup.gateway.models.token_estimate
+    before_sending = estimate_input_tokens(
+        [system_prompt(request), *sent_texts(request)], token_estimate
+    )
+    received = streamed_text(events)
+    ((input_tokens, output_tokens, stop_reason, response_id, request_id, reject, raw_saved),) = (
+        http_calls(db)
+    )
+    assert request_id == "req_stream_0001"  # 連線一開就拿得到
+    assert raw_saved is None
+    match expected:
+        case "opened-only":
+            assert received == ""
+            assert (input_tokens, output_tokens) == (
+                before_sending,
+                estimate_input_tokens([], token_estimate),
+            )
+            assert (stop_reason, response_id, reject) == ("stream_stopped_error", None, None)
+        case "latest-delta":
+            assert (input_tokens, output_tokens) == (1234, 500)
+            assert (stop_reason, response_id, reject) == (
+                "stream_stopped_error",
+                "msg_stream_0001",
+                None,
+            )
+        case "no-delta":
+            assert (input_tokens, stop_reason, reject) == (
+                1234,
+                "stream_stopped_error",
+                "llm_malformed_response",
+            )
+            # 輸出照收到的字估（不是開始時的 1）。
+            assert output_tokens == estimate_input_tokens([LONG_PIECE], token_estimate)
+            assert output_tokens > 1
+        case "normal":
+            assert (input_tokens, output_tokens) == (1234, 42)
+            assert (stop_reason, response_id, reject) == ("end_turn", "msg_stream_0001", None)
+    assert qa_runs(db)[0][2] == ("succeeded" if ending is None else "failed")

@@ -347,8 +347,17 @@ class GatedProvider:
         return self.inner.complete(request)
 
     def stream_complete(self, request: LlmRequest) -> Generator[LlmStreamEvent]:
-        """`LlmProvider` 的串流（Story 5.2）：直接交給包著的替身，不經閘門（並行測試不用）。"""
-        return self.inner.stream_complete(request)
+        """`LlmProvider` 的串流（Story 5.2）：和 `complete` 同一道閘門（通知 `entered`、等
+        `release`、叫 `before_reply`），再交給包著的替身（審查 A17）。開始取第一個事件時才經過閘門
+        （請求真的送出的那一刻）。"""
+        with self._lock:
+            self.calls += 1
+        self.entered.set()
+        if not self.release.wait(self.timeout):
+            raise AssertionError("GatedProvider 等不到 release")
+        if self.before_reply is not None:
+            self.before_reply()
+        yield from self.inner.stream_complete(request)
 
     def submit_batch(self, requests: Sequence[LlmBatchRequest]) -> str:
         """`LlmProvider` 的 Batch 送出（Story 2.9）：直接交給包著的替身，不經閘門。"""

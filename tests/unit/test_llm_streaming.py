@@ -1,17 +1,22 @@
 """`LlmProvider.stream_complete`（Story 5.2、ADR-0072）：替身與 Anthropic adapter 的串流。
 
 替身（`FakeLlmProvider`）：
-- 吃同一種排好的 `Completion`：開始 → 照 `stream_chunk_size` 切的文字 → 結束（判讀結果和 `complete`
-  一樣，`raw` 是 None）；拒答、截斷照樣在結尾丟（帶 usage）；`LlmError` 在第一個事件之前丟。
+- 吃同一種排好的 `Completion`：連線開好 → 開始 → 照 `stream_chunk_size` 切的文字 → 結束（判讀結果
+  和 `complete` 一樣，`raw` 是 None）；拒答、截斷照樣在結尾丟（帶 usage）；`LlmError` 在第一個事件
+  之前丟。
 - `stream_error_after` 模擬中途出錯；`close()` 之後不再要字（`streamed_chunks`、
   `streams_stopped_early`）；傳 `str` 在送出前擋下。
 
 Anthropic adapter（`httpx2.MockTransport`＋手寫的 SSE 本文，一個請求都不送出去）：
 - 請求本體和 `complete` 一樣，只多 `"stream": true`；不給工具。
-- `message_start` 的輸入 token 是確切的；`text_delta` 一段一段回；思考區塊不送；`message_delta` 的
-  累計用量與 `stop_reason` 用在結尾的判讀；`ping`、不認得的事件略過。
-- 中途的 `error` 事件、沒等到 `message_stop`、事件形狀不對、拒答、截斷各丟對應的錯誤；錯誤訊息不帶
-  內容。開連線的暫時性錯誤照 `complete` 的規則重試，開始收字之後不重試。
+- 拿到回應標頭先送 `LlmStreamOpened`（帶 request ID）；`message_start` 的輸入 token 是確切的；
+  `text_delta` 一段一段回；思考區塊不送；`message_delta` 送 `LlmStreamUsage`（累計用量），它與
+  `stop_reason` 用在結尾的判讀；`ping`、不認得的事件略過。
+- 中途的 `error` 事件、沒等到 `message_stop`、中途讀取逾時與連線斷掉（`ReadTimeout`、
+  `RemoteProtocolError`）、事件形狀不對（含 `message_stop` 的資料、`content_block_stop` 之後同一個
+  區塊又來字）、拒答、截斷各丟對應的錯誤；錯誤帶 request ID、訊息不帶內容、回應都關掉了。
+  `message_stop` 之前沒有 `message_delta` → 不帶 usage 的格式不對（開始時的數字不當確切值）。開連線
+  的暫時性錯誤照 `complete` 的規則重試，開始收字之後不重試。
 - 呼叫端 `close()`：回應被關掉，不再讀本文（數假本文被讀了幾塊）。
 資料全是測試自己編的。
 """
@@ -29,6 +34,7 @@ from radar.adapters.fake import FakeLlmProvider, fake_completion
 from radar.adapters.fake.llm import fake_stream_of
 from radar.domain.llm import (
     LlmConnectionError,
+    LlmError,
     LlmMalformedResponseError,
     LlmRateLimitedError,
     LlmRefusalError,
@@ -36,8 +42,10 @@ from radar.domain.llm import (
     LlmServerError,
     LlmStreamEvent,
     LlmStreamFinished,
+    LlmStreamOpened,
     LlmStreamStarted,
     LlmStreamText,
+    LlmStreamUsage,
     LlmTimeoutError,
     LlmTruncatedError,
     LlmUsage,
@@ -63,9 +71,10 @@ def test_fake_stream_uses_the_same_queued_completion() -> None:
 
     events = list(provider.stream_complete(request))
 
-    assert isinstance(events[0], LlmStreamStarted)
-    assert events[0].usage.input_tokens == 321
-    assert events[0].usage.output_tokens <= 1
+    assert events[0] == LlmStreamOpened(request_id="req_fake_0001")
+    assert isinstance(events[1], LlmStreamStarted)
+    assert events[1].usage.input_tokens == 321
+    assert events[1].usage.output_tokens <= 1
     texts = _texts(events)
     assert "".join(texts) == ANSWER
     assert all(len(text) <= 5 for text in texts)
@@ -113,6 +122,7 @@ def test_fake_stream_stops_when_closed() -> None:
     provider.on_stream_chunk = seen.append
     stream = provider.stream_complete(_request())
 
+    assert isinstance(next(stream), LlmStreamOpened)
     assert isinstance(next(stream), LlmStreamStarted)
     assert isinstance(next(stream), LlmStreamText)
     assert isinstance(next(stream), LlmStreamText)
@@ -132,6 +142,20 @@ def test_fake_stream_raises_refusal_at_the_end_with_usage() -> None:
     assert caught.value.usage == usage
 
 
+def test_fake_stream_raises_truncation_at_the_end_with_usage() -> None:
+    usage = LlmUsage(input_tokens=10, output_tokens=7)
+    provider = FakeLlmProvider(
+        [fake_completion("answer\n很長", stop_reason="max_tokens", usage=usage)]
+    )
+    events: list[LlmStreamEvent] = []
+
+    with pytest.raises(LlmTruncatedError) as caught:
+        events.extend(provider.stream_complete(_request()))
+    assert caught.value.usage == usage
+    assert "".join(_texts(events)) == "answer\n很長"  # 字照樣先送了
+    assert provider.streams_stopped_early == 1
+
+
 def test_fake_stream_rejects_a_plain_string_before_sending() -> None:
     provider = FakeLlmProvider([fake_completion(ANSWER)])
 
@@ -146,6 +170,7 @@ def test_fake_stream_of_a_result() -> None:
 
     events = list(fake_stream_of(result, chunk_size=4))
 
+    assert isinstance(events[0], LlmStreamOpened)
     assert "".join(_texts(events)) == ANSWER
     assert isinstance(events[-1], LlmStreamFinished)
     assert events[-1].result.text == ANSWER
@@ -230,6 +255,35 @@ def _ok_parts(pieces: list[str]) -> list[bytes]:
     ]
 
 
+class Body:
+    """假的回應本文：一塊一塊交出 `parts`，可以在交出 `fail_after` 塊之後丟 `error`；記下讀了幾塊、
+    有沒有被關掉。"""
+
+    def __init__(
+        self,
+        parts: list[bytes],
+        *,
+        fail_after: int | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.parts = parts
+        self.fail_after = fail_after
+        self.error = error
+        self.pulled = 0
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        try:
+            for index, part in enumerate(self.parts):
+                if self.fail_after is not None and index == self.fail_after:
+                    assert self.error is not None
+                    raise self.error
+                self.pulled += 1
+                yield part
+        finally:
+            self.closed = True
+
+
 def _stream_response(content: bytes | Iterator[bytes]) -> httpx2.Response:
     return httpx2.Response(
         200,
@@ -259,7 +313,8 @@ def test_anthropic_stream_events_and_usage() -> None:
 
     events = list(provider.stream_complete(_request()))
 
-    started = events[0]
+    assert events[0] == LlmStreamOpened(request_id="req_stream_0001")
+    started = events[1]
     assert isinstance(started, LlmStreamStarted)
     assert (started.response_id, started.request_id, started.model) == (
         "msg_stream_0001",
@@ -268,6 +323,10 @@ def test_anthropic_stream_events_and_usage() -> None:
     )
     assert started.usage == LlmUsage(input_tokens=1234, output_tokens=1)
     assert _texts(events) == ["answer\n信任", "提高 [1]", "。"]
+    # `message_delta` 的累計用量（沒給的欄位沿用開始時的）在結束之前送出。
+    assert [event.usage for event in events if isinstance(event, LlmStreamUsage)] == [
+        LlmUsage(input_tokens=1234, output_tokens=42)
+    ]
     finished = events[-1]
     assert isinstance(finished, LlmStreamFinished)
     assert finished.result.text == "answer\n信任提高 [1]。"
@@ -307,33 +366,68 @@ def test_anthropic_stream_skips_thinking_blocks() -> None:
     assert _texts(events) == ["answer\nA [1]"]
 
 
+def _failing_stream(
+    body: Body, expected: type[LlmError]
+) -> tuple[LlmError, list[LlmStreamEvent], Recorder]:
+    recorder = Recorder(lambda: _stream_response(iter(body)))
+    events: list[LlmStreamEvent] = []
+    with pytest.raises(expected) as caught:
+        events.extend(_provider(recorder).stream_complete(_request()))
+    assert len(recorder.requests) == 1  # 開始收字之後不重試
+    assert body.closed  # 出錯時回應也關掉了
+    assert caught.value.request_id == "req_stream_0001"
+    assert SECRET_ABSTRACT not in f"{caught.value}{caught.value!r}"
+    return caught.value, events, recorder
+
+
 @pytest.mark.parametrize(
     ("error_type", "expected"),
     [("overloaded_error", LlmServerError), ("rate_limit_error", LlmRateLimitedError)],
 )
-def test_anthropic_stream_error_event(error_type: str, expected: type[Exception]) -> None:
+def test_anthropic_stream_error_event(error_type: str, expected: type[LlmError]) -> None:
     error = _sse(
         "error", {"type": "error", "error": {"type": error_type, "message": SECRET_ABSTRACT}}
     )
-    parts = [_start(), _block_start(0), _delta(0, "answer\n部分"), error]
-    recorder = Recorder(lambda: _stream_response(_body(*parts)))
-    events: list[LlmStreamEvent] = []
+    body = Body([_start(), _block_start(0), _delta(0, "answer\n部分"), error])
 
-    with pytest.raises(expected) as caught:
-        events.extend(_provider(recorder).stream_complete(_request()))
+    _, events, _ = _failing_stream(body, expected)
 
     assert _texts(events) == ["answer\n部分"]
-    assert len(recorder.requests) == 1  # 開始收字之後不重試
-    assert SECRET_ABSTRACT not in f"{caught.value}{caught.value!r}"
 
 
 def test_anthropic_stream_cut_without_message_stop() -> None:
-    parts = [_start(), _block_start(0), _delta(0, "answer\n部分")]
-    recorder = Recorder(lambda: _stream_response(_body(*parts)))
+    body = Body([_start(), _block_start(0), _delta(0, "answer\n部分"), _message_delta()])
 
-    with pytest.raises(LlmConnectionError):
-        list(_provider(recorder).stream_complete(_request()))
-    assert len(recorder.requests) == 1
+    _, events, _ = _failing_stream(body, LlmConnectionError)
+
+    # 斷掉之前收到的累計用量照樣交出去（閘門記帳用，審查 C6）。
+    assert [event.usage for event in events if isinstance(event, LlmStreamUsage)] == [
+        LlmUsage(input_tokens=1234, output_tokens=42)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (httpx2.ReadTimeout(f"讀不到 {SECRET_ABSTRACT}"), LlmTimeoutError),
+        (httpx2.RemoteProtocolError(f"對方斷了 {SECRET_ABSTRACT}"), LlmConnectionError),
+    ],
+)
+def test_anthropic_stream_transport_errors_midway(
+    error: Exception, expected: type[LlmError]
+) -> None:
+    # 審查 A12、A5：收了一段字之後讀取逾時或連線斷掉 → 對應的錯誤、帶 request ID、不重試、關掉回應。
+    body = Body(
+        [_start(), _block_start(0), _delta(0, "answer\n部分"), _delta(0, "後面")],
+        fail_after=3,
+        error=error,
+    )
+
+    _, events, _ = _failing_stream(body, expected)
+
+    assert isinstance(events[0], LlmStreamOpened)
+    assert _texts(events) == ["answer\n部分"]
+    assert body.pulled == 3
 
 
 @pytest.mark.parametrize(
@@ -346,10 +440,68 @@ def test_anthropic_stream_cut_without_message_stop() -> None:
     ],
 )
 def test_anthropic_stream_malformed_events(parts: list[bytes]) -> None:
-    recorder = Recorder(lambda: _stream_response(_body(*parts, STOP)))
+    body = Body([*parts, STOP])
 
-    with pytest.raises(LlmMalformedResponseError):
-        list(_provider(recorder).stream_complete(_request()))
+    _failing_stream(body, LlmMalformedResponseError)
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [
+        b"event: message_stop\ndata: {not json\n\n",
+        _sse("message_stop", {"type": "message_delta"}),
+        _sse("message_stop", []),
+    ],
+)
+def test_anthropic_stream_malformed_message_stop(stop: bytes) -> None:
+    # 審查 C7：`message_stop` 的資料也要驗；驗不過不能照樣結束。
+    body = Body([_start(), _block_start(0), _delta(0, "answer\nA [1]"), _message_delta(), stop])
+
+    _failing_stream(body, LlmMalformedResponseError)
+
+
+def test_anthropic_stream_text_after_its_block_stopped_is_malformed() -> None:
+    # 審查 C7：`content_block_stop` 之後同一個區塊又來字，不能進回答。
+    body = Body(
+        [
+            _start(),
+            _block_start(0),
+            _delta(0, "answer\nA"),
+            _sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            _delta(0, "多出來的字"),
+            _message_delta(),
+            STOP,
+        ]
+    )
+
+    _, events, _ = _failing_stream(body, LlmMalformedResponseError)
+
+    assert _texts(events) == ["answer\nA"]
+
+
+def test_anthropic_stream_malformed_block_stop() -> None:
+    body = Body(
+        [
+            _start(),
+            _block_start(0),
+            _sse("content_block_stop", {"type": "content_block_stop", "index": -1}),
+            STOP,
+        ]
+    )
+
+    _failing_stream(body, LlmMalformedResponseError)
+
+
+def test_anthropic_stream_without_message_delta_carries_no_usage() -> None:
+    # 審查 C6、A2：有 `message_stop` 沒 `message_delta`：開始時的用量（輸出 1）不當確切值。
+    body = Body([_start(), _block_start(0), _delta(0, "answer\n" + "長" * 300), STOP])
+
+    error, events, _ = _failing_stream(body, LlmMalformedResponseError)
+
+    assert isinstance(error, LlmMalformedResponseError)
+    assert error.usage is None
+    assert not any(isinstance(event, LlmStreamUsage) for event in events)
+    assert not any(isinstance(event, LlmStreamFinished) for event in events)
 
 
 def test_anthropic_stream_refusal_and_truncation_carry_usage() -> None:
@@ -406,6 +558,7 @@ def test_anthropic_stream_close_stops_reading_the_body() -> None:
                 break
     stream.close()
 
+    assert received == 3
     assert closed == [True]
     # 只讀到收到第 3 段左右（解碼器一次可能多讀一塊），沒有讀完 200 段。
     assert len(pulled) < 10

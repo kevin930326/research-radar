@@ -14,9 +14,11 @@
   很久沒有事件時送 SSE 的註解行（`: keep-alive`）保持連線。
 - 標頭：`Cache-Control: no-store, no-transform` 與 `X-Accel-Buffering: no`（中間的代理不快取、不
   緩衝、不壓縮），`Content-Type: text/event-stream; charset=utf-8`。
-- 一題在一條工作執行緒裡跑（`anyio.to_thread.run_sync`），事件經一個沒有緩衝的記憶體串流交給
-  回應；瀏覽器離開（`http.disconnect`）時關掉這個串流，工作執行緒下一次送事件就知道、閘門停止向模型
-  要字並記帳；回應等工作執行緒做完收尾才結束（ADR-0072）。
+- 一題在一條工作執行緒裡跑（`anyio.to_thread.run_sync`）；每送一個事件，工作執行緒都等 ASGI 的
+  `send()` 做完（或失敗）才往下（所以第一個 `status` 真的送出去之前不會開始檢索）。另一個工作讀
+  `receive()`，收到 `http.disconnect` 就設一個工作執行緒看得到的取消旗標（並打斷正在送的那一個
+  事件）；服務層與閘門每收到一段都看這個旗標，停止向模型要字並記帳；回應等工作執行緒做完收尾才結束。
+  同時串流的名額在回應自己的 `__call__` 裡拿、在同一個 `try`／`finally` 還（ADR-0072）。
 - 這裡不判斷看不看得到論文：檢索與讀候選都用提問者的 viewer（`services/qa`）。日誌不記問題、回答、
   出處（NFR-15）。一定要在 `mount_web` 之前裝。
 """
@@ -29,7 +31,6 @@ from typing import Annotated, Any, Final, Literal
 import anyio
 import anyio.abc
 import structlog
-from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
@@ -61,7 +62,7 @@ from radar.entrypoints.api.problems import PROBLEM_MEDIA_TYPE, ApiProblemError, 
 from radar.entrypoints.api.web import web_mounted
 from radar.entrypoints.bootstrap import Database
 from radar.services import qa as qa_service
-from radar.services.qa import QaEmit, QaEventPayload, QaSetup
+from radar.services.qa import QaClientLeft, QaEmit, QaEventPayload, QaSetup
 from radar.services.retrieval import MemberScope
 
 log = structlog.get_logger(__name__)
@@ -94,8 +95,9 @@ EVENT_NAMES: Final[Mapping[type[BaseModel], str]] = {
     QaErrorEvent: "error",
 }
 
-# 只有 `QaAnswer` 沒有被任何端點直接引用；把它加進 `openapi.json` 的 components（前端與之後的
-# 問答紀錄、示範站的 `qa.json` 用同一個型別）。
+# 沒有被任何端點直接引用、要另外加進 `openapi.json` components 的模型：事件目錄 `QaStreamEvents`
+# （200 不列內容型別，見 `_QA_RESPONSES`）與保存用的 `QaAnswer`（前端與之後的問答紀錄、示範站的
+# `qa.json` 用同一個型別）。
 _EXTRA_SCHEMAS: Final[tuple[type[BaseModel], ...]] = (QaStreamEvents, QaAnswer)
 
 
@@ -116,7 +118,10 @@ class QaQuestionBody(BaseModel):
     scope: Literal["personal", "lab", "tracked"]
 
 
-type QaAnswerFunction = Callable[[MemberViewer, str, MemberScope, QaEmit], object]
+# 一題的串流：（提問的成員, 問題, 範圍, 送事件, 瀏覽器離開了沒有）。
+type QaAnswerFunction = Callable[[MemberViewer, str, MemberScope, QaEmit, QaClientLeft], object]
+# 工作執行緒裡跑的一題：（送事件, 瀏覽器離開了沒有）。
+type QaProduce = Callable[[QaEmit, QaClientLeft], object]
 
 
 @dataclass(frozen=True)
@@ -126,7 +131,8 @@ class QaRoutes:
     - `unavailable`：問答現在做不到時的代碼（`qa_not_configured`、`search_embedding_unavailable`），
       None＝可以問。
     - `check_question`：開串流之前驗問題（丟 `InvalidSearchQueryError`）。
-    - `answer`：一題的串流（在工作執行緒裡呼叫，用 `emit` 送事件）。
+    - `answer`：一題的串流（在工作執行緒裡呼叫，用 `emit` 送事件、用 `client_left` 看瀏覽器離開
+      了沒有）。
     - `max_streams`：同時在跑的串流上限。
     - `keep_alive_seconds`：多久沒有事件就送一次註解行。
     """
@@ -166,9 +172,21 @@ def build_qa_routes(
     def check_question(question: str) -> str:
         return qa_service.check_question(ready, question)
 
-    def answer(viewer: MemberViewer, question: str, scope: MemberScope, emit: QaEmit) -> object:
+    def answer(
+        viewer: MemberViewer,
+        question: str,
+        scope: MemberScope,
+        emit: QaEmit,
+        client_left: QaClientLeft,
+    ) -> object:
         return qa_service.stream_question(
-            viewer, database, ready, question=question, scope=scope, emit=emit
+            viewer,
+            database,
+            ready,
+            question=question,
+            scope=scope,
+            emit=emit,
+            client_left=client_left,
         )
 
     return QaRoutes(
@@ -198,27 +216,100 @@ class _StreamSlots:
             self._used -= 1
 
     @property
+    def limit(self) -> int:
+        return self._limit
+
+    @property
     def used(self) -> int:
         with self._lock:
             return self._used
 
 
-class QaEventStreamResponse(StreamingResponse):
-    """問答的 SSE 回應：在工作執行緒裡跑 `produce(emit)`，事件經沒有緩衝的記憶體串流送出。
+class _Channel:
+    """一條串流的事件通道（在事件迴圈裡用；`emit` 給工作執行緒用）。
 
-    - `emit` 回 False＝瀏覽器已經離開（記憶體串流被關了）；工作執行緒收到就該停。
-    - 收到 `http.disconnect` 或回應被取消：關掉記憶體串流，再**等工作執行緒做完**（閘門停止要字、
-      記帳、改 run）才結束；不會留下還在跑的執行緒。
-    - 結束時（不管怎麼結束）呼叫 `on_close`（還回串流的名額）。
+    - `emit(payload)`（工作執行緒）：把事件交給事件迴圈，**等 ASGI 的 `send()` 做完（或失敗）**才
+      回（中間隔著全站中介層時，多交一塊空的本文，等事件真的到最外層）；回 False＝瀏覽器已經離開。
+    - `left`：取消旗標（`threading.Event`）。收到 `http.disconnect`、送事件失敗、回應被取消時設
+      起來，並打斷正在送的那一個事件；工作執行緒隨時看得到（沒有事件要送時也一樣）。
+    - 送事件與保持連線的註解行用同一把鎖，一次只送一個。
+    """
+
+    def __init__(self, send: Send) -> None:
+        self._send = send
+        self._lock = anyio.Lock()
+        self._sending: anyio.CancelScope | None = None
+        self.left = threading.Event()
+        self.last_sent = anyio.current_time()
+
+    def leave(self) -> None:
+        """設取消旗標，打斷正在送的事件（在事件迴圈裡呼叫）。"""
+        self.left.set()
+        if self._sending is not None:
+            self._sending.cancel()
+
+    async def deliver(self, data: bytes) -> bool:
+        """送一塊本文；送完回 True，瀏覽器已經離開或送失敗回 False。"""
+        if self.left.is_set():
+            return False
+        async with self._lock:
+            if self.left.is_set():
+                return False
+            with anyio.CancelScope() as sending:
+                self._sending = sending
+                try:
+                    await self._send(
+                        {"type": "http.response.body", "body": data, "more_body": True}
+                    )
+                    # 再交一塊空的本文：中間層（全站的 `BaseHTTPMiddleware`）一次只往前看一塊，要等
+                    # 上一塊真的交給伺服器的 `send()` 做完才收下一塊；這一塊收下＝事件已經送到最外層
+                    # （審查 C5）。空的本文不會送出任何位元組。
+                    await self._send({"type": "http.response.body", "body": b"", "more_body": True})
+                except Exception as error:
+                    # 連線已經斷了（伺服器丟的錯依實作而定）：當成瀏覽器離開。
+                    log.info("問答：送事件失敗", error_type=type(error).__name__)
+                    self.leave()
+                    return False
+                finally:
+                    self._sending = None
+            if sending.cancelled_caught:
+                return False
+            self.last_sent = anyio.current_time()
+            return True
+
+    def emit(self, payload: QaEventPayload) -> bool:
+        """工作執行緒送一個事件（見類別說明）。"""
+        if self.left.is_set():
+            return False
+        data = encode_event(payload)
+        try:
+            return anyio.from_thread.run(self.deliver, data)
+        except Exception as error:
+            # 事件迴圈那邊被取消或已經結束：當成瀏覽器離開。
+            log.info("問答：送事件時事件迴圈不收", error_type=type(error).__name__)
+            self.left.set()
+            return False
+
+
+class QaEventStreamResponse(StreamingResponse):
+    """問答的 SSE 回應：在工作執行緒裡跑 `produce(emit, client_left)`（見 `_Channel`）。
+
+    - 一開始在 `__call__` 裡拿同時串流的名額，拿不到就丟 429（全站的錯誤處理轉成 problem，還沒送任何
+      東西）；拿到之後不管怎麼結束都在同一個 `finally` 還（請求在 `__call__` 之前就被取消時不會拿，
+      不會漏，審查 A6）。
+    - 收到 `http.disconnect` 或回應被取消：設取消旗標，再**等工作執行緒做完**（閘門停止要字、記帳、
+      改 run）才結束；不會留下還在跑的執行緒。
+    - `produce` 丟了非預期的例外：只送 `error`（`internal_error`，不帶訊息），日誌只記類別。
+    - 很久（`keep_alive_seconds`）沒有送東西時送 SSE 的註解行。
     """
 
     media_type = EVENT_STREAM
 
     def __init__(
         self,
-        produce: Callable[[QaEmit], object],
+        produce: QaProduce,
         *,
-        on_close: Callable[[], None],
+        slots: _StreamSlots,
         keep_alive_seconds: float = KEEP_ALIVE_SECONDS,
     ) -> None:
         super().__init__(
@@ -227,61 +318,75 @@ class QaEventStreamResponse(StreamingResponse):
             media_type=f"{EVENT_STREAM}; charset=utf-8",
         )
         self._produce = produce
-        self._on_close = on_close
+        self._slots = slots
         self._keep_alive = keep_alive_seconds
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if not self._slots.acquire():
+            log.warning("問答：同時在跑的串流已經到上限", limit=self._slots.limit)
+            raise StarletteHTTPException(
+                429, headers={"Retry-After": str(RETRY_AFTER_SECONDS), **NO_STORE}
+            )
         try:
-            sender, events = anyio.create_memory_object_stream[bytes]()
-            async with anyio.create_task_group() as group:
-                group.start_soon(self._run_producer, sender)
-                try:
-                    await self._respond(receive, send, events)
-                finally:
-                    # 瀏覽器離開、送完或被取消：工作執行緒下一次 emit 就會拿到 False。
-                    events.close()
+            await self._stream(receive, send)
         finally:
-            self._on_close()
+            self._slots.release()
 
-    async def _run_producer(self, sender: MemoryObjectSendStream[bytes]) -> None:
-        def emit(payload: QaEventPayload) -> bool:
-            data = encode_event(payload)
-            try:
-                anyio.from_thread.run(sender.send, data)
-            except anyio.BrokenResourceError, anyio.ClosedResourceError:
-                return False
-            return True
-
-        async with sender:
-            # 不能取消（`abandon_on_cancel` 預設 False）：取消時也等工作執行緒自己收尾。
-            await anyio.to_thread.run_sync(self._produce, emit)
-
-    async def _respond(
-        self, receive: Receive, send: Send, events: MemoryObjectReceiveStream[bytes]
-    ) -> None:
+    async def _stream(self, receive: Receive, send: Send) -> None:
+        channel = _Channel(send)
         await send(
             {"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers}
         )
+        finished = anyio.Event()
+        async with anyio.create_task_group() as group:
+
+            async def produce() -> None:
+                try:
+                    # 不能取消（`abandon_on_cancel` 預設 False）：取消時也等工作執行緒自己收尾。
+                    await anyio.to_thread.run_sync(self._run_producer, channel)
+                finally:
+                    finished.set()
+
+            group.start_soon(produce)
+            try:
+                await self._serve(receive, channel, finished)
+            finally:
+                # 瀏覽器離開、被取消：設取消旗標（工作執行緒下一次看旗標就停）。正常做完時沒有影響。
+                if not finished.is_set():
+                    channel.leave()
+        if not channel.left.is_set():
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    def _run_producer(self, channel: _Channel) -> None:
+        try:
+            self._produce(channel.emit, channel.left.is_set)
+        except Exception as error:
+            log.error("問答串流的工作執行緒出了非預期的錯", error_type=type(error).__name__)
+            channel.emit(QaErrorEvent.for_code(ErrorCode.INTERNAL_ERROR))
+
+    async def _serve(self, receive: Receive, channel: _Channel, finished: anyio.Event) -> None:
+        """工作執行緒做完、或瀏覽器離開時回來；期間很久沒有送東西就送註解行。"""
         async with anyio.create_task_group() as group:
 
             async def watch_disconnect() -> None:
                 while True:
                     message = await receive()
                     if message["type"] == "http.disconnect":
+                        channel.leave()
                         group.cancel_scope.cancel()
                         return
 
+            async def keep_alive() -> None:
+                while True:
+                    idle = anyio.current_time() - channel.last_sent
+                    if idle >= self._keep_alive:
+                        await channel.deliver(KEEP_ALIVE)
+                        continue
+                    await anyio.sleep(self._keep_alive - idle)
+
             group.start_soon(watch_disconnect)
-            while True:
-                with anyio.move_on_after(self._keep_alive) as waiting:
-                    try:
-                        data = await events.receive()
-                    except anyio.EndOfStream:
-                        break
-                if waiting.cancelled_caught:
-                    data = KEEP_ALIVE
-                await send({"type": "http.response.body", "body": data, "more_body": True})
-            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            group.start_soon(keep_alive)
+            await finished.wait()
             group.cancel_scope.cancel()
 
 
@@ -337,6 +442,8 @@ def qa_openapi(app: FastAPI) -> Callable[[], dict[str, Any]]:
         schema = original()
         for path_item in schema.get("paths", {}).values():
             for operation in path_item.values():
+                if not isinstance(operation, dict):
+                    continue  # path 層級的欄位（`parameters`、`summary` 等）不是操作
                 responses = operation.get("responses", {})
                 ok = responses.get("200", {})
                 if EVENT_STREAM not in ok.get("content", {}):
@@ -396,21 +503,13 @@ def install_qa_routes(app: FastAPI, routes: QaRoutes, auth_routes: AuthRoutes) -
         except InvalidSearchQueryError:
             raise ApiProblemError(ErrorCode.REQUEST_INVALID, headers=NO_STORE) from None
         scope = _SCOPES[body.scope]
-        if not slots.acquire():
-            log.warning("問答：同時在跑的串流已經到上限", limit=routes.max_streams)
-            raise StarletteHTTPException(
-                429, headers={"Retry-After": str(RETRY_AFTER_SECONDS), **NO_STORE}
-            )
         viewer = member.viewer
-        try:
-            return QaEventStreamResponse(
-                lambda emit: routes.answer(viewer, question, scope, emit),
-                on_close=slots.release,
-                keep_alive_seconds=routes.keep_alive_seconds,
-            )
-        except BaseException:
-            slots.release()
-            raise
+        # 名額在回應的 `__call__` 裡拿與還（見 `QaEventStreamResponse`）。
+        return QaEventStreamResponse(
+            lambda emit, client_left: routes.answer(viewer, question, scope, emit, client_left),
+            slots=slots,
+            keep_alive_seconds=routes.keep_alive_seconds,
+        )
 
     app.include_router(router)
     app.openapi = qa_openapi(app)  # type: ignore[method-assign]

@@ -11,12 +11,18 @@
   - 整段剛好是半形的 `[n]`（n 是 1 起的十進位整數、沒有前導 0），而且 n 在這一題的編號表裡 →
     出處段（編號＋論文 ID，ID 由編號表查）。
   - 其他（不在表裡、`[01]`、`[0]`、`[1, 2]`、`[１]`、`[1a]`…）→ 丟掉、計數加一。
-- 扣住最多 `HOLD_LIMIT`（12）個字元（含 `[`）。再多一個字還沒等到 `]` → 扣住的那一段丟掉、計數
-  加一，那一個字照一般文字處理（可能又是一個 `[`）。
+- 扣住最多 `HOLD_LIMIT`（12）個字元（含 `[`；收尾的 `]` 不算，所以最長的出處是 `[` ＋ 11 位數字
+  ＋ `]`）。扣著 12 個字元時再來一個不是 `]` 的字 → 扣住的那一段丟掉、計數加一，那一個字照一般文字
+  處理（可能又是一個 `[`）。
 - 扣住時遇到換行（`\\n`、`\\r`）：出處不會跨行，扣住的那一段丟掉、計數加一，換行照常送。
 - 輸出結束時還在扣住（例如 `[12` 就結束）→ 丟掉、計數加一。
 - `[` 後面不是數字（`[sic]`、`[-1]`、`[[1]]` 的第一個 `[`）→ 照一般文字送出，不扣、不丟、不計數。
   `[` 剛好是一段的最後一個字時先留著，等下一段的第一個字再決定。全形括號 `［` 不是 `[`，照一般文字。
+- **丟掉一段之後不讓前後的字拼成出處**（審查 C1）：丟掉之後，如果送出的文字最後一個字是 `[`（例如
+  `[[99]99]` 的第一個 `[`），後面緊接著的「數字…`]`」也扣住，**一律丟掉、計數加一**，不會變成出處
+  （扣住上限、換行、結束的規則照舊；上限一樣算進那個已經送出的 `[`）。所以把文字段接起來（跳過丟掉
+  的段）任何地方都不會出現 `[` 後面接數字。出處段會把文字隔開，`[[1]]` 照舊是文字 `[`、出處 1、
+  文字 `]`。
 
 每次 `feed`／`finish` 回一串片段：`TextPiece`（照常送的字）、`CitationPiece`（驗證過的出處）、
 `DroppedPiece`（丟掉的那一段，只給測試與計數，**不送給瀏覽器、不存**）。把全部片段的原文依序接起來
@@ -91,6 +97,10 @@ class CitationFilter:
                 raise TypeError("編號表的論文 ID 要是 UUID")
         self._references = table
         self._held = ""  # 扣住的字（以 `[` 開頭）；只有一個 `[` 時還不知道後面是不是數字
+        # 扣住的是「已經當文字送出的 `[`」後面的數字（丟掉之後，見模組說明）：`_held` 的第一個 `[`
+        # 已經送出，不算這一段的原文；收尾一律丟掉。
+        self._orphan = False
+        self._last_text = ""  # 送出的文字最後一個字（出處段之後重來）
         self._dropped = 0
         self._finished = False
 
@@ -127,21 +137,36 @@ class CitationFilter:
         if not held:
             return []
         if held == _OPEN:
+            self._last_text = held
             return [TextPiece(held)]
+        return [self._drop(held)]
+
+    def _text(self, char: str, text: list[str]) -> None:
+        text.append(char)
+        self._last_text = char
+
+    def _drop(self, held: str) -> DroppedPiece:
+        """丟掉扣住的那一段、計數加一（接在已送出的 `[` 後面的，只丟它自己的字）。"""
         self._dropped += 1
-        return [DroppedPiece(held)]
+        source = held[1:] if self._orphan else held
+        self._orphan = False
+        return DroppedPiece(source)
 
     def _step(self, char: str, out: list[CitationOutput], text: list[str]) -> None:
         held = self._held
         if not held:
             if char == _OPEN:
                 self._held = char
+            elif self._last_text == _OPEN and char.isdigit():
+                # 已經送出的 `[` 後面緊接著數字（中間是丟掉的段）：扣住、收尾一律丟掉（審查 C1）。
+                self._held = _OPEN + char
+                self._orphan = True
             else:
-                text.append(char)
+                self._text(char, text)
             return
         if held == _OPEN and not char.isdigit():
             # `[` 後面不是數字：不是出處，照一般文字；這個字重新判斷（可能又是 `[`）。
-            text.append(held)
+            self._text(held, text)
             self._held = ""
             self._step(char, out, text)
             return
@@ -153,22 +178,22 @@ class CitationFilter:
         if char in _LINE_BREAKS or len(held) >= HOLD_LIMIT:
             # 換行或超過上限：扣住的丟掉，這個字照一般文字重新判斷。
             self._held = ""
-            self._dropped += 1
             _flush(out, text)
-            out.append(DroppedPiece(held))
+            out.append(self._drop(held))
             self._step(char, out, text)
             return
         self._held = held + char
 
     def _close(self, held: str) -> CitationPiece | DroppedPiece:
-        match = _CITATION.fullmatch(held)
-        if match is not None:
-            number = int(match.group(1))
-            paper_id = self._references.get(number)
-            if paper_id is not None:
-                return CitationPiece(number, paper_id)
-        self._dropped += 1
-        return DroppedPiece(held)
+        if not self._orphan:
+            match = _CITATION.fullmatch(held)
+            if match is not None:
+                number = int(match.group(1))
+                paper_id = self._references.get(number)
+                if paper_id is not None:
+                    self._last_text = ""
+                    return CitationPiece(number, paper_id)
+        return self._drop(held)
 
 
 def _flush(out: list[CitationOutput], text: list[str]) -> None:

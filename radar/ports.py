@@ -74,7 +74,8 @@ class LlmProvider(Protocol):
         提示、訊息、思考與輸出設定，不給工具）。只由 `services/llm_gateway.run_qa_answer_job` 的
         串流模式呼叫。
 
-        事件依序是：一個 `LlmStreamStarted` → 零到多個 `LlmStreamText` → 一個 `LlmStreamFinished`
+        事件依序是：一個 `LlmStreamOpened`（連線開好、供應商收下請求）→ 一個 `LlmStreamStarted` →
+        零到多個 `LlmStreamText`，中間可以夾 `LlmStreamUsage`（累計用量）→ 一個 `LlmStreamFinished`
         （整段照 `complete` 的規則判讀）。呼叫端中途不想要了就 `close()` 這個 generator：實作要
         關掉連線、不再向供應商要字。
 
@@ -83,9 +84,10 @@ class LlmProvider(Protocol):
         Raises:
             NotCloudSafeError, TypeError, ValueError: 同 `complete`（第一次取事件時、送出任何請求
                 前丟出）。
-            LlmError: 子類別同 `complete`。結束時判讀不過（拒答、截斷、格式不對）丟
-                `LlmRejectedError`（帶 usage）；收字途中供應商送錯誤事件或斷線丟
-                `LlmTransientError`。
+            LlmError: 子類別同 `complete`。結束時判讀不過（拒答、截斷）丟 `LlmRejectedError`，
+                帶供應商結尾的累計用量；結尾沒有累計用量（只有開始時的數字）時丟不帶 usage 的
+                `LlmMalformedResponseError`（閘門改用估的）；收字途中供應商送錯誤事件或斷線丟
+                `LlmTransientError`（有 request ID 就帶）。
         """
         ...
 

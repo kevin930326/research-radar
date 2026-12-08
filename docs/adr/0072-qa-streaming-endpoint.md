@@ -62,24 +62,37 @@ ADR-0006 決定了問答「邊串流邊驗證出處」與六種 SSE 事件；Sto
 - **判定在送出一部分文字之後才失敗**（中途出現不收的字、`finish()` 不過、模型中途出錯）：送 `error`，
   之後不送 `done`，不產生 `QaAnswer`。已經送出的 `text` 收不回來；前端收到 `error` 要把這一題已經畫出的
   字換成錯誤畫面（5.4 的事）。出處段不受影響：送出去的每一個 `citation` 都已經查過編號表。
+- 出處驗證的細節（`domain/citations.py` 的模組說明是準）：扣住上限 12 個字元含開頭的 `[`、收尾的 `]`
+  不算（最長的出處是 `[`＋11 位數字＋`]`）。**丟掉一段之後，前後的字不准拼成出處**（審查 C1）：丟掉之後
+  如果送出的文字最後一個字是 `[`（例如 `[[99]99]` 的第一個 `[`），後面緊接著的「數字…`]`」也扣住、一律
+  丟掉並計數，不會變成出處；扣住上限（算進那個已經送出的 `[`）、換行、結束的規則照舊。所以把文字段接
+  起來（跳過丟掉的段）任何地方都不會出現 `[` 後面接數字（性質測試守）。`[[1]]` 照舊是文字 `[`＋出處 1
+  ＋文字 `]`。
 - `answer` 結束時一個出處都沒通過：`done.grounded` 為假；`QaAnswer.route` 記成 `not_found`、`segments`
   是空的（ADR-0006）。已經送出的文字由前端換成「找不到」的畫面。
 
 ### 2 閘門的串流入口與 `answer_question` 的去留
 
 - `LlmProvider` 加一個方法 `stream_complete(request)`（同一個 port 加方法，不是新的 interface），回一個
-  generator：`LlmStreamStarted`（`message_start` 的確切輸入 token、response ID、request ID）→
-  `LlmStreamText`…→ `LlmStreamFinished`（和 `complete` 一樣判讀過的 `LlmResult`，拒答、截斷在結尾丟）。
+  generator：`LlmStreamOpened`（HTTP 串流開好了，帶回應標頭的 request ID；審查 C4）→ `LlmStreamStarted`
+  （`message_start` 的確切輸入 token、response ID、request ID）→ `LlmStreamText`…（中間穿插
+  `LlmStreamUsage`：`message_delta` 的累計用量，審查 C6）→ `LlmStreamFinished`（和 `complete` 一樣判讀過的
+  `LlmResult`，拒答、截斷在結尾丟，帶結尾的累計用量）。
   呼叫端 `close()` 就關掉連線（不再向模型要字）。重試只在開串流那一刻（和 `complete` 同一套 stamina
   設定）；收到第一個事件之後出錯不重試（重試會重送已經送給瀏覽器的字）。
   - Anthropic adapter 照 SDK 2.7.0 的正式寫法：`messages.create(..., stream=True)`，參數和 `complete` 一樣
-    （不給工具、不開思考）；原始事件用自己的 Pydantic 模型驗過才用。串流中途的 `error` 事件 → 對應的
-    `LlmError`；沒有 `message_stop` 就結束 → `llm_connection_error`。
+    （不給工具、不開思考）；原始事件用自己的 Pydantic 模型驗過才用，**終止事件也驗**（`content_block_stop`
+    的 `index`、`message_stop` 的資料；審查 C7），並追蹤文字區塊開關：`content_block_stop` 之後同一個區塊
+    又來字 → 格式不對。串流中途的 `error` 事件 → 對應的 `LlmError`；沒有 `message_stop` 就結束 →
+    `llm_connection_error`；中途讀取逾時 → `llm_timeout`、連線斷掉 → `llm_connection_error`；
+    `message_stop` 之前沒有 `message_delta` → `llm_malformed_response`（**不帶用量**，開始時的輸出數字
+    不當確切值，審查 A2）。中途的錯誤都帶 request ID（審查 A5）；不論怎麼結束，回應都關掉。
   - `FakeLlmProvider.stream_complete` 吃同一種排好的 `Completion`，照 `stream_chunk_size` 切段；測試可以
     指定第幾段之後丟錯、每段之前叫一個回呼（用來數開著的交易）、看被要了幾段。
 - 閘門選**乙**：`run_qa_answer_job(..., on_step=None)`。給了 `on_step` 就走串流（第 5～7 步在
   `_stream_qa_call`），沒給照 5.1 呼叫 `complete`。放行 → 預算 → prompt → 建 run → 呼叫 → 記帳的固定順序
-  只有一份。呼叫模型期間不開著資料庫交易（整段串流都算；整合測試在每一段之前查 `pg_stat_activity`）。
+  只有一份。取得 generator（`provider.stream_complete(request)` 這個呼叫本身）也在錯誤處理裡：包裝器在
+  回 generator 之前就丟，一樣照第 3 節收尾、run 不留在 `running`（審查 C8）。呼叫模型期間不開著資料庫交易（整段串流都算；整合測試在每一段之前查 `pg_stat_activity`）。
 - **端點走 `stream_question`**（`services/qa.py`）。`answer_question` 留著當「一次拿完」的版本：兩條共用
   第 1～6 步（`_candidates`，含不翻譯）與同一個閘門入口，規則只有一份。它現在沒有正式的呼叫端；留著是因為
   5.1 的測試（不准改）用只有 `complete` 的替身測它，而且 Story 5.6 的評估不需要串流、可以直接用它。要不要
@@ -94,11 +107,19 @@ ADR-0006 決定了問答「邊串流邊驗證出處」與六種 SSE 事件；Sto
     送給瀏覽器）。
   - `stream_stopped_invalid`：解析器判定失敗，不再要字（run 記那個原因）。
   - `stream_stopped_error`：收字途中供應商出錯，或呼叫端丟了例外（run 記錯誤代碼）。
-- 這四種的用量是**估的，寧可多記不少記**：輸入 token 用 `message_start` 的確切數字；輸出 token 取
-  「`message_start` 給的數字」與「已收到的字照估輸入的同一個公式估出來的數字（UTF-8 位元組 ÷
-  `bytes_per_token` ＋ `overhead_tokens`）」的大者。費用照這個用量與送出的模型計價。
-- 開串流之前就失敗（連不上、限流，重試用完）：沒有用量，不記帳（和 5.1 一樣）。結尾判讀不過（拒答、
-  截斷）：供應商有給確切用量，照確切的記、只存原因代碼。
+- 這四種的用量是**估的，寧可多記不少記**（審查 C4、C6 之後分三層）：
+  - 輸入 token：有 `message_delta` 的累計用量就用它的、否則用 `message_start` 的確切數字；**HTTP 串流已經
+    開了、`message_start` 卻還沒到**（例如只收到 `ping` 就斷）→ 用送出前估的輸入 token（閘門算大小時的
+    同一個數字）。
+  - 輸出 token 取「最近一次 `message_delta` 的累計數」、「`message_start` 給的數字」與「已收到的字照估輸入
+    的同一個公式估出來的數字（UTF-8 位元組 ÷ `bytes_per_token` ＋ `overhead_tokens`）」的最大者。只有
+    `message_start` 的數字時一律走估算，不當確切值。
+  - request ID：`message_start` 有就用它的，否則用 HTTP 串流開好時拿到的（`LlmStreamOpened`）。
+  - 費用照這個用量與送出的模型計價。
+- 開串流之前就失敗（連不上、限流，重試用完；或 provider 在第一個事件之前就丟）：供應商沒收下請求、沒有
+  用量，不記帳（和 5.1 一樣）。閘門建好 run 之後、開串流之前瀏覽器就離開：不呼叫、不記帳，run 記
+  `qa_client_disconnected`。結尾判讀不過（拒答、截斷）：供應商有給確切用量，照確切的記、只存原因代碼。
+  `message_stop` 之前沒有 `message_delta`：照上面估的記，拒收原因記 `llm_malformed_response`。
 - `llm_call` 的 `output_text`、`raw_response` 一律是 NULL（ADR-0006、ADR-0071）。
 - `not_found`、`count_redirect` 照常讀到結尾（拿得到確切用量；模型通常只寫一兩行），但模型寫的字一個都
   不送。
@@ -132,16 +153,27 @@ ADR-0006 決定了問答「邊串流邊驗證出處」與六種 SSE 事件；Sto
 ### 6 瀏覽器離開與工作執行緒
 
 - 端點是同步函式的寫法；回應類別 `QaEventStreamResponse`（`StreamingResponse` 的子類別）自己寫
-  `__call__`：問答在一條工作執行緒裡跑（`anyio.to_thread.run_sync`），每個事件經一個**不留緩衝**的
-  記憶體通道交給事件迴圈送出；另一個工作同時讀 `receive()`，收到 `http.disconnect` 就關掉通道。
-- 工作執行緒下一次送事件時拿到 False → `on_step` 回 False → 閘門關掉 provider 的串流（連線一起關，不再
-  向模型要字），照第 3 節記帳。回應等工作執行緒做完才結束（不留背景工作；uvicorn 關機時也等它）。
-- 離開時不送 `error`、不產生 `QaAnswer`、不叫 `on_answer`。
+  `__call__`：問答在一條工作執行緒裡跑（`anyio.to_thread.run_sync`）。
+- **送事件**（審查 C5）：工作執行緒的 `emit` 用 `anyio.from_thread.run` 叫事件迴圈上的 `send()`，**等到
+  ASGI `send()` 做完（或失敗）才回來**。全站的 `@app.middleware("http")`（Starlette 的
+  `BaseHTTPMiddleware`）在中間用一條不留緩衝的通道轉送、還會先多拿一則訊息，所以每個事件後面再送一則空的
+  本文：它回來時，前一個事件一定已經交給最外層的伺服器。所以第一個 `status: searching` 真的送出去之前，
+  不會開始檢索。
+- **取消旗標**（審查 C2、C3）：另一個工作同時讀 `receive()`，收到 `http.disconnect` 就設一個工作執行緒
+  看得到的旗標（`threading.Event`），並打斷正在進行的 `send()`。旗標在這幾個地方檢查：送每個事件之前、
+  開串流之前（閘門）、閘門**每收到一個事件**（不管有沒有東西要送給瀏覽器：非回答路由送完 `route` 之後、
+  第一行還沒收完、出處扣住中都算）、叫 `on_answer` 之前。看到旗標 → 閘門關掉 provider 的串流（連線一起
+  關，不再向模型要字），照第 3 節記帳。回應等工作執行緒做完才結束（不留背景工作；uvicorn 關機時也等它）。
+- 離開時不送 `error`、不產生 `QaAnswer`、不叫 `on_answer`（最後一段文字送出之後、`done` 之前離開也一樣，
+  已經花的錢照確切用量記）。
+- 工作執行緒裡丟出非預期的例外：日誌只記錯誤類別，送 `error`（`internal_error`），名額照樣還回來。
 
 ### 7 同時串流的上限
 
 - 選**丙**：設定值 `RADAR_QA_MAX_CONCURRENT_STREAMS`（預設 4，範圍 1～16），到上限的下一個請求馬上回
-  429，不排隊。名額在回應結束（含瀏覽器離開）時還回來。
+  429，不排隊（problem＋`Retry-After: 5`＋`no-store`）。**名額的取得與歸還都在回應的 `__call__` 裡、同一個
+  try／finally**（審查 A6）：端點函式只建回應物件、不拿名額，所以請求在 `__call__` 之前就被取消也不會漏掉
+  名額；回應結束（含瀏覽器離開、工作執行緒丟例外）時還回來。設定值經 `main()` 的組裝傳到端點（審查 A14）。
 - 本機量測（假的回答、不連資料庫、不載入 Anthropic SDK；同一個行程裡同時開 N 條、都停在回答中間）：
   基準 RSS 約 127 MB；N＝4 多 1.8 MB、N＝16 多 3.4 MB、N＝32 多 5.5 MB；每條串流多一條執行緒。記憶體不是
   瓶頸，限制的理由是：
@@ -166,8 +198,9 @@ ADR-0006 決定了問答「邊串流邊驗證出處」與六種 SSE 事件；Sto
   行程內快取、問題的譯文不會存進 `llm_call`（刪問答紀錄刪不到的問題就不存在）。
 - 翻譯開關（`retrieval.yaml` 的 `query_translate`）只管「找論文」。api 的 `main()` 組問答時也不給翻譯的設定。
 - 守法：架構測試 `tests/arch/test_qa_retrieval_no_translation.py`（`services/qa.py` 的每個 `retrieve(...)`
-  的檢索設定都是 `_without_translation(...)` 這個呼叫本身、不帶已經翻好的譯文與向量、不 import 翻譯的
-  模組）；整合測試 `test_qa_stream.py::test_qa_retrieval_is_never_translated_but_paper_search_still_is`（把
+  的檢索設定都是 `_without_translation(...)` 這個呼叫本身、不帶已經翻好的譯文與向量；`services/qa.py` 與
+  `entrypoints/api/qa.py` 都不 import 翻譯的模組，含相對匯入，審查 A13）。架構測試守不到的寫法（間接包裝、
+  動態匯入、把模組當參數傳進來）寫在測試的說明裡，靠下面的整合測試；整合測試 `test_qa_stream.py::test_qa_retrieval_is_never_translated_but_paper_search_still_is`（把
   翻譯打開也組好 provider，串流與一次拿完兩條都問：翻譯的模型沒被呼叫、沒有 run 與帳、資料庫找不到譯文、
   沒經過快取；對照組「找論文」照樣翻譯）。
 - 之後用評估工具量過翻譯對問答有幫助，再另外做「問答也翻譯但不存譯文」。
@@ -195,8 +228,12 @@ ADR-0006 決定了問答「邊串流邊驗證出處」與六種 SSE 事件；Sto
   出處永遠是驗證過的，所以不會出現假的出處，只會出現一段之後被收回的文字。
 - **估的帳可能少記「關掉連線那一刻模型還在產生」的那幾個 token**：這幾個 token 我們沒收到、估不到；
   `overhead_tokens` 補一點。Haiku 的輸出單價下，差額是幾分之一美分。
-- **瀏覽器離開要等工作執行緒下一次送事件才發現**：還在檢索、或模型還沒出下一段字時，要等到那一刻才停；
-  最長是一段字的間隔（或檢索的時限）。
+- **等模型下一個事件時打斷不了那一次讀取**：取消旗標在閘門每收到一個事件時檢查，但工作執行緒正卡在
+  「等供應商的下一個事件」時，那一次讀取打斷不了（同步的 HTTP 讀取沒有可取消的寫法）。Anthropic 沒字可送
+  時也會送 `ping`，所以最長等到下一個事件（或讀取逾時）；還在檢索時要等檢索做完（或檢索的時限）。這段
+  期間名額還占著。
+- **工作執行緒最多比瀏覽器多走一步**：`emit` 等到送出完成才回來，但旗標是在送出之後、下一次檢查時才看到；
+  所以離開之後最多再多要一個事件（已經在路上的那一個）。
 - **`not_found`、`count_redirect` 讀到結尾**：模型若在第一行後面寫很多字，會多花一點；換到確切的帳。
 - **`answer_question` 現在沒有正式的呼叫端**：留著給 5.6 的評估與 5.1 的測試；它和串流版共用候選與閘門，
   規則不會分岔。
@@ -214,5 +251,7 @@ ADR-0006 決定了問答「邊串流邊驗證出處」與六種 SSE 事件；Sto
   回應本身不是這個物件。
 - **同時串流的上限**：api 同一時間最多讓幾條問答串流在跑，超過的馬上回 429。
 - **保持連線的註解行（`: keep-alive`）**：SSE 裡以冒號開頭的一行，瀏覽器會略過，只是讓連線不被當成閒置。
+- **取消旗標**：瀏覽器離開時，回應這一側設好、工作執行緒那一側看得到的一個開關；工作執行緒每收到模型的
+  一個事件就看一次，看到了就停止向模型要字。
 - **估的用量**：串流中途停掉、拿不到供應商結尾的累計數字時，照已收到的字估輸出 token；`stop_reason` 標出是
   哪一種停法。

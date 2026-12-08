@@ -228,7 +228,7 @@ def main() -> int:
             taxonomy,
             trend_config,
             search_setup,
-            _QaAssembly(qa_setup, qa_unavailable),
+            _QaAssembly(qa_setup, qa_unavailable, settings.qa_max_concurrent_streams),
         )
     finally:
         # 收工（正常關機或啟動失敗）：關翻譯的執行緒池（還沒開始的取消、正在呼叫或記帳的做完），
@@ -243,10 +243,12 @@ def main() -> int:
 
 @dataclass(frozen=True)
 class _QaAssembly:
-    """`main` 組好的問答設定：`setup` 是 None 時問答端點一律回 `unavailable`。"""
+    """`main` 組好的問答設定：`setup` 是 None 時問答端點一律回 `unavailable`；`max_streams` 是同時
+    串流的上限（`RADAR_QA_MAX_CONCURRENT_STREAMS`）。"""
 
     setup: QaSetup | None
     unavailable: ErrorCode
+    max_streams: int
 
 
 def _serve(
@@ -293,7 +295,7 @@ def _serve(
         qa_routes=build_qa_routes(
             probes.database,
             qa.setup,
-            max_streams=settings.qa_max_concurrent_streams,
+            max_streams=qa.max_streams,
             unavailable=qa.unavailable,
         ),
     )

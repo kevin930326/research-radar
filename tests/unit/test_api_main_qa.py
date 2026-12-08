@@ -6,12 +6,13 @@ uvicorn、不連資料庫、不建真的 provider）：
 - 有 Anthropic 金鑰、沒有 Cloudflare 金鑰：不建 provider；問答端點回 `search_embedding_unavailable`
   （問答要先檢索）。
 - 兩個都有：建一個問答的 provider，組好 `QaSetup`（主題 key 來自分類表、檢索設定不帶翻譯、
-  同時串流的上限照設定）；收工時關掉它。
+  同時串流的上限照設定，而且真的交給問答路由的組裝）；收工時關掉它。
 金鑰都是假的字串。
 """
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
@@ -23,6 +24,7 @@ from radar.domain.taxonomy import TaxonomyField
 from radar.services import query_translation
 
 ROOT = Path(__file__).resolve().parents[2]
+REAL_SERVE = api_main._serve
 FAKE_KEY = "sk-ant-FAKE-api-main-qa-key"
 FAKE_ACCOUNT = "0123456789abcdef0123456789abcdef"
 FAKE_TOKEN = "test-token"
@@ -135,6 +137,7 @@ def test_with_both_keys_qa_is_assembled_and_its_provider_closed_at_the_end(
     assert served.closed_while_serving == [False]  # 服務期間開著
     assert provider.closed  # 收工時關掉
     assert setup.retrieval.translation is None  # 問答的檢索不帶翻譯
+    assert served.qa.max_streams == 4  # 沒設定時的預設上限
     taxonomy = load_taxonomy({"RADAR_CONFIG_DIR": str(ROOT / "config")})
     assert setup.topic_keys == frozenset(item.key for item in taxonomy.items(TaxonomyField.TOPIC))
     output = capsys.readouterr().out
@@ -142,12 +145,43 @@ def test_with_both_keys_qa_is_assembled_and_its_provider_closed_at_the_end(
         assert secret not in output
 
 
-@pytest.mark.parametrize(("value", "expected"), [("", 4), ("2", 2)])
+@pytest.mark.parametrize(("value", "expected"), [("", 4), ("2", 2), ("16", 16)])
 def test_concurrent_stream_limit_comes_from_the_settings(
     monkeypatch: pytest.MonkeyPatch, value: str, expected: int
 ) -> None:
-    from radar.config import load_settings
+    # 審查 A14：真的跑 main()，看交給路由組裝的上限是設定值（不是寫死的）。
+    served = _start(monkeypatch, anthropic=True, cloudflare=True, max_streams=value)
 
-    _start(monkeypatch, anthropic=True, cloudflare=True, max_streams=value)
+    assert api_main.main() == 0
 
-    assert load_settings().qa_max_concurrent_streams == expected
+    assert served.qa.setup is not None
+    assert served.qa.max_streams == expected
+
+
+class _StopAssemblyError(Exception):
+    """組到問答路由就停（不起 uvicorn）。"""
+
+
+def test_the_limit_reaches_the_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 審查 A14：`_serve` 把 main() 交的上限接進問答路由（`build_qa_routes(..., max_streams=...)`）。
+    built: list[int] = []
+
+    def spy(*_args: Any, max_streams: int, **_kwargs: Any) -> Any:
+        built.append(max_streams)
+        raise _StopAssemblyError
+
+    _start(monkeypatch, anthropic=True, cloudflare=True, max_streams="3")
+    monkeypatch.setattr(api_main, "_serve", REAL_SERVE)
+    monkeypatch.setattr(
+        api_main,
+        "build_readiness_probes",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            database=object(), ping=lambda: True, schema_state=lambda: None
+        ),
+    )
+    monkeypatch.setattr(api_main, "build_qa_routes", spy)
+
+    with pytest.raises(_StopAssemblyError):
+        api_main.main()
+
+    assert built == [3]

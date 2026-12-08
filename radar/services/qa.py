@@ -3,10 +3,10 @@
 `answer_question(viewer, database, setup, *, question, scope)`：給一個問題、範圍、提問的成員，回一個
 `domain/qa.QaResult`（一次拿完，不串流；Story 5.1）。
 
-`stream_question(viewer, database, setup, *, question, scope, emit, on_answer)`：同一題的串流版
-（Story 5.2、ADR-0006、ADR-0072），問答端點走這一條；見函式說明。兩條共用 1～6 步（`_candidates`），
-第 7 步都經同一個閘門入口 `run_qa_answer_job`（串流版多給 `on_step`）。問答紀錄、每日題數是
-Story 5.3。
+`stream_question(viewer, database, setup, *, question, scope, emit, client_left, on_answer)`：
+同一題的串流版（Story 5.2、ADR-0006、ADR-0072），問答端點走這一條；見函式說明。兩條共用
+1～6 步（`_candidates`），第 7 步都經同一個閘門入口 `run_qa_answer_job`（串流版多給 `on_step` 與
+`client_left`）。問答紀錄、每日題數是 Story 5.3。
 
 **問答的檢索一律不翻譯**（Kevin 2026-12-08 決定、ADR-0072）：兩條都用 `_without_translation`
 把檢索設定的 `query_translate` 關掉、拿掉翻譯的 provider，翻譯開關只管「找論文」。問題的譯文因此
@@ -284,8 +284,14 @@ def _candidates(
 type QaEventPayload = (
     QaRouteEvent | QaStatusEvent | QaTextSegment | QaCitationSegment | QaDoneEvent | QaErrorEvent
 )
-# 送一個事件給瀏覽器；回 False＝瀏覽器已經離開（之後不再送、不再向模型要字）。
+# 送一個事件給瀏覽器（等送出去才回）；回 False＝瀏覽器已經離開（之後不再送、不再向模型要字）。
 type QaEmit = Callable[[QaEventPayload], bool]
+# 瀏覽器離開了沒有（端點收到 `http.disconnect` 就變 True；沒有事件要送時也看得到）。
+type QaClientLeft = Callable[[], bool]
+
+
+def _never_left() -> bool:
+    return False
 
 
 @dataclass(frozen=True)
@@ -316,9 +322,14 @@ def stream_question(
     question: object,
     scope: MemberScope,
     emit: QaEmit,
+    client_left: QaClientLeft = _never_left,
     on_answer: Callable[[QaCompleted], None] | None = None,
 ) -> QaCompleted | None:
     """一題問答，邊做邊用 `emit` 送事件（端點在工作執行緒裡呼叫；這裡不開著交易呼叫 `emit`）。
+
+    `client_left` 是端點的取消旗標：每送一個事件之前、呼叫閘門之前、閘門每收到一段（不管有沒有事件
+    要送）、叫 `on_answer` 之前都看；變 True 就不再送、不再向模型要字（閘門照估的記帳）、不叫
+    `on_answer`、不送 `done`。
 
     事件順序（ADR-0006 第 4 點）：
 
@@ -331,7 +342,8 @@ def stream_question(
     5. 正常結束：`on_answer(QaCompleted)` → `done`（拿掉幾個出處、`grounded`、來歷、沒有摘要的
        清單）。`answer` 一個通過驗證的出處都沒有 → `grounded` 為假，`QaAnswer.route` 記成
        `not_found`。
-    6. 失敗：`error`（只帶代碼），之後不再送 `done`。瀏覽器離開（`emit` 回 False）：什麼都不再送。
+    6. 失敗：`error`（只帶代碼），之後不再送 `done`。瀏覽器離開（`emit` 回 False 或
+       `client_left()` 是 True）：什麼都不再送。`done` 沒送出去時回 None。
 
     問題要先經 `check_question`（端點在開串流之前驗）；這裡再清理一次，不收的照 `error` 處理。
     所有錯誤都換成 `error` 事件，不往外丟（日誌只記錯誤類別）。回 `QaCompleted`（正常結束）或
@@ -342,7 +354,7 @@ def stream_question(
     """
     if not isinstance(viewer, MemberViewer):
         raise TypeError("問答要用提問的成員（MemberViewer）")
-    run = _QaStream(viewer, database, setup, emit, on_answer)
+    run = _QaStream(viewer, database, setup, emit, client_left, on_answer)
     try:
         return run.run(question, scope)
     except Exception as error:
@@ -368,21 +380,33 @@ class _QaStream:
         database: Database,
         setup: QaSetup,
         emit: QaEmit,
+        client_left: QaClientLeft,
         on_answer: Callable[[QaCompleted], None] | None,
     ) -> None:
         self.viewer = viewer
         self.database = database
         self.setup = setup
         self._emit = emit
+        self._client_left = client_left
         self.on_answer = on_answer
         self.connected = True
         self.route_sent = False
         self.citations: CitationFilter | None = None
         self.segments: list[QaTextSegment | QaCitationSegment] = []
 
+    def still_connected(self) -> bool:
+        """瀏覽器還在不在（看取消旗標；離開過就一直是 False）。"""
+        if self.connected and self._client_left():
+            self.connected = False
+        return self.connected
+
+    def left(self) -> bool:
+        """`still_connected` 的反面（交給閘門當取消旗標）。"""
+        return not self.still_connected()
+
     def send(self, payload: QaEventPayload) -> bool:
         """送一個事件；瀏覽器已經離開就不送、回 False。"""
-        if self.connected and not self._emit(payload):
+        if self.still_connected() and not self._emit(payload):
             self.connected = False
         return self.connected
 
@@ -430,6 +454,8 @@ class _QaStream:
             return None
         references = {item.number: item.paper_id for item in candidates.references()}
         self.citations = CitationFilter(references)
+        if not self.still_connected():
+            return None
 
         job = run_qa_answer_job(
             SystemViewer(),
@@ -441,6 +467,7 @@ class _QaStream:
             topic_keys=setup.topic_keys,
             budget_allows=BudgetGuard(self.database, setup.budget, setup.clock),
             on_step=self._on_step,
+            client_left=self.left,
         )
         return self._after_job(job, candidates, facts)
 
@@ -460,15 +487,19 @@ class _QaStream:
         return self._done(QaCompleted(answer, None, None), ())
 
     def _on_step(self, step: QaStep) -> bool:
-        """閘門每收到一段就叫一次（在同一條執行緒、不開著交易）。回 False＝瀏覽器離開。"""
+        """閘門每收到一段就叫一次（在同一條執行緒、不開著交易）。回 False＝瀏覽器離開（沒有事件要送
+        時也看取消旗標）。"""
+        if not self.still_connected():
+            return False
         decided = step.decided
         if decided is None or decided.route is None:
-            return self.connected
+            return True
         if not self.route_sent:
             self.route_sent = True
             if not self.send(QaRouteEvent(route=decided.route, topic_key=decided.topic_key)):
                 return False
-        if step.text:
+        # 只有 `answer` 的字才送（解析器已經保證其他路由的 `text` 是空的；這裡再擋一次，審查 A4）。
+        if decided.route is QaRoute.ANSWER and step.text:
             assert self.citations is not None
             self._send_pieces(self.citations.feed(step.text))
         return self.connected
@@ -552,14 +583,14 @@ class _QaStream:
     def _done(
         self, completed: QaCompleted, no_abstract: Sequence[NoAbstractPaper]
     ) -> QaCompleted | None:
-        """正常結束：先交給 `on_answer`（Story 5.3 存紀錄），再送 `done`。瀏覽器已經離開就都不
-        做。"""
-        if not self.connected:
+        """正常結束：先交給 `on_answer`（Story 5.3 存紀錄），再送 `done`。瀏覽器已經離開（叫
+        `on_answer` 之前看取消旗標，審查 C3）就都不做、回 None；`done` 沒送出去也回 None。"""
+        if not self.still_connected():
             return None
         if self.on_answer is not None:
             self.on_answer(completed)
         answer = completed.answer
-        self.send(
+        delivered = self.send(
             QaDoneEvent(
                 dropped_citations=answer.dropped_citations,
                 grounded=answer.grounded,
@@ -574,7 +605,7 @@ class _QaStream:
                 ),
             )
         )
-        return completed
+        return completed if delivered else None
 
     def _finished_log(
         self,

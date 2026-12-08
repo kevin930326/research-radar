@@ -17,9 +17,11 @@
   `FakeRepliesExhaustedError`。查過的 ID 記在 `retrieved`、下載過的記在 `downloaded`。
   `fake_batch_status(...)` 產生一個狀態。假的狀態與結果都不是真的錄的，形狀照官方文件。
 - `stream_complete`（Story 5.2、ADR-0072）：吃**同一種**排好的回覆（所以 `complete` 的測試不用
-  改）。`Completion` 的文字照 `stream_chunk_size` 個字元一段切開，依序送 `LlmStreamStarted` →
-  `LlmStreamText`… → `LlmStreamFinished`（結尾照 `interpret_completion` 判讀，拒答、截斷照樣在
-  結尾丟）；`LlmError` 在第一個事件之前丟（模擬連不上）。測試可以指定：
+  改）。`Completion` 的文字照 `stream_chunk_size` 個字元一段切開，依序送 `LlmStreamOpened` →
+  `LlmStreamStarted` → `LlmStreamText`… → `LlmStreamFinished`（結尾照 `interpret_completion` 判讀，
+  拒答、截斷照樣在結尾丟，帶 `Completion` 的用量）；`LlmError` 在第一個事件之前丟（模擬連不上）。
+  不送 `LlmStreamUsage`（中途的累計用量由 Anthropic adapter 的測試與閘門的假 HTTP 測試守）。
+  測試可以指定：
   - `stream_chunk_size`：每段幾個字元（建構時給，之後也可以改屬性）；
   - `stream_error_after`：`(段數, 錯誤)`，下一次串流送完這麼多段後丟這個錯誤（模擬中途斷線、
     供應商送錯誤事件），用過就清掉；
@@ -50,6 +52,7 @@ from radar.domain.llm import (
     LlmResult,
     LlmStreamEvent,
     LlmStreamFinished,
+    LlmStreamOpened,
     LlmStreamStarted,
     LlmStreamText,
     LlmUsage,
@@ -123,7 +126,9 @@ def _started(
 def fake_stream_of(
     result: LlmResult, *, chunk_size: int = FAKE_STREAM_CHUNK_SIZE
 ) -> Generator[LlmStreamEvent]:
-    """把一個已判讀的 `LlmResult` 切成串流事件（開始 → 每 `chunk_size` 個字元一段 → 結束）。"""
+    """把一個已判讀的 `LlmResult` 切成串流事件（連線開好 → 開始 → 每 `chunk_size` 個字元一段 →
+    結束）。"""
+    yield LlmStreamOpened(result.request_id)
     yield _started(result.response_id, result.request_id, result.model, result.usage)
     for piece in _pieces(result.text, chunk_size):
         yield LlmStreamText(piece)
@@ -261,6 +266,7 @@ class FakeLlmProvider:
         text = "".join(block.text or "" for block in reply.blocks if block.type == "text")
         finished = False
         try:
+            yield LlmStreamOpened(reply.request_id)
             yield _started(reply.response_id, reply.request_id, reply.model, reply.usage)
             for index, piece in enumerate(_pieces(text, self.stream_chunk_size)):
                 if failure is not None and index == failure[0]:
