@@ -1,6 +1,6 @@
 # ADR-0043：Batch 結果匯入與第一次全庫 AI：查詢與逐項匯入、冪等記帳、needs_attention 的人工確認、ai_done、手動送出與拒收報表
 
-- 狀態：已接受（PR #78 合併）
+- 狀態：已接受（PR #78 合併；內文列給 Kevin 的事項另計，見索引說明）
 - 日期：2026-11-16
 - 對應：Story 2.11；AD-8（閘門是唯一呼叫 provider 的地方、驗證順序）、AD-14（狀態表＋排程；`ai_done`：「這一週的 Batch 都結束了，或發佈後已滿 24 小時」）、AD-15（心跳）、AD-30（`plan_for`）；ADR-0004 決定第 4 點（Batch 的生命週期、`needs_attention`）、ADR-0009、ADR-0015（AI 區塊的判定）、ADR-0030（`llm_result_pending` 與接續）、ADR-0031（預算）、ADR-0041（Batch 送出、預留）
 

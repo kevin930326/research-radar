@@ -1,6 +1,6 @@
 # ADR-0046：Google 登入之前的假登入、session 與試用環境的 Access JWT
 
-- 狀態：已接受（PR #69 合併）
+- 狀態：已接受（PR #69 合併；內文列給 Kevin 的事項另計，見索引說明）
 - 日期：2026-11-15
 - 對應：ADR-0008（登入與 session）、ADR-0002（viewer 與維運身分）；架構文件 AD-2、AD-23、AD-26；addendum AR-65；Story 3.3
 

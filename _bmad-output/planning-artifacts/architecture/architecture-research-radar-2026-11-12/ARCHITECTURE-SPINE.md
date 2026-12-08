@@ -364,7 +364,7 @@ flowchart TD
   - **每次匯出寫新目錄**：目錄名是匯出編號（快照編號加當次的序號，例如 `data/12-2/`），寫出後不改。舊目錄由匯出程式依 `demo_export` 的紀錄刪除，保留最近幾次（設定值），`manifest.json` 指向的那一次不刪。只有 `manifest.json` 會被覆寫，而且最後才寫；它記快照、匯出編號、匯出時間與首頁要用的摘要數字。每個資料檔最外層都有 `snapshot` 與匯出編號；前端的快取鍵用匯出編號。
   - **列順序是契約**：`papers-index.json`、`galaxy.json`、`titles.json` 的列順序相同；第 i 列的論文詳情在第 ⌊i÷200⌋ 個分片檔。
   - **關係**：`relations.json` 只輸出至少有一篇來源論文在 `demo_full_paper` 裡的關係，並帶全庫的關係總數；來源論文只列 `demo_full_paper` 裡的。
-  - **寫 manifest 之前的自我檢查**：每個物件通過白名單模型；不在 `demo_full_paper` 的論文沒有完整內容欄位；找不到金絲雀字串與成員 email；每一格計數與首頁的讀數都能用 `papers-index.json` 重算；`relations.json`、`qa.json`、`home.json` 出現的每個論文 ID 都在 `demo_full_paper`；每條關係「計入研究篇數的可列出來源＋另有 N 篇」等於研究篇數；清單裡的出版社的論文沒有完整內容欄位，也不出現在 `relations.json`、`qa.json`、`home.json`（直接用出版社欄位查）。沒過就不換、不送 `demo-export` 心跳。**2026-12-08 註**：現在的匯出成功也不送心跳（`demo-export` 心跳還沒做，見 AD-15 的註）；自我檢查裡要用到 `relations.json`、`qa.json`、`home.json` 與重算數字的幾項還沒做，等那幾個檔出現（ADR-0061「與 ADR-0007／AD-20 不一樣的地方」第 3 點）。
+  - **寫 manifest 之前的自我檢查**：每個物件通過白名單模型；不在 `demo_full_paper` 的論文沒有完整內容欄位；找不到金絲雀字串與成員 email；每一格計數與首頁的讀數都能用 `papers-index.json` 重算；`relations.json`、`qa.json`、`home.json` 出現的每個論文 ID 都在 `demo_full_paper`；每條關係「計入研究篇數的可列出來源＋另有 N 篇」等於研究篇數；清單裡的出版社的論文沒有完整內容欄位，也不出現在 `relations.json`、`qa.json`、`home.json`（直接用出版社欄位查）。沒過就不換、不送 `demo-export` 心跳。**2026-12-08 註**：現在的匯出成功也不送心跳（`demo-export` 心跳還沒做，見 AD-15 的註）；`cube.json` 每一格與 `manifest.json` 的 `summary` 讀數已經用 `papers-index.json` 重算（Story 3.15、ADR-0062）；`home.json` 的讀數、趨勢與關係的重算，以及 `relations.json`、`qa.json`、`home.json` 的論文 ID 檢查、清單裡的出版社不出現在這三個檔的檢查還沒做，等那幾個檔出現（ADR-0061「與 ADR-0007／AD-20 不一樣的地方」第 3 點）。
   - 頁面與資料同一個網域。`RADAR_DEMO_PUBLISH` 預設關；關的時候寫到 `preview/`，結構和正式的完全相同（含自己的 `manifest.json`）。
   - 展示問答由 `radar build-demo-qa` 走 AD-13 的管線（`PublicViewer`、scope `demo`）產生後存檔，匯出時只帶出。
 
