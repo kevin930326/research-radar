@@ -2475,6 +2475,8 @@ So that 我不用等很久，也不會被編出來的出處騙。
 **Then** 存成唯一的形狀 `QaAnswer`（`route`、`segments`、`dropped_citations`、`grounded`、`provenance`），`text` 與 `citation` 事件就是逐段送出的 segment
 **And** `llm_call` 只記長度、費用、request ID，不存原始回應（待確認清單第 5 項）
 **And** 日誌不記問題與回答的內容（NFR-15，有測試）
+**And** **Kevin 2026-12-08 決定**：問答的檢索不翻譯——`config/retrieval.yaml` 的 `query_translate` 只管「找論文」，打開時問答的問題也不送去翻譯，問題的譯文不會存進 `llm_call`；之後用評估工具量過翻譯對問答有幫助，再另外做「問答也翻譯但不存譯文」（ADR-0072）
+**And** 註記（2026-12-08）：5.2 只在一題正常結束時交出完整的 `QaAnswer`（接點 `on_answer`，ADR-0072）；存進資料表（問答紀錄）與 `done` 的剩餘題數在 5.3
 
 ### Story 5.3：每日題數與問答紀錄
 

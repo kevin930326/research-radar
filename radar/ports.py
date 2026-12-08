@@ -4,7 +4,7 @@
 各自由第一個用到的 Story 加進來；還沒有用到的不先建。參數與回傳只用 `radar.domain` 的型別。
 """
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from io import Reader
 from typing import Protocol
 
@@ -14,6 +14,7 @@ from radar.domain.llm import (
     LlmBatchStatus,
     LlmRequest,
     LlmResult,
+    LlmStreamEvent,
 )
 from radar.domain.policy import CloudSafeText
 from radar.domain.raw_records import JournalQuery, RawSource, SourcePage
@@ -65,6 +66,26 @@ class LlmProvider(Protocol):
                 回應格式不對（`LlmMalformedResponseError`）、請求不合法（`LlmInvalidRequestError`）。
             LlmTransientError: 重試用完仍是逾時、限流、服務端錯誤或連線錯誤。
             LlmConfigurationError: 金鑰、權限或模型設定不對（401、403、404）。
+        """
+        ...
+
+    def stream_complete(self, request: LlmRequest) -> Generator[LlmStreamEvent]:
+        """送一次請求、邊收邊回（Story 5.2、ADR-0072）。請求的參數和 `complete` 一樣（同一份系統
+        提示、訊息、思考與輸出設定，不給工具）。只由 `services/llm_gateway.run_qa_answer_job` 的
+        串流模式呼叫。
+
+        事件依序是：一個 `LlmStreamStarted` → 零到多個 `LlmStreamText` → 一個 `LlmStreamFinished`
+        （整段照 `complete` 的規則判讀）。呼叫端中途不想要了就 `close()` 這個 generator：實作要
+        關掉連線、不再向供應商要字。
+
+        連線層的重試只在第一個事件之前做（和 `complete` 同一套規則）；開始收字之後出錯不重試。
+
+        Raises:
+            NotCloudSafeError, TypeError, ValueError: 同 `complete`（第一次取事件時、送出任何請求
+                前丟出）。
+            LlmError: 子類別同 `complete`。結束時判讀不過（拒答、截斷、格式不對）丟
+                `LlmRejectedError`（帶 usage）；收字途中供應商送錯誤事件或斷線丟
+                `LlmTransientError`。
         """
         ...
 

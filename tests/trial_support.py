@@ -10,13 +10,14 @@ import json
 import threading
 import uuid
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
 
 from radar.adapters.fake import fake_completion
+from radar.adapters.fake.llm import fake_stream_of
 from radar.config import load_context_values, load_taxonomy, load_zh_summary_rules
 from radar.domain.ai_outputs import LlmTask
 from radar.domain.budget import BudgetConfig
@@ -28,6 +29,7 @@ from radar.domain.llm import (
     LlmBatchStatus,
     LlmRequest,
     LlmResult,
+    LlmStreamEvent,
     LlmUsage,
     interpret_completion,
     snapshot_llm_request,
@@ -135,6 +137,10 @@ class SchemaReplyProvider:
         if isinstance(answer, BaseException):
             raise answer
         return interpret_completion(checked, answer)
+
+    def stream_complete(self, request: LlmRequest) -> Generator[LlmStreamEvent]:
+        """`LlmProvider` 的串流（Story 5.2）：照 `complete` 的回覆切段。"""
+        yield from fake_stream_of(self.complete(request))
 
     def submit_batch(self, requests: Sequence[LlmBatchRequest]) -> str:
         raise AssertionError("試跑不送 Batch")

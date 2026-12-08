@@ -7,6 +7,8 @@
 - `Completion`：adapter 從供應商的回應取出的中立形狀；`interpret_completion` 把它判讀成
   `LlmResult`，或丟有型別的錯誤。替身也走同一個函式，所以兩邊丟的是同一批類別。Batch 結果匯入
   沒有 `LlmRequest`，用同一套判讀的 `interpret_message`（Story 2.11）。
+- `LlmStreamEvent`（`LlmStreamStarted`、`LlmStreamText`、`LlmStreamFinished`）：串流時 provider 依序
+  給的事件（Story 5.2、ADR-0072）。
 - `LlmBatchStatus`（含 `BatchRequestCounts`）、`LlmBatchResult`：查批次狀態與下載結果時 adapter
   回的中立形狀（Story 2.11）。
 - 錯誤分三大類（2.2 的閘門只看類別）：
@@ -663,6 +665,38 @@ def interpret_message(completion: Completion, *, expects_json: bool) -> LlmResul
         stop_reason=stop_reason,
         raw=completion.raw,
     )
+
+
+# --- 串流（Story 5.2、ADR-0072） -------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class LlmStreamStarted:
+    """串流的第一個事件（供應商的 `message_start`）：回應 ID、request ID、模型，以及開始時回報的
+    用量。`usage.input_tokens` 是確切的輸入 token 數；`usage.output_tokens` 只是開始時的數字
+    （中途停掉時，閘門用它與已收到的字估輸出，取大的；ADR-0072）。"""
+
+    response_id: str
+    request_id: str | None
+    model: str
+    usage: LlmUsage
+
+
+@dataclass(frozen=True, slots=True)
+class LlmStreamText:
+    """模型寫出的一小段文字（只有 `text` 區塊的字；思考等其他區塊不送）。內容不進 `repr`。"""
+
+    text: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class LlmStreamFinished:
+    """串流正常結束：整段的判讀結果（和 `complete` 回的同一種 `LlmResult`，`raw` 是 None）。"""
+
+    result: LlmResult
+
+
+type LlmStreamEvent = LlmStreamStarted | LlmStreamText | LlmStreamFinished
 
 
 # --- Batch 的狀態與結果（Story 2.11、ADR-0043） -------------------------------------------------

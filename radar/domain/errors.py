@@ -149,6 +149,11 @@ class ErrorCode(StrEnum):
     QA_ANSWER_EMPTY = "qa_answer_empty"  # 第一行是 answer，後面卻沒有任何文字
     # 回答裡有控制字元、落單的代理字元或看不見的格式字元（換行與 tab 除外）
     QA_ANSWER_INVALID_CHARACTER = "qa_answer_invalid_character"
+    # 問答的串流（Story 5.2、ADR-0072）：
+    # 瀏覽器中途離開：停止向模型要字，run 記這個代碼（帳照記，輸出 token 是估的）
+    QA_CLIENT_DISCONNECTED = "qa_client_disconnected"
+    # api 沒有 Anthropic 金鑰（或問答沒有組進路由）：問答端點回 503，不檢索、不呼叫
+    QA_NOT_CONFIGURED = "qa_not_configured"
 
     # Batch 送出（`radar/services/llm_batches.py`，Story 2.9、ADR-0041）
     # 送出前重建請求，和規劃時記的 run 鍵對不上（摘要、prompt 版本、模型或設定版本變了，或論文

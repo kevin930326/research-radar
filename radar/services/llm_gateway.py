@@ -107,7 +107,7 @@ CLI 等行程加起來）× 單次最大費用（約 0.042 美元；只在帳都
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -154,8 +154,12 @@ from radar.domain.llm import (
     LlmBatchResultKind,
     LlmBatchStatus,
     LlmConfigurationError,
+    LlmError,
     LlmRejectedError,
     LlmRequest,
+    LlmResult,
+    LlmStreamStarted,
+    LlmStreamText,
     LlmTransientError,
     LlmUsage,
     frozen_schema_json,
@@ -171,9 +175,17 @@ from radar.domain.policy import (
     clear_for_cloud,
     cloud_text,
 )
-from radar.domain.pricing import estimate_input_tokens, llm_call_cost
+from radar.domain.pricing import TokenEstimate, estimate_input_tokens, llm_call_cost
 from radar.domain.prompts import PromptIntegrityError
-from radar.domain.qa import QaPaper, QaParse, build_qa_blocks, parse_qa_output
+from radar.domain.qa import (
+    QaOutputParser,
+    QaPaper,
+    QaParse,
+    QaRoute,
+    QaStep,
+    build_qa_blocks,
+    parse_qa_output,
+)
 from radar.domain.taxonomy import Taxonomy
 from radar.domain.validators.research_model import ResearchModelValidator
 from radar.domain.viewer import SystemViewer, Viewer
@@ -863,6 +875,7 @@ def run_qa_answer_job(
     *,
     topic_keys: frozenset[str],
     budget_allows: Callable[[LlmTask], bool],
+    on_step: Callable[[QaStep], bool] | None = None,
 ) -> QaJobResult:
     """問答專用的入口（Story 5.1、ADR-0071；工作 `qa_answer`）：順序和 `run_paperless_text_job`
     一樣（放行 → 預算 → prompt → 寫 run → 呼叫 → 記帳 → 驗證），差在這幾處：
@@ -888,6 +901,19 @@ def run_qa_answer_job(
     呼叫之後的非預期錯誤（記帳、解析、改 run 的交易失敗等，`Exception`）不丟出：run 盡量改
     `failed`（`llm_gateway_error`），回 `FAILED`，保留 `called` 與已經記帳的 `cost_usd`。日誌不記
     問題與回答的內容（NFR-15）。
+
+    **串流模式**（`on_step` 有給，Story 5.2、ADR-0072）：1～4 步完全一樣；第 5 步改用
+    `provider.stream_complete`，邊收邊餵 `domain/qa.QaOutputParser`，每收到一段就把 `QaStep` 交給
+    `on_step`（在呼叫端的執行緒裡、不開著交易）。`on_step` 回 False＝呼叫端不要了（瀏覽器離開）。
+    下面幾種情況**立刻停止向模型要字**（關掉 provider 的串流）：
+    - 路由判定是 `research_question`（ADR-0006：讀到第一行就停）→ run `succeeded`；
+    - 判定變成失敗（第一行不合法、本文有不收的字元）→ run `failed`（那個代碼）；
+    - `on_step` 回 False → run `failed`（`qa_client_disconnected`）。
+    中途停掉或收字途中出錯時，**帳一定記**：輸入 token 用串流開始時供應商給的確切數字；輸出 token
+    取「開始時的數字」與「已收到的字照 `estimate_input_tokens` 估」的大者（寧可多記，ADR-0072）；
+    `stop_reason` 記成 `STREAM_STOP_REASONS` 的值（代表數字是估的）。正常收完時照供應商最後的累計
+    用量記，解析結果以 `parser.finish()` 為準。`on_step` 是 None 時走原本的 `provider.complete`
+    （5.1 的行為一字不改）。`on_step` 丟的例外：記帳（估的）、run 改 `failed`、原樣丟出。
 
     Raises:
         PermissionDeniedError: `actor` 不是系統工作（不碰資料庫）。
@@ -947,6 +973,12 @@ def run_qa_answer_job(
             ),
         )
     ran = _QaRun(database, run_id, model, prompt.version)
+
+    # 5'. 串流模式（Story 5.2）：呼叫、記帳、解析都在 `_stream_qa_call`。
+    if on_step is not None:
+        return _stream_qa_call(
+            database, provider, config, request, ran, topic_keys=topic_keys, on_step=on_step
+        )
 
     # 5. 呼叫（不開著交易）。
     try:
@@ -1030,6 +1062,232 @@ def run_qa_answer_job(
         run_id=run_id,
         model=model,
         prompt_version=prompt.version,
+        called=True,
+        cost_usd=cost,
+    )
+
+
+# 串流中途停掉時 `llm_call.stop_reason` 記的值（不是供應商給的；這幾種的輸出 token 是估的，
+# ADR-0072）。
+STREAM_STOPPED_AFTER_ROUTE = "stream_stopped_after_route"  # research_question：讀到第一行就停
+STREAM_STOPPED_INVALID = "stream_stopped_invalid"  # 輸出判定失敗，不再要字
+STREAM_STOPPED_CLIENT_LEFT = "stream_stopped_client_left"  # 瀏覽器離開
+STREAM_STOPPED_ERROR = "stream_stopped_error"  # 收字途中 provider 出錯，或呼叫端丟例外
+STREAM_STOP_REASONS = frozenset(
+    {
+        STREAM_STOPPED_AFTER_ROUTE,
+        STREAM_STOPPED_INVALID,
+        STREAM_STOPPED_CLIENT_LEFT,
+        STREAM_STOPPED_ERROR,
+    }
+)
+
+
+def _estimated_usage(
+    started: LlmStreamStarted, received: Sequence[str], estimate: TokenEstimate
+) -> LlmUsage:
+    """串流中途停掉時記帳用的用量：輸入照開始時的確切數字；輸出取開始時的數字與已收到的字估出來的
+    大者（估法和估輸入同一個：UTF-8 位元組 ÷ `bytes_per_token` ＋ `overhead_tokens`，寧可多記）。"""
+    output = max(started.usage.output_tokens, estimate_input_tokens(received, estimate))
+    return replace(started.usage, output_tokens=output)
+
+
+@dataclass
+class _QaStreamLedger:
+    """串流模式的記帳：記得串流開始時的用量與 ID、已收到的字，中途停掉時照它們估。"""
+
+    database: Database
+    config: GatewayConfig
+    ran: _QaRun
+    started: LlmStreamStarted | None = None
+    received: list[str] = field(default_factory=list)
+
+    def estimate(self) -> LlmUsage | None:
+        """中途停掉時的用量（還沒開始就是 None：沒有東西可記）。"""
+        if self.started is None:
+            return None
+        return _estimated_usage(self.started, self.received, self.config.models.token_estimate)
+
+    def record_estimate(
+        self, stop_reason: str, *, reject_reason: ErrorCode | None = None
+    ) -> Decimal | None:
+        """照估的用量記一筆（`stop_reason` 是 `STREAM_STOP_REASONS` 的值）。"""
+        started = self.started
+        return _record_call(
+            self.database,
+            self.config,
+            self.ran.run_id,
+            self.ran.model,
+            self.estimate(),
+            started.response_id if started is not None else None,
+            started.request_id if started is not None else None,
+            stop_reason=stop_reason,
+            raw=None,
+            output=(
+                SavedLlmOutput(text=None, reject_reason=reject_reason)
+                if reject_reason is not None
+                else None
+            ),
+        )
+
+    def record_exact(
+        self,
+        usage: LlmUsage | None,
+        response_id: str | None,
+        request_id: str | None,
+        *,
+        stop_reason: str | None,
+        reject_reason: ErrorCode | None = None,
+    ) -> Decimal | None:
+        """照供應商給的確切用量記一筆（不存輸出與原始回應；拒收只存原因代碼）。"""
+        return _record_call(
+            self.database,
+            self.config,
+            self.ran.run_id,
+            self.ran.model,
+            usage,
+            response_id,
+            request_id,
+            stop_reason=stop_reason,
+            raw=None,
+            output=(
+                SavedLlmOutput(text=None, reject_reason=reject_reason)
+                if reject_reason is not None
+                else None
+            ),
+        )
+
+
+def _stream_qa_call(
+    database: Database,
+    provider: LlmProvider,
+    config: GatewayConfig,
+    request: LlmRequest,
+    ran: _QaRun,
+    *,
+    topic_keys: frozenset[str],
+    on_step: Callable[[QaStep], bool],
+) -> QaJobResult:
+    """`run_qa_answer_job` 串流模式的第 5～7 步（見那裡的說明）。run 已經建好；這裡不開著交易呼叫
+    模型，記帳與改 run 各自用短交易。"""
+    parser = QaOutputParser(topic_keys)
+    ledger = _QaStreamLedger(database, config, ran)
+    events = provider.stream_complete(request)
+    finished: LlmResult | None = None
+    stopped: str | None = None
+    failure: ErrorCode | None = None
+    try:
+        try:
+            for event in events:
+                if isinstance(event, LlmStreamStarted):
+                    ledger.started = event
+                    continue
+                if not isinstance(event, LlmStreamText):
+                    finished = event.result
+                    continue
+                ledger.received.append(event.text)
+                step = parser.feed(event.text)
+                decided = step.decided
+                if decided is not None and decided.failure is not None:
+                    stopped, failure = STREAM_STOPPED_INVALID, decided.failure
+                    break
+                if not on_step(step):
+                    stopped, failure = STREAM_STOPPED_CLIENT_LEFT, ErrorCode.QA_CLIENT_DISCONNECTED
+                    break
+                if decided is not None and decided.route is QaRoute.RESEARCH_QUESTION:
+                    stopped = STREAM_STOPPED_AFTER_ROUTE
+                    break
+        finally:
+            # 停止向模型要字：關掉 provider 的串流（連線跟著關）。
+            events.close()
+    except LlmError as exc:
+        return _qa_stream_failed(ledger, exc)
+    except BaseException:
+        # 呼叫端（`on_step`）或 provider 丟了非預期的例外：帳照記（估的），run 改 failed，原樣丟出。
+        try:
+            ledger.record_estimate(STREAM_STOPPED_ERROR)
+        except Exception as cleanup:
+            log.warning("問答串流出錯後記帳也失敗", error_type=type(cleanup).__name__)
+        _try_fail_paperless_run(database, ran.run_id)
+        raise
+
+    if stopped is not None or finished is None:
+        # 中途停掉（或 provider 沒給結束事件就停了）：帳照記，輸出 token 是估的。
+        if stopped is None:
+            stopped, failure = STREAM_STOPPED_ERROR, ErrorCode.LLM_MALFORMED_RESPONSE
+        try:
+            cost = ledger.record_estimate(stopped)
+        except Exception as error:
+            return ran.error(error, cost=None)
+        if failure is not None:
+            return ran.failed(failure, called=True, cost=cost)
+        return _qa_succeeded(ran, parser.finish(), cost)
+
+    # 正常收完：照供應商的累計用量記帳（不存輸出、不存原始回應）。provider 照理在截斷時丟
+    # `LlmTruncatedError`；萬一正常回傳、`stop_reason` 卻是截斷，一樣當截斷失敗。
+    truncated = finished.stop_reason in TRUNCATED_STOP_REASONS
+    try:
+        cost = ledger.record_exact(
+            finished.usage,
+            finished.response_id,
+            finished.request_id,
+            stop_reason=finished.stop_reason,
+            reject_reason=ErrorCode.LLM_TRUNCATED if truncated else None,
+        )
+    except Exception as error:
+        return ran.error(error, cost=None)
+    if truncated:
+        return ran.failed(ErrorCode.LLM_TRUNCATED, called=True, cost=cost)
+    try:
+        parsed = parser.finish()
+    except Exception as error:
+        return ran.error(error, cost=cost)
+    if parsed.failure is not None:
+        return ran.failed(parsed.failure, called=True, cost=cost)
+    return _qa_succeeded(ran, parsed, cost)
+
+
+def _qa_stream_failed(ledger: _QaStreamLedger, exc: LlmError) -> QaJobResult:
+    """串流時 provider 丟了 `LlmError`：結束時判讀不過（拒答、截斷、格式不對，帶確切用量）照那個
+    用量記；其他（收字途中出錯、形狀不對）照估的記，開始之前就失敗、沒有用量時不記。拒收只存原因
+    代碼。run 改 failed（那個錯誤的代碼）。"""
+    ran = ledger.ran
+    reject_reason = exc.code if isinstance(exc, LlmRejectedError) else None
+    try:
+        if isinstance(exc, LlmRejectedError) and exc.usage is not None:
+            cost = ledger.record_exact(
+                exc.usage,
+                exc.response_id,
+                exc.request_id,
+                stop_reason=None,
+                reject_reason=reject_reason,
+            )
+        else:
+            cost = ledger.record_estimate(STREAM_STOPPED_ERROR, reject_reason=reject_reason)
+    except Exception as error:
+        return ran.error(error, cost=None)
+    except BaseException:
+        _try_fail_paperless_run(ran.database, ran.run_id)
+        raise
+    return ran.failed(exc.code, called=True, cost=cost)
+
+
+def _qa_succeeded(ran: _QaRun, parsed: QaParse, cost: Decimal | None) -> QaJobResult:
+    """run 改 succeeded，回帶解析結果的 `SUCCEEDED`。"""
+    try:
+        with ran.database.transaction() as connection:
+            update_derivation_run_succeeded(connection, ran.run_id)
+    except Exception as error:
+        return ran.error(error, cost=cost)
+    except BaseException:
+        _try_fail_paperless_run(ran.database, ran.run_id)
+        raise
+    return QaJobResult(
+        QaJobOutcome.SUCCEEDED,
+        parsed=parsed,
+        run_id=ran.run_id,
+        model=ran.model,
+        prompt_version=ran.prompt_version,
         called=True,
         cost_usd=cost,
     )

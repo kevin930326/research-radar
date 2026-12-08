@@ -11,13 +11,19 @@
 
 文獻庫（Story 3.16）定義的：論文列（`PaperRow`，3.13 的論文清單也用它）；前端設定值多一個
 `library_page_size`。
+
+問答（Story 5.2、ADR-0006、ADR-0072）定義的：保存下來的回答（`QaAnswer`，之後的問答紀錄、示範站的
+`qa.json` 都存它）與它的兩種段落（`QaTextSegment`、`QaCitationSegment`，也就是串流的 `text`、
+`citation` 事件）、串流的另外四種事件（`QaRouteEvent`、`QaStatusEvent`、`QaDoneEvent`、
+`QaErrorEvent`）與「可能相關、但沒有摘要」的一篇（`QaNoAbstractItem`），以及只用來把六種事件列進
+`openapi.json` 的目錄（`QaStreamEvents`）。
 """
 
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Annotated, Self
+from typing import Annotated, Final, Literal, Self, get_args
 from urllib.parse import quote
 
 from pydantic import (
@@ -35,6 +41,7 @@ from pydantic import (
 from radar.domain import ai_blocks
 from radar.domain.ai_outputs import CurrentAbstract, InputKind
 from radar.domain.domain_config import JournalsConfig
+from radar.domain.errors import ErrorCode
 from radar.domain.judgments import SummaryField
 from radar.domain.library import LIBRARY_PAGE_SIZE
 from radar.domain.llm_schemas import EvidenceType, SupportLevel
@@ -42,6 +49,7 @@ from radar.domain.paper_list import PAPER_LIST_PAGE_SIZE
 from radar.domain.paper_page import PaperPageFacts
 from radar.domain.paper_rows import PAPER_ROW_AUTHOR_LIMIT, PaperRowFacts
 from radar.domain.papers import AbstractSource, PaperOrigin
+from radar.domain.qa import QaRoute
 from radar.domain.snapshot import DATA_TIMEZONE, Snapshot, SnapshotStatus
 from radar.domain.taxonomy import Taxonomy, TaxonomyField
 from radar.domain.trend_config import MonthDay, TrendConfig, check_month_day
@@ -888,3 +896,185 @@ class CubeResponse(BaseModel):
         if self.snapshot is None and self.rows:
             raise ValueError("還沒有已發佈的快照時不會有計數")
         return self
+
+
+# --- 問答（Story 5.2、ADR-0006、ADR-0072） -----------------------------------------------------
+
+
+class QaTextSegment(BaseModel):
+    """回答的一段文字（串流的 `text` 事件也是它）。模型寫的字，照不可信的文字處理：後端不加 HTML、
+    不轉義，畫面一律經 `AiText` 淨化（ADR-0006 第 5 點、ADR-0010）。"""
+
+    model_config = _FROZEN
+
+    kind: Literal["text"] = "text"
+    text: _Text
+
+
+class QaCitationSegment(BaseModel):
+    """一個驗證過的出處（串流的 `citation` 事件也是它）：這一題的編號與論文 ID。論文 ID 由伺服器查
+    這一題的編號表，不是模型寫的（ADR-0006 第 3 點）。"""
+
+    model_config = _FROZEN
+
+    kind: Literal["citation"] = "citation"
+    number: int = Field(ge=1)
+    paper_id: uuid.UUID
+
+
+QaSegment = Annotated[QaTextSegment | QaCitationSegment, Field(discriminator="kind")]
+
+
+class QaAnswer(BaseModel):
+    """保存下來的回答只有這一種形狀（ADR-0006 第 6 點）：成員的問答紀錄、展示問答、示範站的
+    `qa.json` 都存它（存進資料表是 Story 5.3）。
+
+    - `route`：這一題怎麼處理。回答到最後一個通過驗證的出處都沒有 → 記成 `not_found`。
+    - `segments`：依序排列的文字段與出處段；只有 `answer` 有（其他路由不留模型寫的字）。
+    - `dropped_citations`：拿掉幾個出處（沒通過驗證）。
+    - `grounded`：有沒有依據（＝`route` 是 `answer`：至少一個通過驗證的出處）。
+    - `provenance`：AI 標章的來歷；沒有呼叫模型（只檢索、沒有可以送的論文）時是 null。
+    """
+
+    model_config = _FROZEN
+
+    route: QaRoute
+    segments: tuple[QaSegment, ...]
+    dropped_citations: int = Field(ge=0)
+    grounded: StrictBool
+    provenance: Provenance | None
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        answered = self.route is QaRoute.ANSWER
+        if self.grounded != answered:
+            raise ValueError("只有 answer 是有依據的，而且 answer 一定有依據")
+        cited = any(isinstance(segment, QaCitationSegment) for segment in self.segments)
+        if answered != cited:
+            raise ValueError("answer 至少要有一個出處；其他路由不留段落")
+        if not answered and self.segments:
+            raise ValueError("其他路由不留段落")
+        for before, after in zip(self.segments, self.segments[1:], strict=False):
+            if isinstance(before, QaTextSegment) and isinstance(after, QaTextSegment):
+                raise ValueError("相鄰的文字段要合成一段")
+        if self.route is QaRoute.RETRIEVAL_ONLY and (
+            self.provenance is not None or self.dropped_citations
+        ):
+            raise ValueError("只檢索沒有呼叫模型")
+        return self
+
+
+class QaNoAbstractItem(BaseModel):
+    """「可能相關、但沒有摘要」清單的一篇：論文 ID、被引用次數、發表年份（書目由前端用論文列端點
+    拿；不放任何 AI 寫的字）。"""
+
+    model_config = _FROZEN
+
+    paper_id: uuid.UUID
+    cited_by_count: int | None = Field(ge=0)
+    publication_year: int | None
+
+
+class QaRouteEvent(BaseModel):
+    """串流的 `route` 事件：這一題怎麼處理。`topic_key` 只有 `count_redirect`、而且是分類表裡的
+    主題時有（趨勢頁連結帶著它）。"""
+
+    model_config = _FROZEN
+
+    route: QaRoute
+    topic_key: _Text | None = None
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if self.topic_key is not None and self.route is not QaRoute.COUNT_REDIRECT:
+            raise ValueError("只有 count_redirect 帶主題 key")
+        return self
+
+
+# `status` 只帶代碼，字在前端：正在找相關的論文、正在整理回答。
+QaStatusCode = Literal["searching", "composing"]
+
+
+class QaStatusEvent(BaseModel):
+    """串流的 `status` 事件：目前在做什麼（只有代碼）。"""
+
+    model_config = _FROZEN
+
+    code: QaStatusCode
+
+
+class QaDoneEvent(BaseModel):
+    """串流的 `done` 事件：正常結束。
+
+    - `dropped_citations`、`grounded`、`provenance`：同 `QaAnswer`。
+    - `no_abstract`：「可能相關、但沒有摘要」清單（`retrieval_only` 沒有檢索，是空的）。
+    - 剩餘題數是 Story 5.3 的事，這裡沒有。
+    """
+
+    model_config = _FROZEN
+
+    dropped_citations: int = Field(ge=0)
+    grounded: StrictBool
+    provenance: Provenance | None
+    no_abstract: tuple[QaNoAbstractItem, ...]
+
+
+# `error` 事件會帶的代碼（全站共用的 `ErrorCode` 裡的這幾個；其他一律換成 `internal_error`）。
+# 寫成固定的 Literal：OpenAPI 裡是一個列舉，前端型別由它產生（和 `problems.ProblemCode` 同一個
+# 理由）。
+QaErrorCode = Literal[
+    "cloud_blocked_empty",
+    "cloud_blocked_invalid_text",
+    "cloud_blocked_paywalled",
+    "cloud_blocked_source",
+    "internal_error",
+    "llm_configuration",
+    "llm_connection_error",
+    "llm_gateway_error",
+    "llm_input_too_large",
+    "llm_invalid_request",
+    "llm_malformed_response",
+    "llm_rate_limited",
+    "llm_refusal",
+    "llm_server_error",
+    "llm_timeout",
+    "llm_truncated",
+    "qa_answer_empty",
+    "qa_answer_invalid_character",
+    "qa_route_invalid",
+    "search_embedding_unavailable",
+    "search_quota_exhausted",
+]
+QA_ERROR_CODES: Final[frozenset[ErrorCode]] = frozenset(
+    ErrorCode(code) for code in get_args(QaErrorCode)
+)
+
+
+class QaErrorEvent(BaseModel):
+    """串流的 `error` 事件：失敗，只帶全站共用的錯誤代碼（不帶模型的字、不帶例外訊息）。送過它就
+    不會再有 `done`。"""
+
+    model_config = _FROZEN
+
+    code: QaErrorCode
+
+    @classmethod
+    def for_code(cls, code: ErrorCode) -> Self:
+        """`code` 不在 `QaErrorCode` 裡時換成 `internal_error`。"""
+        value = code.value if code in QA_ERROR_CODES else "internal_error"
+        return cls.model_validate({"code": value})
+
+
+class QaStreamEvents(BaseModel):
+    """問答串流（`text/event-stream`）的六種事件：欄位名＝SSE 的 `event:` 名稱，型別＝那種事件的
+    `data:`（一行 JSON）。只用來把事件的型別列進 `openapi.json`、讓前端產生型別；回應本身不是這個
+    物件（ADR-0006 第 4 點、ADR-0072）。"""
+
+    model_config = _FROZEN
+
+    route: QaRouteEvent
+    status: QaStatusEvent
+    text: QaTextSegment
+    citation: QaCitationSegment
+    done: QaDoneEvent
+    error: QaErrorEvent

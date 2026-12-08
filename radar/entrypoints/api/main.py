@@ -1,6 +1,7 @@
 """api 行程的進入點：單一 uvicorn 行程；收到 SIGTERM 做完手上的請求後以退出碼 0 結束。"""
 
 import signal
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -27,8 +28,9 @@ from radar.config import (
 )
 from radar.domain.auth_settings import AuthSettings
 from radar.domain.contracts import build_client_config, build_display_names, build_trend_params
+from radar.domain.errors import ErrorCode
 from radar.domain.settings import Settings
-from radar.domain.taxonomy import Taxonomy
+from radar.domain.taxonomy import Taxonomy, TaxonomyField
 from radar.domain.trend_config import TrendConfig
 from radar.entrypoints.api.app import create_app
 from radar.entrypoints.api.auth import AuthRoutes, build_auth_routes, install_auth_routes
@@ -44,19 +46,28 @@ from radar.entrypoints.api.paper_list import (
     install_paper_list_routes,
 )
 from radar.entrypoints.api.papers import PaperRoutes, build_paper_routes, install_paper_routes
+from radar.entrypoints.api.qa import (
+    QaRoutes,
+    build_qa_routes,
+    install_qa_routes,
+    qa_routes_unavailable,
+)
 from radar.entrypoints.api.web import mount_web
 from radar.entrypoints.bootstrap import (
     MigrationsNotFoundError,
     build_embedding_provider,
     build_fake_login_confirm,
     build_gateway_config,
+    build_llm_provider,
     build_query_translation_provider,
     build_readiness_probes,
 )
 from radar.entrypoints.logging_config import configure_logging
 from radar.services.health import check_readiness
 from radar.services.paper_page import PaperPageSetup
+from radar.services.qa import QaSetup
 from radar.services.query_translation import QueryTranslationSetup, shutdown_translation_pool
+from radar.services.retrieval import RetrievalSetup
 
 log = structlog.get_logger(__name__)
 
@@ -72,9 +83,13 @@ def install_api_routes(
     paper_routes: PaperRoutes,
     library_routes: LibraryRoutes,
     paper_list_routes: PaperListRoutes,
+    qa_routes: QaRoutes | None = None,
 ) -> None:
     """把全部 API 路由裝到 `app` 上：登入路由、論文頁路由（Story 3.6）、文獻庫路由（Story 3.16）、
-    找論文清單路由（Story 3.13）。一定要在 `mount_web` 之前呼叫。
+    找論文清單路由（Story 3.13）、問答路由（Story 5.2）。一定要在 `mount_web` 之前呼叫。
+
+    `qa_routes` 沒給（`openapi.json`、沒組問答的測試）：問答端點照樣在，一律回 `qa_not_configured`
+    （端點清單不因為有沒有組問答而不同）。
 
     正式組裝（下面的 `main`）與輸出 `openapi.json`（`openapi.py`）都只經這個函式裝路由，所以兩邊的
     端點清單一定相同；換人測試的登記表又和 `openapi.json` 比對，新的端點沒登記就失敗（ADR-0047）。
@@ -85,6 +100,7 @@ def install_api_routes(
     install_paper_routes(app, paper_routes, auth_routes)
     install_library_routes(app, library_routes, auth_routes)
     install_paper_list_routes(app, paper_list_routes, auth_routes)
+    install_qa_routes(app, qa_routes or qa_routes_unavailable(), auth_routes)
 
 
 def _utc_now() -> datetime:
@@ -161,6 +177,37 @@ def main() -> int:
                     budget=paper_setup.budget,
                     clock=_utc_now,
                 )
+        # 問答（Story 5.2、ADR-0072）：要 Anthropic 金鑰（問答的模型）與 Cloudflare 金鑰（檢索的
+        # 查詢向量）。缺一個 → 照常啟動、寫一筆警告，問答端點回明確的錯誤代碼（比照翻譯與搜尋）。
+        # 問答的檢索一律不翻譯（`services/qa` 自己關掉），這裡不給翻譯的設定。
+        qa_setup = None
+        qa_provider = None
+        qa_unavailable = ErrorCode.QA_NOT_CONFIGURED
+        if settings.anthropic_api_key is None:
+            log.warning(
+                "沒有 Anthropic 金鑰，問答會回 qa_not_configured",
+                service="api",
+                missing=[env_name("anthropic_api_key")],
+            )
+        elif embedding_provider is None:
+            qa_unavailable = ErrorCode.SEARCH_EMBEDDING_UNAVAILABLE
+        else:
+            qa_gateway = build_gateway_config(settings, paper_setup.models)
+            qa_provider = build_llm_provider(settings)
+            qa_setup = QaSetup(
+                retrieval=RetrievalSetup(
+                    embedding=embedding_config,
+                    retrieval=retrieval_config,
+                    cloud_policy=settings.cloud_policy,
+                    provider=embedding_provider,
+                    clock=_utc_now,
+                ),
+                provider=qa_provider,
+                gateway=qa_gateway,
+                budget=paper_setup.budget,
+                clock=_utc_now,
+                topic_keys=frozenset(item.key for item in taxonomy.items(TaxonomyField.TOPIC)),
+            )
     except ConfigError as exc:
         log.error("設定錯誤，無法啟動", service="api", problems=exc.problems)
         return 1
@@ -174,13 +221,32 @@ def main() -> int:
         translation=translation,
     )
     try:
-        return _serve(settings, auth_settings, paper_setup, taxonomy, trend_config, search_setup)
+        return _serve(
+            settings,
+            auth_settings,
+            paper_setup,
+            taxonomy,
+            trend_config,
+            search_setup,
+            _QaAssembly(qa_setup, qa_unavailable),
+        )
     finally:
         # 收工（正常關機或啟動失敗）：關翻譯的執行緒池（還沒開始的取消、正在呼叫或記帳的做完），
-        # 再關翻譯專用的 provider（Codex 審查 M4）。翻譯關著時兩件都是空動作。
+        # 再關翻譯專用的 provider（Codex 審查 M4）。翻譯關著時兩件都是空動作。問答的 provider
+        # 最後關（uvicorn 已經等手上的串流做完或取消）。
         shutdown_translation_pool()
         if translation_provider is not None:
             translation_provider.close()
+        if qa_provider is not None:
+            qa_provider.close()
+
+
+@dataclass(frozen=True)
+class _QaAssembly:
+    """`main` 組好的問答設定：`setup` 是 None 時問答端點一律回 `unavailable`。"""
+
+    setup: QaSetup | None
+    unavailable: ErrorCode
 
 
 def _serve(
@@ -190,6 +256,7 @@ def _serve(
     taxonomy: Taxonomy,
     trend_config: TrendConfig,
     search_setup: PaperSearchSetup,
+    qa: _QaAssembly,
 ) -> int:
     """組好路由、起 uvicorn，回退出碼（`main` 收工時關翻譯的執行緒池與 provider）。"""
     try:
@@ -222,6 +289,12 @@ def _serve(
             taxonomy,
             build_trend_params(trend_config, paper_setup.journals),
             search_setup,
+        ),
+        qa_routes=build_qa_routes(
+            probes.database,
+            qa.setup,
+            max_streams=settings.qa_max_concurrent_streams,
+            unavailable=qa.unavailable,
         ),
     )
     # 頁面殼另外掛、不經 create_app 的 web_dist 參數：關機的整合測試會把 create_app 換成只收

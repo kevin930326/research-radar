@@ -24,6 +24,15 @@
   `retry_after_max` 秒就照它等，超過就不再重試、丟出最後一次的錯誤（不提早重送）。
   `deadline`（秒）是含所有重試的總時限（交給 stamina 的 `timeout`），預設 None 不限。
   `attempts` 屬性讀得到這個次數（試跑的最壞花費＝單次上限 × attempts，Story 2.10）。
+- 串流（`stream_complete`，Story 5.2、ADR-0072）：`messages.create(..., stream=True)`，參數和
+  `complete` 一樣（只多 `stream`）。開連線（拿到回應標頭之前）的失敗照 `complete` 的規則重試；開始
+  收事件之後不重試。事件用 SDK 的 `Stream.raw_events` 拿原始的 SSE，自己用 Pydantic 驗形狀（和
+  `complete` 一樣不靠 SDK 不驗證的物件）：`message_start` → `LlmStreamStarted`（確切的輸入
+  token）；`text` 區塊的 `text_delta` → `LlmStreamText`；`message_delta` 帶最後的 `stop_reason` 與
+  累計用量；`message_stop` 之後照 `interpret_completion` 判讀、回 `LlmStreamFinished`。`ping` 與
+  不認得的事件略過；`error` 事件 → 限流是 `LlmRateLimitedError`、其餘 `LlmServerError`；沒等到
+  `message_stop` 就斷了 → `LlmConnectionError`。呼叫端 `close()` 這個 generator 時關掉回應（不再
+  讀，連線跟著斷，供應商就停止生成）。
 - Batch（`submit_batch`，Story 2.9、ADR-0041）：`POST {base_url}/v1/messages/batches`，每筆
   `{"custom_id", "params"}`，`params` 和 `complete` 送的一樣（同一份系統提示、訊息、思考與輸出
   設定）。**只送一次、不重試**（建立批次沒有冪等鍵）；錯誤沿用 `to_llm_error`；回應用 Pydantic 驗
@@ -42,7 +51,7 @@
 
 import json
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import Final, Literal, Self
 
@@ -81,6 +90,10 @@ from radar.domain.llm import (
     LlmRequest,
     LlmResult,
     LlmServerError,
+    LlmStreamEvent,
+    LlmStreamFinished,
+    LlmStreamStarted,
+    LlmStreamText,
     LlmTimeoutError,
     LlmTransientError,
     LlmUsage,
@@ -156,6 +169,95 @@ class _Message(BaseModel):
     stop_reason: str | None
     stop_details: _StopDetails | None = None
     usage: _Usage
+
+
+# --- 串流事件的形狀（只取用得到的欄位，其餘忽略；Story 5.2） ---------------------------------
+
+
+class _StartMessage(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True, frozen=True)
+
+    id: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    usage: _Usage
+
+
+class _StreamStart(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True, frozen=True)
+
+    message: _StartMessage
+
+
+class _BlockStart(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True, frozen=True)
+
+    index: int = Field(ge=0)
+    content_block: _Block
+
+
+class _Delta(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True, frozen=True)
+
+    type: str = Field(min_length=1)
+    text: str | None = None
+
+
+class _BlockDelta(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True, frozen=True)
+
+    index: int = Field(ge=0)
+    delta: _Delta
+
+
+class _MessageDeltaBody(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True, frozen=True)
+
+    stop_reason: str | None = None
+    stop_details: _StopDetails | None = None
+
+
+class _DeltaUsage(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True, frozen=True)
+
+    output_tokens: int = Field(ge=0)
+    input_tokens: int | None = Field(default=None, ge=0)
+    cache_creation_input_tokens: int | None = Field(default=None, ge=0)
+    cache_read_input_tokens: int | None = Field(default=None, ge=0)
+
+
+class _MessageDelta(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True, frozen=True)
+
+    delta: _MessageDeltaBody
+    usage: _DeltaUsage
+
+
+def _stream_event[T: BaseModel](model: type[T], data: str, event: str, request_id: str | None) -> T:
+    """一個串流事件的 `data` → 形狀。驗不過丟 `LlmMalformedResponseError`（訊息只有事件名稱與欄位
+    路徑，不含內容）。"""
+    try:
+        return model.model_validate_json(data)
+    except ValidationError as exc:
+        problems = "、".join(
+            f"{'.'.join(str(part) for part in error['loc']) or '（最上層）'}：{error['type']}"
+            for error in exc.errors(include_input=False, include_url=False, include_context=False)
+        )
+        raise LlmMalformedResponseError(
+            f"串流事件 {event} 的格式不對（{problems}）", request_id=request_id
+        ) from None
+
+
+def _stream_error_event(data: str, request_id: str | None) -> LlmError:
+    """串流中途的 `error` 事件 → domain 的錯誤（限流是 `LlmRateLimitedError`，其餘當服務端
+    錯誤）。"""
+    try:
+        body: object = json.loads(data)
+    except ValueError, RecursionError:
+        body = None
+    error_type = _api_error_type(body)
+    if error_type == "rate_limit_error":
+        return LlmRateLimitedError("串流中途收到錯誤事件", request_id=request_id)
+    return LlmServerError("串流中途收到錯誤事件", request_id=request_id)
 
 
 def to_completion(body: bytes, request_id: str | None) -> Completion:
@@ -570,6 +672,123 @@ class AnthropicLlmProvider:
             return False
         return error.retry_after
 
+    def stream_complete(self, request: LlmRequest) -> Generator[LlmStreamEvent]:
+        """送一次請求、邊收邊回（錯誤見 `radar.ports.LlmProvider.stream_complete`）。"""
+        checked = snapshot_llm_request(request)
+        for attempt in stamina.retry_context(
+            on=self._backoff,
+            attempts=self._attempts,
+            timeout=self._deadline,
+            wait_initial=self._retry_wait_initial,
+            wait_max=self._retry_wait_max,
+            wait_jitter=self._retry_wait_jitter,
+        ):
+            with attempt:
+                stream = self._open_stream(checked)
+        with stream:
+            yield from self._read_stream(checked, stream.response)
+
+    def _open_stream(
+        self, request: LlmRequest
+    ) -> anthropic.Stream[anthropic.types.RawMessageStreamEvent]:
+        """送出串流請求、拿到回應標頭（還沒讀任何事件）；失敗時丟 domain 的錯誤。"""
+        output_config = _output_config(request)
+        try:
+            return self._client.messages.create(
+                model=request.model,
+                max_tokens=request.max_tokens,
+                system=system_prompt(request),
+                messages=_messages(request),
+                output_config=output_config if output_config else anthropic.omit,
+                thinking={"type": "disabled"} if request.disable_thinking else anthropic.omit,
+                stream=True,
+            )
+        except anthropic.AnthropicError as exc:
+            error = to_llm_error(exc)
+            _log_failed_attempt("messages.stream", error, exc)
+            raise error from None
+        except httpx2.TimeoutException:
+            error = LlmTimeoutError("讀取回應逾時")
+            _log_failed_attempt("messages.stream", error, None)
+            raise error from None
+        except httpx2.HTTPError as exc:
+            error = LlmConnectionError(f"連線錯誤（{type(exc).__name__}）")
+            _log_failed_attempt("messages.stream", error, None)
+            raise error from None
+
+    def _read_stream(
+        self, request: LlmRequest, response: httpx2.Response
+    ) -> Generator[LlmStreamEvent]:
+        """逐個讀 SSE 事件（見模組說明）。不重試。"""
+        request_id = response.headers.get("request-id")
+        started: LlmStreamStarted | None = None
+        text_blocks: set[int] = set()
+        texts: list[str] = []
+        delta: _MessageDelta | None = None
+        try:
+            for sse in anthropic.Stream.raw_events(response):
+                event = sse.event
+                if event is None or event == "ping":
+                    continue
+                if event == "error":
+                    raise _stream_error_event(sse.data, request_id)
+                if started is None:
+                    if event != "message_start":
+                        raise LlmMalformedResponseError(
+                            "串流的第一個事件不是 message_start", request_id=request_id
+                        )
+                    start = _stream_event(_StreamStart, sse.data, event, request_id).message
+                    started = LlmStreamStarted(
+                        response_id=start.id,
+                        request_id=request_id,
+                        model=start.model,
+                        usage=start.usage.to_domain(),
+                    )
+                    yield started
+                elif event == "content_block_start":
+                    block = _stream_event(_BlockStart, sse.data, event, request_id)
+                    if block.content_block.type == "text":
+                        text_blocks.add(block.index)
+                        if block.content_block.text:
+                            texts.append(block.content_block.text)
+                            yield LlmStreamText(block.content_block.text)
+                elif event == "content_block_delta":
+                    piece = _stream_event(_BlockDelta, sse.data, event, request_id)
+                    if piece.index in text_blocks and piece.delta.type == "text_delta":
+                        if piece.delta.text is None:
+                            raise LlmMalformedResponseError(
+                                "串流的 text_delta 沒有 text", request_id=request_id
+                            )
+                        if piece.delta.text:
+                            texts.append(piece.delta.text)
+                            yield LlmStreamText(piece.delta.text)
+                elif event == "message_delta":
+                    delta = _stream_event(_MessageDelta, sse.data, event, request_id)
+                elif event == "message_stop":
+                    break
+            else:
+                raise LlmConnectionError("串流沒有等到 message_stop 就結束")
+        except LlmError as failure:
+            _log_failed_attempt("messages.stream", failure, None)
+            raise
+        except anthropic.AnthropicError as exc:
+            error = to_llm_error(exc)
+            _log_failed_attempt("messages.stream", error, exc)
+            raise error from None
+        except httpx2.TimeoutException:
+            error = LlmTimeoutError("讀取串流逾時")
+            _log_failed_attempt("messages.stream", error, None)
+            raise error from None
+        except httpx2.HTTPError as exc:
+            error = LlmConnectionError(f"串流連線錯誤（{type(exc).__name__}）")
+            _log_failed_attempt("messages.stream", error, None)
+            raise error from None
+        if started is None:
+            raise LlmMalformedResponseError("串流沒有 message_start", request_id=request_id)
+        yield LlmStreamFinished(
+            interpret_completion(request, _stream_completion(started, delta, text_blocks, texts))
+        )
+
     def submit_batch(self, requests: Sequence[LlmBatchRequest]) -> str:
         """建一個 Message Batch，回供應商的 batch ID（錯誤見
         `radar.ports.LlmProvider.submit_batch`）。只送一次，不重試。"""
@@ -691,6 +910,52 @@ class AnthropicLlmProvider:
             _log_failed_attempt("messages", error, None)
             raise error from None
         return to_completion(body, raw.request_id)
+
+
+def _stream_completion(
+    started: LlmStreamStarted,
+    delta: _MessageDelta | None,
+    text_blocks: set[int],
+    texts: list[str],
+) -> Completion:
+    """串流收完 → `Completion`（交給 `interpret_completion` 判讀）。用量照 `message_delta` 的
+    累計數；它沒給的欄位沿用 `message_start` 的。沒有 `message_delta` 時 `stop_reason` 是 None
+    （判讀成格式不對）。"""
+    usage = started.usage
+    stop_reason: str | None = None
+    category: str | None = None
+    if delta is not None:
+        final = delta.usage
+        usage = LlmUsage(
+            input_tokens=final.input_tokens
+            if final.input_tokens is not None
+            else usage.input_tokens,
+            output_tokens=final.output_tokens,
+            cache_creation_input_tokens=(
+                final.cache_creation_input_tokens
+                if final.cache_creation_input_tokens is not None
+                else usage.cache_creation_input_tokens
+            ),
+            cache_read_input_tokens=(
+                final.cache_read_input_tokens
+                if final.cache_read_input_tokens is not None
+                else usage.cache_read_input_tokens
+            ),
+        )
+        stop_reason = delta.delta.stop_reason
+        details = delta.delta.stop_details
+        if details is not None and details.type == "refusal":
+            category = details.category
+    return Completion(
+        response_id=started.response_id,
+        model=started.model,
+        stop_reason=stop_reason,
+        blocks=(CompletionBlock(type="text", text="".join(texts)),) if text_blocks else (),
+        usage=usage,
+        request_id=started.request_id,
+        refusal_category=category,
+        raw=None,
+    )
 
 
 # --- 請求本體（`complete` 與 `submit_batch` 共用） ---------------------------------------------
