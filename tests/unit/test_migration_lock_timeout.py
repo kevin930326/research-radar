@@ -39,6 +39,9 @@ def test_lock_timeout_out_of_range_is_rejected(value: str) -> None:
 
 def test_migrate_says_someone_holds_the_lock(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RADAR_MIGRATION_DATABASE_URL", OWNER_URL)
+    # 外面的環境變數不能影響這條（例如執行者的 shell 剛好設了別的值）。
+    for name in ("RADAR_MIGRATION_LOCK_TIMEOUT", "RADAR_DATABASE_CONNECT_TIMEOUT"):
+        monkeypatch.delenv(name, raising=False)
 
     def build(_settings: object) -> object:
         def run() -> frozenset[str]:
@@ -52,6 +55,6 @@ def test_migrate_says_someone_holds_the_lock(monkeypatch: pytest.MonkeyPatch) ->
 
     assert result.exit_code == 1
     assert "有別人拿著鎖" in result.stderr
-    assert "等鎖超過 5 秒" in result.stderr
-    assert "s3cret-OWNER" not in result.output
-    assert "db.example" not in result.output
+    assert "等鎖上限 5 秒" in result.stderr
+    assert "s3cret-OWNER" not in result.output + result.stderr
+    assert "db.example" not in result.output + result.stderr

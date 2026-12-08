@@ -18,6 +18,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import psycopg
 import pytest
@@ -25,7 +26,7 @@ from psycopg import sql
 
 from radar.domain.database_requirements import DatabaseRequirementsError, MigrationLockTimeoutError
 from radar.domain.settings import DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS
-from radar.repo.migrations import MigrationScripts, create_migration_engine, upgrade_to_head
+from radar.repo.migrations import MigrationScripts, upgrade_to_head
 from tests.database import (
     APP_ROLE,
     EXTENSIONS_SQL,
@@ -66,12 +67,38 @@ def _scripts_with_next(tmp_path: Path, body: str) -> Path:
     return scripts_dir
 
 
-def _wait_until(condition: Callable[[], bool], what: str) -> None:
+def _wait_until(
+    condition: Callable[[], bool],
+    what: str,
+    processes: tuple[subprocess.Popen[str], ...] = (),
+) -> None:
+    """條件一成立就回來；等的期間有子行程提早結束就立刻失敗、印出它的輸出。"""
     deadline = time.monotonic() + CONDITION_DEADLINE_SECONDS
     while not condition():
+        for process in processes:
+            if process.poll() is not None:
+                out, err = process.communicate()
+                pytest.fail(f"等「{what}」時子行程提早結束（{process.returncode}）：{out}{err}")
         if time.monotonic() > deadline:
             pytest.fail(f"等不到：{what}")
         time.sleep(0.05)
+
+
+def _leaked_connection_details(url: str, output: str) -> list[str]:
+    """輸出裡出現的連線資訊（整個連線字串、密碼、主機、「帳號@」「帳號:」）。"""
+    parts = urlsplit(url)
+    candidates = [url, parts.password, parts.hostname, f"{parts.username}@", f"{parts.username}:"]
+    return [value for value in candidates if value and value in output]
+
+
+def _cli_env(url: str, **extra: str) -> dict[str, str]:
+    # 刻意不繼承目前的環境變數，只給這次需要的；工作目錄換掉後指回 repo 的領域設定。
+    return {
+        "PYTHONUNBUFFERED": "1",
+        "RADAR_MIGRATION_DATABASE_URL": url,
+        "RADAR_CONFIG_DIR": str(ROOT / "config"),
+        **extra,
+    }
 
 
 # --- 03-H1：角色檢查 ----------------------------------------------------------------------
@@ -126,37 +153,122 @@ def test_database_owned_by_app_role_cannot_be_migrated_by_it() -> None:
         drop_database(database)
 
 
+def test_owner_role_cannot_migrate_a_database_owned_by_someone_else() -> None:
+    # 資料庫建成歸超級使用者（建錯）：radar_owner 名稱對、不是超級使用者，但不是這個資料庫的擁有者。
+    database = TestDatabase(f"radar_test_{secrets.token_hex(6)}")
+    with connect_admin() as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database.name)))
+    try:
+        with connect_admin(database.name) as admin:
+            admin.execute(EXTENSIONS_SQL.read_bytes())
+
+        with pytest.raises(DatabaseRequirementsError) as caught:
+            upgrade_to_head(
+                database.owner_url, MigrationScripts.load(MIGRATIONS_DIR), connect_timeout=5
+            )
+
+        assert len(caught.value.problems) == 1
+        assert "radar_owner" in caught.value.problems[0]
+        assert not database.has_table("alembic_version")
+    finally:
+        drop_database(database)
+
+
+def test_superuser_switched_to_the_owner_role_is_still_refused(
+    fresh_database: TestDatabase, tmp_path: Path
+) -> None:
+    # 超級使用者登入、連線一開始就 SET ROLE radar_owner（current_user 對、登入的帳號不對）：要擋。
+    migrate(fresh_database)
+    scripts = MigrationScripts.load(_scripts_with_next(tmp_path, CREATE_PROBE_TABLE))
+    switched = f"{fresh_database.admin_url}?options=-c%20role%3Dradar_owner"
+
+    with pytest.raises(DatabaseRequirementsError):
+        upgrade_to_head(switched, scripts, connect_timeout=5)
+
+    assert fresh_database.revisions() == {HEAD}
+    assert not fresh_database.has_table("guard_probe")
+
+
+def test_alembic_command_checks_the_role_too(fresh_database: TestDatabase) -> None:
+    # alembic 指令自己連線（env.py 的 run_from_alembic_command），一樣在讀版本之前擋超級使用者。
+    migrate(fresh_database)
+    result = subprocess.run(
+        [str(BIN / "alembic"), "current"],
+        cwd=ROOT,
+        env=_cli_env(fresh_database.admin_url),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=CONDITION_DEADLINE_SECONDS,
+    )
+
+    assert result.returncode != 0
+    assert "radar_owner" in result.stderr
+    assert not _leaked_connection_details(fresh_database.admin_url, result.stdout + result.stderr)
+
+
 # --- 03-H2：等鎖上限 ----------------------------------------------------------------------
 
-ALTER_PAPER = """
+# 下一版：先把這個交易看到的三個設定寫進檔案（交易退回也留得下來），再建一張表，最後改 paper。
+# 另一條連線拿著 paper 的鎖時，卡在最後一句；前面建的表要跟著整個交易退回。
+RECORD_THEN_ALTER_PAPER = """
+from pathlib import Path
+
 from alembic import op
+from sqlalchemy import text
 
 
 def upgrade() -> None:
+    values = op.get_bind().execute(
+        text(
+            "SELECT current_setting('lock_timeout'), current_setting('statement_timeout'),"
+            " current_setting('transaction_isolation')"
+        )
+    ).one()
+    (Path(__file__).parents[2] / "settings.txt").write_text(" ".join(values), encoding="utf-8")
+    op.execute("CREATE TABLE guard_probe_before (id int)")
     op.execute("ALTER TABLE paper ADD COLUMN guard_probe int")
 """
 
 
-def test_migration_engine_sets_lock_timeout_but_not_statement_timeout(
-    migrated_database: TestDatabase,
-) -> None:
-    engine = create_migration_engine(migrated_database.owner_url, connect_timeout=5)
-    try:
-        with engine.connect() as connection:
-            lock_timeout = connection.exec_driver_sql("SHOW lock_timeout").scalar_one()
-            statement_timeout = connection.exec_driver_sql("SHOW statement_timeout").scalar_one()
-    finally:
-        engine.dispose()
+def _recorded_settings(tmp_path: Path) -> str:
+    return (tmp_path / "settings.txt").read_text(encoding="utf-8")
 
-    assert lock_timeout == f"{DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS}s"
-    assert statement_timeout == "0"
+
+def _has_probe_column(database: TestDatabase) -> bool:
+    with psycopg.connect(database.admin_url, autocommit=True) as connection:
+        row = connection.execute(
+            "SELECT 1 FROM information_schema.columns"
+            " WHERE table_name = 'paper' AND column_name = 'guard_probe'"
+        ).fetchone()
+    return row is not None
+
+
+def test_migration_transaction_has_lock_timeout_read_committed_and_no_statement_timeout(
+    fresh_database: TestDatabase, tmp_path: Path
+) -> None:
+    migrate(fresh_database)
+    # 伺服器的預設隔離級別被改成 REPEATABLE READ：遷移的交易仍要是 READ COMMITTED（03-M1）。
+    with connect_admin() as admin:
+        admin.execute(
+            sql.SQL("ALTER DATABASE {} SET default_transaction_isolation = {}").format(
+                sql.Identifier(fresh_database.name), sql.Literal("repeatable read")
+            )
+        )
+    scripts = MigrationScripts.load(_scripts_with_next(tmp_path, RECORD_THEN_ALTER_PAPER))
+
+    assert upgrade_to_head(fresh_database.owner_url, scripts, connect_timeout=5) == {NEXT}
+
+    assert _recorded_settings(tmp_path) == (
+        f"{DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS}s 0 read committed"
+    )
 
 
 def test_migration_gives_up_when_another_connection_holds_a_lock(
     fresh_database: TestDatabase, tmp_path: Path
 ) -> None:
     migrate(fresh_database)
-    scripts = MigrationScripts.load(_scripts_with_next(tmp_path, ALTER_PAPER))
+    scripts = MigrationScripts.load(_scripts_with_next(tmp_path, RECORD_THEN_ALTER_PAPER))
     outcome: list[BaseException | frozenset[str]] = []
 
     def run() -> None:
@@ -182,24 +294,20 @@ def test_migration_gives_up_when_another_connection_holds_a_lock(
     assert isinstance(error, MigrationLockTimeoutError), error
     assert "有別的連線拿著" in str(error)
     assert fresh_database.revisions() == {HEAD}
-    with psycopg.connect(fresh_database.admin_url, autocommit=True) as connection:
-        column = connection.execute(
-            "SELECT 1 FROM information_schema.columns"
-            " WHERE table_name = 'paper' AND column_name = 'guard_probe'"
-        ).fetchone()
-    assert column is None
+    # 卡住之前建的表也跟著整個交易退回。
+    assert not fresh_database.has_table("guard_probe_before")
+    assert not _has_probe_column(fresh_database)
 
 
-def test_radar_migrate_says_someone_holds_the_lock(
+def test_radar_migrate_uses_the_configured_lock_timeout_and_says_someone_holds_the_lock(
     fresh_database: TestDatabase, tmp_path: Path
 ) -> None:
     migrate(fresh_database)
-    _scripts_with_next(tmp_path, ALTER_PAPER)
+    _scripts_with_next(tmp_path, RECORD_THEN_ALTER_PAPER)
     (tmp_path / "prompts").symlink_to(ROOT / "prompts", target_is_directory=True)
 
     with fresh_database.connect(APP_ROLE, autocommit=False) as holder:
         holder.execute("SELECT count(*) FROM paper").fetchone()
-        # 設定調成 2 秒：訊息裡的秒數證明 RADAR_MIGRATION_LOCK_TIMEOUT 有一路傳到連線。
         process = _start_migrate(
             tmp_path, fresh_database.owner_url, extra_env={"RADAR_MIGRATION_LOCK_TIMEOUT": "2"}
         )
@@ -212,11 +320,36 @@ def test_radar_migrate_says_someone_holds_the_lock(
         holder.rollback()
 
     assert process.returncode == 1, out + err
+    # 遷移的交易裡真的是 2 秒（設定一路傳到資料庫），訊息也照實說。
+    assert _recorded_settings(tmp_path).startswith("2s ")
     assert "有別人拿著鎖" in err
-    assert "等鎖超過 2 秒" in err
-    assert "radar_owner@" not in out + err
-    assert "127.0.0.1" not in out + err
+    assert "等鎖上限 2 秒" in err
+    assert not _leaked_connection_details(fresh_database.owner_url, out + err)
     assert fresh_database.revisions() == {HEAD}
+    assert not fresh_database.has_table("guard_probe_before")
+
+
+def test_alembic_command_uses_the_configured_lock_timeout(
+    fresh_database: TestDatabase, tmp_path: Path
+) -> None:
+    # alembic 指令（env.py 自己連線）也讀 RADAR_MIGRATION_LOCK_TIMEOUT、也是 READ COMMITTED。
+    migrate(fresh_database)
+    _scripts_with_next(tmp_path, RECORD_THEN_ALTER_PAPER)
+    shutil.copy(ROOT / "alembic.ini", tmp_path / "alembic.ini")
+
+    result = subprocess.run(
+        [str(BIN / "alembic"), "upgrade", "head"],
+        cwd=tmp_path,
+        env=_cli_env(fresh_database.owner_url, RADAR_MIGRATION_LOCK_TIMEOUT="7"),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=CONDITION_DEADLINE_SECONDS,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _recorded_settings(tmp_path) == "7s 0 read committed"
+    assert fresh_database.revisions() == {NEXT}
 
 
 # --- 03-M1：遷移鎖 ------------------------------------------------------------------------
@@ -246,13 +379,7 @@ def _start_migrate(
     return subprocess.Popen(
         [str(BIN / "radar"), "migrate"],
         cwd=workdir,
-        # 刻意不繼承目前的環境變數，只給這次需要的；工作目錄換掉後指回 repo 的領域設定。
-        env={
-            "PYTHONUNBUFFERED": "1",
-            "RADAR_MIGRATION_DATABASE_URL": url,
-            "RADAR_CONFIG_DIR": str(ROOT / "config"),
-            **(extra_env or {}),
-        },
+        env=_cli_env(url, **(extra_env or {})),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -282,15 +409,18 @@ def test_concurrent_migrations_run_each_version_once(
     def ran() -> list[str]:
         return marker.read_text(encoding="utf-8").split() if marker.exists() else []
 
-    first = _start_migrate(tmp_path, fresh_database.owner_url)
+    # 排隊時也受等鎖上限管：這裡給寬一點，測的是「同一版只做一次」，不是等鎖逾時（另一條測）。
+    patient = {"RADAR_MIGRATION_LOCK_TIMEOUT": str(CONDITION_DEADLINE_SECONDS)}
+    first = _start_migrate(tmp_path, fresh_database.owner_url, extra_env=patient)
     second: subprocess.Popen[str] | None = None
     try:
-        _wait_until(lambda: len(ran()) == 1, "第一個遷移進到下一版的 upgrade()")
-        second = _start_migrate(tmp_path, fresh_database.owner_url)
+        _wait_until(lambda: len(ran()) == 1, "第一個遷移進到下一版的 upgrade()", (first,))
+        second = _start_migrate(tmp_path, fresh_database.owner_url, extra_env=patient)
         # 第二個不是排在遷移鎖後面，就是也讀到舊版本、進了同一版的 upgrade()。
         _wait_until(
             lambda: len(ran()) == 2 or _advisory_waiters(fresh_database) >= 1,
             "第二個遷移排隊或進到 upgrade()",
+            (first, second),
         )
         (tmp_path / "gate").touch()
         first_out, first_err = first.communicate(timeout=CONDITION_DEADLINE_SECONDS)
@@ -305,4 +435,47 @@ def test_concurrent_migrations_run_each_version_once(
     assert len(ran()) == 1, f"同一版做了 {len(ran())} 次"
     assert first.returncode == 0, first_out + first_err
     assert second.returncode == 0, second_out + second_err
+    assert fresh_database.revisions() == {NEXT}
+
+
+def test_second_migration_gives_up_on_the_migration_lock(
+    fresh_database: TestDatabase, tmp_path: Path
+) -> None:
+    # 第一個遷移拿著遷移鎖、停在 upgrade() 裡；第二個的等鎖上限 1 秒：以「有別人拿著鎖」失敗、
+    # 整個退回，沒有進 upgrade()。第一個放行後照常完成。
+    migrate(fresh_database)
+    _scripts_with_next(tmp_path, GATED_NEXT)
+    (tmp_path / "prompts").symlink_to(ROOT / "prompts", target_is_directory=True)
+    marker = tmp_path / "ran.txt"
+
+    def ran() -> list[str]:
+        return marker.read_text(encoding="utf-8").split() if marker.exists() else []
+
+    first = _start_migrate(
+        tmp_path,
+        fresh_database.owner_url,
+        extra_env={"RADAR_MIGRATION_LOCK_TIMEOUT": str(CONDITION_DEADLINE_SECONDS)},
+    )
+    second: subprocess.Popen[str] | None = None
+    try:
+        _wait_until(lambda: len(ran()) == 1, "第一個遷移進到下一版的 upgrade()", (first,))
+        second = _start_migrate(
+            tmp_path, fresh_database.owner_url, extra_env={"RADAR_MIGRATION_LOCK_TIMEOUT": "1"}
+        )
+        second_out, second_err = second.communicate(timeout=CONDITION_DEADLINE_SECONDS)
+        (tmp_path / "gate").touch()
+        first_out, first_err = first.communicate(timeout=CONDITION_DEADLINE_SECONDS)
+    finally:
+        (tmp_path / "gate").touch()
+        for process in (first, second):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
+
+    assert second is not None
+    assert second.returncode == 1, second_out + second_err
+    assert "有別人拿著鎖" in second_err
+    assert not _leaked_connection_details(fresh_database.owner_url, second_out + second_err)
+    assert first.returncode == 0, first_out + first_err
+    assert len(ran()) == 1, f"同一版做了 {len(ran())} 次"
     assert fresh_database.revisions() == {NEXT}

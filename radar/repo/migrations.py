@@ -7,7 +7,9 @@
 1. 角色檢查（`RUNS_AS_OWNER_ROLE_SQL`）：目前使用者就是擁有者角色、是這個資料庫的擁有者、
    不是超級使用者（03-H1）。
 2. 拿遷移鎖（`MIGRATION_LOCK_KEY`）：同時跑的第二個遷移排在後面，不會重做同一版（03-M1）。
-遷移的連線設 `lock_timeout`：等任何鎖超過上限就放棄、整個交易退回（03-H2）。
+交易的第一句先 `SET LOCAL lock_timeout`：等任何鎖超過上限就放棄、整個交易退回（03-H2）。
+遷移的連線固定 READ COMMITTED：第二個遷移拿到遷移鎖後，讀得到第一個 commit 的版本。
+系統表與函式一律寫 `pg_catalog.`，不受 search_path 影響。
 """
 
 from dataclasses import dataclass
@@ -41,16 +43,28 @@ QUEUE_TABLE_PREFIX = "procrastinate_"
 # 兩個遷移同時跑時，第二個等第一個 commit 後才讀版本，讀到最新就什麼都不做；交易結束自動放掉。
 MIGRATION_LOCK_KEY: Final = named_lock_key("migrations")
 
+ACQUIRE_MIGRATION_LOCK_SQL: Final = "SELECT pg_catalog.pg_advisory_xact_lock(:key)"
+
+# 等鎖上限（03-H2）：交易的第一句，`set_config(…, true)` 就是 `SET LOCAL`（交易結束就失效）。
+# 不用連線參數 `options`：那會整段蓋掉連線字串或 PGOPTIONS 原本的 options。
+SET_LOCK_TIMEOUT_SQL: Final = "SELECT pg_catalog.set_config('lock_timeout', :value, true)"
+# `radar migrate` 把等鎖上限放在 Alembic 設定的這個屬性交給 env.py（alembic 指令則讀設定）。
+LOCK_TIMEOUT_ATTRIBUTE: Final = "lock_timeout"
+
 # PostgreSQL 的 lock_not_available：等鎖超過 lock_timeout。
 _LOCK_NOT_AVAILABLE = "55P03"
 
+
 # 「目前使用者就是擁有者角色、是這個資料庫的擁有者、不是超級使用者」（03-H1），參數 `:owner_role`。
-# 只看「是不是資料庫擁有者」不夠：資料庫建成歸 radar_app 時，radar_app 也會通過。
+# 只看「是不是資料庫擁有者」不夠：資料庫建成歸 radar_app 時，radar_app 也會通過。登入的帳號
+# （session_user）也要是擁有者角色：超級使用者登入後 SET ROLE radar_owner 也擋（之後 RESET ROLE
+# 就回到超級使用者）。
 # env.py 每次遷移一開始用它檢查（不符就丟 `WRONG_ROLE_PROBLEM`）；第一個遷移讀功能時也用同一段。
 RUNS_AS_OWNER_ROLE_SQL: Final = (
-    "current_user = :owner_role"
-    " AND EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba"
-    " WHERE d.datname = current_database() AND r.rolname = current_user"
+    "current_user = :owner_role AND session_user = :owner_role"
+    " AND EXISTS (SELECT 1 FROM pg_catalog.pg_database d"
+    " JOIN pg_catalog.pg_roles r ON r.oid = d.datdba"
+    " WHERE d.datname = pg_catalog.current_database() AND r.rolname = current_user"
     " AND NOT r.rolsuper)"
 )
 WRONG_ROLE_PROBLEM: Final = (
@@ -107,26 +121,19 @@ def _alembic_config(directory: Path) -> Config:
     return config
 
 
-def create_migration_engine(
-    url: str,
-    *,
-    connect_timeout: int,
-    lock_timeout: int = DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS,
-) -> Engine:
-    """遷移用的 Engine：不留連線（NullPool），設連線逾時與等鎖上限（秒）；例外訊息不附查詢參數
-    （同 `Database`）。
+def create_migration_engine(url: str, *, connect_timeout: int) -> Engine:
+    """遷移用的 Engine：不留連線（NullPool），只設連線逾時；例外訊息不附查詢參數（同 `Database`）。
 
-    `lock_timeout`：等資料表的鎖或遷移鎖超過這麼久就丟錯（03-H2），不會一直等、把後面的線上讀寫
-    排在自己後面。不設 statement_timeout：之後的遷移（例如建索引）可能要跑比較久。
+    隔離級別固定 READ COMMITTED（03-M1）：伺服器的預設若改成 REPEATABLE READ，等遷移鎖的第二個
+    遷移會沿用拿鎖之前的快照、讀到舊版本。等鎖上限由 env.py 在交易一開始 `SET LOCAL`（03-H2）。
+    不設 statement_timeout：之後的遷移（例如建索引）可能要跑比較久。
     """
     return create_engine(
         url,
         poolclass=NullPool,
         hide_parameters=True,
-        connect_args={
-            "connect_timeout": connect_timeout,
-            "options": f"-c lock_timeout={lock_timeout * 1000}",
-        },
+        isolation_level="READ COMMITTED",
+        connect_args={"connect_timeout": connect_timeout},
     )
 
 
@@ -181,13 +188,12 @@ def upgrade_to_head(
         MigrationLockTimeoutError: 等鎖超過 `lock_timeout` 秒。
         SQLAlchemyError: 連不上或執行失敗。
     """
-    engine = create_migration_engine(
-        url, connect_timeout=connect_timeout, lock_timeout=lock_timeout
-    )
+    engine = create_migration_engine(url, connect_timeout=connect_timeout)
     try:
         with engine.begin() as connection:
             config = scripts.alembic_config()
             config.attributes["connection"] = connection
+            config.attributes[LOCK_TIMEOUT_ATTRIBUTE] = lock_timeout
             command.upgrade(config, "head")
             return frozenset(MigrationContext.configure(connection).get_current_heads())
     except OperationalError as exc:
