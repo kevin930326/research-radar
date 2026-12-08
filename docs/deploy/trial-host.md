@@ -707,7 +707,9 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
      - 超過 300 就先停下來告訴顧問。讀不到（`No such file`）時改在備份跑的期間另開一個視窗貼幾次
        `docker stats --no-stream`，記下 worker 最高的 `MEM USAGE`（只看得到當下，可能漏掉最高點）。
      - 這是 worker 起來之後的最高值（含備份以外的工作）；Mac 上用 3,002 篇測試資料量到 209 MiB（ADR-0073）。
-   - 失敗時：worker 日誌會有「備份失敗」或錯誤類別；備份**不會自動重試**（等下一晚），`backup` 心跳不會到。
+   - 失敗時：`docker compose logs --since 30m worker | grep backup_database` 看得到那一筆 `ended with status: Error`
+     與錯誤的類別、原因（例如 `pg_dump` 的訊息，或只有類別的「每晚備份失敗（…）」）；備份**不會自動重試**
+     （等下一晚），`backup` 心跳不會到。
 
 ## 之後每次換版（在主機上）
 
