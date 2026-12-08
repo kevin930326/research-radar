@@ -153,13 +153,18 @@ def _pair_cells(rows: Sequence[Sequence[Any]]) -> list[CountedPairCell]:
 def _pending_sql(visible: str, *, labels_public_only: bool) -> str:
     """還沒分類的查詢；`visible` 是呼叫的一方用 `visible_papers(viewer, alias="c")` 組好的條件。"""
     condition = _label_condition(visible, labels_public_only=labels_public_only)
+    # 篇數 − 有主題 key 的篇數，用和 `list_cube_key_counts` 一樣的 JOIN 形狀。不用
+    # `NOT EXISTS`：大量寫入後統計資訊還沒更新時，規劃器會選巢狀迴圈反連接、每篇重算一次
+    # 有效分類的 view，1 萬篇就超過 `statement_timeout`（Story 9.2 量測）。
+    pending = "count(DISTINCT c.id) - count(DISTINCT classification_key.paper_id)"
     return (
-        "SELECT c.journal_issn_l, c.publication_year, count(*)"
+        f"SELECT c.journal_issn_l, c.publication_year, {pending}"
         " FROM counted_paper AS c"
-        f" WHERE {condition} AND NOT EXISTS (SELECT 1"
-        f" FROM ({CLASSIFICATION_KEYS}) AS classification_key"
-        " WHERE classification_key.paper_id = c.id AND classification_key.field = :topic)"
+        f" LEFT JOIN ({CLASSIFICATION_KEYS}) AS classification_key"
+        " ON classification_key.paper_id = c.id AND classification_key.field = :topic"
+        f" WHERE {condition}"
         " GROUP BY 1, 2"
+        f" HAVING {pending} > 0"
         " ORDER BY 1, 2"
     )
 
