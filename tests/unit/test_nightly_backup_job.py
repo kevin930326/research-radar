@@ -13,7 +13,7 @@ DB_URL = "postgresql://radar:test-password@db:5432/radar"
 BACKUP_HEARTBEAT = "https://hc-ping.example/test-backup"
 
 
-def test_backup_is_a_daily_schedule_on_maintenance_with_its_own_lock() -> None:
+def test_backup_is_a_scheduled_job_on_maintenance_with_its_own_lock() -> None:
     job = find_scheduled_job("backup")
 
     assert job is BACKUP_DATABASE

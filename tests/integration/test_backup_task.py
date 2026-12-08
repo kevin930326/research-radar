@@ -1,17 +1,19 @@
 """worker 的每晚備份工作 `backup_database`（ADR-0073、ADR-0051）對真的 PostgreSQL（radar-ci）。
 
 - 做的是 `radar backup` 的預設模式（含成員資料）；上傳完成才送 `backup` 心跳，任何失敗都不送；
-- 沒設 age 公鑰時不備份、不送心跳；
+- 沒設 age 公鑰時不備份、不送心跳；其他錯誤只留錯誤類別、不串原例外（訊息可能帶端點網址）；
 - 工作層不重試，排在 maintenance 佇列、帶 `backup` 這把鎖：兩次備份不會同時跑；
-- sweep：worker 不在了而停在「執行中」的備份改成 failed、不重排；worker 還在報到的備份不動。
+- sweep：worker 不在了而停在「執行中」的備份改成 failed、不重排（同一輪別的卡住工作照常重排，備份的
+  鎖也放掉）；worker 還在報到的備份不動。
 
 外部工具（pg_dump、age、物件儲存）換成替身，本機也跑得到；不跑 Procrastinate worker、不連真的
 心跳網址或物件儲存。
 """
 
 import io
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from io import Reader
 
 import psycopg
@@ -26,12 +28,15 @@ from radar.config import ConfigError
 from radar.domain.backup import BackupToolError, DumpRequest
 from radar.domain.jobs import BACKUP_DATABASE, SWEEP
 from radar.entrypoints.bootstrap import WorkerParts
+from radar.entrypoints.worker.tasks import AdapterSetupError, BackupJobError
 from tests.backup_support import seed_source
 from tests.database import TestDatabase, migrate
 from tests.integration.test_llm_batch_tasks import _parts, _task
 
 RECIPIENT = "age1" + "q" * 58
 FAKE_DUMP = b"PGDMP-fake-dump-bytes"
+# 假的端點網址：錯誤訊息裡有它，用來確認工作丟出的錯誤沒有帶出原本的訊息。
+LEAKY_MESSAGE = "Invalid endpoint: https://test-endpoint.example/leak"
 
 
 @pytest.fixture
@@ -47,7 +52,8 @@ class _Stream:
 
     def read(self, size: int = -1, /) -> bytes:
         chunk = self._data.read(size)
-        if self._fail_at_end and (not chunk or len(chunk) < size or size < 0):
+        # 資料全部交出去之後、讀到結尾那一次才失敗（像 pg_dump 輸出完才以非 0 結束）。
+        if self._fail_at_end and not chunk:
             raise BackupToolError("pg_dump", "失敗（退出碼 1）")
         return chunk
 
@@ -68,14 +74,31 @@ class _FakeDump:
         yield _Stream(request.header + FAKE_DUMP, fail_at_end=self.fail_at_end)
 
 
+@dataclass
+class _OrderedStore(FakeObjectStore):
+    """記下每次存檔當下已經送出的心跳（確認上傳完成之後才送）；`fail_with` 時上傳丟這個例外。"""
+
+    beats: list[str] = field(default_factory=list)
+    beats_at_upload: list[list[str]] = field(default_factory=list)
+    fail_with: Exception | None = None
+
+    def put(self, key: str, data: bytes, *, content_type: str) -> None:
+        if self.fail_with is not None:
+            raise self.fail_with
+        self.beats_at_upload.append(list(self.beats))
+        super().put(key, data, content_type=content_type)
+
+
 def _backup_parts(
     db: TestDatabase,
     monkeypatch: pytest.MonkeyPatch,
     dump: _FakeDump,
     store: FakeObjectStore,
+    *,
+    build_store: Callable[[object], FakeObjectStore] | None = None,
     **settings: object,
 ) -> WorkerParts:
-    monkeypatch.setattr(worker_tasks, "build_object_store", lambda settings: store)
+    monkeypatch.setattr(worker_tasks, "build_object_store", build_store or (lambda settings: store))
     monkeypatch.setattr(worker_tasks, "build_backup_tools", lambda settings: (lambda: "18.7", dump))
     parts, _ = _parts(db, monkeypatch, FakeJobQueue(), **settings)
     return parts
@@ -94,8 +117,9 @@ def test_backup_task_uploads_a_full_backup_then_sends_the_backup_heartbeat(
     db: TestDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seed_source(db)
-    dump, store = _FakeDump(), FakeObjectStore()
+    dump, store = _FakeDump(), _OrderedStore()
     parts = _backup_parts(db, monkeypatch, dump, store, backup_age_recipient=RECIPIENT)
+    store.beats = _heartbeats(parts)
 
     _task(parts, BACKUP_DATABASE.name)()
 
@@ -107,6 +131,8 @@ def test_backup_task_uploads_a_full_backup_then_sends_the_backup_heartbeat(
     assert key.startswith("backup/")
     assert key.endswith("-full.radar-backup.age")
     assert store.objects[key].endswith(FAKE_DUMP)
+    # 存檔的當下還沒送任何心跳；上傳完成之後才送。
+    assert store.beats_at_upload == [[]]
     assert _heartbeats(parts) == ["backup"]
 
 
@@ -122,6 +148,76 @@ def test_backup_task_failing_at_the_end_sends_no_heartbeat_and_leaves_no_object(
 
     assert len(dump.requests) == 1
     assert store.objects == {}
+    assert _heartbeats(parts) == []
+
+
+def test_backup_task_upload_error_keeps_only_the_error_type(
+    db: TestDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_source(db)
+    store = _OrderedStore(fail_with=RuntimeError(LEAKY_MESSAGE))
+    parts = _backup_parts(db, monkeypatch, _FakeDump(), store, backup_age_recipient=RECIPIENT)
+
+    with pytest.raises(BackupJobError) as caught:
+        _task(parts, BACKUP_DATABASE.name)()
+
+    # Procrastinate 記失敗時會印例外與它串的原例外：只留類別名稱，不帶原本的訊息。
+    assert "RuntimeError" in str(caught.value)
+    assert "test-endpoint.example" not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert store.objects == {}
+    assert _heartbeats(parts) == []
+
+
+def test_backup_task_store_setup_error_keeps_only_the_error_type(
+    db: TestDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken_store(settings: object) -> FakeObjectStore:
+        raise ValueError(LEAKY_MESSAGE)
+
+    dump = _FakeDump()
+    parts = _backup_parts(
+        db,
+        monkeypatch,
+        dump,
+        FakeObjectStore(),
+        build_store=broken_store,
+        backup_age_recipient=RECIPIENT,
+    )
+
+    with pytest.raises(AdapterSetupError) as caught:
+        _task(parts, BACKUP_DATABASE.name)()
+
+    assert "ValueError" in str(caught.value)
+    assert "test-endpoint.example" not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert dump.requests == []
+    assert _heartbeats(parts) == []
+
+
+def test_backup_task_store_config_error_is_raised_as_is(
+    db: TestDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unset_store(settings: object) -> FakeObjectStore:
+        raise ConfigError(["沒有設定 RADAR_OBJECT_STORE_BUCKET"])
+
+    dump = _FakeDump()
+    parts = _backup_parts(
+        db,
+        monkeypatch,
+        dump,
+        FakeObjectStore(),
+        build_store=unset_store,
+        backup_age_recipient=RECIPIENT,
+    )
+
+    with pytest.raises(ConfigError) as caught:
+        _task(parts, BACKUP_DATABASE.name)()
+
+    assert "RADAR_OBJECT_STORE_BUCKET" in str(caught.value)
+    assert dump.requests == []
     assert _heartbeats(parts) == []
 
 
@@ -191,27 +287,40 @@ def test_second_backup_waits_while_one_is_running_and_sweep_is_not_blocked(
 # --- sweep 怎麼對待卡住與正在跑的備份 ------------------------------------------------------
 
 
-def _insert_running_backup(database: TestDatabase, *, worker_alive: bool) -> int:
-    """直接寫一筆「執行中」的備份，開始於三小時前；worker 一小時沒報到，或剛剛才報到。"""
+OTHER_JOB = "other_stalled_job"
+
+
+def _insert_running_backup(
+    database: TestDatabase, *, worker_alive: bool, with_other_job: bool = False
+) -> None:
+    """直接寫一筆「執行中」的備份，開始於三小時前；worker 一小時沒報到，或剛剛才報到。
+
+    `with_other_job`：同一個 worker 底下再掛一筆一般的「執行中」工作（排在備份後面、別的佇列）。
+    """
     heartbeat = "now()" if worker_alive else "now() - interval '1 hour'"
     with psycopg.connect(database.admin_url, autocommit=True) as admin:
         worker = admin.execute(
             f"INSERT INTO procrastinate_workers (last_heartbeat) VALUES ({heartbeat}) RETURNING id"
         ).fetchone()
         assert worker is not None
-        row = admin.execute(
-            "INSERT INTO procrastinate_jobs"
-            " (queue_name, task_name, lock, queueing_lock, status, attempts, worker_id)"
-            " VALUES ('maintenance', %s, 'backup', %s, 'doing', 0, %s) RETURNING id",
-            (BACKUP_DATABASE.name, BACKUP_DATABASE.name, worker[0]),
-        ).fetchone()
-        assert row is not None
-        admin.execute(
-            "INSERT INTO procrastinate_events (job_id, type, at)"
-            " VALUES (%s, 'started', now() - interval '3 hours')",
-            (row[0],),
-        )
-    return int(row[0])
+        running: list[tuple[str, str, str | None, str | None]] = [
+            ("maintenance", BACKUP_DATABASE.name, "backup", BACKUP_DATABASE.name)
+        ]
+        if with_other_job:
+            running.append(("ingest", OTHER_JOB, None, None))
+        for queue, task_name, lock, queueing_lock in running:
+            row = admin.execute(
+                "INSERT INTO procrastinate_jobs"
+                " (queue_name, task_name, lock, queueing_lock, status, attempts, worker_id)"
+                " VALUES (%s, %s, %s, %s, 'doing', 0, %s) RETURNING id",
+                (queue, task_name, lock, queueing_lock, worker[0]),
+            ).fetchone()
+            assert row is not None
+            admin.execute(
+                "INSERT INTO procrastinate_events (job_id, type, at)"
+                " VALUES (%s, 'started', now() - interval '3 hours')",
+                (row[0],),
+            )
 
 
 def _job_states(database: TestDatabase) -> list[tuple[object, ...]]:
@@ -222,15 +331,21 @@ def _job_states(database: TestDatabase) -> list[tuple[object, ...]]:
 
 
 def test_sweep_fails_a_stalled_backup_instead_of_retrying_it(db: TestDatabase) -> None:
-    _insert_running_backup(db, worker_alive=False)
+    _insert_running_backup(db, worker_alive=False, with_other_job=True)
     job_app = create_job_app(db.app_url, max_connections=2, connect_timeout=5)
 
     with job_app.opened() as app:
         retried = retry_stalled_jobs(app, seconds_since_heartbeat=60, max_retries=3)
-
-    # 重試次數還沒用完（attempts 0 < 3），一般的工作會被改回排隊；備份直接結束成 failed。
-    assert retried == 0
-    assert _job_states(db) == [(BACKUP_DATABASE.name, "failed", 1)]
+        # 重試次數還沒用完（attempts 0 < 3）：一般的工作改回排隊；備份直接結束成 failed，
+        # 而且同一輪排在它後面的工作照樣處理。
+        assert retried == 1
+        assert _job_states(db) == [
+            (BACKUP_DATABASE.name, "failed", 1),
+            (OTHER_JOB, "todo", 1),
+        ]
+        # 備份的鎖放掉了：下一筆備份拿得到。
+        assert defer_job(app, BACKUP_DATABASE, {}) is True
+        assert _fetch_maintenance_job(db) == BACKUP_DATABASE.name
 
 
 def test_sweep_leaves_a_long_running_backup_alone_while_its_worker_reports_in(

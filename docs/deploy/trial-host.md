@@ -661,6 +661,8 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
    | `weekly-update` | 7 天 | 6 小時 | `RADAR_HEARTBEAT_URL_WEEKLY_UPDATE` |
 
    - `poll-batches` 在有批次卡在「需要處理」時也不報到（ADR-0004），收到通知時先看 `radar batches` 的狀態。
+   - 通知有時間窗：超過「週期＋寬限」沒報到才寄信。sweep、poll-batches 漏一次、下一次成功不會通知（漏一次
+     沒有關係）；backup 漏一晚，大約在那天台北 04:00（上一次報到再過 1 天又 2 小時）通知。
    - 帳號記進 FR-46 的帳號與秘密清單：只記「有這個帳號、四個網址放在主機的 `.env.radar`」，不記網址。
 
 2. 把四個網址放進主機的 `.env.radar`（在主機上；用不顯示的提示輸入，和第 5 步同一種寫法）：
@@ -696,8 +698,15 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
    - 預期看到：`已排入`之類的一行。幾分鐘後 `docker compose logs --since 30m worker | grep 備份完成` 看得到
      「備份完成」與物件的鍵（`backup/<時間>-full.radar-backup.age`）、論文數；R2 的 `backup/` 多一個檔；
      Healthchecks.io 的 `backup` 變綠。
-   - 備份跑的期間另開一個視窗貼幾次 `docker stats --no-stream`，記下 worker 最高的 `MEM USAGE`（上限
-     400MiB）。超過 300MiB 就先停下來告訴顧問。
+   - 看到「備份完成」之後，讀 worker 容器從啟動到現在的記憶體最高值（MiB；上限 400）：
+
+     ```sh
+     cd /opt/research-radar && docker compose exec -T worker sh -c 'echo $(( $(cat /sys/fs/cgroup/memory.peak) / 1048576 )) MiB'
+     ```
+
+     - 超過 300 就先停下來告訴顧問。讀不到（`No such file`）時改在備份跑的期間另開一個視窗貼幾次
+       `docker stats --no-stream`，記下 worker 最高的 `MEM USAGE`（只看得到當下，可能漏掉最高點）。
+     - 這是 worker 起來之後的最高值（含備份以外的工作）；Mac 上用 3,002 篇測試資料量到 209 MiB（ADR-0073）。
    - 失敗時：worker 日誌會有「備份失敗」或錯誤類別；備份**不會自動重試**（等下一晚），`backup` 心跳不會到。
 
 ## 之後每次換版（在主機上）
@@ -751,10 +760,14 @@ rm -rf incoming && mkdir -p incoming/db-init incoming/db-init-trial && ok=1; for
   （ADR-0073）。
 - 不對的話：畫面會寫「停在第幾步」與上一版的 SHA。重試就重貼這一條（不要再貼上面的備份）；要退回就照下面
   「退回上一版」做。
-  - 看到「遷移等不到鎖」：有別的連線拿著資料表的鎖（例如每晚備份正在跑，台北 02:00 開始）。遷移已經整個
-    退回、worker 已照訊息用舊版本開回，**不用做別的**；等那個連線結束（備份跑完）再重貼這一條。
-  - 看到「db 映像的 PostgreSQL 大版本不同」或「讀不出 db 映像的 PostgreSQL 大版本」：什麼容器都沒動。
-    不要硬換，照 `docs/deploy/db-major-upgrade.md` 找顧問。
+  - 停在第 4 步：遷移已經整個退回、資料庫沒變、`.env` 還是舊版本。看最後一行寫 worker 怎麼了：「已把換版前的
+    worker 容器開回」或「換版前 worker 就沒有在跑」就不用另外處理 worker；「worker 開不回來」就貼它給的指令。
+    再往上看 `radar migrate` 自己印的原因：是「遷移等不到鎖（有別人拿著鎖）」就等那個連線結束（例如另開視窗
+    手動跑的 `radar backup`）再重貼這一條；別的原因先貼給顧問。
+  - 錯誤訊息有「worker 在第 4 步停掉了、還沒重啟」：排程都不會跑。照上面處理完重貼這一條，或照「退回上一版」做，
+    最後 `docker compose ps worker` 確認它在跑。
+  - 看到「db 映像的 PostgreSQL 大版本不同」「讀不出 db 映像的 PostgreSQL 大版本」或「找不到 db 容器，但這不是
+    第一次部署」：什麼容器都沒動。不要硬換，照 `docs/deploy/db-major-upgrade.md` 找顧問。
 
 `crontab` 這次有改的話（`diff crontab previous/crontab` 有輸出）才貼：
 

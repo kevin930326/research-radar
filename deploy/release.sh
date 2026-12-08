@@ -15,7 +15,8 @@
 #   容器、不出現在指令列、不印出來。
 # - 映像的標籤只在 migrate 成功之後才寫進 .env；在那之前失敗，.env 不動。
 # - db 的映像換了 PostgreSQL 大版本（或讀不出大版本）就在動任何容器之前停下：新大版本的映像讀不了
-#   舊大版本的資料目錄，db 會起不來（ADR-0073；換大版本照 docs/deploy/db-major-upgrade.md）。
+#   舊大版本的資料目錄，db 會起不來（ADR-0073；換大版本照 docs/deploy/db-major-upgrade.md）。只有「沒有 db
+#   容器、也沒有 .env」（第一次部署）才不比對；有 .env 卻沒有 db 容器也停下。
 # - 遷移前先停 worker（舊版的程式不在遷移途中讀寫，也不拿著表的鎖讓遷移等）；遷移失敗時把同一個 worker
 #   容器（舊版本）開回來，換版前本來就沒在跑的不開。遷移是單一交易，失敗時結構沒變，舊版 worker 可以照常跑。
 #   遷移等鎖最多約 5 秒（ADR-0018 的更新）：等不到就整個退回、照上面開回 worker（ADR-0073）。
@@ -28,6 +29,8 @@ DEPLOY_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 STEP="開始之前"
 previous_tag=""
 tmp_env=""
+# 第 4 步停了 worker、第 6 步還沒用新版本重啟之前失敗時，on_error 要提醒 worker 是停著的。
+worker_stopped=""
 # 每個秘密檔一定要有、而且不能是空值的變數（「檔名:名稱 名稱…」；只檢查名稱與有沒有值，不印值）。
 # 四個排程的心跳網址也是必填（ADR-0073）：排程沒跑或跑失敗時，監看服務才會通知。
 REQUIRED_NAMES=(
@@ -50,6 +53,8 @@ on_error() {
   echo "換版沒有完成：停在「${STEP}」（退出碼 ${status}）。" >&2
   echo "資料庫沒有自動退回。服務要退回上一版，照 docs/deploy/trial-host.md「退回上一版」做。" >&2
   [[ -z "${previous_tag}" ]] || echo "上一版的 SHA：${previous_tag}" >&2
+  [[ -z "${worker_stopped}" ]] \
+    || echo "注意：worker 在第 4 步停掉了、還沒重啟，排程（含每晚備份）都不會跑。處理完上面的錯誤就重跑 release.sh；要退回上一版就照「退回上一版」做，最後用 docker compose ps worker 確認它在跑。" >&2
   [[ -z "${tmp_env}" ]] || rm -f "${tmp_env}"
   exit "${status}"
 }
@@ -84,13 +89,14 @@ compose_new() {
   RADAR_IMAGE_TAG="${SHA}" compose "$@"
 }
 
-# 從映像名稱讀 PostgreSQL 的大版本：pgvector 的映像（pgvector/pgvector:<版本>-pg18-trixie）或官方
-# 映像（postgres:18…）。讀不出就印空字串。
+# 從映像名稱讀 PostgreSQL 的大版本，只認兩種完整的寫法（可以帶 docker.io/ 前綴）：pgvector 的映像
+# （pgvector/pgvector:<版本>-pg18-<發行版>）與官方映像（postgres:18、postgres:18.1、postgres:18-trixie）。
+# 別的名稱、別的標籤寫法、帶 digest（@sha256:…）的都讀不出、印空字串，由呼叫的地方停下（多擋一次）。
 postgres_major() {
-  if [[ "$1" =~ :[^/]*-pg([0-9]+)(-|$) ]]; then
-    echo "${BASH_REMATCH[1]}"
-  elif [[ "$1" =~ (^|/)postgres:([0-9]+)([.-]|$) ]]; then
+  if [[ "$1" =~ ^(docker\.io/)?pgvector/pgvector:[0-9][0-9.]*-pg([0-9]+)-[a-z0-9]+$ ]]; then
     echo "${BASH_REMATCH[2]}"
+  elif [[ "$1" =~ ^(docker\.io/)?(library/)?postgres:([0-9]+)(\.[0-9]+)?(-[a-z0-9]+)?$ ]]; then
+    echo "${BASH_REMATCH[3]}"
   fi
 }
 
@@ -116,7 +122,8 @@ for entry in "${REQUIRED_NAMES[@]}"; do
     else
       pattern="^${name}=[^'[:space:]]"
     fi
-    grep -Eq "${pattern}" "${file}" \
+    # 同一個名稱寫了好幾行時 compose 用最後一行，所以看最後一行（前面有值、最後一行空的也擋）。
+    grep -E "^${name}=" "${file}" | tail -n 1 | grep -Eq "${pattern}" \
       || stop_here "${file} 裡沒有 ${name}、它的值是空的，或引號不對（見 trial.env.example）"
   done
 done
@@ -148,8 +155,12 @@ if [[ -n "${db_container}" ]]; then
     stop_here "db 映像的 PostgreSQL 大版本不同（現在 ${current_major}、新的 ${new_major}），沒有動任何容器。新大版本讀不了舊的資料目錄，要照 docs/deploy/db-major-upgrade.md 搬資料"
   fi
   echo "db 映像的 PostgreSQL 大版本：${current_major}（沒變）"
+elif [[ -f .env ]]; then
+  # 換過版（有 .env）卻找不到 db 容器：容器被刪了、資料卷多半還在。不能當成第一次部署放行，否則新的
+  # compose 檔換了大版本也不會被擋。
+  stop_here "找不到 db 容器，但這不是第一次部署（有 .env），沒有動任何容器。見 docs/deploy/db-major-upgrade.md「找不到 db 容器時」"
 else
-  echo "還沒有 db 容器（第一次部署），不比對大版本"
+  echo "還沒有 db 容器、也沒有 .env（第一次部署），不比對大版本"
 fi
 compose_new up --detach --wait db
 
@@ -157,7 +168,10 @@ step "第 4 步：停 worker、radar migrate（擁有者角色）"
 # 先停 worker：舊版的程式不在遷移途中讀寫（停的是容器，遷移失敗時把同一個容器開回來）。
 # 先記下換版前 worker 有沒有在跑：沒在跑的（第一次部署、Kevin 自己停的）遷移失敗時也不開。
 worker_was_running=$(compose_new ps --quiet --status running worker)
+worker_stopped=1
 compose_new stop worker
+# `if ! ( … )` 讓子 shell 裡的 set -e 不作用：每一步都自己檢查（讀不到值時下面的格式檢查會擋下），
+# 最後一個指令 radar migrate 的退出碼就是整個子 shell 的退出碼。
 if ! (
   # 外層 shell 萬一已經有這個變數，不能沿用（可能指到別的資料庫）。
   unset RADAR_MIGRATION_DATABASE_URL
@@ -175,12 +189,14 @@ if ! (
   # 同一個容器開回來、不換映像，所以開回來的仍是換版前的版本。
   if [[ -z "${worker_was_running}" ]]; then
     worker_note="換版前 worker 就沒有在跑，沒有開回。"
+    worker_stopped=""
   elif compose_new start worker; then
-    worker_note="worker 已用舊版本（${previous_tag:-換版前的版本}）開回。"
+    worker_note="已把換版前的 worker 容器開回（沒換版本）；用 docker compose ps worker 確認它在跑。"
+    worker_stopped=""
   else
     worker_note="worker 開不回來，請執行：cd ${DEPLOY_DIR} && docker compose start worker"
   fi
-  stop_here "radar migrate 沒有完成（或 .env.migrate 的連線字串不對）。${worker_note}看到「遷移等不到鎖」就等別的連線（例如每晚備份）結束，再重跑一次 release.sh。"
+  stop_here "radar migrate 沒有完成（或 .env.migrate 的連線字串不對）。${worker_note}上面 radar migrate 的訊息若說有別的連線拿著鎖，等那個連線（例如另開視窗手動跑的 radar backup）結束再重跑 release.sh。"
 fi
 
 step "第 5 步：把版本寫進 .env"
@@ -192,6 +208,7 @@ tmp_env=""
 
 step "第 6 步：用這個版本重啟 api、worker、cloudflared"
 compose_new up --detach --no-build --pull never api worker cloudflared
+worker_stopped=""
 
 step "第 7 步：等 /readyz 回 200、worker 在跑、Tunnel 連上（最多 ${READY_TIMEOUT_SECONDS} 秒）"
 api_ready() {

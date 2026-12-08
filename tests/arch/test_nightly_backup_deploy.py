@@ -133,18 +133,28 @@ def test_trial_postgres_major_is_pinned_and_documented() -> None:
 
 # --- release.sh：大版本防呆、遷移前停 worker ----------------------------------------------
 
-# 假的 docker 外面再包一層：設了 FAKE_WORKER_STOPPED 時，「worker 有沒有在跑」答沒有。
+# 假的 docker 外面再包一層：設了 FAKE_WORKER_STOPPED 時，「worker 有沒有在跑」答沒有；
+# 設了 FAKE_UP_EXIT 時，第 6 步用新版本重啟（up --detach --no-build）以這個退出碼失敗。
 WORKER_STATE_WRAPPER = """#!/usr/bin/env bash
 if [[ -n "${FAKE_WORKER_STOPPED:-}" && "$*" == *" ps --quiet --status running worker" ]]; then
   echo "tag=${RADAR_IMAGE_TAG:-} $*" >> "$FAKE_LOG"
   exit 0
+fi
+if [[ -n "${FAKE_UP_EXIT:-}" && "$*" == *" up --detach --no-build "* ]]; then
+  echo "tag=${RADAR_IMAGE_TAG:-} $*" >> "$FAKE_LOG"
+  exit "${FAKE_UP_EXIT}"
 fi
 exec "$(dirname "$0")/docker-inner" "$@"
 """
 
 
 def _release(
-    tmp_path: Path, *, migrate_exit: int = 0, **fake: str
+    tmp_path: Path,
+    *,
+    migrate_exit: int = 0,
+    first_deployment: bool = False,
+    env_radar: str | None = None,
+    **fake: str,
 ) -> tuple[subprocess.CompletedProcess[str], Path, list[str]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -156,11 +166,13 @@ def _release(
     deploy.mkdir()
     (deploy / "release.sh").write_text(RELEASE.read_text(encoding="utf-8"), encoding="utf-8")
     (deploy / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
-    (deploy / ".env").write_text(f"RADAR_IMAGE_TAG={OLD_SHA}\n", encoding="utf-8")
+    if not first_deployment:
+        (deploy / ".env").write_text(f"RADAR_IMAGE_TAG={OLD_SHA}\n", encoding="utf-8")
     for name in INIT_FILES:
         (deploy / name).parent.mkdir(exist_ok=True)
         (deploy / name).write_text("-- test\n", encoding="utf-8")
-    for name, content in SECRET_CONTENT.items():
+    secrets = SECRET_CONTENT if env_radar is None else {**SECRET_CONTENT, ".env.radar": env_radar}
+    for name, content in secrets.items():
         (deploy / name).write_text(content, encoding="utf-8")
     log = tmp_path / "docker.log"
     log.write_text("", encoding="utf-8")
@@ -187,8 +199,47 @@ def _index(calls: list[str], fragment: str) -> int:
 
 def _touches_containers(calls: list[str]) -> bool:
     return any(
-        re.search(r" compose .* (up|stop|start|run|restart|rm|down) ", f"{call} ") for call in calls
+        re.search(r" compose .* (up|stop|start|run|restart|rm|down|exec|kill|create) ", f"{call} ")
+        for call in calls
     )
+
+
+def _env_radar(*, drop: str | None = None, extra: str = "") -> str:
+    lines = SECRET_CONTENT[".env.radar"].splitlines()
+    lines = [line for line in lines if line.split("=")[0] != drop]
+    return "\n".join(lines) + "\n" + extra
+
+
+# --- release.sh：四個心跳網址必填（實際跑第 1 步） ------------------------------------------
+
+
+@pytest.mark.parametrize("name", _heartbeat_env_names())
+def test_release_stops_at_step_1_without_a_heartbeat_url(tmp_path: Path, name: str) -> None:
+    result, deploy, calls = _release(tmp_path, env_radar=_env_radar(drop=name))
+
+    assert result.returncode != 0
+    assert "第 1 步" in result.stderr
+    assert name in result.stderr
+    assert not _touches_containers(calls)
+    assert (deploy / ".env").read_text(encoding="utf-8") == f"RADAR_IMAGE_TAG={OLD_SHA}\n"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "RADAR_HEARTBEAT_URL_BACKUP=\n",
+        # 同一個名稱寫了兩行：compose 用最後一行（空的），前面那一行有值也不算。
+        "RADAR_HEARTBEAT_URL_BACKUP=https://hc-ping.example/test-backup\nRADAR_HEARTBEAT_URL_BACKUP=\n",
+    ],
+)
+def test_release_stops_when_the_last_heartbeat_line_is_empty(tmp_path: Path, extra: str) -> None:
+    env_radar = _env_radar(drop="RADAR_HEARTBEAT_URL_BACKUP", extra=extra)
+    result, _, calls = _release(tmp_path, env_radar=env_radar)
+
+    assert result.returncode != 0
+    assert "第 1 步" in result.stderr
+    assert "RADAR_HEARTBEAT_URL_BACKUP" in result.stderr
+    assert not _touches_containers(calls)
 
 
 @pytest.mark.parametrize(
@@ -218,16 +269,25 @@ def test_release_stops_before_touching_containers_when_the_db_major_changes(
         ("registry.example/custom-db:latest", PG18),
         (PG18, "registry.example/custom-db:2"),
         (PG18, ""),
+        ("", PG18),
+        # 只認兩種完整的寫法：帶 digest、別的名稱、標籤裡另外夾著 -pg18- 的都當成讀不出。
+        (PG18, f"{PG18}@sha256:0123456789abcdef"),
+        (PG18, "postgres:18@sha256:0123456789abcdef"),
+        ("postgres:19-alpine-pg18-alternate", PG18),
+        (PG18, "registry.example/db:1-pg18-custom"),
     ],
 )
 def test_release_stops_when_a_db_major_cannot_be_read(
     tmp_path: Path, current: str, new: str
 ) -> None:
-    result, _, calls = _release(tmp_path, FAKE_DB_IMAGE=current, FAKE_NEW_DB_IMAGE=new)
+    result, deploy, calls = _release(tmp_path, FAKE_DB_IMAGE=current, FAKE_NEW_DB_IMAGE=new)
 
     assert result.returncode != 0
+    assert "第 3 步" in result.stderr
     assert "讀不出 db 映像的 PostgreSQL 大版本" in result.stderr
+    assert "docs/deploy/db-major-upgrade.md" in result.stderr
     assert not _touches_containers(calls)
+    assert (deploy / ".env").read_text(encoding="utf-8") == f"RADAR_IMAGE_TAG={OLD_SHA}\n"
 
 
 @pytest.mark.parametrize("current", [PG18, "postgres:18.1", "docker.io/library/postgres:18-trixie"])
@@ -241,11 +301,27 @@ def test_release_goes_on_when_the_db_major_is_unchanged(tmp_path: Path, current:
 
 
 def test_release_skips_the_major_check_on_the_first_deployment(tmp_path: Path) -> None:
-    result, _, calls = _release(tmp_path, FAKE_DB_CONTAINER="")
+    # 第一次部署：沒有 db 容器、也沒有 .env。
+    result, deploy, calls = _release(tmp_path, first_deployment=True, FAKE_DB_CONTAINER="")
 
     assert result.returncode == 0, result.stderr
     assert "第一次部署" in result.stdout
     assert not any("config --images db" in call for call in calls)
+    assert (deploy / ".env").read_text(encoding="utf-8") == f"RADAR_IMAGE_TAG={NEW_SHA}\n"
+
+
+def test_release_stops_when_the_db_container_is_gone_after_a_deployment(tmp_path: Path) -> None:
+    # 換過版（有 .env）卻沒有 db 容器：資料卷多半還在，不能當成第一次部署、跳過大版本檢查。
+    result, deploy, calls = _release(
+        tmp_path, FAKE_DB_CONTAINER="", FAKE_NEW_DB_IMAGE="pgvector/pgvector:0.8.7-pg19-trixie"
+    )
+
+    assert result.returncode != 0
+    assert "第 3 步" in result.stderr
+    assert "找不到 db 容器，但這不是第一次部署" in result.stderr
+    assert "docs/deploy/db-major-upgrade.md" in result.stderr
+    assert not _touches_containers(calls)
+    assert (deploy / ".env").read_text(encoding="utf-8") == f"RADAR_IMAGE_TAG={OLD_SHA}\n"
 
 
 def test_release_stops_the_worker_before_migrating(tmp_path: Path) -> None:
@@ -265,8 +341,10 @@ def test_release_brings_the_old_worker_back_when_migration_fails(tmp_path: Path)
 
     assert result.returncode != 0
     assert "第 4 步" in result.stderr
-    assert f"worker 已用舊版本（{OLD_SHA}）開回" in result.stderr
-    assert "遷移等不到鎖" in result.stderr
+    assert "已把換版前的 worker 容器開回（沒換版本）" in result.stderr
+    assert "有別的連線拿著鎖" in result.stderr
+    # 開回了：不再提醒「worker 停著」。
+    assert "worker 在第 4 步停掉了" not in result.stderr
     assert _index(calls, "radar migrate") < _index(calls, " start worker")
     # 開回的是停掉的那個容器（start 不重建），不是用新版本重建（up）。
     assert not any("up --detach --no-build" in call for call in calls)
@@ -278,6 +356,7 @@ def test_release_does_not_start_a_worker_that_was_not_running(tmp_path: Path) ->
 
     assert result.returncode != 0
     assert "換版前 worker 就沒有在跑，沒有開回" in result.stderr
+    assert "worker 在第 4 步停掉了" not in result.stderr
     assert not any(" start worker" in call for call in calls)
 
 
@@ -287,3 +366,33 @@ def test_release_says_how_to_start_the_worker_when_it_cannot_come_back(tmp_path:
     assert result.returncode != 0
     assert "worker 開不回來，請執行：" in result.stderr
     assert "docker compose start worker" in result.stderr
+    assert "worker 在第 4 步停掉了" in result.stderr
+
+
+def test_release_warns_that_the_worker_is_stopped_when_stopping_it_fails(tmp_path: Path) -> None:
+    result, deploy, calls = _release(tmp_path, FAKE_STOP_EXIT="1")
+
+    assert result.returncode != 0
+    assert "第 4 步" in result.stderr
+    assert "worker 在第 4 步停掉了、還沒重啟" in result.stderr
+    assert not any("radar migrate" in call for call in calls)
+    assert (deploy / ".env").read_text(encoding="utf-8") == f"RADAR_IMAGE_TAG={OLD_SHA}\n"
+
+
+def test_release_warns_that_the_worker_is_stopped_when_restarting_fails(tmp_path: Path) -> None:
+    # 遷移成功、.env 已寫成新版本，第 6 步用新版本重啟失敗：worker 還停著，要提醒。
+    result, deploy, _ = _release(tmp_path, FAKE_UP_EXIT="1")
+
+    assert result.returncode != 0
+    assert "第 6 步" in result.stderr
+    assert "worker 在第 4 步停掉了、還沒重啟" in result.stderr
+    assert (deploy / ".env").read_text(encoding="utf-8") == f"RADAR_IMAGE_TAG={NEW_SHA}\n"
+
+
+def test_release_does_not_warn_about_the_worker_once_it_is_restarted(tmp_path: Path) -> None:
+    # 第 6 步之後才失敗（例如第 8 步跑的不是這個版本）：worker 已經用新版本重啟過，不提醒。
+    result, _, _ = _release(tmp_path, FAKE_IMAGE=f"{APP_IMAGE}:{OLD_SHA}")
+
+    assert result.returncode != 0
+    assert "第 8 步" in result.stderr
+    assert "worker 在第 4 步停掉了" not in result.stderr

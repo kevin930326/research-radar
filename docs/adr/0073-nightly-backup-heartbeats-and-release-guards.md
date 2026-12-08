@@ -65,7 +65,7 @@ Procrastinate 判斷「卡住」只看 worker 有沒有每 10 秒報到，不看
 
 | | 做法 | 壞處 |
 |---|---|---|
-| **甲** | `release.sh` 在動任何容器之前，比對「現在的 db 容器的映像」與「新 compose 檔的 db 映像」（`docker compose config --images db`）的大版本；不同、或任何一邊讀不出就停下；還沒有 db 容器（第一次部署）放行 | 只看映像名稱，不看資料目錄本身 |
+| **甲** | `release.sh` 在動任何容器之前，比對「現在的 db 容器的映像」與「新 compose 檔的 db 映像」（`docker compose config --images db`）的大版本；不同、或任何一邊讀不出就停下；沒有 db 容器、也沒有 `.env`（第一次部署）才放行 | 只看映像名稱，不看資料目錄本身 |
 | 乙 | 進 db 容器讀 `PG_VERSION` | db 沒在跑時讀不到；要多開一個容器 |
 | 丙 | 不擋，靠手冊 | 換了就整站停擺 |
 
@@ -73,7 +73,7 @@ Procrastinate 判斷「卡住」只看 worker 有沒有每 10 秒報到，不看
 
 | | 做法 | 壞處 |
 |---|---|---|
-| **甲** | 第 4 步裡先記下 worker 有沒有在跑、`stop worker`，再遷移；遷移失敗時用 `start`（不重建、還是舊版本的同一個容器）開回，換版前本來就沒在跑的不開 | 換版期間背景工作停幾秒到幾十秒（cron 排的工作留在佇列，worker 起來後照做） |
+| **甲** | 第 4 步裡先記下 worker 有沒有在跑、`stop worker`，再遷移；遷移失敗時用 `start`（不重建、還是舊版本的同一個容器）開回，換版前本來就沒在跑的不開 | 換版期間背景工作停幾秒到幾十秒（已經排進佇列的工作留著，worker 起來後照做；這段時間 cron 的排入會失敗，見「取捨」） |
 | 乙 | 不停（原本） | 舊版程式在遷移途中讀寫；也可能拿著表的鎖讓遷移等 |
 
 ## 決定
@@ -82,8 +82,10 @@ Procrastinate 判斷「卡住」只看 worker 有沒有每 10 秒報到，不看
    `backup`、`maintenance` 佇列、鎖 `backup`、`retry_when_stalled=False`）。worker 的工作做的就是
    `radar backup` 的預設模式（`run_backup(mode=FULL)`，含成員資料、不是 `--shared-only`），用應用程式角色
    （ADR-0051 決定 1）。外殼是 `run_scheduled_job`：上傳完成才送 `backup` 心跳，任何失敗都不送。沒設 age
-   公鑰時丟設定錯誤、不備份。錯誤只往上丟 `BackupError`、`ConfigError` 原本的訊息（給人看的固定句子），其他
-   例外只留類別名稱（`BackupJobError`，不串原例外，和 `AdapterSetupError` 同樣理由）。
+   公鑰時丟設定錯誤、不備份。錯誤只往上丟 `BackupError`、`ConfigError` 原本的訊息（給人看的句子；工具的輸出已照 ADR-0051
+   去掉連線資訊），其他例外只留類別名稱、不串原例外：建物件儲存或備份工具時的是 `AdapterSetupError`，備份途中
+   的是 `BackupJobError`（物件儲存與資料庫的錯誤訊息可能帶端點網址或帳號；類別名稱看得出是哪一段出錯，例如
+   `ObjectStoreUnavailableError` 是上傳）。
 2. **時間**：`deploy/crontab` 加 `0 18 * * * … radar enqueue backup`。主機是 UTC，18:00＝台北 02:00（ADR-0004
    排程表原本寫的時間；Story 7.5 驗收條件的「預設 03:30」是 `[ASSUMPTION]`），和台北週一 03:00 的每週更新錯開。
 3. **不重試**：工作層 `max_retries=0`；worker 在備份途中不在了，sweep 標成 failed、不重排（選項甲）。
@@ -95,12 +97,16 @@ Procrastinate 判斷「卡住」只看 worker 有沒有每 10 秒報到，不看
 6. **cron 的輸出進系統日誌**（選項甲）：每一行行尾都是 ` 2>&1 | logger -t radar-cron`，架構測試要求每一行都接
    （之後新加的排程忘了接會擋）。失敗靠心跳沒到發現，logger 只留原因。
 7. **擋資料庫大版本**（選項甲）：`release.sh` 第 3 步；訊息指向 `docs/deploy/db-major-upgrade.md`（大綱，還沒
-   演練過）。試用環境的大版本在架構測試釘成常數 `TRIAL_POSTGRES_MAJOR = 18`，改它要一起改測試與那份手冊。
+   演練過）。只認兩種完整的映像寫法（`pgvector/pgvector:<版本>-pg<大版本>-<發行版>`、`postgres:<大版本>[.<小版本>][-<發行版>]`，
+   可以帶 `docker.io/`），帶 digest 或別的寫法一律當成讀不出、停下。有 `.env`（換過版）卻找不到 db 容器也停下：
+   容器被刪了、資料卷多半還在，不能當成第一次部署跳過檢查。試用環境的大版本在架構測試釘成常數 `TRIAL_POSTGRES_MAJOR = 18`，改它要一起改測試與那份手冊。
 8. **遷移前停 worker**（選項甲）：放在第 4 步裡面，步驟號不重編。遷移失敗的訊息寫明 worker 開回了沒有
-   （「worker 已用舊版本（SHA）開回」「換版前 worker 就沒有在跑，沒有開回」「worker 開不回來，請執行 …」）。
+   （「已把換版前的 worker 容器開回（沒換版本）」「換版前 worker 就沒有在跑，沒有開回」「worker 開不回來，請執行 …」）。
+   第 4 步停了 worker、第 6 步還沒重啟之前任何一步失敗，錯誤訊息都多一行「worker 在第 4 步停掉了、還沒重啟」。
 9. **和 ADR-0018 的等鎖上限（2026-12-08 的更新，`RADAR_MIGRATION_LOCK_TIMEOUT` 預設 5 秒）怎麼配合**：先停
-   worker，遷移就不會排在 worker 拿著的鎖後面，比較不容易等不到鎖；真的等不到（例如每晚備份的 `pg_dump` 正拿著
-   表的共用鎖）時，遷移 5 秒就整個退回、版本不變，`release.sh` 照第 8 點把舊版 worker 開回，訊息請 Kevin 等那個
+   worker，遷移就不會排在 worker 拿著的鎖後面（正在跑的每晚備份也會在 worker 停掉時一起結束、放掉鎖，
+   見「取捨」），比較不容易等不到鎖；真的等不到（例如另開視窗手動跑的 `radar backup`、還沒結束的 api 查詢正拿著
+   表的鎖）時，遷移 5 秒就整個退回、版本不變，`release.sh` 照第 8 點把舊版 worker 開回，訊息請 Kevin 等那個
    連線結束再重跑。反過來，備份等遷移的鎖最多 1 分鐘（ADR-0051 決定 16 的 `PG_DUMP_LOCK_WAIT_TIMEOUT_MS`），
    等不到就失敗、不送心跳、等下一晚。
 10. **12A-M1**：`docs/deploy/migrate-mac-to-trial.md` 第 9 步（刪 Mac 上的真實資料）改成：試用主機第一次每晚
@@ -114,7 +120,7 @@ Procrastinate 判斷「卡住」只看 worker 有沒有每 10 秒報到，不看
 - 心跳必填：試用主機只有 Kevin 一個人顧，沒有心跳就沒有任何人知道排程停了；換版時擋下比上線後才發現好。
 - logger：不用另外設寄信或檔案輪替，`journalctl` 本來就有保存期限。
 - 大版本只看映像名稱：這台主機的 db 映像一律寫成 `pgvector/pgvector:<版本>-pg<大版本>-<發行版>`（或官方的
-  `postgres:<大版本>…`），讀不出來就停，錯在「多擋一次」的方向。
+  `postgres:<大版本>…`），只認這兩種完整的寫法，讀不出來就停，錯在「多擋一次」的方向。
 
 ## 取捨
 
@@ -127,8 +133,19 @@ Procrastinate 判斷「卡住」只看 worker 有沒有每 10 秒報到，不看
   （logger 記得到），那一輪排程少一次；sweep、poll-batches 15 分鐘後就會再排。換版時剛好在跑的工作有
   45 秒（`stop_grace_period`）收尾，超過就被砍，由 sweep 照規則處理（備份標成 failed）。
 - **logger 讓 cron 看不到失敗**：接受，失敗靠心跳。
-- **大版本檢查只看映像名稱**：有人用別的名稱、標籤或 digest（`postgres:18@sha256:…`）寫 db 映像時會被擋下，
-  要先改回慣例的寫法。
+- **大版本檢查只看映像名稱**：有人用別的名稱、標籤或 digest（`postgres:18@sha256:…`、`…-pg18-trixie@sha256:…`）
+  寫 db 映像時會被擋下，要先改回慣例的寫法。標籤和映像內容不一致（標籤寫 18、內容其實是 19）擋不到；這台主機
+  不自己做映像，接受。
+- **有 `.env` 卻沒有 db 容器就停**：Kevin 自己移除過 db 容器（例如 `docker compose down`）之後，換版會停在
+  第 3 步，要先照 `db-major-upgrade.md`「找不到 db 容器時」用原本的 compose 檔把 db 起回來。
+- **sweep 判斷卡住和實際狀態之間有時間差**（Procrastinate 用心跳判斷失聯本來就有的）：worker 其實還活著、只是
+  超過 60 秒沒報到（例如主機被記憶體壓到很慢）時，正在跑的備份會被 sweep 標成 failed、放掉 `backup` 鎖；
+  備份本身照跑完、心跳照送。這時只有「已經有下一筆備份在排隊」（備份跑超過一天、或 Kevin 手動排了一筆）才會
+  有兩份備份同時跑：鍵不同（帶時間）、不會互蓋，最壞是記憶體多用一份（本機量的峰值約 209 MiB，見「實測」）。
+  不另外加資料庫層的互斥鎖。
+- **心跳通知有時間窗**：sweep、poll-batches 週期 15 分鐘、寬限 15 分鐘，漏一次、下一次成功就不會通知；
+  連續超過 30 分鐘沒報到才通知。漏一次的原因只能回頭看 `journalctl -t radar-cron`（logger 的標記不分排程，
+  看訊息內容分；`docker compose exec` 失敗時印的是 `service "worker" is not running` 這類訊息）。
 - **`db-major-upgrade.md` 只有大綱、沒演練過**：真的要換大版本時，先找顧問寫成可以直接貼的步驟、在 Mac 上用
   測試資料演練。
 - **真實資料的記憶體峰值還沒量**：本機用測試資料量的結果寫在下面「實測」；主機上的峰值由 Kevin 第一次手動
