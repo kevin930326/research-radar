@@ -1,0 +1,163 @@
+{
+  "description": "情境 5：最早三個完整年度 2020–2022 全是空年 → baselineShare null、baselineReason baseline_all_empty、baselineYears []，每一年的 baseline 都是 null（不是 0），也不改用 2023 以後的年份。占比照常：2023–2025 是 2/10、2026（當年度）是 1/4。as_of 台北 2026-03-01。",
+  "params": {
+    "timezone": "Asia/Taipei",
+    "tracking_start_year": 2020,
+    "current_year_cutoff": "07-01",
+    "growth_window_years": 3,
+    "baseline_years": 3,
+    "low_coverage_threshold": 0.5
+  },
+  "journals": [
+    "misq"
+  ],
+  "rows": [
+    {
+      "journal": "misq",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "misq",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "misq",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "misq",
+      "year": 2026,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "misq",
+      "year": 2026,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    }
+  ],
+  "cases": [
+    {
+      "name": "沒有對照值",
+      "as_of": "2026-03-01T00:00:00Z",
+      "call": "series",
+      "subject": {
+        "dim": "topic",
+        "key": "ai"
+      },
+      "mode": "pooled",
+      "expected": {
+        "reason": null,
+        "points": [
+          {
+            "year": 2020,
+            "total": 0,
+            "count": 0,
+            "share": null,
+            "reason": "empty_year",
+            "journalsAveraged": null,
+            "baseline": null
+          },
+          {
+            "year": 2021,
+            "total": 0,
+            "count": 0,
+            "share": null,
+            "reason": "empty_year",
+            "journalsAveraged": null,
+            "baseline": null
+          },
+          {
+            "year": 2022,
+            "total": 0,
+            "count": 0,
+            "share": null,
+            "reason": "empty_year",
+            "journalsAveraged": null,
+            "baseline": null
+          },
+          {
+            "year": 2023,
+            "total": 10,
+            "count": 2,
+            "share": 0.2,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": null
+          },
+          {
+            "year": 2024,
+            "total": 10,
+            "count": 2,
+            "share": 0.2,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": null
+          },
+          {
+            "year": 2025,
+            "total": 10,
+            "count": 2,
+            "share": 0.2,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": null
+          },
+          {
+            "year": 2026,
+            "total": 4,
+            "count": 1,
+            "share": 0.25,
+            "reason": null,
+            "journalsAveraged": null,
+            "baseline": null
+          }
+        ],
+        "baselineShare": null,
+        "baselineReason": "baseline_all_empty",
+        "baselineYears": []
+      }
+    }
+  ]
+}

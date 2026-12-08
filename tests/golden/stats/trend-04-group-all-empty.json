@@ -1,0 +1,332 @@
+{
+  "description": "情境 4：一組三年全是空年 → 沒有成長量（growth null、reason group_all_empty），那一組 usedYears 是空的、average null。as_of 台北 2026-03-01，後一組 2023–2025、前一組 2020–2022。案例一只選 isr（只有 2023–2025 有論文）：前一組全空；後一組照算，erp (0+0.2+0.2+0.2)/3＝0.20000000000000004、ai (0+0.1+0.1+0.1)/3＝0.10000000000000002。案例二只選 jmis（只有 2020–2022 有論文），期刊等權：後一組全空；前一組 erp (0+0.4+0.4+0.4)/3＝0.4000000000000001、ai＝0.3。兩個主題都算不出來，彼此照 subjects 的順序（erp 在前，不是字母順序）。",
+  "params": {
+    "timezone": "Asia/Taipei",
+    "tracking_start_year": 2020,
+    "current_year_cutoff": "07-01",
+    "growth_window_years": 3,
+    "baseline_years": 3,
+    "low_coverage_threshold": 0.5
+  },
+  "journals": [
+    "isr"
+  ],
+  "rows": [
+    {
+      "journal": "isr",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "isr",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "erp",
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "isr",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "isr",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "erp",
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "isr",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "isr",
+      "year": 2025,
+      "dim": "topic",
+      "key_a": "erp",
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "jmis",
+      "year": 2020,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "jmis",
+      "year": 2020,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 3
+    },
+    {
+      "journal": "jmis",
+      "year": 2020,
+      "dim": "topic",
+      "key_a": "erp",
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "jmis",
+      "year": 2021,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "jmis",
+      "year": 2021,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 3
+    },
+    {
+      "journal": "jmis",
+      "year": 2021,
+      "dim": "topic",
+      "key_a": "erp",
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "jmis",
+      "year": 2022,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "jmis",
+      "year": 2022,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 3
+    },
+    {
+      "journal": "jmis",
+      "year": 2022,
+      "dim": "topic",
+      "key_a": "erp",
+      "key_b": null,
+      "n": 4
+    }
+  ],
+  "cases": [
+    {
+      "name": "前一組全空",
+      "as_of": "2026-03-01T00:00:00Z",
+      "journals": [
+        "isr"
+      ],
+      "call": "growth",
+      "subjects": [
+        {
+          "dim": "topic",
+          "key": "erp"
+        },
+        {
+          "dim": "topic",
+          "key": "ai"
+        }
+      ],
+      "mode": "pooled",
+      "expected": [
+        {
+          "subject": {
+            "dim": "topic",
+            "key": "erp"
+          },
+          "growth": null,
+          "reason": "group_all_empty",
+          "later": {
+            "years": [
+              2023,
+              2024,
+              2025
+            ],
+            "usedYears": [
+              2023,
+              2024,
+              2025
+            ],
+            "average": 0.20000000000000004,
+            "reason": null
+          },
+          "earlier": {
+            "years": [
+              2020,
+              2021,
+              2022
+            ],
+            "usedYears": [],
+            "average": null,
+            "reason": "group_all_empty"
+          }
+        },
+        {
+          "subject": {
+            "dim": "topic",
+            "key": "ai"
+          },
+          "growth": null,
+          "reason": "group_all_empty",
+          "later": {
+            "years": [
+              2023,
+              2024,
+              2025
+            ],
+            "usedYears": [
+              2023,
+              2024,
+              2025
+            ],
+            "average": 0.10000000000000002,
+            "reason": null
+          },
+          "earlier": {
+            "years": [
+              2020,
+              2021,
+              2022
+            ],
+            "usedYears": [],
+            "average": null,
+            "reason": "group_all_empty"
+          }
+        }
+      ]
+    },
+    {
+      "name": "後一組全空（期刊等權）",
+      "as_of": "2026-03-01T00:00:00Z",
+      "journals": [
+        "jmis"
+      ],
+      "call": "growth",
+      "subjects": [
+        {
+          "dim": "topic",
+          "key": "erp"
+        },
+        {
+          "dim": "topic",
+          "key": "ai"
+        }
+      ],
+      "mode": "journal_equal",
+      "expected": [
+        {
+          "subject": {
+            "dim": "topic",
+            "key": "erp"
+          },
+          "growth": null,
+          "reason": "group_all_empty",
+          "later": {
+            "years": [
+              2023,
+              2024,
+              2025
+            ],
+            "usedYears": [],
+            "average": null,
+            "reason": "group_all_empty"
+          },
+          "earlier": {
+            "years": [
+              2020,
+              2021,
+              2022
+            ],
+            "usedYears": [
+              2020,
+              2021,
+              2022
+            ],
+            "average": 0.4000000000000001,
+            "reason": null
+          }
+        },
+        {
+          "subject": {
+            "dim": "topic",
+            "key": "ai"
+          },
+          "growth": null,
+          "reason": "group_all_empty",
+          "later": {
+            "years": [
+              2023,
+              2024,
+              2025
+            ],
+            "usedYears": [],
+            "average": null,
+            "reason": "group_all_empty"
+          },
+          "earlier": {
+            "years": [
+              2020,
+              2021,
+              2022
+            ],
+            "usedYears": [
+              2020,
+              2021,
+              2022
+            ],
+            "average": 0.3,
+            "reason": null
+          }
+        }
+      ]
+    }
+  ]
+}

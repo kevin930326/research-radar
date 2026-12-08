@@ -1,0 +1,92 @@
+{
+  "description": "情境 20：as_of 台北 2026-12-15，只選 misq；misq 2027 total 5 篇，另有 2027 的 topic ai 2、topic_pair ai×erp 1、method survey 1、with_abstract 4、pending_classification 2。N 只看 total 列、不分主題：N＝5（不是 2 或 1，也不把其他列加進來），最早與最晚 2027。",
+  "params": {
+    "timezone": "Asia/Taipei",
+    "tracking_start_year": 2020,
+    "current_year_cutoff": "07-01",
+    "growth_window_years": 3,
+    "baseline_years": 3,
+    "low_coverage_threshold": 0.5
+  },
+  "journals": [
+    "misq"
+  ],
+  "rows": [
+    {
+      "journal": "misq",
+      "year": 2026,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2026,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 3
+    },
+    {
+      "journal": "misq",
+      "year": 2027,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 5
+    },
+    {
+      "journal": "misq",
+      "year": 2027,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "misq",
+      "year": 2027,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 1
+    },
+    {
+      "journal": "misq",
+      "year": 2027,
+      "dim": "method",
+      "key_a": "survey",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "misq",
+      "year": 2027,
+      "dim": "with_abstract",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "misq",
+      "year": 2027,
+      "dim": "pending_classification",
+      "key_a": null,
+      "key_b": null,
+      "n": 2
+    }
+  ],
+  "cases": [
+    {
+      "name": "N 不分主題",
+      "as_of": "2026-12-15T00:00:00Z",
+      "call": "later",
+      "expected": {
+        "count": 5,
+        "earliestYear": 2027,
+        "latestYear": 2027
+      }
+    }
+  ]
+}

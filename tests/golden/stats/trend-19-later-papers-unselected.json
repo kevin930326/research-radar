@@ -1,0 +1,46 @@
+{
+  "description": "情境 19：as_of 台北 2026-12-15，只選 misq；出版年 2027 的 4 篇都在沒選的 isr → 沒有這種論文，later 與 later_filter 都是 null（N 是 0，不顯示那一行）。",
+  "params": {
+    "timezone": "Asia/Taipei",
+    "tracking_start_year": 2020,
+    "current_year_cutoff": "07-01",
+    "growth_window_years": 3,
+    "baseline_years": 3,
+    "low_coverage_threshold": 0.5
+  },
+  "journals": [
+    "misq"
+  ],
+  "rows": [
+    {
+      "journal": "misq",
+      "year": 2026,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 5
+    },
+    {
+      "journal": "isr",
+      "year": 2027,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    }
+  ],
+  "cases": [
+    {
+      "name": "N 是 0",
+      "as_of": "2026-12-15T00:00:00Z",
+      "call": "later",
+      "expected": null
+    },
+    {
+      "name": "沒有查詢條件",
+      "as_of": "2026-12-15T00:00:00Z",
+      "call": "later_filter",
+      "expected": null
+    }
+  ]
+}
