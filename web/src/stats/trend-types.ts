@@ -83,7 +83,7 @@ export interface TrendSeries {
    * （從追蹤起始年數起，只算比當年度早的年）拿掉空年後的平均；不改用後面的年份。
    */
   baselineShare: number | null;
-  /** 基準拿掉空年後一年都不剩時是 `baseline_all_empty`，否則 null。 */
+  /** 基準用得到的年度一年都不剩（最早幾個完整年度全是空年，或還沒有完整年度）時是 `baseline_all_empty`，否則 null。 */
   baselineReason: "baseline_all_empty" | null;
   /** 基準實際用到的年度（拿掉空年之後），遞增。 */
   baselineYears: number[];

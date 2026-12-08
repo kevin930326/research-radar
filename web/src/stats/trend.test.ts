@@ -90,7 +90,9 @@ describe("every rule value comes from params", () => {
 describe("the machine time zone does not matter", () => {
   const original = process.env.TZ;
   afterEach(() => {
-    process.env.TZ = original;
+    // 原本沒設時，指定成 undefined 會變成字串 "undefined"，所以要刪掉。
+    if (original === undefined) delete process.env.TZ;
+    else process.env.TZ = original;
   });
 
   it("gives the same years, status and series under different machine time zones", () => {
@@ -117,6 +119,9 @@ describe("the machine time zone does not matter", () => {
     expect(dateIn("2026-06-30T16:00:00Z", "Asia/Taipei")).toBe("2026-07-01");
     expect(dateIn("2026-06-30T16:00:00Z", "UTC")).toBe("2026-06-30");
     expect(() => dateIn("not a date", "UTC")).toThrow(RangeError);
+    // 沒寫時區的時間會照機器的時區讀，所以不收。
+    expect(() => dateIn("2026-06-30T16:00:00", "UTC")).toThrow(RangeError);
+    expect(dateIn("2026-07-01T00:30:00+08:00", "UTC")).toBe("2026-06-30");
   });
 });
 
@@ -147,6 +152,47 @@ describe("trend details", () => {
     expect(trendSeries(rows, PARAMS, ["misq", "misq"], SUMMER, AI, "journal_equal")).toEqual(trendSeries(rows, PARAMS, ["misq"], SUMMER, AI, "journal_equal"));
   });
 
+  it("ranks mathematically equal growth by the given topic order, whatever the floating-point tails", () => {
+    // 後一組三年：ai 是 0.1、0.1、0.4，erp 是 0.1、0.4、0.1（平均一樣是 0.2，浮點數卻是 0.20000000000000004 與 0.19999999999999998）；
+    // 前一組三年兩個都是 0.1。erp 排在 subjects 的前面，所以一樣大時 erp 在前。
+    const rows: CubeRow[] = [];
+    const ai = [1, 1, 1, 1, 1, 4];
+    const erp = [1, 1, 1, 1, 4, 1];
+    for (let at = 0; at < 6; at += 1) {
+      const year = 2020 + at;
+      rows.push({ journal: "misq", year, dim: "total", key_a: null, key_b: null, n: 10 });
+      rows.push({ journal: "misq", year, dim: "topic", key_a: "ai", key_b: null, n: ai[at]! });
+      rows.push({ journal: "misq", year, dim: "topic", key_a: "erp", key_b: null, n: erp[at]! });
+    }
+    const params = { ...PARAMS, tracking_start_year: 2020 };
+    const ranking = growthRanking(rows, params, ["misq"], "2026-03-01T00:00:00Z", [{ dim: "topic", key: "erp" }, AI], "pooled");
+    const [first, second] = ranking.map((entry) => entry.growth!);
+    expect(first).not.toBe(second);
+    expect(ranking.map((entry) => entry.subject)).toEqual([{ dim: "topic", key: "erp" }, AI]);
+  });
+
+  it("handles no journals selected, a current year before the tracking start, and journals selected twice", () => {
+    const rows = steadyCube();
+    const none = trendSeries(rows, PARAMS, [], SUMMER, AI, "journal_equal");
+    expect(none.reason).toBe("no_papers");
+    expect(none.points.every((point) => point.share === null && point.journalsAveraged === 0)).toBe(true);
+    expect(laterPapers(rows, [], 2020)).toBeNull();
+    const early = { ...PARAMS, tracking_start_year: 2030 };
+    expect(trendYears(rows, early, ["misq"], SUMMER).years).toEqual([]);
+    expect(trendSeries(rows, early, ["misq"], SUMMER, AI, "pooled")).toEqual({
+      reason: "no_papers",
+      points: [],
+      baselineShare: null,
+      baselineReason: "baseline_all_empty",
+      baselineYears: [],
+    });
+    expect(growthRanking(rows, early, ["misq"], SUMMER, [AI], "pooled")[0]?.growth).toBeNull();
+    const twice = ["misq", "misq"];
+    expect(trendSeries(rows, PARAMS, twice, SUMMER, AI, "pooled")).toEqual(trendSeries(rows, PARAMS, ["misq"], SUMMER, AI, "pooled"));
+    expect(growthRanking(rows, PARAMS, twice, SUMMER, [AI], "journal_equal")).toEqual(growthRanking(rows, PARAMS, ["misq"], SUMMER, [AI], "journal_equal"));
+    expect(laterPapers(rows, twice, 2020)).toEqual(laterPapers(rows, ["misq"], 2020));
+  });
+
   it("refuses broken counts instead of a share above 1", () => {
     const over: CubeRow[] = [
       { journal: "isr", year: 2026, dim: "total", key_a: null, key_b: null, n: 1 },
@@ -157,5 +203,11 @@ describe("trend details", () => {
     const negative: CubeRow[] = [{ journal: "misq", year: 2026, dim: "total", key_a: null, key_b: null, n: -1 }];
     expect(() => trendYears(negative, PARAMS, ["misq"], SUMMER)).toThrow(RangeError);
     expect(() => laterPapers(negative, ["misq"], 2026)).toThrow(RangeError);
+    // 組合的代號反過來（key_a 不是字母順序在前），查不到會被當成 0 篇，所以當成壞掉。
+    const reversed: CubeRow[] = [
+      { journal: "misq", year: 2026, dim: "total", key_a: null, key_b: null, n: 4 },
+      { journal: "misq", year: 2026, dim: "topic_pair", key_a: "erp", key_b: "ai", n: 1 },
+    ];
+    expect(() => trendSeries(reversed, PARAMS, ["misq"], SUMMER, { dim: "topic_pair", keys: ["ai", "erp"] }, "pooled")).toThrow(RangeError);
   });
 });
