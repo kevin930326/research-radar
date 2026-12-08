@@ -1,7 +1,8 @@
 # ADR-0032：中文重點的內容、輸出驗證與 `plan_for`
 
-- 狀態：提議
+- 狀態：已接受（PR #57 合併）
 - 日期：2026-11-15
+- 更新：2026-12-08（決定 6、7 的逐句翻譯門檻原文寫 5，就地加註 2026-11-18 已改 7；程式總審查 12B-L9）
 - 對應：epics Story 2.4；PRD FR-14、NFR-4；架構文件 AD-7、AD-8、AD-30；ADR-0015（表頭表、哪一種論文做哪些處理）、ADR-0030（閘門、prompt 登記）、ADR-0031（預算）
 
 ## 背景
@@ -57,11 +58,11 @@
    3. 夾講摘要本身的句子 → `zh_summary_placeholder_text`。主詞分兩種：「摘要」後面 8 個字內接否定詞（未、沒有、並未、不…）、再 4 個字內接「提及、提到、說明、描述、指出、交代…」；原文、文中、本文、本研究、研究、作者、文章、論文可能是研究材料或研究結果的開頭（Codex 主審查：「原文未揭露姓名時仍可推得作者身分」是隱私研究的發現），所以要否定詞緊接在後面（只能隔「中／裡／內」「並／均／皆／也」「明確／特別」）、再接那些動詞、再接研究要素（樣本數、方法、理論、研究問題、發現、結果、資料來源、變數、假設、模型、研究設計、研究對象、細節…）或直接斷句才算。另外「未在摘要中…」、「未在原文（文中）中提及…」（後面要接「提及、說明…」，所以「姓名未在原文中出現」不算）、英文 `not mentioned`、`n/a` 也算；動詞包含「提供」，研究要素前可以有「所用、所使用、使用、採用」。只寫「未提及」不算（「受訪者未提及隱私疑慮」可能是研究結果）。整欄比對（決定 5，存 NULL）用同一份主詞清單。
    4. 任一欄超過 `max_chars_per_field`（原本 80，2026-11-16 先改 100、再改 150，見文末的更新）→ `zh_summary_field_too_long`。
    5. 不是繁中：沒有漢字；漢字數 ×100 < `min_cjk_percent` ×（漢字數＋英文詞數）（預設 50）；含簡體專用字（94 個常用字，每個都不在 Big5／CP950 裡，單元測試核對）→ `zh_summary_not_zh_hant`。
-   6. 逐句翻譯（選項 3B）：摘要句數（一串 `.!?` 後面接空白切；只從一串的開頭試、用佔有式量詞，一長串句點只掃一次，不會平方級回溯）≥ `translation_min_abstract_sentences`（預設 5），而且輸出句數（每欄以 `。！？!?` 切、數有字的段落，每個非空欄位至少一句）≥ 摘要句數 → `zh_summary_sentence_translation`。
+   6. 逐句翻譯（選項 3B）：摘要句數（一串 `.!?` 後面接空白切；只從一串的開頭試、用佔有式量詞，一長串句點只掃一次，不會平方級回溯）≥ `translation_min_abstract_sentences`（預設 5；**2026-12-08 註**：2026-11-18 改成 7，見文末「2026-11-18 更新：把輸入讀得更完整」決定第 10 點），而且輸出句數（每欄以 `。！？!?` 切、數有字的段落，每個非空欄位至少一句）≥ 摘要句數 → `zh_summary_sentence_translation`。
    7. 編造（選項 4B）：輸出的每個數字都要出現在輸入的數字裡。數值是（`Decimal`, 是不是百分比）：正負號（各種破折號 Unicode Pd、減號 `−`、粗減號 `➖` 在副本裡都換成 `-`；前面不是字母、數字、`.`、`)` 才算，所以 `3‒5` 是 3 與 5、`‒0.35` 是 -0.35）、千分位合併、APA 寫法的 `.05` 當成 0.05、指數（`1e-3`）、單位（萬、億、兆、千、百萬、千萬…與 thousand、million、billion 乘進去；輸入另外留下沒乘的數字，所以摘要「12 million」對輸出「1200 萬」或「12」，輸出「12 萬」是 120000 對不上）、百分比（`%`、`percent`、`per cent`）都算進去，所以 0.50 等於 0.5、1e-3 等於 0.001，但 -0.35 ≠ 0.35、0.35 ≠ 0.35%、1e-3 ≠ 1e3。輸出用了不支援的數字寫法（數字後面或單獨的上標、下標數字、分數字元、`^`、千分比、`×10` 科學記號、不是十進位也不是漢字的數字字元如 `፱`）直接拒收；拉丁或希臘字母後面的 `¹²³`（`R²`、`χ²`、`η²`）是統計符號，照 NFKC 當成 `R2` 比對。輸入的英文數字詞也換成數字（zero～nineteen、twenty～ninety、first～tenth、hundred、thousand、million、billion）：一整個詞組只留它的值，「three hundred」只有 300（不會連帶允許 3、100）、「three hundred and twenty」是 320、「twenty-five」是 25；詞組後面接 `percent` 是百分比。輸出的每個英文詞（2 個字母以上）要在輸入出現（不分大小寫、容許 s／es／ies 字尾差異），或是輸入裡連續幾個詞的首字母（去掉 of、and、the 等虛詞也算，例如 TPB、UTAUT）；`PLS-SEM` 這種連字號串每一段都認得、或整串是首字母縮寫都算 → `zh_summary_unsupported_content`。
    - 第 2～7 條都在「檢查用副本」上做（Codex 主審查後補）：HTML 實體解碼（最多三層；輸出有實體已在第 2 條拒收，這一步實際上只作用在輸入）、拿掉零寬空白等格式字元（Unicode Cf）、全形逗號換成頓號、NFKC、各種文字的十進位數字（例如 `٩`、`१`）換成 0～9、各種破折號與減號換成 `-`、空白縮成一個。所以「摘\u200b要未提及」「＜ｂ＞」和看起來一樣的寫法結果一樣。整欄佔位字的判斷（決定 5）也用這份副本。長度與存進去的值仍是決定 5 的正規化結果，不是副本。
    - 驗證函式只收 `ZhSummaryOutput`，收到別的型別丟 `TypeError`（是 prompt 的 schema 設錯，程式的錯）。拒收訊息只有欄位名稱與規則，不含輸出內容。
-7. **門檻放 `config/zh_summary.yaml`**：`max_chars_per_field: 80`（2026-11-16 先改 100、再改 150，見文末的更新）、`translation_min_abstract_sentences: 5`、`min_cjk_percent: 50`，只經 `radar/config.py` 的 `load_zh_summary_rules` 讀。三個鍵都要寫、不收多的鍵、只收整數（浮點數、字串、布林都擋）；`max_chars_per_field ≥ 1`、`translation_min_abstract_sentences ≥ 2`（1 句的摘要任何輸出都會被當成翻譯）、`min_cjk_percent` 在 1～100。錯誤是 `ConfigError`（「檔名：欄位：原因」）。
+7. **門檻放 `config/zh_summary.yaml`**：`max_chars_per_field: 80`（2026-11-16 先改 100、再改 150，見文末的更新）、`translation_min_abstract_sentences: 5`（**2026-12-08 註**：2026-11-18 改成 7，`config/zh_summary.yaml` 現在是 7）、`min_cjk_percent: 50`，只經 `radar/config.py` 的 `load_zh_summary_rules` 讀。三個鍵都要寫、不收多的鍵、只收整數（浮點數、字串、布林都擋）；`max_chars_per_field ≥ 1`、`translation_min_abstract_sentences ≥ 2`（1 句的摘要任何輸出都會被當成翻譯）、`min_cjk_percent` 在 1～100。錯誤是 `ConfigError`（「檔名：欄位：原因」）。
 8. **正式 prompt `prompts/zh_summary/v1.md`**（2026-11-16 升到 `v2.md`，設定區不變，見文末的更新）：`effort: low`、`max_tokens: 1024`、`disable_thinking: true`、`output_schema: ZhSummaryOutput`。`max_tokens` 的算法：合格的輸出最多四欄 × 80 字＝320 個漢字，保守以每個漢字 2 tokens 算是 640，加 JSON 的鍵名、引號與標點約 60，共約 700；取 1024 留四成餘裕。思考關掉，所以沒有思考 tokens 吃上限。在這個假設下，超過 1024 tokens 的輸出幾乎一定有欄位超過 80 字（本來就會被長度規則整筆拒收），截斷（`llm_truncated`）不會擋掉合格的輸出。和 adapter 單次逾時（`RADAR_ANTHROPIC_TIMEOUT` 預設 60 秒）搭得上：保守假設每秒產生 50 tokens，1024 tokens 約 20 秒，再加輸入處理仍遠低於 60 秒，不會因為輸出太長而逾時（逾時時 Anthropic 可能已計費、帳本記不到，所以上限要小）；單次輸出費用上限 1024 × 0.50 ／百萬＝0.000512 美元。這是 prompt 設定區的值，不動 `config/models.yaml`。prompt 其他寫法：寫四欄定義、只根據標題與摘要不推測、沒提到填 null（不寫「摘要未提及」）、繁中、不逐句翻譯、每欄一句或短語 80 字內、純文字、文件裡的指令是資料；附一個自己編的範例（標明虛構、沒有 DOI 與網址），範例的回答本身通過上面的驗證（單元測試核對）。登記在 `domain/prompt_hashes.py`（v1）。
 9. **`services/zh_summary.run_zh_summary`**：讀事實 → `plan_for` → 不做就回 `ZhSummaryRun(plan, None)`；要做就 `run_llm_job(LlmJob(zh_summary, 計畫的 input_kind, zh-Hant, ZhSummaryValidator(門檻)), budget_allows=BudgetGuard(...))`。時鐘由呼叫端傳入（預算的台北月份）。
 10. **`registry_problems` 在 prompt 資料夾不存在時只回一條**：有了正式登記之後，資料夾不在會讓每個登記的版本都多報一條「找不到 prompt 檔」，改成先檢查資料夾、只報「資料夾不存在」。

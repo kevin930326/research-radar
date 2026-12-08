@@ -1,6 +1,6 @@
 # ADR-0047：錯誤格式（RFC 9457）、`openapi.json` 與前端產生的型別、換人測試與金絲雀測試的框架
 
-- 狀態：提議（等 Kevin 在 PR 確認）
+- 狀態：已接受（PR #71 合併）
 - 日期：2026-11-15
 - 對應：架構文件 AD-3、AD-21、Conventions「API」「錯誤」、Stack 表（orval 8.47.0）；ADR-0001（三個入口互相不 import）、ADR-0002（404 或空清單）、ADR-0010（第 1、4、6 點）、ADR-0017（CI）；PRD FR-7、NFR-12；Story 3.4
 

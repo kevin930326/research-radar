@@ -1,6 +1,6 @@
 # ADR-0033：分類表、分類 prompt 與標籤的存法
 
-- 狀態：提議
+- 狀態：已接受（PR #59 合併）
 - 日期：2026-11-15
 - 對應：epics Story 2.5；PRD FR-15、FR-36、NFR-4；架構文件 AD-7、AD-8、AD-18；ADR-0015（表頭表、細項、改版重跑）、ADR-0029（schema 只能是字面值）、ADR-0030（閘門、prompt 登記、「現在的分類表版本」）、ADR-0032（`plan_for`、內容只由 `ai_results` 寫）
 

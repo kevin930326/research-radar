@@ -1,7 +1,8 @@
 # ADR-0035：人工判斷事件、有效值 view 與 AI 區塊的判定
 
-- 狀態：提議
+- 狀態：已接受（PR #62 合併）
 - 日期：2026-11-15
+- 更新：2026-12-08（決定 3 與取捨「沒有寫入稽核」過時，就地加註寫入函式已經有了；程式總審查 12B-L10）
 - 對應：epics Story 2.7；PRD FR-4、FR-14 附則、FR-16、FR-37、NFR-16；架構文件 AD-7、AD-10、AD-26、AD-30；ADR-0012（合併是事件）、ADR-0015（表頭表、AI 區塊的八種狀態與判定順序）
 
 ## 背景
@@ -55,7 +56,7 @@ repo 不能讀 prompt 登記（`services/prompt_loader.py`）、也不該自己�
 
    CHECK 擋上表除了「key 排序、不重複」以外的每一項（jsonb 陣列的順序在 CHECK 裡不好寫，交給 domain；`effective_classification` 讀人工值時另外去重、排序）；條件用 `COALESCE(…, FALSE)` 包起來，欄位是 NULL 時算違反，不會默默通過。理由有值時不能只有空白。
 2. **處理結果的寫入**：`create_judgment_event` 對處理結果用 `INSERT … SELECT`，只有指到的那一筆是同一筆 `zh_summary`、同一欄的 `summary_report` 才寫；不是就不寫、回 None。`report_event_id` UNIQUE（一筆回報最多一筆處理結果，也當外鍵索引），重複時 `ON CONFLICT DO NOTHING` 回 None。資料庫另有寫入前觸發器 `tg_judgment_event_resolution_matches_report` 擋直接寫 SQL：`report_event_id` 指到的事件不是 `summary_report`、或對象、欄位不同就拒絕（`check_violation`）；錯的處理結果寫進去會占住 UNIQUE 又刪不掉（Codex 主審查 C2）。觸發器函式不用 SECURITY DEFINER、`search_path` 固定、表名寫全。
-3. **`audit_event`（`repo/audit.py`）**：`actor_member_id`（空＝系統）、`actor_role`（`member`／`admin`／`system`，`system` ⇔ 成員為空）、`action`（小寫識別字）、`target_type`、`target_id`（可空）、`detail`（jsonb 物件）、`created_at`；索引 `created_at`、（`target_type`, `target_id`）。只建表；寫入函式留給第一個寫稽核的 Story（AD-26 寫的 `record()` 不符合 repo 的命名前綴規則，名字到時候再定）。
+3. **`audit_event`（`repo/audit.py`）**：`actor_member_id`（空＝系統）、`actor_role`（`member`／`admin`／`system`，`system` ⇔ 成員為空）、`action`（小寫識別字）、`target_type`、`target_id`（可空）、`detail`（jsonb 物件）、`created_at`；索引 `created_at`、（`target_type`, `target_id`）。只建表；寫入函式留給第一個寫稽核的 Story（AD-26 寫的 `record()` 不符合 repo 的命名前綴規則，名字到時候再定）。**2026-12-08 註**：寫入函式已經有了：`repo/audit.create_audit_event`（Story 2.12 定名，ADR-0044 決定 6）；成員名單、人工判斷、文獻庫、管理者的 AI 指令、`radar rescope` 都經它寫。
 4. **權限（遷移 0014）**：`REVOKE UPDATE, DELETE ON judgment_event, audit_event FROM radar_app`；三個 view `REVOKE INSERT, UPDATE, DELETE`（照 0008）。
 5. **三個 view**：
    - `effective_zh_summary`：`active`＋`zh-Hant`，帶來歷（模型、產生時間、`input_kind`）、四欄、`reported_fields`（這一筆有回報、還沒有處理結果的欄位，照四欄的固定順序）。回報只對它指到的那一筆有效，重新產生的新一筆從空的開始。
@@ -97,7 +98,7 @@ repo 不能讀 prompt 登記（`services/prompt_loader.py`）、也不該自己�
 - **`needs_attention` 的 `failed` 還沒接**：ADR-0015 判定第 4 步的「批次卡在 `needs_attention`」等 Batch 的 Story（2.9）。
 - **事件的時間用交易開始的時間（`now()`）**：同一個交易寫兩筆修正時時間相同，順序靠 `id`（UUIDv7）。
 - **預算狀態用系統身分讀**：預算是全站的事實（不分讀者）；`get_ai_blocks` 每次呼叫多一個短交易讀本月帳本。
-- **沒有寫入稽核、沒有權限檢查**：`services/judgments.py`（權限＋同一個交易寫稽核）是 3.11、3.12、Epic 10 的事；這個 Story 只有 repo 的寫入函式，正式程式還沒有人呼叫。
+- **沒有寫入稽核、沒有權限檢查**：`services/judgments.py`（權限＋同一個交易寫稽核）是 3.11、3.12、Epic 10 的事；這個 Story 只有 repo 的寫入函式，正式程式還沒有人呼叫。**2026-12-08 註**：`services/judgments.py` 已經在 3.11、3.12 接上（ADR-0063、ADR-0064：權限＋同一個交易寫稽核）。
 
 ## 2026-11-28 更新：兩張事件表的成員補外鍵
 

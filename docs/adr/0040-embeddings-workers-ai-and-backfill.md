@@ -1,6 +1,6 @@
 # ADR-0040：向量與全庫向量化：Workers AI adapter、模型登錄、估計用量與每日額度、回填指令
 
-- 狀態：提議
+- 狀態：已接受（PR #70 合併）
 - 日期：2026-11-15
 - 對應：Story 2.8；PRD FR-5（換模型時新舊向量並存、查詢只比同一個模型）、FR-9（每週更新後新論文自動向量化）；AD-9（只送放行過的 `CloudSafeText`）、AD-11、AD-12（`embedding` 表、每個模型一個 HNSW 部分索引、`derivation_run` 記來歷）、AD-29（外部 API 的額度與用量）、AD-30（`plan_for`）；ADR-0005（Qwen3-Embedding-0.6B、1,024 維、halfvec、文件與查詢分開）、ADR-0029（放行）、ADR-0030（互動呼叫的來歷與 sweep）
 

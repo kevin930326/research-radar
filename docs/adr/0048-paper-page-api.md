@@ -1,7 +1,8 @@
 # ADR-0048：論文頁的 API、共用形狀與暫時豁免的換人測試
 
-- 狀態：提議（等 Kevin 在 PR 確認）
+- 狀態：已接受（PR #88 合併）
 - 日期：2026-11-16
+- 更新：2026-12-08（決定 7 的論文頁換人測試豁免已在 Story 3.16 解除，就地加註；程式總審查 12C-L4）
 - 對應：架構文件 AD-3、AD-7、AD-10、AD-18、AD-19、AD-21、Conventions「API」「時間」；ADR-0002（看不到＝不存在）、ADR-0011（快照）、ADR-0015（AI 區塊的信封）、ADR-0047（錯誤格式與換人測試）；PRD FR-7、FR-14、FR-17、FR-32、FR-35、FR-37、FR-40、NFR-12；Story 3.6
 
 ## 背景
@@ -52,7 +53,7 @@
 5. **看不到、不存在、壞 ID、被排除的非研究文章**：同一個 `raise ApiProblemError(NOT_FOUND, headers=NO_STORE)`，狀態碼、本文、標頭（除 `X-Request-ID`）完全相同（選項 B）。被排除的非研究文章（`excluded_reason` 有值）照 ADR-0015「沒有論文頁」：`find_paper_page_facts` 的同一句查詢多一個 `excluded_reason IS NULL` 條件，不另外先查是否被排除。登入檢查在前面，所以沒登入一律 401。
    - 因此論文頁 API 不會再因為「被排除」回 `not_applicable`；成員看得到的手填書目（AD-30 第二列）仍是 `not_applicable`。信封判定的程式不刪：`radar runs show`（`services/ai_blocks.get_ai_blocks`）照樣會對被排除的文章回 `not_applicable`。
 6. **組裝**：`install_api_routes(app, *, auth_routes, paper_routes)`；`main()` 讀 `models.yaml`、`budget.yaml`、`taxonomy.yaml`、`context_values.yaml`、`journals.yaml` 組 `PaperPageSetup`，任何一個錯了不啟動（`ConfigError`）。`check_origin`／`current_member` 從 `install_auth_routes` 裡抽成 `auth.py` 的模組函式，論文頁 router 共用；行為不變。產生 `openapi.json` 的 app 用不會被呼叫的替身。
-7. **換人測試**：論文頁先豁免（`status=404`，選項 B），請求一篇成員看不到的論文（成員匯入、不在追蹤範圍，`lab_visible` 為假），標題與摘要放金絲雀；`tests/integration/test_paper_page_api.py` 逐欄比較「看不到」「不存在」「壞 ID」三個 404，並在成員 A 修正分類的理由放金絲雀（論文頁不回理由）。顯示名稱與設定值是全站共用的設定檔內容，豁免（`status=200`）。
+7. **換人測試**：論文頁先豁免（`status=404`，選項 B），請求一篇成員看不到的論文（成員匯入、不在追蹤範圍，`lab_visible` 為假），標題與摘要放金絲雀；`tests/integration/test_paper_page_api.py` 逐欄比較「看不到」「不存在」「壞 ID」三個 404，並在成員 A 修正分類的理由放金絲雀（論文頁不回理由）。顯示名稱與設定值是全站共用的設定檔內容，豁免（`status=200`）。**2026-12-08 註**：論文頁的豁免已經在 Story 3.16（PR #98）接上文獻庫時解除：`tests/permissions/cases.py` 對 `GET /api/v1/papers/{paper_id}` 用 A 文獻庫裡的私人論文做真正的對照（A 看得到、B 和不存在一樣 404）。
 8. **開放取用連結**：`full_text_links.open_access_url` 先一律 null。資料庫沒有存這個值（parser 不讀，`tests/arch/test_no_paywalled_download.py` 也禁用相關字），欄位名避開被禁用的字。
 
 ## 理由
@@ -64,14 +65,14 @@
 
 ## 取捨
 
-- **換人測試在 3.16 之前沒有真正的對照**：豁免期間靠金絲雀（B 打看不到的論文得 404、沒有金絲雀）與整合測試的逐欄比較。3.16 把文獻庫接進可見條件後要改成不豁免（登記表的理由已寫明）。
+- **換人測試在 3.16 之前沒有真正的對照**：豁免期間靠金絲雀（B 打看不到的論文得 404、沒有金絲雀）與整合測試的逐欄比較。3.16 把文獻庫接進可見條件後要改成不豁免（登記表的理由已寫明）。**2026-12-08 註**：已經改了，見決定 7 的註。
 - **預算與區塊不在同一個交易**：預算先用短交易讀（和 `get_ai_blocks` 一樣），之後才開讀論文的交易；兩者之間預算剛好用完的話，這一次的 `deferred_budget` 判斷晚一個請求才反映。
 - **`openapi.json` 的路徑參數是字串**：前端看不出要傳 UUID；為了讓壞 ID 和找不到的回應相同，接受這一點。
 - **被排除的非研究文章回 404**：照 ADR-0015「沒有論文頁」，和看不到、不存在分不出來；成員從別處（例如之後的清單）點進來會看到「找不到這一頁」，之後的清單也應該不列它們（公開的 `counted_paper` 本來就不含，AD-5）。
 
 ## 要 Kevin 決定
 
-**1. 論文頁的換人測試先豁免到 3.16**
+**1. 論文頁的換人測試先豁免到 3.16**（**2026-12-08 註**：豁免已在 3.16 解除，見決定 7 的註）
 
 1. 發生什麼事：現在所有成員看到的論文都一樣，做不出「A 看得到、B 看不到」的對照，所以論文頁先登記成豁免。
 2. 要決定什麼：接不接受 3.16 之前先豁免。

@@ -3302,6 +3302,16 @@ So that 之後每一種評估都讀同一份金標準。
 **When** 用自己產生的測試標註
 **Then** 匯入、重匯、拒收三種情況各有測試；有一個架構測試確認 `evals/` 與 `tests/` 底下沒有真實的標註檔（只允許範例檔名）
 
+**註記（2026-12-08，程式總審查 12C-M2；上面的驗收條件原文沒改）**：這個 Story 寫好之後，別的 Story 已經做了一部分，有兩處和現在的程式對不上。
+- **已經有的**：
+  - `eval_run` 表：Story 4.4 為搜尋評估建的（遷移 0024），ADR-0066 再加 `settings`、`query_split`（遷移 0026）。`kind` 現在只允許 `search`；欄位有題組、相似度下限、向量模型、快照、題數、結果、開始與結束時間，沒有提示詞版本與花費。遷移 0024 的說明寫明「Epic 8 加 AI 產出的評估時放寬」。3.18 的備份分類已經把它歸在共用資料（`radar/domain/backup.py` 的 `SHARED_TABLES`）。
+  - 2.13 的解析函式 `domain/annotations.parse_annotation_workbook`（ADR-0045）：讀的是 **xlsx 的位元組**，`radar annotations check` 已經用它檢查填好的檔。
+  - 調整組／測試組的切分 `domain/eval_split.py`（Story 2.10、ADR-0042）。
+  - 經 SSH 從標準輸入串流匯入的做法：`radar eval import-queries`（Story 4.4）。
+- **還沒有的**：`gold_label` 表與它的遷移、`radar eval import-gold`、重匯時整批取代並印新增／改變／刪除各幾筆、印各層級各組的篇數、`eval_run` 給 AI 評估用的 `kind` 與欄位（提示詞版本、花費等；要用新遷移改既有的表，不是新建）、確認 `evals/` 與 `tests/` 底下沒有真實標註檔的架構測試。
+- **對不上的兩處**：(1) 第一個 Given 寫「`gold_label` 與 `eval_run` 兩張表 / When migration」，但 `eval_run` 已經存在。(2) 第二個 Given 寫「從標準輸入讀 CSV」，同一段又寫「用 2.13 寫好的解析函式」；那個函式只讀 xlsx，ADR-0045 把 CSV 列為放棄的選項 C（做不到下拉清單、三張表要三個檔）。兩種寫法只能照做一種，開工前要先由 Kevin 定匯入格式。
+- 8.2～8.8 沒有再提到要新建 `eval_run`；它們寫的「寫一筆 `eval_run`」都是用同一張表。
+
 ### Story 8.2：主題分類一致率與標註者間一致性
 
 **標示：** 後端（CLI）　**FR：** FR-41（主題分類、一致性、信賴區間、報告用語）　**UX：** 無　**ADR：** 0015　**依賴：** 8.1　**估計：** 3 h

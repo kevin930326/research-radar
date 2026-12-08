@@ -7,7 +7,7 @@ paradigm: '模組化單體＋分層（domain／services／repo／adapters／entr
 scope: 'Research Radar v1 全系統：成員版、示範站、資料 pipeline、營運'
 status: draft
 created: '2026-11-12'
-updated: '2026-11-13'
+updated: '2026-12-08'  # 原本是 2026-11-13；內文另有 2026-11-27 的修改與 2026-12-08 的加註（見「2026-12-08 更新」那一段）
 binds: ['FR-1～FR-50', 'NFR-1～NFR-19', 'ARCH-1～ARCH-19']
 sources:
   - 'AGENTS.md'
@@ -19,6 +19,7 @@ sources:
   - 'docs/input/design-principles.md'
 companions:
   - 'docs/adr/（ADR-0001～0016：每條規則背後的選項、理由、取捨）'
+  # 2026-12-08 註：ADR 已經寫到 0071，完整清單與狀態見 docs/adr/README.md 的索引。
   - 'docs/glossary.md（名詞解釋）'
   - 'reviews/（五份審查報告，2026-11-12）'
 ---
@@ -28,6 +29,8 @@ companions:
 這份文件只寫「各個 Story 分開做的時候，不約定就會做得不一樣」的事。理由在 `docs/adr/`，名詞在 `docs/glossary.md`。每條規則有固定編號（AD-n），之後只會修改內容或往後加，不會重新編號。檔案清單、排程表、欄位清單這類細節以對應 ADR 的「決定」一節為準。
 
 2026-11-13 更新：補進設計階段定下來的事（PRD R5–R7、UX 文件決定清單第 39–57 項與「給架構階段的事項」）。內容有改的是 AD-5、AD-7、AD-8、AD-13、AD-14、AD-16、AD-18、AD-19、AD-20、AD-21、AD-22、AD-24、AD-25、AD-26；新增 AD-31。Conventions 的「主鍵」「時間」「API」「錯誤」「外部呼叫」「背景進度」各補了一句。
+
+2026-12-08 更新：程式總審查第 12 區發現這份文件有幾處被後來的 ADR 或程式改掉、卻沒有標記。這次只在原句後面加「**2026-12-08 註**」，規則原文一個字都沒改、也沒有新增規則：AD-3（CLI 的 `--as`）、AD-7（`failed` 的來源）、AD-8（閘門的實際步驟順序）、AD-14（誰排入示範站匯出）、AD-15（`demo-export` 心跳）、AD-20（自我檢查讀成員 email 的例外、心跳）、AD-26（稽核的寫入函式、復原端點），以及開頭 frontmatter 的更新日期與 ADR 範圍。
 
 用語和 PRD 的對照：這裡的「出處」是 PRD 的「引用」，「中文重點」是「中文結構化摘要」，「試用環境」是 staging，「工作」是「任務」。
 
@@ -117,7 +120,7 @@ flowchart TD
 - **Rule:**
   - Viewer 的型別定義在 `radar/domain/viewer.py`，三種：`MemberViewer`（成員 ID、是不是管理者）、`PublicViewer`、`SystemViewer`。
   - 誰可以建立哪一種：
-    - `MemberViewer`：api 的登入相依項（由 session）；worker 處理使用者觸發的工作時（由狀態列的 `owner_id`，例如上傳辨認）；CLI 指令帶 `--as <管理者 email>` 時。
+    - `MemberViewer`：api 的登入相依項（由 session）；worker 處理使用者觸發的工作時（由狀態列的 `owner_id`，例如上傳辨認）；CLI 指令帶 `--as <管理者 email>` 時。**2026-12-08 註**：CLI 的 `--as` 現在沒有程式照做。ADR-0046 的「CLI 用什麼身分」選了 A（`SystemViewer`，services 自己檢查型別，決定 7），沒有採用選項 C 的 `--as`；`radar/entrypoints/cli/` 底下現在沒有任何指令有 `--as` 選項（`radar members allow`、`set-admin` 用 `SystemViewer`）。
     - `PublicViewer`：只有 `services/demo_export.py` 與展示問答。
     - `SystemViewer`：只用在沒有特定使用者的工作（匯入、每週更新、Batch、維運）。
   - `radar.repo` 的公開函式名稱只能用架構測試裡登記的前綴，分讀取類與寫入類；讀取類的第一個參數必須是 `viewer`、沒有預設值；沒登記的名稱直接失敗。不帶 viewer 的讀取只有測試裡列名的例外：登入流程對 `session`、`login_attempt`、`allowed_email` 的查找。
@@ -165,7 +168,7 @@ flowchart TD
   - **沒提到就存空值。** 模型不得把「摘要未提及」這類字寫進欄位；畫面上的字由 i18n 出。
   - **摘要**存在 `paper_abstract`（一篇可以有多個來源）。每篇最多一筆 `is_current`（部分唯一索引），只由 `repo/papers.py` 在寫入摘要時依設定檔的來源優先順序決定。LLM 輸入、向量輸入、全文檢索、問答內容、畫面顯示、「有摘要」的計數與篩選、示範站匯出，都只用這一筆；換了一筆等同摘要變動。
   - **讀取**：每張表頭表有一個 `effective_*` view（AD-10）；`repo` 裡除了該表的寫入模組，其他查詢不得直接讀 AI 表（架構測試）。
-  - **API 與示範站檔案裡的 AI 區塊是同一個信封**：`state`、`value`、`provenance`（模型、產生時間、`input_kind`、是否經人工核對）。`state` 固定八個值：`ready`、`empty`（跑過了，沒有可擷取的內容）、`pending_interactive`、`pending_batch`、`deferred_budget`、`no_input`、`failed`（被拒收，或所屬的批次停在 `needs_attention`）、`not_applicable`（這種論文不做這個工作，AD-30）。只有 `ready` 與 `empty` 帶 `provenance`，只有 `ready` 帶 `value`。判定只寫在 `repo/ai_blocks.py` 的一個函式，所有端點與示範站匯出共用。`failed` 是終點狀態：不會自動再跑，要等管理者處理（AD-8、AD-14），畫面不得把它顯示成還在產生；`pending_*` 只用在一定會再跑的情況。舊的 `active` 不因為新的一次被拒收而失效。
+  - **API 與示範站檔案裡的 AI 區塊是同一個信封**：`state`、`value`、`provenance`（模型、產生時間、`input_kind`、是否經人工核對）。`state` 固定八個值：`ready`、`empty`（跑過了，沒有可擷取的內容）、`pending_interactive`、`pending_batch`、`deferred_budget`、`no_input`、`failed`（被拒收，或所屬的批次停在 `needs_attention`）、`not_applicable`（這種論文不做這個工作，AD-30）。只有 `ready` 與 `empty` 帶 `provenance`，只有 `ready` 帶 `value`。判定只寫在 `repo/ai_blocks.py` 的一個函式，所有端點與示範站匯出共用。`failed` 是終點狀態：不會自動再跑，要等管理者處理（AD-8、AD-14），畫面不得把它顯示成還在產生；`pending_*` 只用在一定會再跑的情況。舊的 `active` 不因為新的一次被拒收而失效。**2026-12-08 註**：`failed` 現在多一個來源：中文重點有一筆有效值、但讀出來驗證不過（ADR-0069 決定 3，只限中文重點）。這種 `failed` 用 `radar runs retry` 修不好（那組鍵已經有 `active`），只能照日誌手動修資料（ADR-0069 取捨）。
   - **不提供預計時間。** API 與示範站檔案不回預計完成時間或進度百分比；畫面只依 `state` 顯示 i18n 的固定句子。
   - schema 體檢測試檢查表頭表的欄位與索引；契約測試檢查 API 模型。
 
@@ -181,6 +184,7 @@ flowchart TD
   - **評估的重複執行是唯一的例外。** `radar eval` 帶著 `eval_run` 的 ID 呼叫閘門：不問 `should_run`，那一筆 `derivation_run` 記 `eval_run_id`、不算進上面的唯一索引，結果一律存成 `candidate`；外送檢查、預算、帳本、驗證照舊。
   - **拒收與暫時性失敗分開。** 模型拒答、長度截斷、格式或規則驗證沒過、請求本身不合法：寫一筆 `rejected`（帶失敗原因的代碼），不自動重試。逾時、限流、服務端錯誤、Batch 項目過期或被取消：不寫結果，由連線層與工作層重試，再不行就留給下一次每週更新。
   - **固定步驟**：外送檢查（AD-9）→ 預算檢查 → 從 `prompts/<工作>/v<N>.md` 組 prompt → 寫 `derivation_run` → 呼叫 → 寫 `llm_call`（費用由 `domain/pricing.py` 依 `config/models.yaml` 計算）→ Pydantic 驗格式 → 該工作的 domain 驗證 → 寫入結果。任一步驗證沒過，該筆標 `rejected`，不成為有效資料。例外：清單外的分類標籤與研究情境值只丟掉那一個並計數，不算拒收（FR-15）；標籤全部被丟掉時這篇是 `unclassified`。
+    **2026-12-08 註**（實際的步驟順序，以 `services/llm_gateway.py` 開頭的文件字串為準）：互動呼叫（`run_llm_job`）是 外送檢查 → 預算檢查 → 讀 prompt、算 `input_sha256` → 估輸入 token → 取得執行資格的短交易（advisory lock 之後問 `should_run`，這是唯一的一次；不用跑就 `SKIPPED`，否則寫 `running` 的 `derivation_run`）→ 呼叫 → 寫 `llm_call` → 驗證 → 寫入結果。上一段「互動呼叫與 Batch 都先問它」指的是在取得資格的交易裡問，前面沒有另一次不上鎖的 `should_run`。預算不准時回 `DEFERRED_BUDGET`：不丟錯、不讀 prompt、不寫任何列（同一組鍵有已付費、只差寫結果的 run 時只接續它）。從 Story 2.2 的第一版閘門（PR #55，ADR-0030）起就是這個順序，2.3（PR #56，ADR-0031 決定 5）確認預算檢查在 `should_run` 之前。Batch 共用外送檢查、prompt、估 token 與鎖內的取得資格（ADR-0041），預算改成規劃時預留、送出前再查一次（`services/llm_batches.py`）；不屬於論文的工作（`query_translate`、`qa_answer`，ADR-0068、ADR-0071）一樣先預算，但不拿 advisory lock、不問 `should_run`。
   - **三種呼叫方式對應同一組步驟**：同步呼叫照上面的順序；串流（問答）邊送邊驗（AD-13），`llm_call` 在串流結束或中斷時寫；Batch 在建立 `batch_item` 時寫 `derivation_run`，匯入結果時寫 `llm_call` 並驗證。
   - **帳本不跟著回滾。** `derivation_run`、`llm_call` 用自己的短交易寫入並立刻 commit；呼叫模型時不佔著開著的交易。
   - **結果只有一個寫入處。** 每個工作代碼的結果只經 `services/ai_results.py` 的一個函式寫進 AI 表（它負責把舊的標成 `superseded`）；互動呼叫與 Batch 匯入共用。要寫成 `active` 之前，它在同一個短交易裡先鎖住這個對象（論文那一列；合併判斷鎖那一筆合併建議），再核對這筆結果的 `input_sha256`（實際送給模型的內容加設定檔版本）、prompt 版本、模型仍然是這個對象現在該用的，然後才切換；不是的話存成 `superseded`，不動現有的 `active`。核對和切換之間因此插不進別的寫入。
@@ -265,7 +269,7 @@ flowchart TD
   - **`sweep`**（每 15 分鐘，由 cron 觸發）做兩件事：(a) 依一份登記清單（狀態表、起始狀態、要排入的工作、多久算卡住）把卡住的項目重新排入，新增狀態表的 Story 必須加一列；互動呼叫留下、超過時限的 `running` `derivation_run` 也在清單上，處理方式是改成 `failed`（時限比呼叫的硬性時間上限長，AD-8）；排隊中或執行中卡住的 `demo_export` 也在清單上；(b) 找出 worker 已經不在、卻還停在執行中的工作（Procrastinate 的 stalled job）並重試。
   - **Batch**：每個 `batch_item` 指向一筆 `running` 的 `derivation_run`，同一份輸入不重送由它的唯一索引保證（AD-8）；`custom_id` 就是 `batch_item` 的 ID（32 個十六進位字元）。送出前先寫意圖列；狀態停在 `submitting` 且沒有供應商的 batch ID 時不自動重送，標成 `needs_attention`。
   - **`needs_attention` 不會自己好。** 有這種批次時 `poll-batches` 不送心跳（管理者因此收到通知），底下項目的 AI 區塊是 `failed`（AD-7）。只由 `radar batches resolve` 解除：補上供應商的 batch ID 繼續等，或標成失敗、把項目的 `derivation_run` 改成 `failed`，留給下一次每週更新。`batch_submission` 記它屬於哪一次 `weekly_run`（可以是空的）。
-  - **誰推進每週更新**：`poll-batches` 每次結束時呼叫 `weekly_run` 的狀態函式，由它判斷「這一週的 Batch 都結束了，或發佈後已滿 24 小時」並排入示範站匯出。其他地方不排這個工作（手動的 `radar export-demo` 除外）。已經匯出過的那一週之後又匯入了結果時，同一個函式判斷要不要再匯出一次：這一週沒有未結束的 Batch，而且最後一次匯入結果的時間晚於最近一次成功匯出的開始時間。排入匯出的順序固定，前三步在同一個交易裡：先鎖住那一筆 `weekly_run`；拿到鎖之後才讀最後匯入時間、最近成功匯出時間與進行中的 `demo_export` 並判斷，鎖之前讀到的不算數；還需要才新增一筆 `queued` 的 `demo_export`；交易完成後才排入工作。`demo_export` 對同一個快照有只算 `queued`、`running` 的部分唯一索引，已經有一筆就不再排。手動的 `radar export-demo` 走同一步。
+  - **誰推進每週更新**：`poll-batches` 每次結束時呼叫 `weekly_run` 的狀態函式，由它判斷「這一週的 Batch 都結束了，或發佈後已滿 24 小時」並排入示範站匯出。其他地方不排這個工作（手動的 `radar export-demo` 除外）。已經匯出過的那一週之後又匯入了結果時，同一個函式判斷要不要再匯出一次：這一週沒有未結束的 Batch，而且最後一次匯入結果的時間晚於最近一次成功匯出的開始時間。排入匯出的順序固定，前三步在同一個交易裡：先鎖住那一筆 `weekly_run`；拿到鎖之後才讀最後匯入時間、最近成功匯出時間與進行中的 `demo_export` 並判斷，鎖之前讀到的不算數；還需要才新增一筆 `queued` 的 `demo_export`；交易完成後才排入工作。`demo_export` 對同一個快照有只算 `queued`、`running` 的部分唯一索引，已經有一筆就不再排。手動的 `radar export-demo` 走同一步。**2026-12-08 註**：「`poll-batches` 結束時由 `weekly_run` 的狀態函式排入示範站匯出」這條路程式裡還沒有：現在只有手動的 `radar export-demo` 新增匯出（而且在自己的行程裡做、不經佇列，ADR-0061「與 ADR-0007／AD-20 不一樣的地方」第 2 點），`sweep` 只補排卡住的 `demo_export`。每週更新後自動匯出排在 Story 13.1（epics.md）。
   - **哪些走 Batch**：第一次匯入與每週更新的 AI 工作走 Batch；問答、使用者觸發的工作（上傳、推薦清單）走互動呼叫；之後新增的工作預設走 Batch。
   - 佇列四條：`ingest`、`ai`、`pdf`、`maintenance`。`pdf` 用同一把 Procrastinate `lock`，同時只跑一個。
   - 工作層的重試只處理「整個工作失敗」，次數與間隔放設定；連線層的重試見 Conventions。
@@ -274,7 +278,7 @@ flowchart TD
 
 - **Binds:** FR-9、FR-48、FR-49、NFR-11、NFR-18
 - **Prevents:** 排程藏在 worker 裡，開兩個 worker 就重複觸發，也搬不上 K8s；一個工作的心跳蓋掉另一個工作的失敗
-- **Rule:** 不使用 Procrastinate 的週期任務。所有排程都是外部排程器（Compose 用主機 cron，K8s 用 CronJob）執行 `radar enqueue <工作>`。排程表只有一份：`deploy/crontab`。服務啟動時不執行遷移，也不排任何工作；遷移是 `radar migrate`。心跳以檢查名稱區分：送心跳的函式（AD-2）收檢查名稱，一個排程一個網址，放設定。每個排程工作成功後送自己的心跳，失敗時不送；示範站匯出有自己的心跳 `demo-export`。
+- **Rule:** 不使用 Procrastinate 的週期任務。所有排程都是外部排程器（Compose 用主機 cron，K8s 用 CronJob）執行 `radar enqueue <工作>`。排程表只有一份：`deploy/crontab`。服務啟動時不執行遷移，也不排任何工作；遷移是 `radar migrate`。心跳以檢查名稱區分：送心跳的函式（AD-2）收檢查名稱，一個排程一個網址，放設定。每個排程工作成功後送自己的心跳，失敗時不送；示範站匯出有自己的心跳 `demo-export`。**2026-12-08 註**：`demo-export` 心跳現在還沒有：設定只有 `sweep`、`weekly-update`、`poll-batches` 三個心跳網址（`radar/domain/settings.py`），匯出成功也不送心跳；epics.md 把它排在 Story 13.1（匯出補齊）與 13.6（第一次正式匯出）。
 
 ### AD-16 — 構面的身分、合併與關係的識別
 
@@ -354,13 +358,13 @@ flowchart TD
 - **Binds:** FR-7、FR-11、FR-42、FR-43、FR-44、ARCH-2
 - **Prevents:** 成員資料、受授權限制的內容或白名單外的欄位流到公開網站；訪客看到更新到一半或新舊混在一起的資料
 - **Rule:**
-  - 產生器是 `services/demo_export.py`，只用 `PublicViewer` 經 repo 讀資料，不寫自己的 SQL。全部讀取（含自我檢查）在同一個 REPEATABLE READ 的唯讀交易裡完成。
+  - 產生器是 `services/demo_export.py`，只用 `PublicViewer` 經 repo 讀資料，不寫自己的 SQL。全部讀取（含自我檢查）在同一個 REPEATABLE READ 的唯讀交易裡完成。**2026-12-08 註**：有一個例外：自我檢查要比對成員 email，訪客身分讀不到成員表，所以只有 `list_member_emails` 用 `SystemViewer`、只讀一次、只拿來比對（ADR-0061「與 ADR-0007／AD-20 不一樣的地方」第 1 點）；其他讀取照這一句只用 `PublicViewer`。那一節列的幾點是「列給 Kevin 確認」，這個註只記程式現況。
   - **白名單**：每一種資料檔對應一個「多餘欄位即報錯」的 Pydantic 模型，全部列在 `demo-openapi.json`。論文層級的內容只有兩層：`DemoPaperBiblio`（全部論文，含論文 ID）與 `DemoPaperFull`（只有 `demo_full_paper` 的論文）。關係用 `DemoRelation`，問答用 `QaAnswer`。摘要來源是 Semantic Scholar 的論文，不輸出完整內容與分類標籤：這種論文在 `DemoPaperBiblio` 裡的標籤欄位是空的（PRD 標了 `[ASSUMPTION]`，等授權回覆；目前這類內容被 AD-9 擋住，不會出現）。**示範站不放完整內容的出版社**（設定清單，先放 IEEE，用 OpenAlex 的出版社欄位判斷；Kevin 2026-11-14 決定）的論文不算示範站可用，不在 `demo_full_paper` 裡，只有 `DemoPaperBiblio`（ADR-0007）。兩層各有哪些欄位照 PRD FR-42（R3），清單在 ADR-0007；**關鍵字的代號與名稱只在第二層**（Kevin 2026-11-13 決定；PRD FR-42 還沒補這一句）：關係的對照檔 `relation-keywords.json` 只放 `demo_full_paper` 的來源論文的關鍵字，自我檢查會重算一次來比。全部論文那一層沒有關鍵字，所以示範站的爆紅關鍵字要用到的資料檔現在出不去（Deferred）；`DemoPaperBiblio` 含作者、卷期頁碼、開放取用版本的連結、分類標籤與它的 AI 標章資料（就是共用的 `provenance`，AD-21；索引檔為了省空間只存對照表的編號，展開後是同一個形狀）、有沒有摘要、被引用次數。
   - **論文清單的篩選只在瀏覽器做，目前只用兩個檔**：期刊、年份、主題、方法、有沒有摘要、有沒有完整內容、本週新增用 `papers-index.json`；標題裡的字用 `titles.json`。條件怎麼合照 AD-19，和成員版跑同一批測試資料。標題的比對規則寫在資料來源層的一個函式：先把全形與半形統一、不分大小寫、字出現在標題的任何位置就算；成員版之後如果也加這個條件，兩邊通過同一批資料檔。之後要加關鍵字條件時會多一份對照檔（Deferred）。
   - **每次匯出寫新目錄**：目錄名是匯出編號（快照編號加當次的序號，例如 `data/12-2/`），寫出後不改。舊目錄由匯出程式依 `demo_export` 的紀錄刪除，保留最近幾次（設定值），`manifest.json` 指向的那一次不刪。只有 `manifest.json` 會被覆寫，而且最後才寫；它記快照、匯出編號、匯出時間與首頁要用的摘要數字。每個資料檔最外層都有 `snapshot` 與匯出編號；前端的快取鍵用匯出編號。
   - **列順序是契約**：`papers-index.json`、`galaxy.json`、`titles.json` 的列順序相同；第 i 列的論文詳情在第 ⌊i÷200⌋ 個分片檔。
   - **關係**：`relations.json` 只輸出至少有一篇來源論文在 `demo_full_paper` 裡的關係，並帶全庫的關係總數；來源論文只列 `demo_full_paper` 裡的。
-  - **寫 manifest 之前的自我檢查**：每個物件通過白名單模型；不在 `demo_full_paper` 的論文沒有完整內容欄位；找不到金絲雀字串與成員 email；每一格計數與首頁的讀數都能用 `papers-index.json` 重算；`relations.json`、`qa.json`、`home.json` 出現的每個論文 ID 都在 `demo_full_paper`；每條關係「計入研究篇數的可列出來源＋另有 N 篇」等於研究篇數；清單裡的出版社的論文沒有完整內容欄位，也不出現在 `relations.json`、`qa.json`、`home.json`（直接用出版社欄位查）。沒過就不換、不送 `demo-export` 心跳。
+  - **寫 manifest 之前的自我檢查**：每個物件通過白名單模型；不在 `demo_full_paper` 的論文沒有完整內容欄位；找不到金絲雀字串與成員 email；每一格計數與首頁的讀數都能用 `papers-index.json` 重算；`relations.json`、`qa.json`、`home.json` 出現的每個論文 ID 都在 `demo_full_paper`；每條關係「計入研究篇數的可列出來源＋另有 N 篇」等於研究篇數；清單裡的出版社的論文沒有完整內容欄位，也不出現在 `relations.json`、`qa.json`、`home.json`（直接用出版社欄位查）。沒過就不換、不送 `demo-export` 心跳。**2026-12-08 註**：現在的匯出成功也不送心跳（`demo-export` 心跳還沒做，見 AD-15 的註）；自我檢查裡要用到 `relations.json`、`qa.json`、`home.json` 與重算數字的幾項還沒做，等那幾個檔出現（ADR-0061「與 ADR-0007／AD-20 不一樣的地方」第 3 點）。
   - 頁面與資料同一個網域。`RADAR_DEMO_PUBLISH` 預設關；關的時候寫到 `preview/`，結構和正式的完全相同（含自己的 `manifest.json`）。
   - 展示問答由 `radar build-demo-qa` 走 AD-13 的管線（`PublicViewer`、scope `demo`）產生後存檔，匯出時只帶出。
 
@@ -457,12 +461,12 @@ flowchart TD
 - **Binds:** NFR-16、FR-7、FR-11、FR-31、FR-35
 - **Prevents:** 各功能自己決定刪除時留不留副本；稽核事件漏記；該消失的內容在副本裡留下來
 - **Rule:**
-  - 可見範圍變更、分類修正、合併、刪除、允許名單變更，都在同一個交易裡寫一筆 `audit_event`；寫入只經 `repo.audit.record()`。
+  - 可見範圍變更、分類修正、合併、刪除、允許名單變更，都在同一個交易裡寫一筆 `audit_event`；寫入只經 `repo.audit.record()`。**2026-12-08 註**：程式裡沒有 `record()`；寫稽核的唯一函式叫 `repo/audit.create_audit_event`（ADR-0044 決定 6：`record()` 不符合 repo 的命名前綴規則），規則的意思不變。
   - 刪除使用者資料與領域資料（論文、手填書目、文獻庫項目、`pdf_file` 的紀錄）時先複製到 `deleted_record` 再刪。清理類的刪除不複製：過期的 `session` 與 `login_attempt`、暫存檔、佇列自己的表。
   - 三種刪除直接刪、不複製，稽核事件只記「有刪除」：使用者刪自己的問答紀錄、成員離開後刪他的私人資料、因授權而移除的內容（依摘要來源移除衍生產出）。
-  - `deleted_record` 只有管理者經 CLI 讀取，讀取寫稽核事件；保留期是設定值。
+  - `deleted_record` 只有管理者經 CLI 讀取，讀取寫稽核事件；保留期是設定值。**2026-12-08 註**：見 ADR-0049：成員現在經復原端點讀得到**自己的** `deleted_record`（只為了復原文獻庫的一筆）；保留期與清理還沒做（ADR-0049「已知限制」，列為該 ADR 的 Kevin 決定 2）。
   - 資料表不加 `deleted_at` 欄位（`pdf_file` 例外：檔案刪除後列要留著）。管理者用 CLI 讀取別人的私人資料時寫稽核事件。
-  - 移出文獻庫的「復原」由前端延後送出刪除請求做到，不另設還原端點。
+  - 移出文獻庫的「復原」由前端延後送出刪除請求做到，不另設還原端點。**2026-12-08 註**：見 ADR-0049：有復原端點 `POST /api/v1/library/{paper_id}/restore`，隨 Story 3.16 的 PR #98 合併，權限測試的端點清單（`tests/unit/test_permission_coverage.py`）有它。這一句原文沒改；ADR-0049 把這個不一致列為它的 Kevin 決定 1。
   - 上傳的「不加入」（AD-24）寫一筆 `audit_event`（有刪除）；它放掉的是還沒有 `pdf_file` 的 PDF，算清理類，不複製到 `deleted_record`。
 
 ### AD-27 — 寫入權限表只有一份

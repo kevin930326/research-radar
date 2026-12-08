@@ -1,6 +1,6 @@
 # ADR-0051：備份與還原指令：`radar backup`／`radar restore`
 
-- 狀態：提議（等 Kevin 在 PR 確認）
+- 狀態：已接受（PR #100 合併）
 - 日期：2026-11-18
 - 對應：架構文件 AD-4、AD-28；ADR-0003（部署拓撲第 5、6、8 點）；PRD FR-48；addendum AR-68；Story 3.18
 

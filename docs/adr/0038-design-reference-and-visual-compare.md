@@ -1,6 +1,6 @@
 # ADR-0038：前端畫面以設計稿為準，做完要量差異；字級改成可以自由組合的尺度
 
-- 狀態：提議（等 Kevin 在 PR 確認）
+- 狀態：已接受（PR #64 合併）
 - 日期：2026-11-15
 - 對應：`docs/ux/reference/`；`DESIGN.md`、`EXPERIENCE.md`；ADR-0010、ADR-0037；Story 3.1、3.2 之後的每個前端 Story
 

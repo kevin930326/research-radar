@@ -1,6 +1,6 @@
 # ADR-0066：`radar eval search` 一次比多組設定、題組分兩半、每筆評估紀錄記下設定
 
-- 狀態：提議（epic-4c PR A，等 Kevin 在 PR 確認）
+- 狀態：已接受（epic-4c PR A；PR #185 合併）
 - 日期：2026-11-30
 - 對應：Story 4.4（FR-26、FR-27、FR-41）；ADR-0005「2026-11 實作更新」第 8 點（評估題組）；ADR-0040（Workers AI adapter、查詢的指示文字）；ADR-0042（另一套「調整組／測試組」是給 AI 產出的，和這裡無關）；epic-4c 任務檔
 
