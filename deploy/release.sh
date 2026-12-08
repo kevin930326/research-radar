@@ -124,13 +124,14 @@ for entry in "${REQUIRED_NAMES[@]}"; do
       pattern="^${name}=[^'[:space:]]"
     fi
     # 同一個名稱寫了好幾行時 compose 用最後一行，所以看最後一行（前面有值、最後一行空的也擋）；行首的
-    # 空白也算同一個名稱。.env.migrate 的最後一行格式不對也擋（第 4 步只讀格式對的那一行，寧可多擋）。
+    # 空白也算同一個名稱。.env.migrate 的值第 4 步也是從同一行讀。
     grep -E "^[[:space:]]*${name}=" "${file}" | tail -n 1 | sed 's/^[[:space:]]*//' | grep -Eq "${pattern}" \
       || stop_here "${file} 裡沒有 ${name}、它的值是空的，或引號不對（見 trial.env.example）"
   done
 done
 # 擁有者與超級使用者的密碼不能進長駐容器讀的 .env.radar。
-if grep -Eq '^(RADAR_MIGRATION_DATABASE_URL|POSTGRES_PASSWORD|RADAR_OWNER_PASSWORD)=' .env.radar; then
+# 行首有空白也算（和上面的必填檢查同一套認名稱的規則）。
+if grep -Eq '^[[:space:]]*(RADAR_MIGRATION_DATABASE_URL|POSTGRES_PASSWORD|RADAR_OWNER_PASSWORD)=' .env.radar; then
   stop_here ".env.radar 不能有 RADAR_MIGRATION_DATABASE_URL、POSTGRES_PASSWORD、RADAR_OWNER_PASSWORD（只放 .env.migrate、.env.db）"
 fi
 if [[ -f .env ]]; then
@@ -177,8 +178,9 @@ compose_new stop worker
 if ! (
   # 外層 shell 萬一已經有這個變數，不能沿用（可能指到別的資料庫）。
   unset RADAR_MIGRATION_DATABASE_URL
-  # 當文字讀（不用 `.` 執行秘密檔）：取最後一行「名稱='值'」的值。
-  RADAR_MIGRATION_DATABASE_URL=$(sed -n "s/^RADAR_MIGRATION_DATABASE_URL='\(.*\)'\$/\1/p" .env.migrate | tail -n 1) \
+  # 當文字讀（不用 `.` 執行秘密檔）：和第 1 步選同一行（最後一行同名的，行首空白也算），取單引號裡的值。
+  RADAR_MIGRATION_DATABASE_URL=$(grep -E "^[[:space:]]*RADAR_MIGRATION_DATABASE_URL=" .env.migrate | tail -n 1 \
+    | sed -n "s/^[[:space:]]*RADAR_MIGRATION_DATABASE_URL='\(.*\)'\$/\1/p") \
     || { echo "讀不到 .env.migrate 的 RADAR_MIGRATION_DATABASE_URL" >&2; exit 1; }
   export RADAR_MIGRATION_DATABASE_URL
   # 只接受試用 compose 裡的 db、擁有者角色、radar 資料庫（不印值）。

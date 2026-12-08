@@ -132,6 +132,17 @@ def test_trial_postgres_major_is_pinned_and_documented() -> None:
     assert "docs/deploy/db-major-upgrade.md" in RELEASE.read_text(encoding="utf-8")
 
 
+def test_release_rejects_an_indented_owner_secret_in_the_app_env(tmp_path: Path) -> None:
+    # 擁有者的連線字串不能進長駐容器讀的 .env.radar；行首有空白也一樣擋。
+    extra = "  RADAR_MIGRATION_DATABASE_URL='postgresql://radar_owner:test-pw@db:5432/radar'\n"
+    result, _, calls = _release(tmp_path, env_radar=_env_radar(extra=extra))
+
+    assert result.returncode != 0
+    assert "第 1 步" in result.stderr
+    assert ".env.radar 不能有 RADAR_MIGRATION_DATABASE_URL" in result.stderr
+    assert not _touches_containers(calls)
+
+
 # --- release.sh：大版本防呆、遷移前停 worker ----------------------------------------------
 
 # 假的 docker 外面再包一層：設了 FAKE_WORKER_STOPPED 時，「worker 有沒有在跑」答沒有；
@@ -278,8 +289,9 @@ def test_release_stops_before_touching_containers_when_the_db_major_changes(
         (PG18, "postgres:18@sha256:0123456789abcdef"),
         ("postgres:19-alpine-pg18-alternate", PG18),
         (PG18, "registry.example/db:1-pg18-custom"),
-        # 9.x 的大版本是前兩段（9.5、9.6），不認。
+        # 9.x 的大版本是前兩段（9.5、9.6），不認；pgvector 的版本字串要是數字加點。
         ("postgres:9.5", "postgres:9.6"),
+        (PG18, "pgvector/pgvector:0..-pg18-trixie"),
     ],
 )
 def test_release_stops_when_a_db_major_cannot_be_read(

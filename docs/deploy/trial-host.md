@@ -702,10 +702,10 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
    - 看到「備份完成」之後，讀 worker 容器從啟動到現在的記憶體最高值（MiB；上限 400）：
 
      ```sh
-     cd /opt/research-radar && docker compose exec -T worker python -c "print(round(int(open('/sys/fs/cgroup/memory.peak').read()) / 1048576, 1), 'MiB')"
+     cd /opt/research-radar && docker compose exec -T worker python -c "p = int(open('/sys/fs/cgroup/memory.peak').read()); print(round(p / 1048576, 1), 'MiB', '超過 300 MiB' if p > 300 * 1048576 else '沒超過 300 MiB')"
      ```
 
-     - 超過 300（含 300.1 這種）就先停下來告訴顧問。讀不到（`No such file`）時改在備份跑的期間另開一個視窗貼幾次
+     - 印出「超過 300 MiB」就先停下來告訴顧問（用原始的位元組數比，不看四捨五入後的數字）。讀不到（`No such file`）時改在備份跑的期間另開一個視窗貼幾次
        `docker stats --no-stream`，記下 worker 最高的 `MEM USAGE`（只看得到當下，可能漏掉最高點）。
      - 這是 worker 起來之後的最高值（含備份以外的工作）；Mac 上用 3,002 篇測試資料量到 209 MiB（ADR-0073）。
    - 失敗時：`docker compose logs --since 30m worker | grep backup_database` 看得到那一筆 `ended with status: Error`
