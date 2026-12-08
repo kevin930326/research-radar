@@ -2,6 +2,7 @@
 
 - 狀態：已接受（Kevin 2026-11-14）
 - 日期：2026-11-14
+- 更新：2026-12-08（決定 7「做 `TrendParams` 的 Story 要把時區搬進設定」沒有照做，ADR-0062 選了沿用常數，就地加註；程式總審查 12B-L1）
 - 對應：epics Story 1.10；FR-11、FR-40；架構文件 AD-4、AD-5、AD-7、AD-19、AD-21（AR-24）；ADR-0011（哪些論文算數、計數方塊、資料截止日、摘要覆蓋率）、ADR-0026（快照與匯入報表）
 
 ## 背景
@@ -73,7 +74,7 @@
 5. **ISSN-L 在 domain 換成代號（4-B），設定沒有就報錯。** `UnknownJournalError` 列出全部（排序過）。
 6. **快照前後各讀一次（5-B）。** `services/coverage.get_coverage`：一個交易、最多三輪；沒有已發佈的快照回 None；三輪都不同丟 `RuntimeError`。交易外才組報表。不改 `Database.transaction`。
 7. **截至日期用台北時間。** `domain/snapshot.py` 的 `DATA_TIMEZONE = Asia/Taipei`、`data_cutoff_date(as_of)`（ADR-0011「資料截止日」；naive datetime 丟錯）。匯入報表仍印 UTC（ADR-0026 取捨），這裡是資料的截至日期，照 ADR-0011。
-   - **和 ADR-0011 不一樣的地方**：ADR-0011 把時區列為 `config/` 的值，經計數方塊回應的 `params`（`TrendParams.timezone`）帶給前端。`TrendParams` 由第一個做趨勢的 Story 定義（AR-24），這次只有指令要印日期，所以先寫成 domain 的常數。做 `TrendParams` 的 Story 要把時區搬進設定，`data_cutoff_date` 改成收時區參數，這個常數拿掉。
+   - **和 ADR-0011 不一樣的地方**：ADR-0011 把時區列為 `config/` 的值，經計數方塊回應的 `params`（`TrendParams.timezone`）帶給前端。`TrendParams` 由第一個做趨勢的 Story 定義（AR-24），這次只有指令要印日期，所以先寫成 domain 的常數。做 `TrendParams` 的 Story 要把時區搬進設定，`data_cutoff_date` 改成收時區參數，這個常數拿掉。**2026-12-08 註**：這件事後來沒有照做：做 `TrendParams` 的 Story 3.15（ADR-0062）選的做法是「時區取資料截止日用的那一個」，`TrendParams.timezone` 取的就是 `domain/snapshot.DATA_TIMEZONE` 這個常數（`radar/domain/contracts.py`），`config/trend.yaml` 沒有時區。
 8. **唯讀指令 `radar coverage`**（名稱沿用 epics 的 `[ASSUMPTION]`）。依序印：`快照 N：截至 YYYY-MM-DD（台北時間）`、收錄篇數（total）期刊 × 年份表、有摘要的篇數（with_abstract）期刊 × 年份表、依摘要來源分的篇數表（欄＝`ABSTRACT_SOURCE_PRIORITY` 的來源＋「沒有摘要」＋「合計」；`uploaded_pdf` 永遠不是目前的摘要，不列）。年份欄從出現過的最小年到最大年；設定裡每本期刊都有一列（沒有論文印 0）。表格工具從 `domain/import_report.py` 搬到 `domain/text_table.py` 共用。不讀 `config/import_baseline.yaml`、不做基準比對（1.9 留下、等 Kevin 決定）。
 9. **架構測試守 AD-5**（`tests/arch/test_stats_queries.py`，每條都用假原始碼證明抓得到，也用正當的寫法證明不會誤擋）：
    - 統計模組（`repo/stats.py`，及之後的 `relations.py`、`keyword_stats.py`）以外，同一個字串引用 `counted_paper` 又做彙總（`count(`、`sum(`、`avg(`、`GROUP BY`）就失敗。**只引用、不彙總的可以**：ADR-0011「點數字列出論文」（約第 168 行）定案論文清單的 API 用同樣條件、從 `counted_paper` 與有效分類查，所以 `repo/papers.py` 的清單查詢可以 `JOIN counted_paper`；`repo/visibility.py` 的 `PublicViewer` 條件也是。AD-5 管的是「統計查詢放哪裡」，不是「誰能引用這個 view」。清單要附總篇數時這條會擋，由做清單的 Story 決定總篇數從哪裡來。

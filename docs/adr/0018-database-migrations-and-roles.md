@@ -2,6 +2,7 @@
 
 - 狀態：已接受（Kevin 2026-11-14）
 - 日期：2026-11-14
+- 更新：2026-12-08（取捨「`statement_timeout` 仍綁在 api 的每條連線上」過時，就地加註現在每個角色都綁；程式總審查 12B-L3）
 - 對應：epics Story 1.3；NFR-7、NFR-8、NFR-10、NFR-18；架構文件 AD-15、AD-17、AD-18、AD-29；ADR-0003 決定第 3、4 點
 
 ## 背景
@@ -70,7 +71,7 @@ Story 1.1 只有一個超級使用者 `radar`，`/readyz` 只看資料庫連不�
 
 - **Kevin 本機要重建一次 `db`**：舊的 `research-radar_db-data` 資料卷是用超級使用者 `radar` 初始化的，初始化腳本不會重跑。要 `docker compose down -v` 再 `up`（目前沒有資料）。
 - **正式環境要手動做一樣的事**：Azure 上由 Kevin 建兩個角色、把 `vector` 加進允許清單並建立兩個擴充套件；步驟寫進之後的部署文件（Story 3.19）。
-- **`statement_timeout` 仍綁在 api 的每條連線上**（Story 1.1 的設計，預設 3 秒）：現在只有健康檢查的查詢；之後有真正的查詢時要改成依查詢設定（列為 deferred）。遷移用的連線不設 `statement_timeout`，只設連線逾時。
+- **`statement_timeout` 仍綁在 api 的每條連線上**（Story 1.1 的設計，預設 3 秒）：現在只有健康檢查的查詢；之後有真正的查詢時要改成依查詢設定（列為 deferred）。遷移用的連線不設 `statement_timeout`，只設連線逾時。**2026-12-08 註**：現在不只 api：`repo/db.Database` 給每條連線都加 `statement_timeout`（毫秒數＝連線逾時的秒數 × 1000，預設 3 秒），api、worker、CLI 都經它。一般的 `Database.transaction()` 不能調；只有唯讀的 `Database.read_only_snapshot_transaction(statement_timeout_ms=…)` 能用 `SET LOCAL` 放寬那一個交易（Story 3.18 起；目前只有還原後重新數筆數用到，備份那一段是另外加一個 6 分鐘的 `idle_in_transaction_session_timeout` 當最後保險，不動 `statement_timeout`）。遷移的連線照舊不設。
 - **比程式新只記警告**：真的接錯資料庫（例如連到別的專案）時 `/readyz` 不會擋，只能從日誌發現。
 - **`schema_state` 的警告每次 `/readyz` 都會記一筆**：沒遷移或退版期間日誌會比較多；這段時間本來就短。
 - **所有遷移在一個交易裡，`CREATE INDEX CONCURRENTLY` 這類不能在交易裡跑的指令現在用不了**：需要時再改成每個版本各自一個交易，或另開一條不在交易裡的路徑，由第一個需要的 Story 決定。

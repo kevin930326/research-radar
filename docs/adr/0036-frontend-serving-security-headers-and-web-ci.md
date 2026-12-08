@@ -2,6 +2,7 @@
 
 - 狀態：已接受（Kevin 2026-11-15）
 - 日期：2026-11-15
+- 更新：2026-12-08（「2026-11-19 更新」記的 CI 時限過時，就地加註 2026-11-29 都調到 40 分鐘；程式總審查 12C-L3）
 - 對應：epics Story 3.1；NFR-2、NFR-13；架構文件 AD-21、AD-22、AD-24；ADR-0010（前端）、ADR-0017（CI）；AR-67（入口規則）
 
 ## 背景
@@ -90,7 +91,7 @@ Story 3.1 建好 `web/`（React＋Vite，成員版與示範站兩種建置）。
 **做法（PR #101，2026-11-19 合併）。**
 
 - 裝瀏覽器那一步在 `playwright install` 之前，改寫執行機的鏡像站清單 `/etc/apt/apt-mirrors.txt`：Ubuntu 官方主站 `archive.ubuntu.com` 設 `priority:1`，原本清單裡的站照原來的順序排在後面當備用（每一站都寫 priority；沒寫的站 apt 會隨機排）。之後照原樣執行 `npx playwright install --with-deps chromium firefox webkit`：步驟、順序、三種引擎、axe 都沒變。
-- `checks` 的時限 20 → 30 分鐘（`web` 維持 20 分鐘）。
+- `checks` 的時限 20 → 30 分鐘（`web` 維持 20 分鐘）。**2026-12-08 註**：Kevin 2026-11-29 決定再調：`checks`、`web` 現在都是 40 分鐘（`.github/workflows/ci.yml` 的註解寫了原因）。
 - 結果：PR #101 最後一個 commit 的 run 44497876349，裝瀏覽器那一步 1 分 47 秒（126 MB 全部從主站下載），`web` 8 分 54 秒、`checks` 13 分 36 秒；合併後 main 的 run 44500378238，`web` 6 分 54 秒、`checks` 17 分 24 秒。
 
 **考慮過但沒採用的做法。**

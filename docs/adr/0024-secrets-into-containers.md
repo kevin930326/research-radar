@@ -2,6 +2,7 @@
 
 - 狀態：已接受（Kevin 2026-11-14）
 - 日期：2026-11-14
+- 更新：2026-12-08（決定 4 的範本名單過時，就地加註；程式總審查 12B-L6）
 - 對應：epics Story 1.8（D1）；架構文件 AD-17、AD-29；ADR-0003（部署拓撲）、ADR-0021（OpenAlex 金鑰與用量）、ADR-0023（compose 檔在根目錄）
 
 ## 背景
@@ -25,7 +26,7 @@
 1. `compose.yaml` 的 api、worker 加 `env_file: [{path: .env.radar, required: false, format: raw}]`；`db`、`rustfs` 不讀。`format: raw`（Codex 補審 C2 補上）讓 `.env.radar` 的值原樣讀入：沒有它時 compose 會對值做變數替換，`abc$SUFFIX` 會變成 `abc`、`${HOME}` 會取到主機的值。
 2. `compose.yaml` 的檔頭規則改成「只用這個 env_file、不做變數替換」。`environment` 裡寫的值（`DATABASE_URL` 等）比 `.env.radar` 優先，所以 `.env.radar` 蓋不掉容器內的資料庫連線。
 3. `.gitignore` 加 `.env.radar`，並用 `!.env.radar.example` 讓範本進 git。
-4. `.env.radar.example` 只列名稱與說明、值全空：`RADAR_OPENALEX_API_KEY`、物件儲存的五個必要變數、兩個心跳網址。說明寫明不放 `DATABASE_URL`、`RADAR_MIGRATION_DATABASE_URL`，以及本機 RustFS 從容器裡連是 `http://rustfs:9000`。真的 `.env.radar` 由 Kevin 自己建。
+4. `.env.radar.example` 只列名稱與說明、值全空：`RADAR_OPENALEX_API_KEY`、物件儲存的五個必要變數、兩個心跳網址。說明寫明不放 `DATABASE_URL`、`RADAR_MIGRATION_DATABASE_URL`，以及本機 RustFS 從容器裡連是 `http://rustfs:9000`。真的 `.env.radar` 由 Kevin 自己建。**2026-12-08 註**：範本現在列 12 個名稱：多了 poll-batches 的心跳網址、Cloudflare 的兩個（`RADAR_CLOUDFLARE_ACCOUNT_ID`、`RADAR_CLOUDFLARE_API_TOKEN`）與備份用的 `RADAR_BACKUP_AGE_RECIPIENT`；值照舊全空。允許哪些名稱以 `tests/arch/test_compose.py` 的檢查為準（必須是 `RADAR_` 開頭的設定欄位、值空白）。
 5. 架構測試檢查：只有 api、worker 讀 `.env.radar` 且是選填、用 `format: raw`、compose 裡沒有變數替換、範本只列允許的名稱且值是空的、`.env.radar` 被忽略而範本有被追蹤。
 
 ## 理由
