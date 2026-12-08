@@ -1253,7 +1253,9 @@ def _stream_qa_call(
             if events is not None:
                 events.close()
     except LlmError as exc:
-        return _qa_stream_failed(ledger, exc)
+        # 瀏覽器離開之後供應商才送錯誤（例如旗標設好後下一個事件就是 `error`）：照「離開」記，
+        # 已經拿到的用量照留（Codex 第二次複查 C2）。
+        return _qa_stream_failed(ledger, exc, left=client_left())
     except BaseException:
         # 呼叫端（`on_step`）或 provider 丟了非預期的例外：帳照記（估的），run 改 failed，原樣丟出。
         try:
@@ -1299,12 +1301,17 @@ def _stream_qa_call(
     return _qa_succeeded(ran, parsed, cost)
 
 
-def _qa_stream_failed(ledger: _QaStreamLedger, exc: LlmError) -> QaJobResult:
+def _qa_stream_failed(ledger: _QaStreamLedger, exc: LlmError, *, left: bool) -> QaJobResult:
     """串流時 provider 丟了 `LlmError`：結束時判讀不過（拒答、截斷，帶供應商結尾的累計用量）照那個
     用量記；其他（收字途中出錯、形狀不對、結尾沒有累計用量）照估的記；連線還沒開好就失敗（沒有用量）
-    不記（和 5.1 一樣）。拒收只存原因代碼。run 改 failed（那個錯誤的代碼）。"""
+    不記（和 5.1 一樣）。拒收只存原因代碼。run 改 failed（那個錯誤的代碼）。
+
+    `left`（出錯時瀏覽器已經離開）：估的那筆標 `stream_stopped_client_left`、run 改 failed
+    （`qa_client_disconnected`），和其他「離開」的結束一樣；確切用量照記。"""
     ran = ledger.ran
     reject_reason = exc.code if isinstance(exc, LlmRejectedError) else None
+    stopped = STREAM_STOPPED_CLIENT_LEFT if left else STREAM_STOPPED_ERROR
+    failure = ErrorCode.QA_CLIENT_DISCONNECTED if left else exc.code
     try:
         if isinstance(exc, LlmRejectedError) and exc.usage is not None:
             cost = ledger.record_exact(
@@ -1315,13 +1322,13 @@ def _qa_stream_failed(ledger: _QaStreamLedger, exc: LlmError) -> QaJobResult:
                 reject_reason=reject_reason,
             )
         else:
-            cost = ledger.record_estimate(STREAM_STOPPED_ERROR, reject_reason=reject_reason)
+            cost = ledger.record_estimate(stopped, reject_reason=reject_reason)
     except Exception as error:
         return ran.error(error, cost=None)
     except BaseException:
         _try_fail_paperless_run(ran.database, ran.run_id)
         raise
-    return ran.failed(exc.code, called=True, cost=cost)
+    return ran.failed(failure, called=True, cost=cost)
 
 
 def _qa_succeeded(ran: _QaRun, parsed: QaParse, cost: Decimal | None) -> QaJobResult:

@@ -28,6 +28,8 @@
 - 第二輪修正（審查 C2、O2、O3）：真的 Anthropic adapter＋假 HTTP，瀏覽器離開之後供應商只送 `ping`
   → 下一個 `ping` 就停止要字、照估的記帳；開串流的重試之間離開 → 不再重試、不記帳；端點的斷線測試
   等到取消旗標真的設了才往下；檢索完、交給閘門前離開也記「問答：結束」。
+- 第三輪修正（Codex 第二次複查 C2 剩下的部分）：送出一段之後瀏覽器才離開、供應商下一個事件是錯誤
+  → 照「離開」記（不送 `error`、帳照估的記）。
 
 模型一律是假的（`FakeLlmProvider`），prompt 用 repo 裡真的 `prompts/qa_answer/v1.md`；標題、摘要、
 問題、回答、向量都是測試自己編的。同步用假模型的計數與事件，不固定等幾秒。
@@ -1840,3 +1842,42 @@ def test_leaving_between_retries_does_not_retry(
     assert qa_ledger(db) == []
     assert qa_runs(db) == [(None, "query", "failed", "qa_client_disconnected")]
     assert kinds(recorder.timeline) == ["QaStatusEvent", "QaStatusEvent"]  # 沒有 error
+
+
+class LeaveOnChunk(Recorder):
+    """假模型交出第 `chunk` 段、這一段的文字送出之後，瀏覽器跟著離開（這一次送出本身成功）。"""
+
+    def __init__(self, db: TestDatabase, llm: FakeLlmProvider, chunk: int) -> None:
+        super().__init__(db)
+        self.llm = llm
+        self.chunk = chunk
+        self.left = threading.Event()
+
+    def emit(self, payload: QaEventPayload) -> bool:
+        if self.left.is_set():
+            return False
+        sent = super().emit(payload)
+        if isinstance(payload, QaTextSegment) and self.llm.streamed_chunks == self.chunk:
+            self.left.set()
+        return sent
+
+
+def test_a_model_error_after_leaving_is_recorded_as_leaving(
+    db: TestDatabase, database: Database, owner: MemberViewer, tracked: list[uuid.UUID]
+) -> None:
+    # Codex 第二次複查（C2 剩下的部分）：閘門看過旗標、送出第 4 段之後瀏覽器才離開，供應商下一個
+    # 事件就是錯誤 → 照「離開」記（`stream_stopped_client_left`、`qa_client_disconnected`），不當成
+    # 供應商出錯；已經花的錢照估的記，也不送 `error`。
+    llm = FakeLlmProvider([fake_completion(f"answer\n{LONG_TEXT}")], stream_chunk_size=6)
+    llm.stream_error_after = (4, LlmServerError("供應商送了錯誤事件（測試）", status=529))
+    recorder = LeaveOnChunk(db, llm, 4)
+
+    completed, _ = ask_until_left(db, database, owner, llm, recorder.left, recorder)
+
+    assert completed is None
+    assert recorder.left.is_set()
+    assert llm.streamed_chunks == 4
+    assert llm.streams_stopped_early == 1
+    assert "QaErrorEvent" not in kinds(recorder.timeline)
+    assert kinds(recorder.timeline)[-1] == "QaTextSegment"
+    assert_stopped_because_left(db)
