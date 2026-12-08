@@ -292,8 +292,9 @@ HISTORY_SPECS = [
         s2_abstract=True,
         topics=("erp",),
     ),
-    # 兩個主題在 "C" 定序是 e_z < ea（底線 0x5F 在小寫字母前），en_US 是 ea < e_z。
-    PaperSpec("collation", 23, year=2021, topics=("e_z", "ea")),
+    # 兩個主題在 "C" 定序是 e_z < ea（底線 0x5F 在小寫字母前），en_US 是 ea < e_z；再加一個 a，
+    # 三個組合的回傳順序也看得出 ORDER BY 用的是哪一種定序。
+    PaperSpec("collation", 23, year=2021, topics=("e_z", "ea", "a")),
 ]
 
 
@@ -334,5 +335,7 @@ def test_the_pair_query_uses_c_collation(
         cells = list_cube_topic_pair_counts(viewer, connection)
 
     assert [(cell.year, cell.key_a, cell.key_b, cell.n) for cell in cells] == [
-        (2021, "e_z", "ea", 1)
+        (2021, "a", "e_z", 1),
+        (2021, "a", "ea", 1),
+        (2021, "e_z", "ea", 1),
     ]
