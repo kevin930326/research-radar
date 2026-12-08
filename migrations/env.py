@@ -5,10 +5,11 @@
 - alembic 指令（例如 CI 的 `alembic check`）：從 `radar.config` 讀 `RADAR_MIGRATION_DATABASE_URL`
   （擁有者角色）自己連線；不另外讀環境變數。
 - 不支援離線模式（`--sql`）：第一個遷移要連到資料庫檢查功能。
+- 每次遷移的交易一開始先檢查角色、再拿遷移鎖，才讀目前版本（ADR-0018 的更新段；03-H1、03-M1）。
 """
 
 from alembic import context
-from sqlalchemy import Connection
+from sqlalchemy import Connection, text
 
 # 把各表的定義登記到 Base.metadata（alembic check 比對用）。
 import radar.repo.ai_outputs  # zh_summary、classification、research_model
@@ -30,7 +31,13 @@ import radar.repo.retrieval  # paper_search_document
 import radar.repo.sessions  # session
 import radar.repo.snapshots  # snapshot
 import radar.repo.weekly_runs  # noqa: F401  # weekly_run、weekly_run_journal
-from radar.repo.migrations import include_name
+from radar.domain.database_requirements import OWNER_ROLE, DatabaseRequirementsError
+from radar.repo.migrations import (
+    MIGRATION_LOCK_KEY,
+    RUNS_AS_OWNER_ROLE_SQL,
+    WRONG_ROLE_PROBLEM,
+    include_name,
+)
 from radar.repo.models import Base
 
 config = context.config
@@ -42,6 +49,13 @@ def run_with_connection(connection: Connection) -> None:
 
     `compare_server_default=True`：`alembic check` 也比對欄位預設值（Alembic 預設不比）。
     `include_name`：佇列（Procrastinate）的表不比對，它們不在模型裡（ADR-0019）。
+
+    交易開始後、讀目前版本之前（放在 `begin_transaction()` 裡面：alembic 指令自己連線時，
+    交易由 Alembic 開；交易級的鎖跟著這個交易，commit 或退回時才放）：
+    - 角色檢查（03-H1）：不是擁有者角色就丟 `DatabaseRequirementsError`、整個退回；
+      資料庫已經升過也一樣擋，所以不能只放在第一個遷移。
+    - 遷移鎖（03-M1）：同時跑的另一個遷移拿著時排隊，等它 commit 後才讀版本，不會兩個都從舊版本
+      開始做；等超過連線的 `lock_timeout` 就丟錯。
     """
     context.configure(
         connection=connection,
@@ -51,6 +65,12 @@ def run_with_connection(connection: Connection) -> None:
         include_name=include_name,
     )
     with context.begin_transaction():
+        runs_as_owner_role = connection.execute(
+            text(f"SELECT {RUNS_AS_OWNER_ROLE_SQL}"), {"owner_role": OWNER_ROLE}
+        ).scalar_one()
+        if not runs_as_owner_role:
+            raise DatabaseRequirementsError([WRONG_ROLE_PROBLEM])
+        connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": MIGRATION_LOCK_KEY})
         context.run_migrations()
 
 

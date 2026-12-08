@@ -2,11 +2,17 @@
 
 `migrations/env.py` 與 `radar migrate` 共用：`radar migrate` 把開好交易的連線放進
 `config.attributes["connection"]` 交給 env.py；alembic 指令則由 env.py 自己連線。
+
+每次遷移（env.py）的交易一開始先做兩件事，再讀目前版本（ADR-0018 的更新段）：
+1. 角色檢查（`RUNS_AS_OWNER_ROLE_SQL`）：目前使用者就是擁有者角色、是這個資料庫的擁有者、
+   不是超級使用者（03-H1）。
+2. 拿遷移鎖（`MIGRATION_LOCK_KEY`）：同時跑的第二個遷移排在後面，不會重做同一版（03-M1）。
+遷移的連線設 `lock_timeout`：等任何鎖超過上限就放棄、整個交易退回（03-H2）。
 """
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Self
+from typing import Final, Self
 
 from alembic import command
 from alembic.config import Config
@@ -15,13 +21,33 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import Connection, Engine, create_engine, text
 from sqlalchemy.pool import NullPool
 
-from radar.domain.database_requirements import APP_ROLE, DatabaseFeatures
+from radar.domain.database_requirements import APP_ROLE, OWNER_ROLE, DatabaseFeatures
+from radar.domain.fingerprints import named_lock_key
 from radar.domain.schema import SchemaState, classify_schema
+from radar.domain.settings import DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS
 from radar.repo.db import Database
 
 # 背景工作佇列（Procrastinate）自己的表都以這個前綴開頭。它們由遷移 0002 執行凍結的 SQL 建立，
 # 不在 `Base.metadata` 裡，`alembic check` 不比對（AD-18、ADR-0019）。
 QUEUE_TABLE_PREFIX = "procrastinate_"
+
+# 遷移鎖（03-M1）：每次遷移的交易一開始拿這把交易級獨佔 advisory lock，拿到才讀目前版本。
+# 兩個遷移同時跑時，第二個等第一個 commit 後才讀版本，讀到最新就什麼都不做；交易結束自動放掉。
+MIGRATION_LOCK_KEY: Final = named_lock_key("migrations")
+
+# 「目前使用者就是擁有者角色、是這個資料庫的擁有者、不是超級使用者」（03-H1），參數 `:owner_role`。
+# 只看「是不是資料庫擁有者」不夠：資料庫建成歸 radar_app 時，radar_app 也會通過。
+# env.py 每次遷移一開始用它檢查（不符就丟 `WRONG_ROLE_PROBLEM`）；第一個遷移讀功能時也用同一段。
+RUNS_AS_OWNER_ROLE_SQL: Final = (
+    "current_user = :owner_role"
+    " AND EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba"
+    " WHERE d.datname = current_database() AND r.rolname = current_user"
+    " AND NOT r.rolsuper)"
+)
+WRONG_ROLE_PROBLEM: Final = (
+    f"執行遷移的不是擁有者角色 {OWNER_ROLE}（要是這個資料庫的擁有者、不是超級使用者）："
+    f"RADAR_MIGRATION_DATABASE_URL 要用 {OWNER_ROLE}，不能用超級使用者或其他帳號"
+)
 
 
 def include_name(name: str | None, type_: str, _parent_names: object) -> bool:
@@ -72,16 +98,26 @@ def _alembic_config(directory: Path) -> Config:
     return config
 
 
-def create_migration_engine(url: str, *, connect_timeout: int) -> Engine:
-    """遷移用的 Engine：不留連線（NullPool），只設連線逾時；例外訊息不附查詢參數（同 `Database`）。
+def create_migration_engine(
+    url: str,
+    *,
+    connect_timeout: int,
+    lock_timeout: int = DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS,
+) -> Engine:
+    """遷移用的 Engine：不留連線（NullPool），設連線逾時與等鎖上限（秒）；例外訊息不附查詢參數
+    （同 `Database`）。
 
-    不設 statement_timeout：之後的遷移（例如建索引）可能要跑比較久。
+    `lock_timeout`：等資料表的鎖或遷移鎖超過這麼久就丟錯（03-H2），不會一直等、把後面的線上讀寫
+    排在自己後面。不設 statement_timeout：之後的遷移（例如建索引）可能要跑比較久。
     """
     return create_engine(
         url,
         poolclass=NullPool,
         hide_parameters=True,
-        connect_args={"connect_timeout": connect_timeout},
+        connect_args={
+            "connect_timeout": connect_timeout,
+            "options": f"-c lock_timeout={lock_timeout * 1000}",
+        },
     )
 
 
@@ -103,11 +139,9 @@ def read_database_features(connection: Connection) -> DatabaseFeatures:
                 " AS pgvector_version,"
                 " EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') AS has_pg_trgm,"
                 " EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :app_role) AS has_app_role,"
-                " EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba"
-                " WHERE d.datname = current_database() AND r.rolname = current_user"
-                " AND NOT r.rolsuper) AS runs_as_database_owner"
+                f" ({RUNS_AS_OWNER_ROLE_SQL}) AS runs_as_database_owner"
             ),
-            {"app_role": APP_ROLE},
+            {"app_role": APP_ROLE, "owner_role": OWNER_ROLE},
         )
         .mappings()
         .one()
@@ -121,16 +155,26 @@ def read_database_features(connection: Connection) -> DatabaseFeatures:
     )
 
 
-def upgrade_to_head(url: str, scripts: MigrationScripts, *, connect_timeout: int) -> frozenset[str]:
+def upgrade_to_head(
+    url: str,
+    scripts: MigrationScripts,
+    *,
+    connect_timeout: int,
+    lock_timeout: int = DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS,
+) -> frozenset[str]:
     """在一個交易裡遷移到最新版本，回傳遷移後的版本。
 
-    任何一步失敗（包含第一個遷移的功能檢查）整個交易退回，連 `alembic_version` 都不留。
+    任何一步失敗（包含角色檢查、第一個遷移的功能檢查、等鎖超過上限）整個交易退回，
+    連 `alembic_version` 都不留。
 
     Raises:
-        DatabaseRequirementsError: 資料庫缺少需要的功能。
-        SQLAlchemyError: 連不上或執行失敗。
+        DatabaseRequirementsError: 角色不對，或資料庫缺少需要的功能。
+        SQLAlchemyError: 連不上、執行失敗，或等鎖超過 `lock_timeout` 秒（`OperationalError`，
+            底層是 psycopg 的 `LockNotAvailable`）。
     """
-    engine = create_migration_engine(url, connect_timeout=connect_timeout)
+    engine = create_migration_engine(
+        url, connect_timeout=connect_timeout, lock_timeout=lock_timeout
+    )
     try:
         with engine.begin() as connection:
             config = scripts.alembic_config()
