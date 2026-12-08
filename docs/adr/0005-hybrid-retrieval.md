@@ -1,6 +1,6 @@
 # ADR-0005：搜尋、找相似論文、問答共用一套檢索：向量＋關鍵字，在一條 SQL 裡融合
 
-- 狀態：提議（等 Kevin 在 PR 確認）
+- 狀態：已接受（PR #17 合併）
 - 日期：2026-11-12
 - 更新：2026-11-28（Story 4.1 實作時補的決定：全文檢索資料怎麼存、查詢向量的結果怎麼記、背景向量化停在 80%；Story 4.4 合併後補第 8 點：評估題組的正解不在 `tracked` 範圍時印警告、照樣算分母；見「2026-11 實作更新」一節）
 - 對應：PRD FR-5、FR-26、FR-27、FR-28、FR-43、NFR-19；addendum ARCH-6、R5；`hybrid-search-implementation` 與 `supabase-postgres-best-practices` 兩個 skill；架構文件 AD-11、AD-12

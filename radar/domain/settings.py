@@ -288,6 +288,11 @@ class Settings(BaseModel):
         return value
 
 
+# 遷移等鎖的上限（秒，03-H2）：等資料表的鎖或遷移鎖超過這麼久就放棄、整個交易退回，
+# 免得遷移一直等、把後面的線上讀寫都堵住（ADR-0018 的更新段）。
+DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS = 5
+
+
 class MigrationSettings(BaseModel):
     """`radar migrate` 需要的設定。api、worker 不讀這一組（擁有者的連線字串不給它們）。"""
 
@@ -296,6 +301,10 @@ class MigrationSettings(BaseModel):
     # 擁有者角色（radar_owner）的連線字串，環境變數 `RADAR_MIGRATION_DATABASE_URL`（AD-17）。
     migration_database_url: SecretStr = Field(min_length=1)
     database_connect_timeout: int = Field(default=3, ge=2, le=60)
+    # 遷移等鎖的上限（秒），環境變數 `RADAR_MIGRATION_LOCK_TIMEOUT`（03-H2）。
+    migration_lock_timeout: int = Field(
+        default=DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS, ge=1, le=600
+    )
 
     @field_validator("migration_database_url")
     @classmethod

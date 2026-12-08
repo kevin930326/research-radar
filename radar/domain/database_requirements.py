@@ -39,6 +39,21 @@ class DatabaseRequirementsError(Exception):
         super().__init__("資料庫不符合需求：" + "；".join(problems))
 
 
+class MigrationLockTimeoutError(Exception):
+    """遷移等不到鎖（03-H2，PostgreSQL 的 lock_not_available）：有別的連線拿著遷移要用的鎖
+    （另一個遷移、開著交易的 psql、備份…）。整個交易已退回、資料庫版本沒變；訊息不含連線字串。
+    `lock_timeout` 是設定的等鎖上限（秒）。
+    """
+
+    def __init__(self, lock_timeout: int) -> None:
+        self.lock_timeout = lock_timeout
+        super().__init__(
+            f"等不到鎖（等鎖上限 {lock_timeout} 秒）：有別的連線拿著遷移要用的鎖"
+            "（另一個遷移、開著交易的 psql、備份…）。等它結束再重跑；"
+            "要等久一點可以調 RADAR_MIGRATION_LOCK_TIMEOUT"
+        )
+
+
 def _parse_version(text: str) -> tuple[int, int, int] | None:
     """`0.8.7` → (0, 8, 7)；`0.8` → (0, 8, 0)；看不懂的回 None。"""
     if not _VERSION_PATTERN.fullmatch(text):

@@ -1,6 +1,6 @@
 # ADR-0004：背景工作用 Procrastinate，排程由外部 cron 呼叫 `radar` 指令
 
-- 狀態：提議（等 Kevin 在 PR 確認）
+- 狀態：已接受（PR #17 合併）
 - 日期：2026-11-12
 - 更新：2026-11-13（上傳多一種狀態 `declined`、`lookup_deferred` 的說法和 ADR-0013 對齊、等確認的篇數不含 `declined`、每週更新發佈快照後多排一個爆紅關鍵字留底的工作、`purge-tmp` 多做兩步、AI 還在產生時畫面只有一句話、上傳再多一種狀態 `replace_confirm`、保留期到了的 PDF 由 `purge-tmp` 清、上傳再多一種狀態 `over_quota`、`upload_item` 多記上一個狀態、保存的 PDF 改成一筆紀錄一個檔所以 `purge-tmp` 的補刪重寫）
 - 對應：PRD FR-1、FR-9、FR-12、FR-14、FR-48、FR-49、NFR-5、NFR-11、NFR-18；addendum「待寫成 ADR 的架構決策」第 2、3 項；架構文件 AD-14、AD-15

@@ -2,6 +2,7 @@
 
 - 狀態：已接受（Kevin 2026-11-14）
 - 日期：2026-11-14
+- 更新：2026-12-08（決定 5 的第三方 action 清單少了 `actions/setup-node`，就地加註；程式總審查 12B-L5）
 - 對應：PRD NFR-6、NFR-15、NFR-18；epics Story 1.2；架構文件 AD-17、AD-18、AD-29；ADR-0003（多架構映像）
 
 ## 背景
@@ -64,7 +65,7 @@ Story 1.1 之前沒有 CI：檢查只在 Kevin 的 Mac 手動跑，映像只在 
    - `/healthz`、`/readyz` 都要 200；另外確認 api 的記憶體上限是 350 MiB，`stop` 後退出碼 0 且日誌有「正常關機」。
    - 失敗時印出 db 與 api 的日誌；不論成敗，結束時一定 `down -v`。
 4. **權限與秘密**：不用任何 repo secret；推 GHCR 用內建的 `github.token`。workflow 預設 `contents: read`，只有 `image`、`manifest` 加 `packages: write`。
-5. **第三方 action** 一律釘 40 碼 commit SHA，後面註解寫版本（目前只有 `actions/checkout`、`astral-sh/setup-uv`）。登入、推映像、合併標籤都直接用 runner 上的 docker 指令，不另外引入 action。
+5. **第三方 action** 一律釘 40 碼 commit SHA，後面註解寫版本（目前只有 `actions/checkout`、`astral-sh/setup-uv`）。**2026-12-08 註**：現在還有 `actions/setup-node`（`web` job，同樣釘 SHA）；目前的清單以 `.github/workflows/ci.yml` 為準。登入、推映像、合併標籤都直接用 runner 上的 docker 指令，不另外引入 action。
 6. **gitleaks**：官方執行檔 8.30.1（`linux_x64`），SHA-256 寫在 workflow，下載後用 `sha256sum --check` 驗證；掃整段 git 歷史（checkout 用 `fetch-depth: 0`）、加 `--redact`。設定檔 `.gitleaks.toml` 沿用預設規則，只放行「`generic-api-key` 這條規則在 `_bmad/_config/files-manifest.csv` 裡找到、整段是 64 碼十六進位」的值（BMAD 安裝清單的檔案雜湊）。
 7. **pip-audit**：`uv export --locked --all-groups` 匯出 `uv.lock` 的全部套件（含 dev 群組），用 `--disable-pip --strict` 審查。
 8. **網路封鎖**：pytest 預設 `--disable-socket`；`tests/conftest.py` 替 `integration` 加 `allow_hosts(["127.0.0.1", "::1", "localhost"])`，只限制 `connect`（建 socket、找空埠仍可以）。`--allow-unix-socket` 也打開：asyncio 的事件迴圈用 Unix socket 當內部通知管道，不出這台機器。
