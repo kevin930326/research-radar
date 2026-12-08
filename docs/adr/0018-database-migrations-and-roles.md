@@ -108,9 +108,9 @@ Story 1.1 只有一個超級使用者 `radar`，`/readyz` 只看資料庫連不�
 | | B 寫一支新遷移 | 一樣只跑一次 |
 | | **C `migrations/env.py`，每次遷移的交易一開始檢查** | alembic 指令（`alembic check`、`downgrade`）也會檢查，要用擁有者角色跑（本來就是） |
 | 角色條件 | A 是資料庫擁有者、不是超級使用者（原本） | 擁有者建錯成 `radar_app` 時擋不住 |
-| | **B 再加上「目前使用者就是 `radar_owner`」** | 角色名稱寫死；決定第 4 點本來就固定兩個角色的名稱，Azure 上也要叫 `radar_owner` |
-| 等鎖上限放哪 | A env.py 裡 `SET LOCAL lock_timeout` | 每條路徑都要記得設 |
-| | **B `create_migration_engine` 的連線參數（`options=-c lock_timeout=…`）** | 這條連線上的每一句都受限，包含遷移鎖本身（這正是要的） |
+| | **B 再加上「目前使用者（`current_user`）與登入的帳號（`session_user`）都是 `radar_owner`」** | 角色名稱寫死；決定第 4 點本來就固定兩個角色的名稱，Azure 上也要叫 `radar_owner`。不能用別的帳號登入再 `SET ROLE` |
+| 等鎖上限放哪 | **A env.py 在遷移交易的第一句 `SET LOCAL lock_timeout`（`set_config(…, true)`）** | 只在 env.py 一個地方；`radar migrate` 與 alembic 指令都經過它 |
+| | B `create_migration_engine` 的連線參數（`options=-c lock_timeout=…`） | 會整段蓋掉連線字串或 `PGOPTIONS` 原本的 `options`（審查時發現，改用 A） |
 | 同時遷移 | A 照舊靠 Alembic 的版本列檢查 | 同一版真的跑兩次；錯誤看不懂 |
 | | B session 級 advisory lock | 要記得放；連線出錯時可能留著 |
 | | C `LOCK TABLE alembic_version` | 第一次遷移時這張表還不存在 |
@@ -118,9 +118,9 @@ Story 1.1 只有一個超級使用者 `radar`，`/readyz` 只看資料庫連不�
 
 ### 決定
 
-1. **角色檢查每次遷移都跑**：`migrations/env.py` 在交易開始後、讀目前版本之前檢查（條件是 `radar/repo/migrations.py` 的 `RUNS_AS_OWNER_ROLE_SQL`）；條件是「目前使用者（`current_user`）就是 `radar_owner`、是這個資料庫的擁有者、不是超級使用者」，不符就丟 `DatabaseRequirementsError`、整個退回，`radar migrate` 照決定第 2 點印原因。0001 讀功能時的同一項改用同一段條件。不寫新遷移。
-2. **等鎖上限**：`create_migration_engine` 的連線設 `lock_timeout`，預設 5 秒，可用 `RADAR_MIGRATION_LOCK_TIMEOUT`（1～600 秒）調整，`radar migrate` 與 alembic 指令都讀它。等資料表的鎖或遷移鎖超過上限，PostgreSQL 回 `lock_not_available`（SQLSTATE 55P03），`upgrade_to_head` 轉成 `MigrationLockTimeoutError`，整個交易退回、版本不變；`radar migrate` 印「遷移等不到鎖（有別人拿著鎖）」與秒數，不印連線字串。不設 `statement_timeout` 的原則不變：拿到鎖之後跑多久都可以。
-3. **遷移鎖**：env.py 在角色檢查之後拿交易級獨佔 advisory lock（鍵是 `named_lock_key("migrations")`），拿到才讀目前版本。第二個遷移排在後面，等第一個 commit 後讀到最新版本就什麼都不做、正常結束；第一個跑超過等鎖上限的話，第二個以「有別人拿著鎖」失敗、整個退回。
+1. **角色檢查每次遷移都跑**：`migrations/env.py` 在交易開始後、讀目前版本之前檢查（條件是 `radar/repo/migrations.py` 的 `RUNS_AS_OWNER_ROLE_SQL`）；條件是「目前使用者（`current_user`）與登入的帳號（`session_user`）都是 `radar_owner`、是這個資料庫的擁有者、不是超級使用者」（系統表與函式一律寫 `pg_catalog.`，不受 search_path 影響），不符就丟 `DatabaseRequirementsError`、整個退回，`radar migrate` 照決定第 2 點印原因。0001 讀功能時的同一項改用同一段條件。不寫新遷移。
+2. **等鎖上限**：env.py 在遷移交易的第一句 `SET LOCAL lock_timeout`，預設 5 秒，可用 `RADAR_MIGRATION_LOCK_TIMEOUT`（1～600 秒）調整，`radar migrate` 與 alembic 指令都讀它。等資料表的鎖或遷移鎖超過上限，PostgreSQL 回 `lock_not_available`（SQLSTATE 55P03），整個交易退回、版本不變。`radar migrate`（`upgrade_to_head`）把它轉成 `MigrationLockTimeoutError`，印「遷移等不到鎖（有別人拿著鎖）」與等鎖上限的秒數，不印連線字串；alembic 指令（只在 CI 的 `alembic check` 與手動排錯時用）照 Alembic 原本的方式印 PostgreSQL 的錯誤。不設 `statement_timeout` 的原則不變：拿到鎖之後跑多久都可以。
+3. **遷移鎖**：env.py 在角色檢查之後拿交易級獨佔 advisory lock（鍵是 `named_lock_key("migrations")`），拿到才讀目前版本。遷移的連線固定 READ COMMITTED（`create_migration_engine`）：伺服器的預設隔離級別就算被改成 REPEATABLE READ，拿到鎖之後的查詢也看得到第一個遷移 commit 的版本。第二個遷移排在後面，等第一個 commit 後讀到最新版本就什麼都不做、正常結束；第一個跑超過等鎖上限的話，第二個以「有別人拿著鎖」失敗、整個退回。
 
 ### 理由
 
