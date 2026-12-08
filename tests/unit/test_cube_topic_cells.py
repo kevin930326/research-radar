@@ -427,9 +427,21 @@ def test_a_planted_key_in_the_index_is_never_echoed() -> None:
         data["methods"][position] = [secret]
 
     edited = _edit(_files(), INDEX, plant)
+    ids = [uuid.UUID(paper_id) for paper_id in json.loads(_files()[INDEX])["id"]]
+    every_problem = check_demo_files(
+        edited, full_paper_ids=ids, forbidden=[], eligible_paper_ids=ids, journal_keys=JOURNAL_KEYS
+    )
+    recount = _recount_only(edited)
 
-    assert _recount_only(edited)
-    assert all(secret not in problem for problem in _cube_problems(edited))
+    # 重算真的報了主題與方法的差異（多出來的那個 key 在 cube.json 沒有列）。
+    assert any(
+        " 的 topic 列和 papers-index.json 重算的不同（cube.json 沒有這一列" in p for p in recount
+    )
+    assert any(
+        " 的 method 列和 papers-index.json 重算的不同（cube.json 沒有這一列" in p for p in recount
+    )
+    assert every_problem
+    assert all(secret not in problem for problem in every_problem)
 
 
 def _public_position(data: dict[str, Any], match: Callable[[Any], bool]) -> int:
@@ -468,18 +480,48 @@ def test_an_empty_topic_list_counts_as_pending_like_null() -> None:
 def test_a_hidden_paper_made_public_without_topics_changes_pending() -> None:
     # 標籤不公開的論文只把 classification_state 改成非 null（topics 仍是 null）：
     # 重算多一篇還沒分類。
+    index = json.loads(_files()[INDEX])
+    position = index["classification_state"].index(None)
+    journal, year = index["journal"][position], index["year"][position]
+    before = next(
+        (
+            row["n"]
+            for row in json.loads(_files()[CUBE])["rows"]
+            if (row["journal"], row["year"], row["dim"])
+            == (journal, year, "pending_classification")
+        ),
+        None,
+    )
+
     def reveal(data: dict[str, Any]) -> None:
-        data["classification_state"][data["classification_state"].index(None)] = "pending_batch"
+        data["classification_state"][position] = "pending_batch"
 
     problems = _recount_only(_edit(_files(), INDEX, reveal))
 
-    assert any(" 的 pending_classification 列" in problem for problem in problems)
+    # 只有那一格的還沒分類對不上，而且重算剛好多一篇。
+    detail = (
+        "cube.json 沒有這一列，papers-index.json 有 1 篇"
+        if before is None
+        else f"{before}／{before + 1}"
+    )
+    assert problems == [
+        f"{CUBE}：{journal} {year} 的 pending_classification 列和 papers-index.json 重算的不同"
+        f"（{detail}）"
+    ]
 
 
 def test_the_demo_cube_whitelist_names_every_kind_on_purpose() -> None:
     # 示範站收的種類明確列出來；CubeDim 多一種時這條會紅，要決定示範站收不收。
     from radar.domain.demo_export import _DEMO_CUBE_DIMS
 
+    assert {
+        CubeDim.TOTAL,
+        CubeDim.WITH_ABSTRACT,
+        CubeDim.PENDING_CLASSIFICATION,
+        CubeDim.TOPIC,
+        CubeDim.TOPIC_PAIR,
+        CubeDim.METHOD,
+    } == _DEMO_CUBE_DIMS
     assert set(_DEMO_CUBE_DIMS) == set(CubeDim)
 
 

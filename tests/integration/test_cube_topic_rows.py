@@ -6,8 +6,12 @@
 - 兩邊的每一格都和手算的期望一模一樣（`topic`、`topic_pair`、`method`、`pending_classification`）：
   三個主題算三格組合；`unclassified` 不進組合、但算「有主題」；AI 分類失敗（只有被拒收那一筆）、
   沒有分類產出、主題的有效值是空陣列，都算還沒分類；被排除、還沒算進快照的論文不算。
-- 示範站只算分類標籤公開的論文：目前的摘要來自 Semantic Scholar 的兩篇（一篇有主題、一篇還沒分類）
-  不算主題、也不算還沒分類，但照樣算進 `total`、`with_abstract`。
+- 示範站只算分類標籤公開的論文：目前的摘要來自 Semantic Scholar 的三篇（兩篇有主題、一篇還沒分類；
+  其中 ISR 2024 那一格只有它一篇，示範站的主題、方法列整列不見）不算主題、也不算還沒分類，但照樣
+  算進 `total`、`with_abstract`。
+- 「標籤公開」只看**目前的**摘要：舊的公開、目前的是 Semantic Scholar 不算；舊的是
+  Semantic Scholar、目前的公開就算（另一份資料，`HISTORY_SPECS`）。
+- SQL 的主題組合用 "C" 定序（測試資料庫是 en_US：`e_z`、`ea` 兩種定序的順序相反）。
 - 每一格的等式（「有主題的篇數」用測試自己的 SQL 數，不經過 `repo/stats.py`；「標籤不公開的篇數」
   用下面手算的 `HIDDEN`）：
   成員版 `total` ＝ 有主題的 ＋ `pending_classification`；示範站再加標籤不公開的篇數。
@@ -30,6 +34,7 @@ from radar.domain.demo_export import (
 )
 from radar.domain.viewer import MemberViewer, SystemViewer
 from radar.repo.db import Database
+from radar.repo.stats import list_cube_topic_pair_counts
 from radar.services.cube import get_cube
 from radar.services.demo_export import queue_demo_export, run_demo_export
 from tests.database import TestDatabase, migrate
@@ -260,4 +265,74 @@ def test_rows_come_in_a_fixed_order(database: Database, seeded: dict[str, uuid.U
         ("digital_platforms", "e_commerce"),
         ("digital_platforms", "erp"),
         ("e_commerce", "erp"),
+    ]
+
+
+# --- 新舊摘要交替、SQL 的定序（另一份資料）--------------------------------------------------
+
+HISTORY_SPECS = [
+    # 原本有 OpenAlex 的摘要，後來目前的換成 Semantic Scholar：標籤不公開。
+    PaperSpec(
+        "old_public_now_s2",
+        21,
+        issn_l=ISR,
+        year=2019,
+        abstract=True,
+        s2_abstract=True,
+        topics=("erp",),
+    ),
+    # 反過來：舊的是 Semantic Scholar，目前的是 OpenAlex（下面的 fixture 把 is_current
+    # 對調）：公開。
+    PaperSpec(
+        "old_s2_now_public",
+        22,
+        issn_l=ISR,
+        year=2020,
+        abstract=True,
+        s2_abstract=True,
+        topics=("erp",),
+    ),
+    # 兩個主題在 "C" 定序是 e_z < ea（底線 0x5F 在小寫字母前），en_US 是 ea < e_z。
+    PaperSpec("collation", 23, year=2021, topics=("e_z", "ea")),
+]
+
+
+@pytest.fixture
+def history_seeded(db: TestDatabase, database: Database) -> dict[str, uuid.UUID]:
+    ids = seed_papers(db, database, HISTORY_SPECS, snapshots=publish_snapshots(db))
+    paper_id = ids["old_s2_now_public"]
+    execute(db, "UPDATE paper_abstract SET is_current = false WHERE paper_id = %s", paper_id)
+    execute(
+        db,
+        "UPDATE paper_abstract SET is_current = true WHERE paper_id = %s AND source = 'openalex'",
+        paper_id,
+    )
+    return ids
+
+
+def test_only_the_current_abstract_decides_whether_labels_are_public(
+    database: Database, history_seeded: dict[str, uuid.UUID], tmp_path: Path
+) -> None:
+    def erp_years(rows: tuple[CubeRow, ...]) -> set[int]:
+        return {
+            row.year
+            for row in rows
+            if (row.journal, row.dim, row.key_a) == ("isr", CubeDim.TOPIC, "erp")
+        }
+
+    assert erp_years(_member_rows(database)) == {2019, 2020}
+    assert erp_years(_demo_rows(database, tmp_path)) == {2020}
+
+
+def test_the_pair_query_uses_c_collation(
+    database: Database, history_seeded: dict[str, uuid.UUID]
+) -> None:
+    # SQL 少了 COLLATE "C" 時，資料庫照 en_US 會給 (ea, e_z)，CountedPairCell 建不起來
+    # （丟 ValueError）。
+    viewer = MemberViewer(member_id=uuid.uuid4(), is_admin=False)
+    with database.read_only_snapshot_transaction() as connection:
+        cells = list_cube_topic_pair_counts(viewer, connection)
+
+    assert [(cell.year, cell.key_a, cell.key_b, cell.n) for cell in cells] == [
+        (2021, "e_z", "ea", 1)
     ]
