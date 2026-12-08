@@ -1,7 +1,8 @@
 # ADR-0030：LLM 閘門、來歷帳本與 prompt 檔
 
-- 狀態：提議
+- 狀態：已接受（PR #55 合併；內文列給 Kevin 的事項另計，見索引說明）
 - 日期：2026-11-15
+- 更新：2026-12-08（決定 1、15 加註後來多出的閘門入口與 Batch 的路；取捨「預算檢查的介面」那一點加註順序和程式、AD-8 一致；程式總審查 12B-L7、12B-W1）
 - 對應：epics Story 2.2；架構文件 AD-7、AD-8；ADR-0009（模型與閘門的固定步驟、三種並行情境）、ADR-0015（表頭表與候選）、ADR-0029（放行與 LLM 連接）
 
 ## 背景
@@ -63,7 +64,7 @@
 
 ## 決定
 
-1. **表頭表只建表頭（選項 1A）**：`zh_summary`、`classification`、`research_model` 三張表，`HEADER_TABLES` 是工作代碼到表名的唯一對照；每張表有 `(paper_id, lang) WHERE status = 'active'` 的部分唯一索引。閘門在 2.2 只支援這三個有表頭的工作，`merge_judge`、`qa_answer`、`eval_judge` 呼叫閘門會丟 `ValueError`。
+1. **表頭表只建表頭（選項 1A）**：`zh_summary`、`classification`、`research_model` 三張表，`HEADER_TABLES` 是工作代碼到表名的唯一對照；每張表有 `(paper_id, lang) WHERE status = 'active'` 的部分唯一索引。閘門在 2.2 只支援這三個有表頭的工作，`merge_judge`、`qa_answer`、`eval_judge` 呼叫閘門會丟 `ValueError`。**2026-12-08 註**：`run_llm_job` 現在仍只收這三個有表頭的工作；後來另外加了兩個入口：不屬於論文的 `run_paperless_text_job`（`query_translate`，ADR-0068）與問答的 `run_qa_answer_job`（`qa_answer`，ADR-0071）。
 2. **`eval_run_id` 暫不設外鍵**：Epic 8 的 `eval_run` 還不存在；到時補外鍵的遷移。
 3. **`abstract_id` 不設外鍵**：ingest 換摘要時會刪 `paper_abstract` 的列；表頭只記「當時用的是哪一筆」，刪了也要能留下歷史。
 4. **取得執行資格（選項 2B）**：同一個短交易裡 `pg_advisory_xact_lock(run_lock_key(key))`（阻塞，交易結束自動放）→ 有 `active`、平常流程的 `rejected` 或 `running` 就 `SKIPPED` → 新增 `running`（`ON CONFLICT ... DO NOTHING`，部分唯一索引 `WHERE status = 'running' AND eval_run_id IS NULL` 兜底）→ 立刻 commit。鍵是五個欄位（論文、工作、prompt 版本、模型、`input_sha256`）JSON 的 sha256 前 8 bytes，當成有號 64 位元整數（`domain/fingerprints.run_lock_key`）。評估不問 `should_run`、不受索引限制，但同一個 `eval_run_id` 已經有 `running` 時也 `SKIPPED`（見決定 14）。鎖等多久由資料庫的 `statement_timeout` 限制。
@@ -88,7 +89,7 @@
     - 接續的 `GatewayResult.resumed` 是真、`cost_usd` 是 None（這一次沒有新記帳）。接續時再出錯，run 又回到 `llm_result_pending`。
     - 原始回應存成 NULL 不影響接續：接續只讀 `output_text`，不看 `raw_response`。
     - 已經寫了表頭的 pending run（sweep 判定逾時後原本的呼叫才寫成 `superseded`），`ai_results` 在同一個交易把原因改成 `llm_run_expired`，之後不再接續（表頭的 `run_id` 唯一，也不能再寫一列）。
-15. **閘門目前只收互動呼叫（Codex 主審查）**：`config.call_mode` 不是 `interactive` 就丟 `ValueError`，不碰資料庫、不呼叫。Batch 的五折計價、不受 sweep 時限、批次取回後才記帳寫入，留給真正的 Batch Story（spec deferred）；`pricing.llm_call_cost(is_batch=...)`、`derivation_run.call_mode`、`llm_call.is_batch` 保留給它。
+15. **閘門目前只收互動呼叫（Codex 主審查）**：`config.call_mode` 不是 `interactive` 就丟 `ValueError`，不碰資料庫、不呼叫。Batch 的五折計價、不受 sweep 時限、批次取回後才記帳寫入，留給真正的 Batch Story（spec deferred）；`pricing.llm_call_cost(is_batch=...)`、`derivation_run.call_mode`、`llm_call.is_batch` 保留給它。**2026-12-08 註**：`run_llm_job` 仍只收互動呼叫；Batch 後來有自己的路：`services/llm_batches.py` 加上閘門的 `claim_batch_run`、`send_llm_batch`、`import_llm_batch_result`（ADR-0041、ADR-0043）。
 
 ## 理由
 
@@ -111,7 +112,7 @@
 - **sweep 判定逾時的時間差**：預設 900 秒對 180 秒的總時限留了很大的餘裕；代價是真的卡住的 run 最久 15 分鐘＋sweep 間隔後才會被收掉，期間同一份輸入會被 `SKIPPED`。
 - **晚到核對的分類表／情境值清單版本**：`ai_results` 會比對「現在的」版本，但 2.2 的閘門傳的是工作開始時帶進來的版本（2.2 還沒有分類表與情境值清單的設定），所以呼叫期間換版這條路徑還看不出來；2.5／2.6 接上設定時，要改成寫入當下讀設定。
 - **`code_version` 目前分不出版本**：bootstrap 用套件版本（`pyproject.toml` 的 `0.1.0`），每筆都一樣；要記 git commit 得在建映像時寫進環境變數，留給 Kevin 決定。
-- **預算檢查的介面留給 2.3 改**：`budget_allows` 只收工作代碼，而且照 AD-8 的順序在 `should_run` 之前呼叫；已經有結果的工作也會先問一次預算，預算不准時回 `DEFERRED_BUDGET` 而不是 `SKIPPED`。2.3 的 BudgetGuard 要預估費用或預留額度時，簽名與「要不要先問一次 `should_run`」一起在 2.3 決定。
+- **預算檢查的介面留給 2.3 改**：`budget_allows` 只收工作代碼，而且照 AD-8 的順序在 `should_run` 之前呼叫；已經有結果的工作也會先問一次預算，預算不准時回 `DEFERRED_BUDGET` 而不是 `SKIPPED`。2.3 的 BudgetGuard 要預估費用或預留額度時，簽名與「要不要先問一次 `should_run`」一起在 2.3 決定。**2026-12-08 註**：這裡說的順序（預算在鎖內的 `should_run` 之前，前面沒有不上鎖的 `should_run`）和程式、架構文件 AD-8 一致；2.3 決定維持（ADR-0031 決定 5）。和它不一致的是 ADR-0009「閘門」表格的第 0～2 步，已在 0009 表下加註。
 - **標題版與摘要版誰優先沒有定義**：舊 `active` 依 (`paper_id`, `lang`) 換掉，不看 `input_kind`；呼叫端（2.4 起）決定用哪種輸入，同一篇同時跑兩種時後寫入的有效。
 - **測試要暫時換掉登記表**：測試的 prompt 檔都在 tmp 裡，`tests/conftest.py` 每個測試結束都還原 `prompt_hashes` 的兩張表；正式程式不改登記表（架構測試守）。
 - **改 prompt 要改 `.py`**：登記在 domain 模組裡，改 prompt 一定伴隨程式碼變更與 code review；`prompts/README.md` 寫了算雜湊的指令。

@@ -1,0 +1,78 @@
+{
+  "description": "情境 21：as_of 台北 2026-12-15，當年度 2026。misq 出版年 2027（晚一年）3 篇；isr 出版年 2028（晚兩年）2 篇。選 misq、isr：N＝3+2＝5，最早 2027、最晚 2028（用「…以後」那一句）。只選 misq：N＝3，最早與最晚都是 2027（用「出版年是 2027」那一句）。",
+  "params": {
+    "timezone": "Asia/Taipei",
+    "tracking_start_year": 2020,
+    "current_year_cutoff": "07-01",
+    "growth_window_years": 3,
+    "baseline_years": 3,
+    "low_coverage_threshold": 0.5
+  },
+  "journals": [
+    "misq",
+    "isr"
+  ],
+  "rows": [
+    {
+      "journal": "misq",
+      "year": 2026,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2026,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 8
+    },
+    {
+      "journal": "misq",
+      "year": 2027,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 3
+    },
+    {
+      "journal": "isr",
+      "year": 2028,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 2
+    }
+  ],
+  "cases": [
+    {
+      "name": "晚一年 3 篇＋晚兩年 2 篇",
+      "as_of": "2026-12-15T00:00:00Z",
+      "journals": [
+        "misq",
+        "isr"
+      ],
+      "call": "later",
+      "expected": {
+        "count": 5,
+        "earliestYear": 2027,
+        "latestYear": 2028
+      }
+    },
+    {
+      "name": "只有晚一年",
+      "as_of": "2026-12-15T00:00:00Z",
+      "journals": [
+        "misq"
+      ],
+      "call": "later",
+      "expected": {
+        "count": 3,
+        "earliestYear": 2027,
+        "latestYear": 2027
+      }
+    }
+  ]
+}

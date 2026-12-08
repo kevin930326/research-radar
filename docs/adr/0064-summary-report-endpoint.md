@@ -1,6 +1,6 @@
 # ADR-0064：回報中文重點錯誤的端點、說明的規則、標記與管理指令
 
-- 狀態：提議（Story 3.12，等 Kevin 確認）
+- 狀態：已接受（Story 3.12；PR #138 合併；內文列給 Kevin 的事項另計，見索引說明）
 - 日期：2026-11-26
 - 對應：Story 3.12；FR-4、FR-14 附則；AD-10（人工判斷只新增）、AD-26（同一個交易寫稽核）；ADR-0015（有效值 view）、ADR-0055（預期成員標頭）、ADR-0063（修正分類：錯誤的先後、鎖與時間）；EXPERIENCE.md 畫面 8 第 3 點、決定第 95、97、98 項
 - 補 Story 2.7（`judgment_event` 的 `summary_report`／`summary_report_resolution`、`effective_zh_summary.reported_fields`）沒寫到的：成員從哪裡寫、說明怎麼驗、標記給誰看、管理者怎麼處理。

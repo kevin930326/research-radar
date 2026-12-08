@@ -1,7 +1,8 @@
 # ADR-0001：架構風格用「模組化單體＋分層」，只有外部服務做成可替換
 
-- 狀態：提議（等 Kevin 在 PR 確認）
+- 狀態：已接受（PR #17 合併）
 - 日期：2026-11-12
+- 更新：2026-12-08（port 表「現在就有兩個真的來源」過時，就地加註；程式總審查 12B-L4）
 - 對應：`docs/input/design-principles.md` 第 2、3 節；AGENTS.md「還沒有第二種實作之前，不建立 interface 或 factory」；PRD NFR-6、NFR-11；架構文件 AD-1、AD-2
 
 ## 背景
@@ -45,7 +46,7 @@ port 寫在 `radar/ports.py`，用 Python 的 `Protocol`（只描述「要有哪
 
 | port | 為什麼現在就建 |
 |---|---|
-| `PaperSource`（論文來源） | 現在就有兩個真的來源：OpenAlex 與 Crossref |
+| `PaperSource`（論文來源） | 現在就有兩個真的來源：OpenAlex 與 Crossref。**2026-12-08 註**：現在只有 OpenAlex 一個實作（`radar/adapters/openalex`）；Crossref 排在 Story 6.4（上傳的 PDF 補書目時依序查資料庫、OpenAlex、Crossref），還沒做 |
 | `LlmProvider` | 設計原則文件點名；換模型供應商是預期中的事（情境 C2），本機模型排在 Should |
 | `EmbeddingProvider` | 設計原則文件點名；雲端（Workers AI）與本機算的向量要並存（ARCH-13） |
 | `ObjectStore`（物件儲存） | **例外**，理由見下面 |

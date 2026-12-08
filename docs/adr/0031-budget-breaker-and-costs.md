@@ -1,7 +1,8 @@
 # ADR-0031：預算熔斷、功能預算與 `radar costs`
 
-- 狀態：提議
+- 狀態：已接受（PR #56 合併；內文列給 Kevin 的事項另計，見索引說明）
 - 日期：2026-11-15
+- 更新：2026-12-08（決定 1 的工作數、決定 13 與取捨「還沒有正式呼叫端」過時，就地加註；程式總審查 12B-L8）
 - 對應：epics Story 2.3；PRD NFR-3；架構文件 AD-8；ADR-0009（閘門第 2 步 BudgetGuard、「呼叫前看帳本」的取捨）、ADR-0030（帳本、「預算檢查的介面留給 2.3 改」）
 
 ## 背景
@@ -44,7 +45,7 @@
 
 ## 決定
 
-1. **功能預算留 `null`（選項 1B）**：`config/budget.yaml` 有 `workspace_limit_usd: "70"`、`monthly_breaker_usd: "50"`、`task_budgets_usd`（六個工作全列，值都是 `null`）。金額寫成字串、單位美元，讀取時驗證（重用 `domain/pricing.py` 的字串金額驗證，不收 float、負數、非數字）；缺鍵、多鍵、少列或多列工作、熔斷線不低於 workspace 上限，都在讀取時丟 `ConfigError`（「檔名：欄位路徑：原因」）。程式不會去改 Anthropic 那邊的 workspace 上限，`workspace_limit_usd` 只用來確認熔斷線比它低。
+1. **功能預算留 `null`（選項 1B）**：`config/budget.yaml` 有 `workspace_limit_usd: "70"`、`monthly_breaker_usd: "50"`、`task_budgets_usd`（六個工作全列，值都是 `null`）。**2026-12-08 註**：現在是七個工作：2026-12-02 加了 `query_translate`，值是 `"1"`（每月 1 美元，Kevin 2026-12-01 選 K-C 甲，ADR-0068）；清單照舊要和工作代碼一一對應，少列、多列都丟錯。金額寫成字串、單位美元，讀取時驗證（重用 `domain/pricing.py` 的字串金額驗證，不收 float、負數、非數字）；缺鍵、多鍵、少列或多列工作、熔斷線不低於 workspace 上限，都在讀取時丟 `ConfigError`（「檔名：欄位路徑：原因」）。程式不會去改 Anthropic 那邊的 workspace 上限，`workspace_limit_usd` 只用來確認熔斷線比它低。
 2. **月份與時鐘**：「本月」是台北時間（`Asia/Taipei`）的 [當月 1 日 00:00, 下月 1 日 00:00)，由 `domain/budget.month_window(now)` 算；時鐘由呼叫端注入（`BudgetGuard(clock=...)`、`get_budget_status(now=...)`、CLI 的 `_utc_now`），不帶時區的時間丟 `ValueError`。帳本以 `llm_call.created_at`（寫入交易的 `now()`）為準，依 `derivation_run.task` 加總，含評估與 Batch。
 3. **到達即擋**：本月合計 ≥ 熔斷線 → 全部工作不准；某工作本月花費 ≥ 它的功能預算 → 只有那個工作不准；`null` 表示沒有個別上限。
 4. **只檢索是算出來的（選項 2B）**：`BudgetStatus.retrieval_only`＝`qa_answer` 不准。不存開關；下個月一到加總歸零，自然恢復。Epic 5 的問答用 `services/budget.get_budget_status` 讀它。
@@ -67,7 +68,7 @@
 10. **`radar costs`**：只讀資料庫；印本月（台北時間）依工作代碼分的費用、各工作的功能預算與是否可呼叫、合計、熔斷線、離熔斷線還有多少、是否只檢索。金額固定 4 位小數（四捨五入，half-up）、單位美元。設定錯或讀不到資料庫退出碼 1，資料庫錯誤只印類別，不印連線字串。
 11. **預算不准時仍接續已付費的 run**：同一組鍵有 `llm_result_pending`（帳已記、只差寫結果）而且存了輸出的 run 時，預算不准也照樣接續第 8、9 步：錢已經花了，接續不呼叫模型、不再記帳。這時 `_acquire(resume_only=True)` 只接續、永遠不新增 run；沒有可接續的就回 `DEFERRED_BUDGET`。
 12. **預算檢查本身失敗時 fail closed**：第 2 步讀帳本出資料庫錯誤，或時鐘回了沒有時區的時間，例外原樣丟出 `run_llm_job`：不呼叫模型，也不當成 `DEFERRED_BUDGET`，由工作層重試。
-13. **第一個正式呼叫端怎麼接**：目前 `radar/` 裡還沒有正式程式呼叫閘門。第一個（2.9／2.10）在啟動時讀 `budget.yaml`（`load_budget_config`），傳 `BudgetGuard(...)`。大量呼叫的（每週更新）在迴圈前先用 `get_budget_status` 查一次，已熔斷就整批不跑，免得每篇論文各做一次加總、各記一筆警告。
+13. **第一個正式呼叫端怎麼接**：目前 `radar/` 裡還沒有正式程式呼叫閘門。第一個（2.9／2.10）在啟動時讀 `budget.yaml`（`load_budget_config`），傳 `BudgetGuard(...)`。大量呼叫的（每週更新）在迴圈前先用 `get_budget_status` 查一次，已熔斷就整批不跑，免得每篇論文各做一次加總、各記一筆警告。**2026-12-08 註**：已經有正式呼叫端：中文重點、分類、研究模型、重跑拒收、查詢翻譯、問答的 services 都傳 `BudgetGuard(...)`（`tests/arch/test_budget_guard_wiring.py` 等架構測試守）；Batch 的規劃讀 `get_budget_status`／`read_budget_status` 並預留額度（ADR-0041）。
 14. **金額 `"0"` 是合法值**：`monthly_breaker_usd: "0"` 表示全部停；某個功能預算寫 `"0"` 表示只停那個工作（`config/budget.yaml` 的註解有寫）。
 15. **交給 2.9 的 Batch 預留**：Batch 送出時帳還沒記（結果回來匯入時才記），一整批可能超過熔斷線。2.9 在送出前要先預估整批費用、和 `BudgetStatus.remaining_usd` 比較，這一條留給 2.9 決定做法。
 
@@ -87,7 +88,7 @@
   - 如果是 **400**（額度用完的錯誤我們理解是 400 `invalid_request_error`，但沒有用真的 key 驗證）→ `LlmInvalidRequestError`（`llm_invalid_request`）→ 閘門照拒收處理：錯誤回應沒有用量就不記帳，`ai_results` 寫 `rejected`（原因 `llm_invalid_request`）。之後 `should_run` 會一直跳過同一組鍵，**月份過了也不會自動重跑**，只能用 `radar runs retry`（ADR-0015，還沒做）要求重跑。
   - 如果是 **429** → `LlmRateLimitedError`：adapter 用 stamina 重試（SDK 自己的重試關掉，`max_retries=0`），最多 `RADAR_ANTHROPIC_ATTEMPTS` 次；對方的 `Retry-After` 超過 `RADAR_ANTHROPIC_RETRY_AFTER_MAX` 就不重試、直接丟出。還是失敗就回 `TRANSIENT_FAILURE`、run 記 `llm_rate_limited`，由工作層之後重試；UTC 月份一到就恢復。
   - **排程的每週更新會落在這個窗口**：`deploy/crontab` 的每週更新在台北時間每週一 03:00。某個月的 1 日是週一時（大約每 7 個月一次），它就在 Anthropic 還在上個月的那 8 小時裡跑。上個月熔斷後，這個月第一次觸發要補跑一堆被 `DEFERRED_BUDGET` 擋下的工作，多半就是這一次每週更新，正好是最容易超過 20 美元的情況。這是排程自動跑，沒有人能「等 08:00 之後再跑」。Anthropic 一回 400，每篇被拒的論文都會變成永久 `rejected`，而 `radar runs retry` 還沒做，只能動資料庫才救得回來。主機時區（3.19 定案）只影響 crontab 怎麼寫：每週更新只要排在台北週一 08:00 以前，就會碰到。
-  - **處理指定交給 2.9**（每週更新接上 AI 的 Story），可行做法：(a) 2.9 在迴圈前用 `get_budget_status` 查預算時，順便判斷現在是台北每月 1 日 08:00 以前，就整批延後；(b) `BudgetGuard` 另外加總 UTC 月份的帳，接近 `workspace_limit_usd` 時也不准；(c) adapter 依錯誤內容把「額度用完」的 400 歸成暫時錯誤（和 2.2 延後的「400 一律當拒收」是同一件事）。在 2.9 之前沒有正式程式呼叫閘門，所以還不會發生；手動補跑大批工作時，可以等台北時間 1 日 08:00 之後。
+  - **處理指定交給 2.9**（每週更新接上 AI 的 Story），可行做法：(a) 2.9 在迴圈前用 `get_budget_status` 查預算時，順便判斷現在是台北每月 1 日 08:00 以前，就整批延後；(b) `BudgetGuard` 另外加總 UTC 月份的帳，接近 `workspace_limit_usd` 時也不准；(c) adapter 依錯誤內容把「額度用完」的 400 歸成暫時錯誤（和 2.2 延後的「400 一律當拒收」是同一件事）。在 2.9 之前沒有正式程式呼叫閘門，所以還不會發生；手動補跑大批工作時，可以等台北時間 1 日 08:00 之後。**2026-12-08 註**：2.9 已經接手，月初窗口的處理見 ADR-0041。
 - **付了錢卻沒記帳時超支沒有上限**：記帳失敗、逾時或斷線、行程被殺、adapter 丟非預期的例外，見決定 6 的適用條件第 1 條；只靠 Anthropic 的 workspace 上限擋。
 - **交給 2.4：prompt 的 `max_tokens` 要和逾時搭得上**：呼叫不串流，`RADAR_ANTHROPIC_TIMEOUT`（預設 60 秒）內要生完 `max_tokens` 那麼多的輸出，不然長輸出會每次逾時、可能每次付費卻沒記帳（見決定 6 的適用條件第 1 條）。2.4 放第一個正式 prompt（`zh_summary`）時，`max_tokens` 要依實際輸出長度設，並確認在逾時內生得完（或改用串流）。
 - **Batch 整批的超支還沒擋**：在 2.9 之前沒有 Batch 送出的程式，不會發生。
