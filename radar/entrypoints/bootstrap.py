@@ -101,6 +101,7 @@ def build_migration_runner(
         settings.migration_database_url.get_secret_value(),
         scripts,
         connect_timeout=settings.database_connect_timeout,
+        lock_timeout=settings.migration_lock_timeout,
     )
 
 

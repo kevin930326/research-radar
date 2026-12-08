@@ -87,6 +87,7 @@ def run_from_alembic_command() -> None:
     engine = create_migration_engine(
         settings.migration_database_url.get_secret_value(),
         connect_timeout=settings.database_connect_timeout,
+        lock_timeout=settings.migration_lock_timeout,
     )
     try:
         with engine.connect() as connection:

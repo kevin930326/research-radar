@@ -119,8 +119,8 @@ Story 1.1 只有一個超級使用者 `radar`，`/readyz` 只看資料庫連不�
 ### 決定
 
 1. **角色檢查每次遷移都跑**：`migrations/env.py` 在交易開始後、讀目前版本之前檢查（條件是 `radar/repo/migrations.py` 的 `RUNS_AS_OWNER_ROLE_SQL`）；條件是「目前使用者（`current_user`）就是 `radar_owner`、是這個資料庫的擁有者、不是超級使用者」，不符就丟 `DatabaseRequirementsError`、整個退回，`radar migrate` 照決定第 2 點印原因。0001 讀功能時的同一項改用同一段條件。不寫新遷移。
-2. **等鎖上限**：`create_migration_engine` 的連線設 `lock_timeout`，預設 5 秒（`DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS`）。等資料表的鎖或遷移鎖超過上限，PostgreSQL 回 `lock_not_available`（SQLSTATE 55P03），整個交易退回、版本不變；`radar migrate` 照決定第 2 點只印錯誤類別，不印連線字串。不設 `statement_timeout` 的原則不變：拿到鎖之後跑多久都可以。
-3. **遷移鎖**：env.py 在角色檢查之後拿交易級獨佔 advisory lock（鍵是 `named_lock_key("migrations")`），拿到才讀目前版本。第二個遷移排在後面，等第一個 commit 後讀到最新版本就什麼都不做、正常結束；第一個跑超過等鎖上限的話，第二個以等鎖逾時失敗、整個退回。
+2. **等鎖上限**：`create_migration_engine` 的連線設 `lock_timeout`，預設 5 秒，可用 `RADAR_MIGRATION_LOCK_TIMEOUT`（1～600 秒）調整，`radar migrate` 與 alembic 指令都讀它。等資料表的鎖或遷移鎖超過上限，PostgreSQL 回 `lock_not_available`（SQLSTATE 55P03），`upgrade_to_head` 轉成 `MigrationLockTimeoutError`，整個交易退回、版本不變；`radar migrate` 印「遷移等不到鎖（有別人拿著鎖）」與秒數，不印連線字串。不設 `statement_timeout` 的原則不變：拿到鎖之後跑多久都可以。
+3. **遷移鎖**：env.py 在角色檢查之後拿交易級獨佔 advisory lock（鍵是 `named_lock_key("migrations")`），拿到才讀目前版本。第二個遷移排在後面，等第一個 commit 後讀到最新版本就什麼都不做、正常結束；第一個跑超過等鎖上限的話，第二個以「有別人拿著鎖」失敗、整個退回。
 
 ### 理由
 

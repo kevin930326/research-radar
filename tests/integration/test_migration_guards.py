@@ -22,9 +22,8 @@ from pathlib import Path
 import psycopg
 import pytest
 from psycopg import sql
-from sqlalchemy.exc import OperationalError
 
-from radar.domain.database_requirements import DatabaseRequirementsError
+from radar.domain.database_requirements import DatabaseRequirementsError, MigrationLockTimeoutError
 from radar.domain.settings import DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS
 from radar.repo.migrations import MigrationScripts, create_migration_engine, upgrade_to_head
 from tests.database import (
@@ -180,9 +179,8 @@ def test_migration_gives_up_when_another_connection_holds_a_lock(
     assert not still_waiting, "另一條連線拿著鎖時，遷移一直在等"
     assert len(outcome) == 1
     error = outcome[0]
-    # 等鎖超過上限：PostgreSQL 的 lock_not_available（psycopg 的 LockNotAvailable）。
-    assert isinstance(error, OperationalError), error
-    assert getattr(error.orig, "sqlstate", None) == "55P03", error
+    assert isinstance(error, MigrationLockTimeoutError), error
+    assert "有別的連線拿著" in str(error)
     assert fresh_database.revisions() == {HEAD}
     with psycopg.connect(fresh_database.admin_url, autocommit=True) as connection:
         column = connection.execute(
@@ -190,6 +188,35 @@ def test_migration_gives_up_when_another_connection_holds_a_lock(
             " WHERE table_name = 'paper' AND column_name = 'guard_probe'"
         ).fetchone()
     assert column is None
+
+
+def test_radar_migrate_says_someone_holds_the_lock(
+    fresh_database: TestDatabase, tmp_path: Path
+) -> None:
+    migrate(fresh_database)
+    _scripts_with_next(tmp_path, ALTER_PAPER)
+    (tmp_path / "prompts").symlink_to(ROOT / "prompts", target_is_directory=True)
+
+    with fresh_database.connect(APP_ROLE, autocommit=False) as holder:
+        holder.execute("SELECT count(*) FROM paper").fetchone()
+        # 設定調成 2 秒：訊息裡的秒數證明 RADAR_MIGRATION_LOCK_TIMEOUT 有一路傳到連線。
+        process = _start_migrate(
+            tmp_path, fresh_database.owner_url, extra_env={"RADAR_MIGRATION_LOCK_TIMEOUT": "2"}
+        )
+        try:
+            out, err = process.communicate(timeout=CONDITION_DEADLINE_SECONDS)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        holder.rollback()
+
+    assert process.returncode == 1, out + err
+    assert "有別人拿著鎖" in err
+    assert "等鎖超過 2 秒" in err
+    assert "radar_owner@" not in out + err
+    assert "127.0.0.1" not in out + err
+    assert fresh_database.revisions() == {HEAD}
 
 
 # --- 03-M1：遷移鎖 ------------------------------------------------------------------------
@@ -213,7 +240,9 @@ def upgrade() -> None:
 """
 
 
-def _start_migrate(workdir: Path, url: str) -> subprocess.Popen[str]:
+def _start_migrate(
+    workdir: Path, url: str, *, extra_env: dict[str, str] | None = None
+) -> subprocess.Popen[str]:
     return subprocess.Popen(
         [str(BIN / "radar"), "migrate"],
         cwd=workdir,
@@ -222,6 +251,7 @@ def _start_migrate(workdir: Path, url: str) -> subprocess.Popen[str]:
             "PYTHONUNBUFFERED": "1",
             "RADAR_MIGRATION_DATABASE_URL": url,
             "RADAR_CONFIG_DIR": str(ROOT / "config"),
+            **(extra_env or {}),
         },
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

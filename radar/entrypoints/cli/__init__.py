@@ -66,7 +66,7 @@ from radar.domain.annotations import (
 from radar.domain.budget import format_usd, render_cost_report
 from radar.domain.coverage import render_coverage_report
 from radar.domain.cube import UnknownJournalError
-from radar.domain.database_requirements import DatabaseRequirementsError
+from radar.domain.database_requirements import DatabaseRequirementsError, MigrationLockTimeoutError
 from radar.domain.embeddings import (
     EmbeddingConfigurationError,
     render_backfill_report,
@@ -262,6 +262,9 @@ def migrate() -> None:
     except DatabaseRequirementsError as exc:
         log.error("資料庫不符合需求，遷移已整個退回", problems=exc.problems)
         _fail("資料庫不符合需求，遷移已整個退回：", exc.problems)
+    except MigrationLockTimeoutError as exc:
+        log.error("遷移等不到鎖，已整個退回", lock_timeout=exc.lock_timeout)
+        _fail("遷移等不到鎖（有別人拿著鎖），已整個退回：", [str(exc)])
     except MigrationsNotFoundError:
         log.error("找不到遷移檔（工作目錄下的 migrations/）")
         _fail("找不到遷移檔：請在有 migrations/ 的目錄執行", [])

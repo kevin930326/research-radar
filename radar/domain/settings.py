@@ -299,6 +299,10 @@ class MigrationSettings(BaseModel):
     # 擁有者角色（radar_owner）的連線字串，環境變數 `RADAR_MIGRATION_DATABASE_URL`（AD-17）。
     migration_database_url: SecretStr = Field(min_length=1)
     database_connect_timeout: int = Field(default=3, ge=2, le=60)
+    # 遷移等鎖的上限（秒），環境變數 `RADAR_MIGRATION_LOCK_TIMEOUT`（03-H2）。
+    migration_lock_timeout: int = Field(
+        default=DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS, ge=1, le=600
+    )
 
     @field_validator("migration_database_url")
     @classmethod

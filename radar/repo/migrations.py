@@ -19,9 +19,15 @@ from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import Connection, Engine, create_engine, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool
 
-from radar.domain.database_requirements import APP_ROLE, OWNER_ROLE, DatabaseFeatures
+from radar.domain.database_requirements import (
+    APP_ROLE,
+    OWNER_ROLE,
+    DatabaseFeatures,
+    MigrationLockTimeoutError,
+)
 from radar.domain.fingerprints import named_lock_key
 from radar.domain.schema import SchemaState, classify_schema
 from radar.domain.settings import DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS
@@ -34,6 +40,9 @@ QUEUE_TABLE_PREFIX = "procrastinate_"
 # 遷移鎖（03-M1）：每次遷移的交易一開始拿這把交易級獨佔 advisory lock，拿到才讀目前版本。
 # 兩個遷移同時跑時，第二個等第一個 commit 後才讀版本，讀到最新就什麼都不做；交易結束自動放掉。
 MIGRATION_LOCK_KEY: Final = named_lock_key("migrations")
+
+# PostgreSQL 的 lock_not_available：等鎖超過 lock_timeout。
+_LOCK_NOT_AVAILABLE = "55P03"
 
 # 「目前使用者就是擁有者角色、是這個資料庫的擁有者、不是超級使用者」（03-H1），參數 `:owner_role`。
 # 只看「是不是資料庫擁有者」不夠：資料庫建成歸 radar_app 時，radar_app 也會通過。
@@ -169,8 +178,8 @@ def upgrade_to_head(
 
     Raises:
         DatabaseRequirementsError: 角色不對，或資料庫缺少需要的功能。
-        SQLAlchemyError: 連不上、執行失敗，或等鎖超過 `lock_timeout` 秒（`OperationalError`，
-            底層是 psycopg 的 `LockNotAvailable`）。
+        MigrationLockTimeoutError: 等鎖超過 `lock_timeout` 秒。
+        SQLAlchemyError: 連不上或執行失敗。
     """
     engine = create_migration_engine(
         url, connect_timeout=connect_timeout, lock_timeout=lock_timeout
@@ -181,5 +190,9 @@ def upgrade_to_head(
             config.attributes["connection"] = connection
             command.upgrade(config, "head")
             return frozenset(MigrationContext.configure(connection).get_current_heads())
+    except OperationalError as exc:
+        if getattr(exc.orig, "sqlstate", None) == _LOCK_NOT_AVAILABLE:
+            raise MigrationLockTimeoutError(lock_timeout) from exc
+        raise
     finally:
         engine.dispose()
