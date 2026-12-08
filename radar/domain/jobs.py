@@ -41,12 +41,16 @@ class JobSpec:
 
     `lock`：排入時帶的佇列鎖（帶同一把鎖的工作同時只跑一個），沒有是 None。`pdf` 佇列的工作
     不能另設，一律用 `PDF_LOCK`（由 `adapters/jobs.defer_job` 帶上）。
+
+    `retry_when_stalled`：worker 不在了（被砍、重開）而停在「執行中」時，sweep 要不要把它改回排隊。
+    False 的工作改成 failed、不再排（例如每晚備份：寧可少一晚，也不要在記憶體不夠時一直重跑）。
     """
 
     name: str
     queue: Queue
     schedule: str | None = None
     lock: str | None = None
+    retry_when_stalled: bool = True
 
     def __post_init__(self) -> None:
         if not _JOB_NAME.fullmatch(self.name):
@@ -107,6 +111,18 @@ POLL_BATCHES = JobSpec("poll_batches", Queue.AI, schedule="poll-batches", lock="
 # `demo_export` 這把鎖，同時只跑一個。
 RUN_DEMO_EXPORT = JobSpec("run_demo_export", Queue.MAINTENANCE, lock="demo_export")
 
+# 每晚備份（Story 7.5 拆出的那一段、ADR-0051、ADR-0072）：cron 每天台北 02:00 排入
+# `backup_database`，做 `radar backup` 的預設模式（含成員資料，不是 `--shared-only`），
+# 加密串流上傳到物件儲存的 `backup/`，成功才送 `backup` 心跳。帶 `backup` 這把鎖，同時只跑一個；
+# 不重試（工作失敗與 worker 不在了都不重跑，等下一晚、由心跳的「該報到沒報到」通知 Kevin）。
+BACKUP_DATABASE = JobSpec(
+    "backup_database",
+    Queue.MAINTENANCE,
+    schedule="backup",
+    lock="backup",
+    retry_when_stalled=False,
+)
+
 JOBS: tuple[JobSpec, ...] = (
     SWEEP,
     WEEKLY_UPDATE,
@@ -116,7 +132,14 @@ JOBS: tuple[JobSpec, ...] = (
     SUBMIT_LLM_BATCH,
     POLL_BATCHES,
     RUN_DEMO_EXPORT,
+    BACKUP_DATABASE,
 )
+
+
+def jobs_never_retried_when_stalled() -> frozenset[str]:
+    """worker 不在了也不重排的工作名稱（`retry_when_stalled` 是 False 的；sweep 改成 failed）。"""
+    return frozenset(job.name for job in JOBS if not job.retry_when_stalled)
+
 
 # 排入一個工作：（工作, 參數）→ True＝新排入；False＝同一件事已經在排隊，沒有再排一筆。
 # 參數只有 ID（名稱 `*_id`、值是 UUID）。

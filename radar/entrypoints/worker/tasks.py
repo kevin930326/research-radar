@@ -16,6 +16,7 @@ import procrastinate
 from radar.adapters.jobs import register_job
 from radar.config import (
     ConfigError,
+    env_name,
     load_budget_config,
     load_context_values,
     load_domain_config,
@@ -27,9 +28,11 @@ from radar.config import (
     load_zh_summary_rules,
 )
 from radar.domain.ai_outputs import CallMode
+from radar.domain.backup import BackupError, BackupMode
 from radar.domain.contracts import build_trend_params
 from radar.domain.demo_export import DemoExportFailure
 from radar.domain.jobs import (
+    BACKUP_DATABASE,
     EMBED_PAPERS,
     PLAN_LLM_BATCHES,
     POLL_BATCHES,
@@ -45,6 +48,7 @@ from radar.domain.sweep import SWEEP_REGISTRY
 from radar.domain.viewer import SystemViewer
 from radar.entrypoints.bootstrap import (
     WorkerParts,
+    build_backup_tools,
     build_embedding_provider,
     build_gateway_config,
     build_llm_provider,
@@ -53,6 +57,7 @@ from radar.entrypoints.bootstrap import (
     code_version,
 )
 from radar.ports import LlmProvider
+from radar.services.backup import run_backup
 from radar.services.demo_export import DemoExportSetup, fail_demo_export, run_demo_export
 from radar.services.embeddings import embed_papers
 from radar.services.llm_batches import (
@@ -62,7 +67,7 @@ from radar.services.llm_batches import (
     submit_llm_batch,
 )
 from radar.services.llm_gateway import expire_stale_runs
-from radar.services.scheduled import run_checked_scheduled_job
+from radar.services.scheduled import run_checked_scheduled_job, run_scheduled_job
 from radar.services.sweep import sweep
 from radar.services.weekly_update import (
     WeeklyFetchSetup,
@@ -87,6 +92,15 @@ class DemoExportJobError(Exception):
     def __init__(self, error_type: str) -> None:
         self.error_type = error_type
         super().__init__(f"示範站匯出失敗（{error_type}）")
+
+
+class BackupJobError(Exception):
+    """每晚備份失敗（`BackupError`、`ConfigError` 以外的錯誤）。訊息只有原本的錯誤類別：資料庫或
+    物件儲存的錯誤訊息可能帶主機、帳號或端點網址；不串原例外，理由同 `AdapterSetupError`。"""
+
+    def __init__(self, error_type: str) -> None:
+        self.error_type = error_type
+        super().__init__(f"每晚備份失敗（{error_type}）")
 
 
 class AdapterSetupError(Exception):
@@ -265,6 +279,53 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
                 parts.send_heartbeat,
             )
 
+    def backup_database_job() -> None:
+        # 每晚備份（ADR-0072）：cron 每天台北 02:00 排入。做的就是 `radar backup` 的預設模式（含成員
+        # 資料、不是 --shared-only），用應用程式角色（DATABASE_URL，ADR-0051 決定 1）；pg_dump → age
+        # → 物件儲存的 backup/ 全程串流，不把備份放進記憶體或暫存檔。上傳完成才送 backup 心跳；任何
+        # 失敗都不送（Kevin 因此收到「該報到沒報到」），也不重試（見登記處）。
+        recipient = settings.backup_age_recipient
+        if recipient is None:
+            raise ConfigError(
+                [
+                    f"沒有設定 {env_name('backup_age_recipient')}（age 公鑰），沒有備份；"
+                    "不會改成不加密的備份"
+                ]
+            )
+        error_type: str | None = None
+        try:
+            store = build_object_store(settings)
+            pg_dump_version, start_dump = build_backup_tools(settings)
+        except ConfigError:
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if error_type is not None:
+            # 在 except 外面丟，不串原例外（見 AdapterSetupError）。
+            raise AdapterSetupError(error_type)
+        try:
+            run_scheduled_job(
+                BACKUP_DATABASE.check,
+                partial(
+                    run_backup,
+                    parts.database,
+                    store,
+                    mode=BackupMode.FULL,
+                    recipient=recipient,
+                    pg_dump_version=pg_dump_version,
+                    start_dump=start_dump,
+                    now=lambda: datetime.now(UTC),
+                ),
+                parts.send_heartbeat,
+            )
+        except BackupError, ConfigError:
+            # 訊息是給 Kevin 看的固定句子（工具的輸出已去掉連線資訊），原樣往上丟。
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if error_type is not None:
+            raise BackupJobError(error_type)
+
     def run_demo_export_job(demo_export_id: uuid.UUID) -> None:
         # 示範站匯出（Story 3.7、ADR-0061）：只寫 RADAR_DEMO_EXPORT_DIR/preview/。現在只有 sweep
         # 補排停在 queued／running 的那一筆。沒設資料夾、或開了 RADAR_DEMO_PUBLISH（正式發佈還沒
@@ -362,6 +423,16 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
     # 查結果不做工作層的重試：下一次 cron（15 分鐘後）接著做，匯入是冪等的。
     register_job(
         app, POLL_BATCHES, poll_batches_job, max_retries=0, retry_wait=settings.job_retry_wait
+    )
+    # 每晚備份不做工作層的重試（ADR-0072）：寧可少一晚，也不要在半夜一直重跑把主機記憶體吃光；
+    # worker 在備份途中不在了也一樣（sweep 照 JobSpec.retry_when_stalled 改成 failed、不重排）。
+    # 下一晚的 cron 會再排一次；沒送出的心跳會通知 Kevin。
+    register_job(
+        app,
+        BACKUP_DATABASE,
+        backup_database_job,
+        max_retries=0,
+        retry_wait=settings.job_retry_wait,
     )
     # 示範站匯出不做工作層的重試：失敗時那一筆已經記成 failed，再跑一次要重新排一筆（自我檢查沒過
     # 重跑也一樣）。

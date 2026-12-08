@@ -4,6 +4,8 @@
 #   不在這裡直接跑工作，也不用 Procrastinate 的週期任務。之後搬到 K8s 時，每一行改成一個 CronJob。
 # - 新增排程的 Story：在 radar/domain/jobs.py 的 JOBS 給工作一個排程名稱，在這裡加一行，
 #   並在設定加這個排程的心跳網址（RADAR_HEARTBEAT_URL_<排程名稱>）。架構測試檢查這裡與 JOBS 一一對應。
+#   試用主機上每個排程的心跳網址都是必填（deploy/release.sh 的 REQUIRED_NAMES、trial.env.example，
+#   ADR-0072）：排程沒跑、跑失敗時 Healthchecks.io 才會通知 Kevin。
 # - 有固定時刻的排程要寫明時區。cron 用主機的時區解讀時間欄位。
 # - 試用主機的部署目錄是 /opt/research-radar（compose 檔放成 /opt/research-radar/compose.yaml；
 #   Story 3.19、ADR-0070）。安裝方式見 docs/deploy/trial-host.md 第 10 步；路徑改了整份一起改。
@@ -16,3 +18,6 @@
 0 19 * * 0 docker compose --project-directory /opt/research-radar exec -T worker radar enqueue weekly-update
 # Batch 結果（poll-batches，Story 2.11）：每 15 分鐘查一次供應商的批次、匯入已結束的。
 */15 * * * * docker compose --project-directory /opt/research-radar exec -T worker radar enqueue poll-batches
+# 每晚備份（backup，ADR-0072）：主機時區是 UTC 時＝台北時間每天 02:00（UTC 前一天 18:00）。
+# 和每週更新（台北週一 03:00）錯開一小時。做的是 radar backup 的預設模式（含成員資料）。
+0 18 * * * docker compose --project-directory /opt/research-radar exec -T worker radar enqueue backup

@@ -3,9 +3,9 @@
 #
 #   cd /opt/research-radar && ./release.sh <40 碼的 commit SHA>
 #
-# 步驟：檢查檔案與必填的設定 → 拉這個 SHA 的映像 → 確認 db 健康 → radar migrate（擁有者角色）→
-# 把 SHA 寫進 .env → 用這個 SHA 重啟 api、worker、cloudflared → 等 /readyz、worker、Tunnel 都就緒，
-# 並確認跑的是這個 SHA 的映像。
+# 步驟：檢查檔案與必填的設定 → 拉這個 SHA 的映像 → 確認 db 映像的 PostgreSQL 大版本沒變、db 健康
+# → 停 worker、radar migrate（擁有者角色）→ 把 SHA 寫進 .env → 用這個 SHA 重啟 api、worker、
+# cloudflared → 等 /readyz、worker、Tunnel 都就緒，並確認跑的是這個 SHA 的映像。
 #
 # - 任何一步失敗就停下，印出停在哪一步。不自動退回資料庫，也不自動退回程式（退回方式見
 #   docs/deploy/trial-host.md「退回上一版」）。
@@ -13,7 +13,11 @@
 # - 擁有者的連線字串只從 .env.migrate 當文字讀進一個子 shell（不執行那個檔，讀之前先清掉外層同名的變數），用
 #   `-e RADAR_MIGRATION_DATABASE_URL`（只寫名稱）傳進執行 radar migrate 的那一次容器：不進長駐的
 #   容器、不出現在指令列、不印出來。
-# - 映像的標籤只在 migrate 成功之後才寫進 .env；在那之前失敗，現在跑著的服務與 .env 都不動。
+# - 映像的標籤只在 migrate 成功之後才寫進 .env；在那之前失敗，.env 不動。
+# - db 的映像換了 PostgreSQL 大版本（或讀不出大版本）就在動任何容器之前停下：新大版本的映像讀不了
+#   舊大版本的資料目錄，db 會起不來（ADR-0072；換大版本照 docs/deploy/db-major-upgrade.md）。
+# - 遷移前先停 worker（舊版的程式不在遷移途中讀寫）；遷移失敗時把同一個 worker 容器（舊版本）開回來。
+#   遷移是單一交易，失敗時結構沒變，舊版 worker 可以照常跑（ADR-0072）。
 # -E：函式與子 shell 裡的失敗也會觸發下面的 ERR 處理。
 set -Eeuo pipefail
 
@@ -24,9 +28,10 @@ STEP="開始之前"
 previous_tag=""
 tmp_env=""
 # 每個秘密檔一定要有、而且不能是空值的變數（「檔名:名稱 名稱…」；只檢查名稱與有沒有值，不印值）。
+# 四個排程的心跳網址也是必填（ADR-0072）：排程沒跑或跑失敗時，監看服務才會通知。
 REQUIRED_NAMES=(
   ".env.db:POSTGRES_PASSWORD RADAR_OWNER_PASSWORD RADAR_APP_PASSWORD"
-  ".env.radar:DATABASE_URL RADAR_ADMIN_EMAIL RADAR_ACCESS_TEAM_DOMAIN RADAR_ACCESS_AUDIENCE RADAR_SITE_ORIGIN"
+  ".env.radar:DATABASE_URL RADAR_ADMIN_EMAIL RADAR_ACCESS_TEAM_DOMAIN RADAR_ACCESS_AUDIENCE RADAR_SITE_ORIGIN RADAR_HEARTBEAT_URL_SWEEP RADAR_HEARTBEAT_URL_WEEKLY_UPDATE RADAR_HEARTBEAT_URL_POLL_BATCHES RADAR_HEARTBEAT_URL_BACKUP"
   ".env.cloudflared:TUNNEL_TOKEN"
   ".env.migrate:RADAR_MIGRATION_DATABASE_URL"
 )
@@ -78,6 +83,21 @@ compose_new() {
   RADAR_IMAGE_TAG="${SHA}" compose "$@"
 }
 
+# 上一版的標籤（遷移失敗、把舊版 worker 開回來時用）。
+compose_old() {
+  RADAR_IMAGE_TAG="${previous_tag}" compose "$@"
+}
+
+# 從映像名稱讀 PostgreSQL 的大版本：pgvector 的映像（pgvector/pgvector:<版本>-pg18-trixie）或官方
+# 映像（postgres:18…）。讀不出就印空字串。
+postgres_major() {
+  if [[ "$1" =~ :[^/]*-pg([0-9]+)(-|$) ]]; then
+    echo "${BASH_REMATCH[1]}"
+  elif [[ "$1" =~ (^|/)postgres:([0-9]+)([.-]|$) ]]; then
+    echo "${BASH_REMATCH[2]}"
+  fi
+}
+
 step "第 1 步：檢查部署目錄的檔案與必填的設定"
 [[ -f compose.yaml ]] || stop_here "找不到 ${DEPLOY_DIR}/compose.yaml"
 # db 第一次初始化要掛的四個檔（少了 Docker 會建成空資料夾，留下半成品的資料庫）。
@@ -117,11 +137,30 @@ echo "這次的版本：${SHA}"
 step "第 2 步：拉映像 ${IMAGE_REPOSITORY}:${SHA}（與 cloudflared 的映像）"
 compose_new pull api worker cloudflared
 
-step "第 3 步：確認 db 在跑而且健康"
+step "第 3 步：確認 db 映像的 PostgreSQL 大版本沒變、db 在跑而且健康"
+# 在動任何容器之前比對：現在的 db 容器（在跑或停著）的映像 vs. 新的 compose 檔的 db 映像。
+db_container=$(compose_new ps --all --quiet db)
+if [[ -n "${db_container}" ]]; then
+  current_db_image=$(docker inspect --format '{{.Config.Image}}' "${db_container}")
+  new_db_image=$(compose_new config --images db)
+  current_major=$(postgres_major "${current_db_image}")
+  new_major=$(postgres_major "${new_db_image}")
+  if [[ -z "${current_major}" || -z "${new_major}" ]]; then
+    stop_here "讀不出 db 映像的 PostgreSQL 大版本（現在：${current_db_image:-（讀不到）}；新的：${new_db_image:-（讀不到）}），沒有動任何容器。見 docs/deploy/db-major-upgrade.md"
+  fi
+  if [[ "${current_major}" != "${new_major}" ]]; then
+    stop_here "db 映像的 PostgreSQL 大版本不同（現在 ${current_major}、新的 ${new_major}），沒有動任何容器。新大版本讀不了舊的資料目錄，要照 docs/deploy/db-major-upgrade.md 搬資料"
+  fi
+  echo "db 映像的 PostgreSQL 大版本：${current_major}（沒變）"
+else
+  echo "還沒有 db 容器（第一次部署），不比對大版本"
+fi
 compose_new up --detach --wait db
 
-step "第 4 步：radar migrate（擁有者角色）"
-(
+step "第 4 步：停 worker、radar migrate（擁有者角色）"
+# 先停 worker：舊版的程式不在遷移途中讀寫（停的是容器，遷移失敗時把同一個容器開回來）。
+compose_new stop worker
+if ! (
   # 外層 shell 萬一已經有這個變數，不能沿用（可能指到別的資料庫）。
   unset RADAR_MIGRATION_DATABASE_URL
   # 當文字讀（不用 `.` 執行秘密檔）：取最後一行「名稱='值'」的值。
@@ -133,7 +172,17 @@ step "第 4 步：radar migrate（擁有者角色）"
     exit 1
   }
   compose_new run --rm --no-deps -T -e RADAR_MIGRATION_DATABASE_URL api radar migrate
-) || stop_here "radar migrate 沒有完成（或 .env.migrate 的連線字串不對）"
+); then
+  # 遷移是單一交易，失敗時結構沒變：把舊版本的 worker 開回來（.env 還是舊版本）。
+  if [[ -z "${previous_tag}" ]]; then
+    worker_note="這是第一次部署，沒有舊版本的 worker 要開回。"
+  elif compose_old start worker; then
+    worker_note="worker 已用舊版本（${previous_tag}）開回。"
+  else
+    worker_note="worker 開不回來，請執行：cd ${DEPLOY_DIR} && docker compose start worker"
+  fi
+  stop_here "radar migrate 沒有完成（或 .env.migrate 的連線字串不對）。${worker_note}"
+fi
 
 step "第 5 步：把版本寫進 .env"
 tmp_env=$(mktemp "${DEPLOY_DIR}/.env.XXXXXX")

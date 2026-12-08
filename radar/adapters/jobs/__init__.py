@@ -24,7 +24,14 @@ from procrastinate import sql as procrastinate_sql
 from procrastinate.job_context import JobContext
 from procrastinate.worker import Worker
 
-from radar.domain.jobs import PDF_LOCK, JobSpec, Queue, check_job_ids, is_id_parameter
+from radar.domain.jobs import (
+    PDF_LOCK,
+    JobSpec,
+    Queue,
+    check_job_ids,
+    is_id_parameter,
+    jobs_never_retried_when_stalled,
+)
 from radar.domain.jobs import queueing_lock as make_queueing_lock
 
 log = structlog.get_logger(__name__)
@@ -236,6 +243,10 @@ def retry_stalled_jobs(
     """把「執行中」、但 worker 已經超過 `seconds_since_heartbeat` 秒沒報到的工作改回排隊
     （attempts 加一），回傳重試了幾個。
 
+    - `JobSpec.retry_when_stalled` 是 False 的工作不改回排隊，直接改成 failed（例如每晚備份：
+      worker 在備份途中被砍，不在半夜重跑，等下一晚；ADR-0072）。判斷「卡住」只看 worker
+      有沒有報到，不看工作跑了多久，所以正常在跑的長工作（worker 還在報到）不會被當成卡住。
+
     - 查出來的清單只是候選：每一筆在改之前都鎖住重新核對（`_LOCK_IF_STILL_STALLED`），
       已經被重排、被健康的 worker 接手或已經做完的，跳過、不動它。
     - 卡住的重試和工作失敗的重試算同一個上限：attempts 已經到 `max_retries` 的，改成 failed，
@@ -265,6 +276,12 @@ def retry_stalled_jobs(
             "seconds_since_heartbeat": seconds_since_heartbeat,
         }
         try:
+            if row["task_name"] in jobs_never_retried_when_stalled():
+                if _if_still_stalled(connector, FAIL_IF_STILL_STALLED, guard):
+                    log.warning("卡住的工作不自動重試，標成失敗", **stalled)
+                else:
+                    log.warning("卡住的工作已經不是卡住的狀態，跳過", **stalled)
+                continue
             if row["attempts"] >= max_retries:
                 if _if_still_stalled(connector, FAIL_IF_STILL_STALLED, guard):
                     log.warning("卡住的工作已經用完重試次數，標成失敗", **stalled)
