@@ -6,7 +6,8 @@
   非同步的工作）；Docker 在 `stop_grace_period` 後強制結束時，那個工作由 sweep 重試。
 - 起不來（資料庫連不上、還沒遷移）或佇列中斷：記警告，隔 `worker_restart_interval` 秒重開；
   等待期間一樣可以被訊號停下。工作本身失敗由 Procrastinate 記成 failed，不會讓迴圈結束。
-- 服務啟動時不遷移、不排任何工作（AD-15）。
+- 服務啟動時不遷移、不排任何工作（AD-15）。開始接工作之前清一次讀 PDF 的本機暫存資料夾
+  （ADR-0078 §6：上次被強制結束時留下的，不等下一次有人上傳才清）。
 """
 
 import asyncio
@@ -30,7 +31,7 @@ from radar.config import (
 )
 from radar.domain.jobs import WORKER_HEARTBEAT_SECONDS, Queue
 from radar.domain.settings import Settings
-from radar.entrypoints.bootstrap import build_worker
+from radar.entrypoints.bootstrap import build_worker, clear_pdf_work_dir
 from radar.entrypoints.logging_config import configure_logging
 from radar.entrypoints.startup import check_ai_config
 from radar.entrypoints.worker.tasks import register_tasks
@@ -103,6 +104,15 @@ async def supervise(
             await asyncio.wait_for(stop.wait(), timeout=restart_interval)
 
 
+def _clear_pdf_leftovers() -> None:
+    """啟動時清一次讀 PDF 的本機暫存資料夾（上次被強制結束時留下的；容器重啟後檔案系統還在）。
+    清不了只記警告、照常啟動：每次讀之前還會再清一次（清不了那一份就讀不了）。"""
+    try:
+        clear_pdf_work_dir()
+    except OSError as exc:
+        log.warning("清不了讀 PDF 的本機暫存資料夾", service="worker", **_error_fields(exc))
+
+
 async def run_until_signal(settings: Settings, connections: WorkerConnections) -> str | None:
     """先接手 SIGTERM／SIGINT，再記「worker 啟動」、組 worker、跑到收到訊號，回傳訊號名稱。
 
@@ -135,6 +145,7 @@ async def run_until_signal(settings: Settings, connections: WorkerConnections) -
             heartbeat_urls=heartbeat_urls(settings),
         )
         register_tasks(parts.job_app.app, parts, settings)
+        _clear_pdf_leftovers()
 
         async def run_once() -> None:
             async with parts.job_app.opened_async() as app:

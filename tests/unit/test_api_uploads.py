@@ -10,9 +10,11 @@
 - 同時收幾份有上限：上限 2、同時送三份，第三份在事件迴圈裡等（還沒進 services、沒讀本文），前兩份
   其中一份做完它才開始。
 - 太久沒收到下一塊：當成斷線，services 讀的那一刻拿到例外，回 400 `request_rejected`。
+- 一直慢慢送（每塊都沒超過閒置時限）但整份超過總時限：同樣當成斷線，例外的型別分得出是總時限。
 - api 排入工作的連線池第一次排入才開、只開一次；關了之後不再開（排入丟 `RuntimeError`）。
 
-直接驅動 ASGI app 的測試用事件同步，不固定等幾秒；每個等待都有失敗上限（`WAIT_LIMIT`）。
+直接驅動 ASGI app 的測試用事件同步，不固定等幾秒；每個等待都有失敗上限（`WAIT_LIMIT`）。慢慢送的
+那一條每 0.05 秒送一小塊，是模擬的瀏覽器的送法，不是等結果。
 """
 
 import json
@@ -30,6 +32,7 @@ import httpx2 as httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from radar.config import load_uploads_config
 from radar.domain.errors import ErrorCode
 from radar.domain.jobs import IDENTIFY_UPLOAD, JobSpec
 from radar.domain.settings import Settings
@@ -45,9 +48,11 @@ from radar.entrypoints.api.app import create_app
 from radar.entrypoints.api.auth import SESSION_COOKIE
 from radar.entrypoints.api.uploads import (
     FILENAME_HEADER,
+    UploadReceiveDeadlineError,
     UploadReceiveIdleError,
     UploadRoutes,
     install_upload_routes,
+    receive_limits,
     upload_routes_unavailable,
 )
 from radar.entrypoints.logging_config import configure_logging
@@ -90,6 +95,7 @@ class FakeUploads:
 
     limit: int = 2
     idle_seconds: float = 5.0
+    total_seconds: float = 60.0
     behave: Callable[[str, Callable[[], bytes]], UploadItem] | None = None
     calls: list[tuple[MemberViewer, uuid.UUID, str, int | None]] = field(default_factory=list)
     batches: list[tuple[bool, bool, int]] = field(default_factory=list)
@@ -136,6 +142,7 @@ class FakeUploads:
             receive=self.receive,
             limiter=self.limiter,
             idle_seconds=self.idle_seconds,
+            total_seconds=self.total_seconds,
         )
 
 
@@ -447,6 +454,56 @@ def test_idle_body_is_treated_as_a_disconnect() -> None:
     anyio.run(scenario)
     assert (result["status"], result["code"]) == (400, "request_rejected")
     assert [type(error) for error in errors] == [UploadReceiveIdleError]
+
+
+def test_slow_drip_is_cut_off_at_the_total_deadline() -> None:
+    # 每 0.05 秒送一小塊（遠低於 5 秒的閒置時限，永遠不會因閒置斷），總時限 0.5 秒：只可能是總時限
+    # 擋下的（看例外的型別）。
+    errors: list[BaseException] = []
+    pulled = 0
+
+    def behave(_filename: str, pull: Callable[[], bytes]) -> UploadItem:
+        nonlocal pulled
+        try:
+            while pull():
+                pulled += 1
+        except BaseException as exc:
+            errors.append(exc)
+            raise
+        raise AssertionError("不該讀完")
+
+    fake = FakeUploads(idle_seconds=5.0, total_seconds=0.5, behave=behave)
+    app = _app(fake.routes())
+    result: dict[str, Any] = {}
+
+    async def drip() -> AsyncIterator[bytes]:
+        yield PDF[:10]
+        while True:
+            await anyio.sleep(0.05)
+            yield b"x" * 16
+
+    async def scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url=ORIGIN) as client:
+            with anyio.fail_after(WAIT_LIMIT):
+                response = await client.put(
+                    ITEM_PATH, content=drip(), headers=_headers(**{FILENAME_HEADER: "a.pdf"})
+                )
+        result["status"], result["code"] = response.status_code, response.json()["code"]
+
+    anyio.run(scenario)
+    assert (result["status"], result["code"]) == (400, "request_rejected")
+    assert [type(error) for error in errors] == [UploadReceiveDeadlineError]
+    # 真的一直有收到東西（不是閒置）。
+    assert pulled > 1
+
+
+def test_receive_limits_come_from_the_config() -> None:
+    config = load_uploads_config()
+    limits = receive_limits(config)
+    assert limits.limiter.total_tokens == config.max_concurrent_uploads
+    assert limits.idle_seconds == config.receive_idle_seconds
+    assert limits.total_seconds == config.receive_total_seconds
 
 
 # --- api 排入工作的連線池（`bootstrap.LazyJobEnqueuer`） ------------------------------------------

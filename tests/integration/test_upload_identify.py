@@ -55,7 +55,7 @@ from tests.integration.upload_support import (
     stored_key,
     tmp_key,
 )
-from tests.pdf_samples import broken_pdf, make_pdf, memory_bomb_pdf, slow_pdf
+from tests.pdf_samples import SLOW_PAGES, broken_pdf, make_pdf, memory_bomb_pdf, slow_pdf
 
 TITLE = "Platform Governance And Complementor Behavior"
 GOOD = make_pdf([f"{TITLE}\nhttps://doi.org/10.1287/ISRE.2025.0042", "two"])
@@ -84,13 +84,23 @@ def work_dir(tmp_path: Path) -> Path:
     return tmp_path / "work"
 
 
+# 測試的時間上限不依賴機器速度：讀得完的給足（比正式的 30 秒寬，慢的 CI 也來得及），逾時的那一條給
+# 遠小於樣本要的時間（`slow_pdf` 二十頁在開發機要二十幾秒，時限 1 秒）。
+ENOUGH_SECONDS = 120.0
+TOO_SHORT_SECONDS = 1.0
+
+
 def _real(
-    store: ObjectStore, work_dir: Path, *, timeout_seconds: int | None = None
+    store: ObjectStore,
+    work_dir: Path,
+    *,
+    timeout_seconds: float = ENOUGH_SECONDS,
+    max_pages: int = CONFIG.read_pages,
 ) -> IdentifySetup:
     reader = pdf_reader.SubprocessPdfHeadReader(
-        max_pages=CONFIG.read_pages,
+        max_pages=max_pages,
         memory_limit_bytes=CONFIG.reader_memory_bytes,
-        timeout_seconds=timeout_seconds or CONFIG.reader_timeout_seconds,
+        timeout_seconds=timeout_seconds,
         max_file_bytes=CONFIG.max_file_bytes,
         work_dir=work_dir,
     )
@@ -243,7 +253,11 @@ def test_real_timeout_fails_with_time_limit(
     store = FakeObjectStore()
     item = _upload(database, store, alice, slow_pdf(), declared=False)
     with capture_logs() as logs:
-        _identify(database, _real(store, work_dir, timeout_seconds=2), item)
+        _identify(
+            database,
+            _real(store, work_dir, timeout_seconds=TOO_SHORT_SECONDS, max_pages=SLOW_PAGES),
+            item,
+        )
     assert item_row(db, item)["status"] == "failed"
     assert [entry["reason"] for entry in _reading_logs(logs)] == ["time_limit"]
     assert tmp_key(item) in store.objects

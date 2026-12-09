@@ -21,7 +21,9 @@
 
 結束碼：0 讀好了；`EXIT_UNREADABLE` 讀不了（損壞、要密碼、不是 PDF、其他錯誤）；`EXIT_MEMORY` 配置
 的那一刻被位址空間上限擋下（`MemoryError`）；`EXIT_MEMORY_SAMPLED` 看門的執行緒看到超過；
-`EXIT_LIMIT_UNAVAILABLE` Linux 上設不了位址空間的上限；`EXIT_USAGE` 參數不對。
+`EXIT_LIMIT_UNAVAILABLE` Linux 上設不了位址空間的上限；`EXIT_LIMIT_SETUP_MEMORY` 設上限的期間
+（還沒開始讀）就配置不了（`MemoryError`，和讀的時候被擋下的 `EXIT_MEMORY` 分開）；`EXIT_USAGE` 參數
+不對。
 """
 
 import json
@@ -40,6 +42,7 @@ from radar.domain.member_text_characters import is_rejected_character
 from radar.domain.uploads import (
     MAX_READ_DOI_LENGTH,
     MAX_READ_TITLE_LENGTH,
+    READER_EXIT_LIMIT_SETUP_MEMORY,
     READER_EXIT_LIMIT_UNAVAILABLE,
     READER_EXIT_MEMORY,
     READER_EXIT_MEMORY_SAMPLED,
@@ -54,6 +57,7 @@ EXIT_UNREADABLE: Final = READER_EXIT_UNREADABLE
 EXIT_MEMORY: Final = READER_EXIT_MEMORY
 EXIT_MEMORY_SAMPLED: Final = READER_EXIT_MEMORY_SAMPLED
 EXIT_LIMIT_UNAVAILABLE: Final = READER_EXIT_LIMIT_UNAVAILABLE
+EXIT_LIMIT_SETUP_MEMORY: Final = READER_EXIT_LIMIT_SETUP_MEMORY
 
 _WATCH_SECONDS: Final = 0.02
 # 每頁最多看多少字（找 DOI 與標題只要開頭；超過的不看）。
@@ -148,14 +152,23 @@ def _title(metadata_title: object, first_page: str) -> str | None:
 
 
 def _trim(candidate: str) -> str:
-    """去掉 DOI 候選尾端的句讀（`.,;:`）與多出來（沒有配對的）右括號。"""
-    while candidate:
-        last = candidate[-1]
-        if last in _TRAILING or (last == ")" and candidate.count(")") > candidate.count("(")):
-            candidate = candidate[:-1]
+    """去掉 DOI 候選尾端的句讀（`.,;:`）與多出來（沒有配對的）右括號。
+
+    線性時間：括號只數一次，之後從尾端往前走、邊去邊扣（一長串 `)` 也不會每去一個就重數一次）。
+    """
+    opens = candidate.count("(")
+    closes = candidate.count(")")
+    end = len(candidate)
+    while end:
+        last = candidate[end - 1]
+        if last in _TRAILING:
+            end -= 1
+        elif last == ")" and closes > opens:
+            closes -= 1
+            end -= 1
         else:
             break
-    return candidate
+    return candidate[:end]
 
 
 def _doi(texts: list[str]) -> str | None:
@@ -214,7 +227,9 @@ def main(argv: list[str]) -> int:
     try:
         limit_memory(limit_bytes)
     except MemoryError:
-        return EXIT_MEMORY
+        # 設上限的期間就配置不了：還沒開始讀、不是 PDF 造成的，不和讀的時候被擋下（`EXIT_MEMORY`）
+        # 混在一起。
+        return EXIT_LIMIT_SETUP_MEMORY
     except Exception:
         # 設不了位址空間的上限（或設的時候出了別的錯）：不讀。
         return EXIT_LIMIT_UNAVAILABLE

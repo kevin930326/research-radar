@@ -20,8 +20,9 @@
   `anyio.from_thread.run` 回事件迴圈讀 `request.stream()` 的下一塊，所以記憶體裡只有正在交給物件
   儲存的那一段。同時收幾份有上限（`UploadRoutes.limiter`，`config/uploads.yaml` 的
   `max_concurrent_uploads`）：超過的在事件迴圈裡排隊，不佔執行緒、不讀本文；收檔用的執行緒也不算在
-  共用的那 40 條裡。瀏覽器中途斷線（`ClientDisconnect`），或等下一塊超過 `receive_idle_seconds`
-  沒收到，在讀的那一刻丟出，寫入作廢、暫存檔刪掉、不建列，回 400 `request_rejected`。
+  共用的那 40 條裡。瀏覽器中途斷線（`ClientDisconnect`）、等下一塊超過 `receive_idle_seconds`
+  沒收到，或從第一次讀本文起超過 `receive_total_seconds` 還沒收完（一直慢慢送、每塊都沒超過閒置
+  時限的也擋得住），在讀的那一刻丟出，寫入作廢、暫存檔刪掉、不建列，回 400 `request_rejected`。
 - 上傳路由沒組（`openapi.json`、沒組上傳的測試，或 api 沒有物件儲存的設定）：兩個端點照樣在，
   一律回 503 `upload_not_configured`（端點清單不因為有沒有物件儲存而不同）。
 - 這裡只做形狀轉換與錯誤代碼的對應，權限與檢查在 `services/uploads`。一定要在 `mount_web` 之前裝。
@@ -86,13 +87,14 @@ type ReceiveItem = Callable[
 class UploadRoutes:
     """上傳路由要用的函式（`build_upload_routes` 組；測試換成假的函式）。`unavailable` 不是 None
     時兩個端點一律回這個代碼。`limiter` 是同時收幾份的上限（收檔的執行緒用它、不用共用的那一組）；
-    `idle_seconds` 是等下一塊最多幾秒。"""
+    `idle_seconds` 是等下一塊最多幾秒；`total_seconds` 是從第一次讀本文起、收完一份最多幾秒。"""
 
     unavailable: ErrorCode | None
     start_batch: StartBatch
     receive: ReceiveItem
     limiter: anyio.CapacityLimiter
     idle_seconds: float
+    total_seconds: float
 
 
 def _never_called(*_args: object) -> Any:
@@ -107,12 +109,26 @@ def upload_routes_unavailable() -> UploadRoutes:
         receive=_never_called,
         limiter=anyio.CapacityLimiter(1),
         idle_seconds=1.0,
+        total_seconds=1.0,
     )
 
 
-def receive_limits(config: UploadsConfig) -> tuple[anyio.CapacityLimiter, float]:
-    """`config/uploads.yaml` 的同時份數與閒置時限 → 路由用的上限與秒數。"""
-    return anyio.CapacityLimiter(config.max_concurrent_uploads), float(config.receive_idle_seconds)
+@dataclass(frozen=True)
+class ReceiveLimits:
+    """`config/uploads.yaml` 的同時份數、閒置時限、總時限 → 路由用的上限與秒數。"""
+
+    limiter: anyio.CapacityLimiter
+    idle_seconds: float
+    total_seconds: float
+
+
+def receive_limits(config: UploadsConfig) -> ReceiveLimits:
+    """`config/uploads.yaml` 的同時份數、閒置時限、總時限 → 路由用的上限與秒數。"""
+    return ReceiveLimits(
+        limiter=anyio.CapacityLimiter(config.max_concurrent_uploads),
+        idle_seconds=float(config.receive_idle_seconds),
+        total_seconds=float(config.receive_total_seconds),
+    )
 
 
 def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) -> UploadRoutes:
@@ -120,7 +136,7 @@ def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) ->
     if setup is None:
         return upload_routes_unavailable()
     ready = setup
-    limiter, idle_seconds = receive_limits(ready.config)
+    limits = receive_limits(ready.config)
 
     def start_batch(
         viewer: MemberViewer, declared: bool, share_out_of_scope: bool, file_count: int
@@ -155,8 +171,9 @@ def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) ->
         unavailable=None,
         start_batch=start_batch,
         receive=receive,
-        limiter=limiter,
-        idle_seconds=idle_seconds,
+        limiter=limits.limiter,
+        idle_seconds=limits.idle_seconds,
+        total_seconds=limits.total_seconds,
     )
 
 
@@ -230,6 +247,10 @@ def _filename_header(request: Request) -> str:
 
 class UploadReceiveIdleError(Exception):
     """等下一塊超過閒置時限：當成斷線（寫入作廢、暫存檔刪掉、不建列）。"""
+
+
+class UploadReceiveDeadlineError(Exception):
+    """從第一次讀本文起超過總時限還沒收完：當成斷線（寫入作廢、暫存檔刪掉、不建列）。"""
 
 
 _PROBLEM_SCHEMA: Final = {"$ref": f"#/components/schemas/{ProblemDetails.__name__}"}
@@ -336,8 +357,8 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         進自己的批次，回 201 與收下的項目。批次不存在、是別人的 404；檔名沒有、重複或不收 422
         `request_invalid`；`Content-Length` 寫錯或和實收的不同 422 `request_invalid`；超過單檔上限
         413 `upload_too_large`；開頭不是 `%PDF-` 422 `upload_not_pdf`；這一批已經滿了 422
-        `upload_too_many_files`；勾了聲明、超過配額加寬限 409 `upload_quota_exceeded`；中途斷線或
-        太久沒收到下一塊 400 `request_rejected`；沒登入 401；`Origin` 缺少或不是本站 403
+        `upload_too_many_files`；勾了聲明、超過配額加寬限 409 `upload_quota_exceeded`；中途斷線、
+        太久沒收到下一塊或整份送太久 400 `request_rejected`；沒登入 401；`Origin` 缺少或不是本站 403
         `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
         400 `expected_member_invalid`；api 沒有組上傳 503。"""
         if routes.unavailable is not None:
@@ -350,14 +371,28 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         declared_length = _content_length(request)
         body = request.stream()
         idle_seconds = routes.idle_seconds
+        total_seconds = routes.total_seconds
+        # 總時限從第一次讀本文起算（排隊等名額的時間不算）。
+        deadline: float | None = None
 
         async def next_chunk() -> bytes:
+            nonlocal deadline
+            now = anyio.current_time()
+            if deadline is None:
+                deadline = now + total_seconds
+            remaining = deadline - now
+            if remaining <= 0:
+                raise UploadReceiveDeadlineError
+            # 這一塊最多等「閒置時限」與「總時限剩下的」兩者中較短的。
+            by_deadline = remaining < idle_seconds
             try:
-                with anyio.fail_after(idle_seconds):
+                with anyio.fail_after(remaining if by_deadline else idle_seconds):
                     return await anext(body)
             except StopAsyncIteration:
                 return b""
             except TimeoutError:
+                if by_deadline:
+                    raise UploadReceiveDeadlineError from None
                 raise UploadReceiveIdleError from None
 
         def pull() -> bytes:
@@ -376,8 +411,8 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
             raise _problem(ErrorCode.REQUEST_INVALID) from None
         except UploadRejectedError as exc:
             raise _problem(exc.code) from None
-        except ClientDisconnect, UploadReceiveIdleError:
-            # 瀏覽器已經離開或太久沒送：寫入已作廢、暫存檔已刪，回什麼多半沒人收。
+        except ClientDisconnect, UploadReceiveIdleError, UploadReceiveDeadlineError:
+            # 瀏覽器已經離開、太久沒送或整份送太久：寫入已作廢、暫存檔已刪，回什麼多半沒人收。
             raise _problem(ErrorCode.REQUEST_REJECTED) from None
         finally:
             await body.aclose()

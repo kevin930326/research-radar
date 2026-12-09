@@ -57,6 +57,7 @@ CONFIG = UploadsConfig(
     reader_timeout_seconds=30,
     max_concurrent_uploads=2,
     receive_idle_seconds=30,
+    receive_total_seconds=600,
 )
 CANARY = "canary7f3e"
 
@@ -70,7 +71,8 @@ _NAME_CHARS = st.characters(
 _NAMES = (
     st.text(_NAME_CHARS, min_size=1, max_size=MAX_FILENAME_LENGTH)
     .map(lambda text: text.strip())
-    .filter(lambda text: bool(text) and not looks_blank(text))
+    # 只有點的（`.`、`..`）不收（另有反例測試）。
+    .filter(lambda text: bool(text) and not looks_blank(text) and text not in {".", ".."})
 )
 
 
@@ -332,6 +334,7 @@ def test_non_strings_are_not_tmp_keys() -> None:
 def test_repository_config_has_the_decided_limits() -> None:
     assert load_uploads_config() == CONFIG
     assert CONFIG.max_concurrent_uploads == 2
+    assert CONFIG.receive_total_seconds == 600
     assert CONFIG.max_file_bytes == 50 * MIB
     assert CONFIG.quota_bytes + CONFIG.grace_bytes == 1550 * MIB
     assert CONFIG.reader_memory_bytes == 200 * MIB
@@ -349,7 +352,11 @@ def test_repository_config_has_the_decided_limits() -> None:
         "reader_memory_mib: 0",
         "reader_timeout_seconds: 0",
         "max_concurrent_uploads: 0",
+        # 上限 4：超過 api 的記憶體預算（ADR-0078 §2a）。
+        "max_concurrent_uploads: 5",
         "receive_idle_seconds: 0",
+        "receive_total_seconds: 0",
+        "receive_total_seconds: 3601",
         "unknown_key: 1",
     ],
 )
@@ -363,7 +370,9 @@ def test_bad_config_is_rejected(tmp_path: Path, text: str) -> None:
     assert all(problem.startswith("uploads.yaml") for problem in caught.value.problems)
 
 
-@pytest.mark.parametrize("missing", ["max_concurrent_uploads", "quota_mib"])
+@pytest.mark.parametrize(
+    "missing", ["max_concurrent_uploads", "quota_mib", "receive_total_seconds"]
+)
 def test_config_with_a_missing_key_is_rejected(tmp_path: Path, missing: str) -> None:
     base = (Path("config") / "uploads.yaml").read_text(encoding="utf-8")
     lines = [line for line in base.splitlines() if not line.startswith(f"{missing}:")]

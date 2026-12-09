@@ -38,7 +38,7 @@ from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
 from types import CodeType
-from typing import Any
+from typing import Any, Final
 from unittest.mock import patch
 from urllib.parse import quote
 
@@ -114,6 +114,10 @@ class Member:
     email: str
 
 
+# 對照（成員 A 自己送）准用的狀態碼：讀取 200、建一筆新的 201。只准這兩個，框架只會更嚴。
+OWNER_STATUSES: Final = frozenset({200, 201})
+
+
 @dataclass(frozen=True)
 class EndpointRequest:
     """一個用例唯一的一份請求：路徑參數、查詢、本文。
@@ -129,11 +133,14 @@ class EndpointRequest:
     content: bytes | None = None
     headers: Mapping[str, str] = field(default_factory=dict)
     # 成員 A 自己送這一份要拿到的狀態碼（剛好這個值）：讀取是 200；收檔的 PUT 建一筆新的，是 201。
+    # 只准 `OWNER_STATUSES` 裡的值（對照一定是「主人拿得到」，不能設成 404 之類讓對照失效）。
     owner_status: int = 200
 
     def __post_init__(self) -> None:
         if self.content is not None and self.body is not None:
             raise ValueError("content 與 body 只能給一個")
+        if self.owner_status not in OWNER_STATUSES:
+            raise ValueError(f"owner_status 只能是 {sorted(OWNER_STATUSES)}")
 
 
 @dataclass(frozen=True)

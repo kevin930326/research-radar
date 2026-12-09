@@ -8,8 +8,13 @@
   Linux 是位址空間上限在配置的那一刻擋下（`address_space`），macOS 是看門的執行緒（`sampled`）；
   兩個平台跑同一個測試、只是斷言的細分原因不同。Linux 上設不了位址空間的上限就不讀
   （`memory_limit_unavailable`；用一個硬上限比需要的低的行程證明，macOS 不設這一道、照讀）。
-- 超過時間上限 → `time_limit`：整個行程群組被結束、回收（沒有殭屍），在時限後很快回來（讀完要十幾
-  秒、時限 2 秒，所以一定是在讀的時候被結束的）。
+- 超過時間上限 → `time_limit`：整個行程群組被這裡送的 SIGKILL 結束（結束碼是 -9，不是自己讀完的）、
+  回收（沒有殭屍）。時限 1 秒、樣本在開發機要二十幾秒才讀得完，機器快慢都一定逾時；不量經過的時間。
+  讀得完的測試時限給足（`ENOUGH_SECONDS`，比正式的 30 秒寬）。
+- DOI 候選尾端一長串 `)`（文件資訊裡 200 萬個）：修剪是線性時間，在正式的 30 秒時限內讀完（以前每去
+  一個就重數一次括號，是平方時間、一定逾時）。
+- 設上限的期間就配置不了（`MemoryError`）：子行程用自己的結束碼，父行程對到
+  `memory_limit_unavailable`，不和讀的時候被擋下（`memory_limit`）混在一起。
 - 讀不了（損壞、記憶體、逾時）之後下一份照常讀。
 - 子行程的環境（真的開子行程看）：沒有這個行程的秘密、`-I` 生效、標準輸入是空的。輸出超過上限：
   不等到時限，馬上結束。結束碼與輸出對到原因（`head_from_result`，含被 SIGKILL 結束）。
@@ -24,9 +29,9 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
-import time
 import uuid
 from io import Writer
 from pathlib import Path
@@ -35,10 +40,12 @@ import pytest
 
 from radar.adapters import pdf as pdf_reader
 from radar.adapters.fake import FakeObjectStore
+from radar.adapters.pdf import child as pdf_child
 from radar.domain.storage_keys import ObjectNotFoundError, upload_tmp_key
 from radar.domain.uploads import (
     MAX_READ_OUTPUT_BYTES,
     MIB,
+    READER_EXIT_LIMIT_SETUP_MEMORY,
     READER_EXIT_LIMIT_UNAVAILABLE,
     READER_EXIT_MEMORY,
     READER_EXIT_MEMORY_SAMPLED,
@@ -47,16 +54,24 @@ from radar.domain.uploads import (
     PdfReadError,
     PdfReadFailure,
 )
-from tests.pdf_samples import broken_pdf, make_pdf, memory_bomb_pdf, slow_pdf
+from tests.pdf_samples import SLOW_PAGES, broken_pdf, make_pdf, memory_bomb_pdf, slow_pdf
 
 LIMIT = 200 * MIB
+# 讀得完的測試的時間上限（給足，慢的 CI 也來得及）；逾時的測試的時間上限（遠小於 `slow_pdf` 要的
+# 時間）。
+ENOUGH_SECONDS = 120.0
+TOO_SHORT_SECONDS = 1.0
+# 正式的時間上限（`config/uploads.yaml` 的 `reader_timeout_seconds`）。
+PRODUCTION_TIMEOUT_SECONDS = 30.0
 ROOT = Path(__file__).resolve().parents[2]
 ON_LINUX = sys.platform.startswith("linux")
 BODY_CANARY = "bodycanary9d2a"
 GOOD = make_pdf(["A Readable Paper Title Here", f"second page {BODY_CANARY}"])
 
 
-def _read(path: Path, *, timeout: float = 30, limit: int = LIMIT, pages: int = 3) -> PdfHead:
+def _read(
+    path: Path, *, timeout: float = ENOUGH_SECONDS, limit: int = LIMIT, pages: int = 3
+) -> PdfHead:
     return pdf_reader.read_pdf_file(
         path, max_pages=pages, memory_limit_bytes=limit, timeout_seconds=timeout
     )
@@ -139,6 +154,27 @@ def test_doi_candidates_are_trimmed_and_checked(tmp_path: Path, text: str, doi: 
     assert head.doi == doi
 
 
+def test_long_run_of_closing_parentheses_is_trimmed_within_the_time_limit(tmp_path: Path) -> None:
+    # 文件資訊的值沒有長度上限：DOI 後面接 200 萬個 `)`。平方時間的修剪要做 2e12 次比較，一定逾時。
+    pdf = make_pdf(["A Paper Title For Doi Tests"], title="10.1234/abcd" + ")" * 2_000_000)
+    head = _read(_write(tmp_path, pdf), timeout=PRODUCTION_TIMEOUT_SECONDS)
+    assert head.doi == "10.1234/abcd"
+
+
+@pytest.mark.parametrize(
+    ("candidate", "trimmed"),
+    [
+        ("10.1000/a(b))))", "10.1000/a(b)"),
+        ("10.1000/a(b).)", "10.1000/a(b)"),
+        ("10.1000/ab).,;:", "10.1000/ab"),
+        ("10.1000/(ab)", "10.1000/(ab)"),
+        ("10.1000/ab" + ")" * 200_000, "10.1000/ab"),
+    ],
+)
+def test_trim_keeps_balanced_parentheses(candidate: str, trimmed: str) -> None:
+    assert pdf_child._trim(candidate) == trimmed
+
+
 def test_doi_beyond_the_read_pages_is_not_seen(tmp_path: Path) -> None:
     pages = ["Some Title For This Paper", "two", "three", "doi 10.1234/late"]
     assert _read(_write(tmp_path, make_pdf(pages))).doi is None
@@ -195,13 +231,12 @@ def test_broken_pdf_is_unreadable(tmp_path: Path) -> None:
 def test_memory_bomb_is_stopped_by_the_memory_limit(tmp_path: Path) -> None:
     data = memory_bomb_pdf()
     assert len(data) < 2 * MIB  # 壓縮後很小，解開才大
-    started = time.monotonic()
     with pytest.raises(PdfReadError) as caught:
         _read(_write(tmp_path, data))
-    # Linux：位址空間上限在配置的那一刻擋下（MemoryError）；macOS 沒有這一道，是看門的執行緒。
+    # Linux：位址空間上限在配置的那一刻擋下（MemoryError）；macOS 沒有這一道，是看門的執行緒。細分的
+    # 原因就證明是記憶體那一道擋下的（不量經過的時間）。
     expected = PdfMemoryGuard.ADDRESS_SPACE if ON_LINUX else PdfMemoryGuard.SAMPLED
     assert _reason(caught) == (PdfReadFailure.MEMORY_LIMIT, expected)
-    assert time.monotonic() - started < 30
     assert _no_children_left()
 
 
@@ -220,7 +255,7 @@ def test_linux_refuses_to_read_without_a_hard_limit(tmp_path: Path) -> None:
         "from radar.domain.uploads import PdfReadError\n"
         "try:\n"
         "    read_pdf_file(Path(sys.argv[1]), max_pages=3, memory_limit_bytes=8 << 30,"
-        " timeout_seconds=30)\n"
+        f" timeout_seconds={ENOUGH_SECONDS})\n"
         "except PdfReadError as exc:\n"
         "    print(exc.reason.value)\n"
         "else:\n"
@@ -230,7 +265,7 @@ def test_linux_refuses_to_read_without_a_hard_limit(tmp_path: Path) -> None:
         [sys.executable, "-c", script, str(path)],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=ENOUGH_SECONDS * 2,
         cwd=ROOT,
         check=False,
     )
@@ -241,24 +276,27 @@ def test_linux_refuses_to_read_without_a_hard_limit(tmp_path: Path) -> None:
 
 def test_slow_pdf_is_stopped_by_the_time_limit_and_reaped(tmp_path: Path) -> None:
     path = _write(tmp_path, slow_pdf())
-    started = time.monotonic()
     with pytest.raises(PdfReadError) as caught:
-        _read(path, timeout=2, pages=10)
-    elapsed = time.monotonic() - started
+        _read(path, timeout=TOO_SHORT_SECONDS, pages=SLOW_PAGES)
     assert caught.value.reason is PdfReadFailure.TIME_LIMIT
-    # 時間到就結束整個群組，不等它讀完（十頁要十幾秒）。
-    assert 2 <= elapsed < 6
+    assert _no_children_left()
+    # 時間到就由這裡結束整個群組（SIGKILL），不是等它自己讀完（讀完會是結束碼 0）。
+    result = pdf_reader.run_isolated(
+        ["-m", pdf_reader.CHILD_MODULE, str(path), str(SLOW_PAGES), str(LIMIT)],
+        timeout_seconds=TOO_SHORT_SECONDS,
+    )
+    assert (result.timed_out, result.returncode) == (True, -signal.SIGKILL)
     assert _no_children_left()
 
 
 def test_next_pdf_reads_normally_after_failures(tmp_path: Path) -> None:
     for name, data, timeout in (
-        ("broken", broken_pdf(), 30.0),
-        ("bomb", memory_bomb_pdf(), 30.0),
-        ("slow", slow_pdf(), 2.0),
+        ("broken", broken_pdf(), ENOUGH_SECONDS),
+        ("bomb", memory_bomb_pdf(), ENOUGH_SECONDS),
+        ("slow", slow_pdf(), TOO_SHORT_SECONDS),
     ):
         with pytest.raises(PdfReadError):
-            _read(_write(tmp_path, data, name), timeout=timeout, pages=10)
+            _read(_write(tmp_path, data, name), timeout=timeout, pages=SLOW_PAGES)
     head = _read(_write(tmp_path, GOOD))
     assert head == PdfHead(doi=None, title="A Readable Paper Title Here", page_count=2)
     assert _no_children_left()
@@ -276,7 +314,7 @@ def test_child_gets_no_secrets_and_runs_isolated(monkeypatch: pytest.MonkeyPatch
         "print(json.dumps({'env': dict(os.environ), 'isolated': sys.flags.isolated,"
         " 'stdin': sys.stdin.read()}))\n"
     )
-    result = pdf_reader.run_isolated(["-c", script], timeout_seconds=30)
+    result = pdf_reader.run_isolated(["-c", script], timeout_seconds=ENOUGH_SECONDS)
     assert (result.returncode, result.timed_out, result.overflowed) == (0, False, False)
     seen = json.loads(result.output)
     # Python 自己可能補上 LC_CTYPE（C locale 的轉換）；其他的只能是給它的那兩個。
@@ -296,12 +334,11 @@ def test_too_much_output_ends_the_child_right_away() -> None:
         "sys.stdout.flush()\n"
         "time.sleep(60)\n"
     )
-    started = time.monotonic()
     result = pdf_reader.run_isolated(["-c", script], timeout_seconds=30)
     assert result.overflowed
-    assert not result.timed_out
+    # 沒等到時間上限、是這裡送的 SIGKILL 結束的（不量經過的時間；子行程自己會睡 60 秒）。
+    assert (result.timed_out, result.returncode) == (False, -signal.SIGKILL)
     assert len(result.output) <= MAX_READ_OUTPUT_BYTES
-    assert time.monotonic() - started < 10
     assert _no_children_left()
     with pytest.raises(PdfReadError) as caught:
         pdf_reader.head_from_result(result)
@@ -316,6 +353,12 @@ def test_too_much_output_ends_the_child_right_away() -> None:
         (-9, False, False, (PdfReadFailure.MEMORY_LIMIT, "killed")),
         (
             READER_EXIT_LIMIT_UNAVAILABLE,
+            False,
+            False,
+            (PdfReadFailure.MEMORY_LIMIT_UNAVAILABLE, None),
+        ),
+        (
+            READER_EXIT_LIMIT_SETUP_MEMORY,
             False,
             False,
             (PdfReadFailure.MEMORY_LIMIT_UNAVAILABLE, None),
@@ -337,6 +380,34 @@ def test_child_results_map_to_reasons(
             )
         )
     assert _reason(caught) == expected
+
+
+def test_memory_error_while_setting_the_limit_has_its_own_exit_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 在這個測試行程裡直接跑子行程的 `main`（不真的設上限）：設上限的期間就配置不了，不讀、用自己的
+    # 結束碼；讀的時候的 `MemoryError` 照舊是 `EXIT_MEMORY`。
+    path = _write(tmp_path, GOOD)
+    read: list[str] = []
+
+    def no_memory(_limit: int) -> None:
+        raise MemoryError
+
+    def must_not_read(target: str, _pages: int) -> dict[str, object]:
+        read.append(target)
+        raise AssertionError("設不了上限就不該讀")
+
+    monkeypatch.setattr(pdf_child, "limit_memory", no_memory)
+    monkeypatch.setattr(pdf_child, "read_head", must_not_read)
+    assert pdf_child.main([str(path), "3", str(LIMIT)]) == READER_EXIT_LIMIT_SETUP_MEMORY
+    assert read == []
+
+    def fails_while_reading(_target: str, _pages: int) -> dict[str, object]:
+        raise MemoryError
+
+    monkeypatch.setattr(pdf_child, "limit_memory", lambda _limit: None)
+    monkeypatch.setattr(pdf_child, "read_head", fails_while_reading)
+    assert pdf_child.main([str(path), "3", str(LIMIT)]) == READER_EXIT_MEMORY
 
 
 def test_importing_the_reader_does_not_load_pypdf() -> None:
@@ -392,7 +463,7 @@ def _reader(
     return pdf_reader.SubprocessPdfHeadReader(
         max_pages=3,
         memory_limit_bytes=LIMIT,
-        timeout_seconds=30,
+        timeout_seconds=ENOUGH_SECONDS,
         max_file_bytes=max_file_bytes,
         work_dir=work_dir,
     )

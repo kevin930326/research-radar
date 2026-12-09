@@ -319,8 +319,12 @@ class UploadsConfig(BaseModel):
     read_pages: int = Field(ge=1, le=20, strict=True)
     reader_memory_mib: int = Field(ge=64, le=4096, strict=True)
     reader_timeout_seconds: int = Field(ge=1, le=600, strict=True)
-    max_concurrent_uploads: int = Field(ge=1, le=16, strict=True)
+    # 上限 4：每份在 api 裡約佔 25 MiB（ADR-0078 §2a 的估算），api 的 `mem_limit` 350 MiB 扣掉閒置
+    # 約 116 MiB（ADR-0003 2026-12-07 的實測）剩約 234 MiB，再留一半給其他請求、boto3 與記憶體碎片，
+    # 約 117 MiB ÷ 25 MiB ≈ 4。
+    max_concurrent_uploads: int = Field(ge=1, le=4, strict=True)
     receive_idle_seconds: int = Field(ge=1, le=600, strict=True)
+    receive_total_seconds: int = Field(ge=1, le=3600, strict=True)
 
     @property
     def max_file_bytes(self) -> int:
@@ -411,14 +415,16 @@ MAX_READ_TITLE_LENGTH: Final = 500
 MAX_READ_PAGE_COUNT: Final = 100_000
 MAX_READ_DOI_LENGTH: Final = 300
 # 讀 PDF 的子行程的結束碼（`adapters/pdf/child.py` 用、`adapters/pdf` 認）：0 是讀好了。
-# 記憶體分三種：配置的那一刻被位址空間上限擋下（`MemoryError`，只有 Linux）、看門的執行緒取樣看到
-# 超過、設不了位址空間的上限（Linux 上不讀）。父行程前兩種都對到 `memory_limit`，細分的原因放在
-# `PdfReadError.detail`。
+# 記憶體分四種：讀的時候在配置的那一刻被位址空間上限擋下（`MemoryError`，只有 Linux）、看門的
+# 執行緒取樣看到超過、設不了位址空間的上限（Linux 上不讀）、設上限的期間就配置不了（`MemoryError`，
+# 還沒開始讀，不是 PDF 造成的）。父行程前兩種對到 `memory_limit`，細分的原因放在
+# `PdfReadError.detail`；後兩種對到 `memory_limit_unavailable`。
 READER_EXIT_USAGE: Final = 2
 READER_EXIT_UNREADABLE: Final = 3
 READER_EXIT_MEMORY: Final = 4
 READER_EXIT_MEMORY_SAMPLED: Final = 5
 READER_EXIT_LIMIT_UNAVAILABLE: Final = 6
+READER_EXIT_LIMIT_SETUP_MEMORY: Final = 7
 # 子行程的輸出最多讀幾個位元組（JSON；標題 500 字元的 UTF-8 加上跳脫也放得下）。
 MAX_READ_OUTPUT_BYTES: Final = 16 * 1024
 
@@ -428,7 +434,8 @@ class PdfReadFailure(StrEnum):
 
     UNREADABLE = "unreadable"  # 損壞、加密、不是 PDF、子行程自己出錯、本機檔超過單檔上限
     MEMORY_LIMIT = "memory_limit"  # 超過子行程的記憶體上限
-    MEMORY_LIMIT_UNAVAILABLE = "memory_limit_unavailable"  # Linux：設不了位址空間的上限，不讀
+    # Linux：設不了位址空間的上限，或設上限的期間就配置不了；不讀
+    MEMORY_LIMIT_UNAVAILABLE = "memory_limit_unavailable"
     TIME_LIMIT = "time_limit"  # 超過子行程的時間上限（整個行程群組被結束）
     OUTPUT_INVALID = "output_invalid"  # 子行程的輸出不是約定的形狀，或超過長度上限
 

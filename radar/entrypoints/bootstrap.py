@@ -378,8 +378,25 @@ class LazyJobEnqueuer:
             stack.close()
 
 
-# worker 讀上傳的 PDF 時放本機暫存檔的資料夾（系統暫存資料夾底下；每次讀之前清空）。
+# worker 讀上傳的 PDF 時放本機暫存檔的資料夾（系統暫存資料夾底下；worker 啟動時與每次讀之前清空）。
 PDF_WORK_DIR_NAME = "radar-upload"
+
+
+def pdf_work_dir() -> Path:
+    """worker 讀上傳的 PDF 時放本機暫存檔的資料夾（系統暫存資料夾底下的 `PDF_WORK_DIR_NAME`）。"""
+    return Path(tempfile.gettempdir()) / PDF_WORK_DIR_NAME
+
+
+def clear_pdf_work_dir() -> None:
+    """清掉本機暫存資料夾裡之前留下的東西（worker 被強制結束時沒刪的；FR-49「讀完就刪」）。worker
+    啟動時呼叫一次：容器重啟後檔案系統還在，不等下一次有人上傳才清。不連物件儲存、不連資料庫。
+
+    Raises:
+        OSError: 資料夾建不了或清不了。
+    """
+    from radar.adapters import pdf as pdf_reader
+
+    pdf_reader.clear_work_dir(pdf_work_dir())
 
 
 def build_pdf_head_reader(config: UploadsConfig) -> Callable[[ObjectStore, str], PdfHead]:
@@ -395,7 +412,7 @@ def build_pdf_head_reader(config: UploadsConfig) -> Callable[[ObjectStore, str],
         memory_limit_bytes=config.reader_memory_bytes,
         timeout_seconds=float(config.reader_timeout_seconds),
         max_file_bytes=config.max_file_bytes,
-        work_dir=Path(tempfile.gettempdir()) / PDF_WORK_DIR_NAME,
+        work_dir=pdf_work_dir(),
     )
     return reader.read_head
 

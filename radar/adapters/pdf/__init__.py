@@ -12,7 +12,8 @@
   輸入驗證。
 - 結束碼對應原因：`READER_EXIT_MEMORY`（位址空間上限擋下）、`READER_EXIT_MEMORY_SAMPLED`（看門的
   執行緒）、被 SIGKILL 結束而不是這裡送的（容器的 OOM killer）→ `memory_limit`，細分的原因放
-  `PdfReadError.detail`；`READER_EXIT_LIMIT_UNAVAILABLE` → `memory_limit_unavailable`；逾時 →
+  `PdfReadError.detail`；`READER_EXIT_LIMIT_UNAVAILABLE`（設不了位址空間的上限）與
+  `READER_EXIT_LIMIT_SETUP_MEMORY`（設上限的期間就配置不了）→ `memory_limit_unavailable`；逾時 →
   `time_limit`；其他非 0 → `unreadable`。
 - `SubprocessPdfHeadReader.read_head`：每次讀之前先清掉 `work_dir` 底下之前留下的東西（worker 被
   強制結束時沒刪的；`pdf` 佇列同時只讀一份），把物件串流到 `work_dir` 底下的檔案
@@ -34,6 +35,7 @@ from typing import IO, Final
 
 from radar.domain.uploads import (
     MAX_READ_OUTPUT_BYTES,
+    READER_EXIT_LIMIT_SETUP_MEMORY,
     READER_EXIT_LIMIT_UNAVAILABLE,
     READER_EXIT_MEMORY,
     READER_EXIT_MEMORY_SAMPLED,
@@ -160,7 +162,7 @@ def head_from_result(result: ChildResult) -> PdfHead:
         raise PdfReadError(PdfReadFailure.MEMORY_LIMIT, PdfMemoryGuard.SAMPLED)
     if code == -signal.SIGKILL:
         raise PdfReadError(PdfReadFailure.MEMORY_LIMIT, PdfMemoryGuard.KILLED)
-    if code == READER_EXIT_LIMIT_UNAVAILABLE:
+    if code in (READER_EXIT_LIMIT_UNAVAILABLE, READER_EXIT_LIMIT_SETUP_MEMORY):
         raise PdfReadError(PdfReadFailure.MEMORY_LIMIT_UNAVAILABLE)
     if code != 0:
         raise PdfReadError(PdfReadFailure.UNREADABLE)

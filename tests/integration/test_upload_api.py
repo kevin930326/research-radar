@@ -3,7 +3,7 @@ PostgreSQL、假的物件儲存，直接驅動 ASGI app（本文一塊一塊送�
 
 - 50 MB 剛好上限：201；物件儲存每次拿到的一塊有上限，從瀏覽器那一側讀進來、還沒交給物件儲存的量
   也有上限（不會整份先讀進 api 的記憶體）。
-- 中途斷線、太久沒收到下一塊：400 `request_rejected`，不建列、不留檔。
+- 中途斷線、太久沒收到下一塊、一直慢慢送超過總時限：400 `request_rejected`，不建列、不留檔。
 
 登入用 `tests/unit/test_api_auth.FakeAuth`（固定的成員 ID），資料庫裡先建同一個 ID 的成員。
 """
@@ -225,6 +225,35 @@ def test_idle_body_through_the_route_leaves_nothing(
     status, body = _put(_app(database, store, config), made.id, stalls_after_two)
 
     assert (status, body["code"]) == (400, "request_rejected")
+    assert item_count(db) == 0
+    assert store.objects == {}
+    assert len(store.discards) == 1
+
+
+def test_slow_body_past_the_total_deadline_leaves_nothing(
+    db: TestDatabase, database: Database, member: MemberViewer
+) -> None:
+    # 閒置時限照正式的 30 秒（每 0.05 秒就送一小塊，不會因閒置斷），總時限 1 秒：只可能是總時限
+    # 擋下的。
+    store = _RecordingStore(_Progress())
+    made = batch(database, member, declared=True)
+    config = CONFIG.model_copy(update={"receive_total_seconds": 1})
+    assert config.receive_idle_seconds >= 30
+    head = pdf_bytes(1024)
+    sent = 0
+
+    async def drip() -> dict[str, Any]:
+        nonlocal sent
+        if sent:
+            await anyio.sleep(0.05)
+        piece = head if sent == 0 else b"x" * 16
+        sent += 1
+        return {"type": "http.request", "body": piece, "more_body": True}
+
+    status, body = _put(_app(database, store, config), made.id, drip)
+
+    assert (status, body["code"]) == (400, "request_rejected")
+    assert sent > 2
     assert item_count(db) == 0
     assert store.objects == {}
     assert len(store.discards) == 1

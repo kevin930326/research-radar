@@ -937,7 +937,7 @@
     "/api/v1/uploads/{batch_id}/items": {
       "put": {
         "summary": "Upload Item",
-        "description": "收一份 PDF（本文是 PDF 的原始內容，原始檔名放 `X-Radar-Filename`，百分比編碼的 UTF-8）\n進自己的批次，回 201 與收下的項目。批次不存在、是別人的 404；檔名沒有、重複或不收 422\n`request_invalid`；`Content-Length` 寫錯或和實收的不同 422 `request_invalid`；超過單檔上限\n413 `upload_too_large`；開頭不是 `%PDF-` 422 `upload_not_pdf`；這一批已經滿了 422\n`upload_too_many_files`；勾了聲明、超過配額加寬限 409 `upload_quota_exceeded`；中途斷線或\n太久沒收到下一塊 400 `request_rejected`；沒登入 401；`Origin` 缺少或不是本站 403\n`origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對\n400 `expected_member_invalid`；api 沒有組上傳 503。",
+        "description": "收一份 PDF（本文是 PDF 的原始內容，原始檔名放 `X-Radar-Filename`，百分比編碼的 UTF-8）\n進自己的批次，回 201 與收下的項目。批次不存在、是別人的 404；檔名沒有、重複或不收 422\n`request_invalid`；`Content-Length` 寫錯或和實收的不同 422 `request_invalid`；超過單檔上限\n413 `upload_too_large`；開頭不是 `%PDF-` 422 `upload_not_pdf`；這一批已經滿了 422\n`upload_too_many_files`；勾了聲明、超過配額加寬限 409 `upload_quota_exceeded`；中途斷線、\n太久沒收到下一塊或整份送太久 400 `request_rejected`；沒登入 401；`Origin` 缺少或不是本站 403\n`origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對\n400 `expected_member_invalid`；api 沒有組上傳 503。",
         "operationId": "upload_item",
         "parameters": [
           {
