@@ -1030,16 +1030,28 @@ def test_a_stored_summary_that_fails_validation_is_an_error_not_a_bad_cursor(
     assert canary not in response.text
     assert canary not in output
     assert response.headers["cache-control"] == "no-store"
+    # 審查 R2-H1：比對整筆事件。只拿掉正式日誌設定每次值都不同的兩個欄位（`TimeStamper` 的時間、
+    # 每個請求一個的 `request_id`，兩者都要在）；其餘欄位——含設定固定加上的 `logger`、`member_id`、
+    # `job_id`——都要完全相等，多記一個欄位（例如紀錄 ID）就不相等。
+    varying = ("timestamp", "request_id")
     warned = [
-        {key: record[key] for key in ("event", "error_type", "level")}
+        record
         for record in json_records(output)
         if record.get("event") == "問答紀錄清單讀回的內容不合格式"
     ]
-    assert warned == [
+    assert [sorted(key for key in record if key in varying) for record in warned] == [
+        sorted(varying)
+    ]
+    assert [
+        {key: value for key, value in record.items() if key not in varying} for record in warned
+    ] == [
         {
             "event": "問答紀錄清單讀回的內容不合格式",
             "error_type": "ValidationError",
             "level": "warning",
+            "logger": "radar.services.qa_history",
+            "member_id": None,
+            "job_id": None,
         }
     ]
     # services 丟出的錯誤本身也不接著驗證錯誤：就算哪天沒在 api 轉掉、交給全站錯誤處理記
