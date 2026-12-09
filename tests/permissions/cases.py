@@ -18,18 +18,30 @@
 
 import uuid
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import Final
 from urllib.parse import quote
 
 from radar.adapters.fake import FakeEmbeddingProvider
+from radar.domain.ai_outputs import InputKind
+from radar.domain.contracts import (
+    Provenance,
+    QaAnswer,
+    QaCitationSegment,
+    QaNoAbstractItem,
+    QaTextSegment,
+)
 from radar.domain.judgments import ActorRole, classification_fix
 from radar.domain.library import AddedVia
 from radar.domain.policy import CloudPolicy, ContentSource, clear_for_cloud
+from radar.domain.qa import QaRoute
 from radar.domain.taxonomy import TaxonomyField
 from radar.domain.viewer import MemberViewer, SystemViewer
 from radar.repo.judgments import create_judgment_event
 from radar.repo.library import create_library_item
+from radar.repo.qa_history import create_qa_log, upsert_qa_usage
 from radar.services.library import remove_library_item
+from radar.services.qa_history import usage_date
 from tests.integration.test_effective_views import insert_classification, insert_header
 from tests.integration.test_retrieval import put_vector
 from tests.llm_support import create_hidden_paper, create_paper, execute
@@ -384,11 +396,110 @@ def _qa(ctx: PermissionContext) -> EndpointRequest:
     # 不豁免（成員資料端點）。A 的私人論文（標題與摘要有金絲雀）在 A 的文獻庫，向量和假 provider 對
     # 問題算出來的一樣：A 用 personal 問，檢索找得到它、出處是它；B 用同一份請求問，自己的文獻庫是
     # 空的，串流裡不能有金絲雀與這篇的 ID。回應是 SSE 串流（`text/event-stream`），不是 404 或 JSON
-    # 清單；串流的換人檢查在 `tests/integration/test_qa_stream.py`
-    # （`test_the_registered_qa_case_hides_my_private_paper_from_another_member`，ADR-0072）。
+    # 清單；換人測試由權限框架的串流判定做（`run_stream_cross_member_case`，ADR-0072），
+    # `tests/integration/test_qa_stream.py` 另有一條用同一個登記逐項核對。
     owner_paper = _private_paper_in_owner_library(ctx)
     put_vector(ctx.extras["test_database"], owner_paper, _search_query_vector(), model=_MODEL)
-    return EndpointRequest(body={"question": QA_QUESTION, "scope": "personal"})
+    return EndpointRequest(
+        body={"question": QA_QUESTION, "scope": "personal"},
+        owner_paper_ids=frozenset({str(owner_paper)}),
+    )
+
+
+# --- 問答紀錄與成員狀態（Story 5.3、ADR-0076）--------------------------------------------------
+
+_QA_LOG_AT = datetime(2026, 11, 15, 4, 0, tzinfo=UTC)
+
+
+def _owner_qa_log(ctx: PermissionContext) -> uuid.UUID:
+    """成員 A 的一筆問答紀錄（直接呼叫 repo 的寫入）：問題與回答都有金絲雀，出處與「可能相關、但
+    沒有摘要」清單是 A 的私人論文。A 讀得到、刪得掉；B 讀不到、刪不到（和不存在一樣）。"""
+    paper_id = _private_paper_in_owner_library(ctx)
+    answer = QaAnswer(
+        route=QaRoute.ANSWER,
+        segments=(
+            QaTextSegment(text=f"回答 {CANARY} "),
+            QaCitationSegment(number=1, paper_id=paper_id),
+        ),
+        dropped_citations=0,
+        grounded=True,
+        provenance=Provenance(
+            model="fake-model",
+            generated_at=_QA_LOG_AT,
+            input_kind=InputKind.ABSTRACT,
+            human_verified=False,
+        ),
+        topic_key=None,
+    )
+    with ctx.extras["database"].transaction() as connection:
+        return create_qa_log(
+            connection,
+            owner_id=uuid.UUID(ctx.owner.member_id),
+            question=f"問題 {CANARY}",
+            scope="personal",
+            answer=answer,
+            no_abstract=(
+                QaNoAbstractItem(paper_id=paper_id, cited_by_count=3, publication_year=2025),
+            ),
+            created_at=_QA_LOG_AT,
+        )
+
+
+@REGISTRY.case("GET", "/api/v1/qa/history")
+def _qa_history(ctx: PermissionContext) -> EndpointRequest:
+    # A 的清單有一筆（問題有金絲雀）；B 讀到的是自己的空清單（total 0、沒有下一頁）。
+    _owner_qa_log(ctx)
+    return EndpointRequest()
+
+
+@REGISTRY.case("GET", "/api/v1/qa/history/{entry_id}")
+def _qa_history_entry(ctx: PermissionContext) -> EndpointRequest:
+    # B 讀 A 的那一筆：和不存在一樣 404；A 讀得到完整內容（問題、回答、出處）。
+    return EndpointRequest(path_params={"entry_id": str(_owner_qa_log(ctx))})
+
+
+@REGISTRY.case("DELETE", "/api/v1/qa/history/{entry_id}")
+def _delete_qa_history_entry(ctx: PermissionContext) -> EndpointRequest:
+    # B 刪 A 的那一筆：和不存在一樣 404，A 的那一筆不動；A 刪自己的：200、`deleted_count` 1。
+    return EndpointRequest(path_params={"entry_id": str(_owner_qa_log(ctx))})
+
+
+@REGISTRY.case(
+    "DELETE",
+    "/api/v1/qa/history",
+    exempt=(
+        "只刪呼叫者自己的全部問答紀錄（不收成員 ID 或紀錄 ID），回刪了幾筆；別人的紀錄一筆都不少由"
+        " tests/integration/test_qa_history.py 的整合測試守（比照登出）"
+    ),
+    status=200,
+)
+def _delete_all_qa_history(ctx: PermissionContext) -> EndpointRequest:
+    # A 有一筆含金絲雀的紀錄：B 全部刪除只刪自己的（0 筆），回應裡沒有 A 的任何東西。
+    _owner_qa_log(ctx)
+    return EndpointRequest()
+
+
+@REGISTRY.case(
+    "GET",
+    "/api/v1/me/status",
+    exempt=(
+        "只回呼叫者自己今天還能問幾題、每天的上限（設定檔）與全站的問答熔斷狀態，不收成員 ID；"
+        "A 用掉的題數不影響 B 由 tests/integration/test_qa_history.py 的整合測試守"
+    ),
+    status=200,
+)
+def _member_status(ctx: PermissionContext) -> EndpointRequest:
+    # A 有一筆含金絲雀的紀錄、今天用掉一題：B 看到的是自己的數字，回應裡沒有 A 的任何東西。
+    # 日期照正式的算法換成台北時間的那一天（審查 A12）；權限測試的時鐘
+    # （`tests/integration/test_permissions.py` 的 `NOW`，2026-11-15 12:00Z）也是台北的這一天。
+    _owner_qa_log(ctx)
+    with ctx.extras["database"].transaction() as connection:
+        upsert_qa_usage(
+            connection,
+            owner_id=uuid.UUID(ctx.owner.member_id),
+            usage_date=usage_date(_QA_LOG_AT),
+        )
+    return EndpointRequest()
 
 
 # --- 上傳（Story 6.2、ADR-0078）------------------------------------------------------------------

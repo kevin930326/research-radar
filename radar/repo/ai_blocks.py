@@ -475,30 +475,45 @@ def _hypothesis(item: Mapping[str, Any]) -> HypothesisValue:
 
 
 def _research_model_block(row: RowMapping) -> AiBlock:
+    """有效研究模型的一列 → 區塊。
+
+    內容驗證不過（構面、假設或整個模型的值物件丟 `ValueError`，例如假設的序號是 0、構面 ID 不是
+    UUID）時不丟錯，降級成 `failed`（論文頁顯示「沒有產生成功」），記一筆錯誤日誌（只帶
+    `research_model_id` 與錯誤型別：這些訊息可能帶到欄位的值，例如列舉轉不過），同一頁其他區塊
+    照常（和 `_zh_summary_block` 同一種做法；審查 12C-W3）。
+    """
     provenance = _ai_provenance(row, human_verified=False)
-    constructs = tuple(_construct(item) for item in row["constructs"])
-    hypotheses = tuple(_hypothesis(item) for item in row["hypotheses"])
-    context = (row["country"], row["industry"], row["research_design"], row["unit_of_analysis"])
-    texts = (row["limitations"], row["future_research"])
-    if research_model_is_empty(
-        constructs=constructs,
-        hypotheses=hypotheses,
-        context=context,
-        sample_size=row["sample_size"],
-        texts=texts,
-    ):
-        return AiBlock(AiProduct.RESEARCH_MODEL, AiBlockState.EMPTY, provenance=provenance)
-    value = ResearchModelValue(
-        research_model_id=row["research_model_id"],
-        is_review_or_meta_analysis=row["is_review_or_meta_analysis"],
-        country=row["country"],
-        industry=row["industry"],
-        research_design=row["research_design"],
-        unit_of_analysis=row["unit_of_analysis"],
-        sample_size=row["sample_size"],
-        limitations=row["limitations"],
-        future_research=row["future_research"],
-        constructs=constructs,
-        hypotheses=hypotheses,
-    )
+    try:
+        constructs = tuple(_construct(item) for item in row["constructs"])
+        hypotheses = tuple(_hypothesis(item) for item in row["hypotheses"])
+        context = (row["country"], row["industry"], row["research_design"], row["unit_of_analysis"])
+        texts = (row["limitations"], row["future_research"])
+        if research_model_is_empty(
+            constructs=constructs,
+            hypotheses=hypotheses,
+            context=context,
+            sample_size=row["sample_size"],
+            texts=texts,
+        ):
+            return AiBlock(AiProduct.RESEARCH_MODEL, AiBlockState.EMPTY, provenance=provenance)
+        value = ResearchModelValue(
+            research_model_id=row["research_model_id"],
+            is_review_or_meta_analysis=row["is_review_or_meta_analysis"],
+            country=row["country"],
+            industry=row["industry"],
+            research_design=row["research_design"],
+            unit_of_analysis=row["unit_of_analysis"],
+            sample_size=row["sample_size"],
+            limitations=row["limitations"],
+            future_research=row["future_research"],
+            constructs=constructs,
+            hypotheses=hypotheses,
+        )
+    except ValueError as error:
+        log.error(
+            "有效的研究模型驗證不過，當成這篇沒有研究模型",
+            research_model_id=str(row["research_model_id"]),
+            error_type=type(error).__name__,
+        )
+        return AiBlock(AiProduct.RESEARCH_MODEL, AiBlockState.FAILED)
     return AiBlock(AiProduct.RESEARCH_MODEL, AiBlockState.READY, value, provenance)

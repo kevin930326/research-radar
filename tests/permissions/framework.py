@@ -128,6 +128,9 @@ class EndpointRequest:
     path_params: Mapping[str, str] = field(default_factory=dict)
     query: Mapping[str, str] = field(default_factory=dict)
     body: Any = None
+    # 串流端點：用例建的、成員 A 的對照裡出處要剛好是這幾篇的論文 ID（字串）。不交（空的）時串流的
+    # 換人測試直接失敗；其他端點不看（#217 留下的 M1）。
+    owner_paper_ids: frozenset[str] = frozenset()
     # 原始內容的請求（Story 6.2 收檔的 PUT，本文是 PDF 本身）：`content` 有值時送它、不送 `body`；
     # `headers` 是這個端點要的標頭（例如原始檔名），兩位成員送的一樣。
     content: bytes | None = None
@@ -865,6 +868,20 @@ def assert_stream_visible_to_owner(response: Response) -> frozenset[str]:
     return cited
 
 
+def assert_owner_cited_case_papers(cited: frozenset[str], expected: frozenset[str]) -> None:
+    """串流端點的對照：成員 A 的出處要剛好是用例建的那幾篇（#217 留下的 M1）。只看「有出處」
+    不夠：檢索找到的是別篇（例如共用的論文）時，B 那邊的「看不到」就不是在證明 A 的私人論文藏住了。
+
+    Raises:
+        AssertionError: 用例沒交出論文 ID；出處和用例建的不一樣（多了、少了、換成別篇）。
+    """
+    assert expected, "串流用例要在 EndpointRequest.owner_paper_ids 交出它建的論文 ID"
+    assert cited == expected, (
+        f"對照失敗：成員 A 的出處（{sorted(cited)}）不是用例建的論文（{sorted(expected)}），"
+        "換人測試不能當證據"
+    )
+
+
 def run_stream_cross_member_case(case: EndpointCase, ctx: PermissionContext) -> None:
     """串流端點的換人測試：同一份請求，B 送要拿到空的串流，A 送要有出處；B 的串流（本文與標頭）
     不能有 A 的出處論文 ID、金絲雀、A 的 session token；兩次都要打到登記的端點。
@@ -896,6 +913,7 @@ def run_stream_cross_member_case(case: EndpointCase, ctx: PermissionContext) -> 
     owner = ctx.send(ctx.owner, case.endpoint, request)
     assert_reached(owner, case.endpoint, "對照（成員 A）")
     cited = assert_stream_visible_to_owner(owner.response)
+    assert_owner_cited_case_papers(cited, request.owner_paper_ids)
     labels = {CANARY: "金絲雀", ctx.owner.token: "成員 A 的 session token"}
     labels |= {paper_id: f"成員 A 的論文 ID {paper_id}" for paper_id in cited}
     # B 的兩次回應（帶 ID、不帶 ID）都要掃（Codex 第八次複查）。

@@ -29,6 +29,12 @@ qa_candidate_count: 30
 # 次數、發表年份，不送給模型；平均每年被引用次數高的在前。
 qa_no_abstract_limit: 5
 
+# 每位成員每天最多問幾題（Story 5.3、FR-31、ADR-0076；1 到 10000）。日期照台北時間；只有有出處的回答
+# （route 是 answer、至少一個出處通過驗證、正常結束）才算一題，計數題、研究問題請求、找不到、只檢索、
+# 中途離開、失敗都不算。用完之後送出會被擋下（429 qa_daily_limit_reached），搜尋照常。
+# 放在這份檔是因為問答的數字都在這裡（RetrievalConfig 的「問答」那幾欄）；它不影響檢索本身。
+qa_daily_question_limit: 100
+
 # 查詢字串最多幾個字（去掉頭尾空白之後算）：超過就不收，不截斷。
 query_max_length: 500
 

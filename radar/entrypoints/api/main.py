@@ -76,6 +76,7 @@ from radar.entrypoints.logging_config import configure_logging
 from radar.services.health import check_readiness
 from radar.services.paper_page import PaperPageSetup
 from radar.services.qa import QaSetup
+from radar.services.qa_history import QaHistorySetup
 from radar.services.query_translation import QueryTranslationSetup, shutdown_translation_pool
 from radar.services.retrieval import RetrievalSetup
 from radar.services.uploads import UploadReceiveSetup
@@ -246,7 +247,18 @@ def main() -> int:
             taxonomy,
             trend_config,
             search_setup,
-            _QaAssembly(qa_setup, qa_unavailable, settings.qa_max_concurrent_streams),
+            _QaAssembly(
+                qa_setup,
+                qa_unavailable,
+                settings.qa_max_concurrent_streams,
+                # 問答紀錄與每日題數（Story 5.3、ADR-0076）：沒有問答的金鑰也照樣組（紀錄端點與
+                # `/me/status` 只要資料庫）；上限是 retrieval.yaml 的 qa_daily_question_limit。
+                history=QaHistorySetup(
+                    daily_limit=retrieval_config.qa_daily_question_limit,
+                    budget=paper_setup.budget,
+                    clock=_utc_now,
+                ),
+            ),
         )
     finally:
         # 收工（正常關機或啟動失敗）：關翻譯的執行緒池（還沒開始的取消、正在呼叫或記帳的做完），
@@ -262,11 +274,13 @@ def main() -> int:
 @dataclass(frozen=True)
 class _QaAssembly:
     """`main` 組好的問答設定：`setup` 是 None 時問答端點一律回 `unavailable`；`max_streams` 是同時
-    串流的上限（`RADAR_QA_MAX_CONCURRENT_STREAMS`）。"""
+    串流的上限（`RADAR_QA_MAX_CONCURRENT_STREAMS`）；`history` 是問答紀錄與每日題數的設定（Story
+    5.3；None 時紀錄端點與 `/me/status` 回 503）。"""
 
     setup: QaSetup | None
     unavailable: ErrorCode
     max_streams: int
+    history: QaHistorySetup | None = None
 
 
 def _serve(
@@ -337,6 +351,7 @@ def _serve(
             qa.setup,
             max_streams=qa.max_streams,
             unavailable=qa.unavailable,
+            history=qa.history,
         ),
         upload_routes=build_upload_routes(probes.database, upload_setup),
     )

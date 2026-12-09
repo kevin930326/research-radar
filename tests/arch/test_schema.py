@@ -239,6 +239,8 @@ PRIVATE_TABLES: dict[str, str] = {
     "upload_batch": "成員上傳的批次（Story 6.1、AD-4）",
     "upload_item": "成員上傳的每一份 PDF 的紀錄（Story 6.1、AD-4）",
     "pdf_file": "成員保存的 PDF 的紀錄（Story 6.1、AD-4）",
+    "qa_log": "成員的問答紀錄（Story 5.3）",
+    "qa_usage": "成員每天用掉幾題問答（Story 5.3）",
 }
 
 OWNER_COLUMN_SQL = """

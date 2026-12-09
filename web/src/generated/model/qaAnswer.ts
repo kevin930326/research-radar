@@ -18,6 +18,8 @@ import type { QaTextSegment } from './qaTextSegment.ts';
  * - `dropped_citations`：拿掉幾個出處（沒通過驗證）。
  * - `grounded`：有沒有依據（＝`route` 是 `answer`：至少一個通過驗證的出處）。
  * - `provenance`：AI 標章的來歷；沒有呼叫模型（只檢索、沒有可以送的論文）時是 null。
+ * - `topic_key`：計數題導流帶的主題 key（只有 `count_redirect`、而且是分類表裡的主題時有；
+ *   Story 5.3、ADR-0076）。
  */
 export interface QaAnswer {
   route: QaRoute;
@@ -26,4 +28,5 @@ export interface QaAnswer {
   dropped_citations: number;
   grounded: boolean;
   provenance: Provenance | null;
+  topic_key?: string | null;
 }

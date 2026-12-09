@@ -173,6 +173,9 @@ class RetrievalConfig(BaseModel):
     # `max_results`（`services/qa.py` 取兩者比較小的）。
     qa_candidate_count: int = Field(default=30, ge=1, le=200, strict=True)
     qa_no_abstract_limit: int = Field(default=5, ge=0, le=50, strict=True)
+    # 每位成員每天最多問幾題（Story 5.3、ADR-0076；台北時間的日期，只有有出處的回答才算一題）。
+    # 預設 100（FR-31）；1 到 10000，寫錯就不啟動。
+    qa_daily_question_limit: int = Field(default=100, ge=1, le=10_000, strict=True)
 
     @model_validator(mode="after")
     def _some_leg_counts(self) -> Self:

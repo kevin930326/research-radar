@@ -50,6 +50,8 @@ MEMBER_TABLES: Mapping[str, str] = {
     "upload_batch": "成員上傳的批次（owner_id，Story 6.1）",
     "upload_item": "成員上傳的每一份 PDF 的紀錄（owner_id、原始檔名，Story 6.1）",
     "pdf_file": "成員保存的 PDF 的紀錄（owner_id，Story 6.1）",
+    "qa_log": "成員的問答紀錄：問題原文與當時的回答（owner_id，Story 5.3）",
+    "qa_usage": "成員每天用掉幾題問答（owner_id，Story 5.3）",
     "procrastinate_jobs": _UNSURE_QUEUE,
     "procrastinate_events": _UNSURE_QUEUE,
     "procrastinate_periodic_defers": _UNSURE_QUEUE,
