@@ -12,8 +12,9 @@
 #   只連 radar_bench。
 # - api 只綁 127.0.0.1，埠和開發（8000、5432、9000、9001）、測試（55432）都不同。
 # - mem_limit 和正式一樣（api 350m、worker 400m），量的才是真的。
-# - sampler 只給量測腳本用（profile measure，up 不會起它）：特權容器、唯讀掛 /sys/fs/cgroup，讀
-#   radar-bench 的 api、worker 容器的記憶體（ADR-0003 2026-11-14 的量法）；沒有網路。
+# - sampler 只給量測腳本用（profile measure，up 不會起它）：不是特權容器（cgroup: host、唯讀掛
+#   /sys/fs/cgroup、沒有 capability），讀 radar-bench 的 api、worker 容器的記憶體（ADR-0003
+#   2026-11-14 的量法）；沒有網路。
 name: radar-bench
 
 x-logging: &logging
@@ -110,9 +111,13 @@ services:
     build: .
     profiles: ["measure"]
     command: ["python", "-I", "-"]
-    privileged: true
+    # 不是特權容器（ADR-0079 §3，2026-12-10 在 Docker Desktop 實測讀得到）：只靠 cgroup: host 與唯讀
+    # 掛 /sys/fs/cgroup 看得到別的容器的記憶體數字；拿掉全部 capability、不准提權、根目錄唯讀、沒有網路。
     cgroup: host
     network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
     volumes:
       - /sys/fs/cgroup:/sys/fs/cgroup:ro
     logging: *logging

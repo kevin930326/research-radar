@@ -9,6 +9,9 @@
 2. 資料庫裡不能已經有論文，也不能有 email 不是 `@example.test` 的成員。
 3. 不能設定 Anthropic 或 Cloudflare Workers AI 的金鑰（量測不花錢）。
 
+另外，檔案儲存的前綴要是 `bench/`、bucket 名稱要以 `-bench` 結尾。量測環境裡跑任何 `radar` 指令（包括遷移）也會先
+檢查設定，不對就不做。
+
 下面的指令都在 repo 的根目錄執行。
 
 ## 開
@@ -17,7 +20,8 @@
 deploy/bench.sh up
 ```
 
-第一次會建映像，要幾分鐘。做完會印「量測環境起來了」，api 只開在本機的 18000 埠。
+第一次會建映像，要幾分鐘。最後會在 api、worker 裡各檢查一次三道保護，做完印「量測環境起來了」，api 只開在本機的
+18000 埠。
 
 ## 量
 
@@ -26,6 +30,11 @@ python3 deploy/bench_measure.py --out <放結果的資料夾>
 ```
 
 每一項量 3 次，結果是一份 JSON 和一份 Markdown 表。量的 PDF 是執行時產生的，量完就刪。
+
+- 表裡只有成功的那幾次；讀檔結果不對、或量的時候記憶體不夠被核心砍掉（OOM）的那一次，列在表下面的「失敗」，這時
+  指令最後的結束碼是 1。
+- 第一頁文字很多的那份 PDF 如果讀不了、原因是超過讀檔的記憶體上限，會列在「讀不了、照實記錄」，不算失敗。
+- 加 `--scale 0.02` 之類的小倍數只是試跑：項目名稱前面有「試跑-」，表格第一行也會寫「不是正式量測」。
 
 ## 關
 
@@ -36,10 +45,10 @@ deploy/bench.sh down
 只停容器；量測資料庫和儲存裡的東西留著，下次 `up` 接著用。確認都停了：
 
 ```sh
-docker compose --env-file /dev/null -p radar-bench -f compose.bench.yaml ps --all
+docker compose --env-file /dev/null -p radar-bench -f compose.bench.yaml --profile measure ps --all
 ```
 
-（沒有任何一列就是都停了。）
+（沒有任何一列就是都停了；`--profile measure` 連量測時用的取樣容器一起看。）
 
 ## 手動刪掉量測資料庫與 `bench/` 底下的檔案
 

@@ -28,18 +28,35 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
 
 | 道 | 檢查 | 在哪裡 | 沒過 |
 |---|---|---|---|
-| 1 | `DATABASE_URL` 的資料庫名稱以 `_bench` 結尾（前面還要有字）；連線字串帶查詢參數一律不收（libpq 的 `dbname`、`service` 可以換掉路徑裡的資料庫） | `radar/domain/bench.py` 的 `bench_settings_problems`（純函式） | 不啟動，**而且不連資料庫** |
-| 2 | 資料庫裡沒有論文，也沒有 email 不是 `@example.test` 的成員（沒有允許名單 email 的成員也算） | `radar/services/bench.py` 的 `bench_database_problems`：唯讀交易（`read_only_snapshot_transaction`）裡只看有沒有論文（數論文篇數只准在統計模組）、數非測試成員 | 不啟動；連不上或查不了也不啟動（不能確認是空的） |
+| 1 | `DATABASE_URL` 的資料庫名稱過白名單 `^[a-z0-9][a-z0-9_]*_bench$`、不超過 63 bytes（PostgreSQL 會截短更長的）；連線字串要是 PostgreSQL 的 scheme、一個非空的主機（不收逗號分隔的多主機）、合法的埠，沒有查詢參數、fragment（含尾端的 `?`、`#`）、控制字元與空白（libpq 的 `dbname`、`service`、`host`、`hostaddr` 參數可以換掉目標） | `radar/domain/bench.py` 的 `bench_database_target`、`bench_settings_problems`（純函式） | 不啟動，**而且不連資料庫** |
+| 2 | 資料庫裡沒有論文，也沒有 email 不是 `@example.test` 的成員（沒有允許名單 email 的成員也算；允許名單裡任何非測試 email 的列都算，不管有沒有對到成員；同一位只算一次） | `radar/services/bench.py` 的 `bench_database_problems`：唯讀交易（`read_only_snapshot_transaction`）裡只看有沒有論文（數論文篇數只准在統計模組）、數非測試成員（`UNION` 去重） | 不啟動；建連線池、連不上或查不了也不啟動（不能確認是空的；訊息只有例外的類別名稱） |
 | 3 | 沒設任何模型或向量服務的金鑰（`MODEL_SERVICE_KEY_FIELDS`：`RADAR_ANTHROPIC_API_KEY`、`RADAR_CLOUDFLARE_ACCOUNT_ID`、`RADAR_CLOUDFLARE_API_TOKEN`） | `bench_settings_problems` | 不啟動 |
 
-- 另外保守多加一條：`RADAR_OBJECT_STORE_PREFIX` 一定要是 `bench/`（6.12 在試用主機和試用環境共用同一個 R2 bucket，
-  前綴錯了量測的物件就會落進正式的 `tmp/`、`pdf/`）。
+- 另外保守多加：`RADAR_OBJECT_STORE_PREFIX` 一定要是 `bench/`（6.12 在試用主機和試用環境共用同一個 R2 bucket，
+  前綴錯了量測的物件就會落進正式的 `tmp/`、`pdf/`）；`RADAR_OBJECT_STORE_BUCKET` 要以 `-bench` 結尾（2026-12-10 第一輪
+  審查修正，Codex H2）。
+- **兩種解析器要一致**（2026-12-10 補，審查 sec2-1）：第一道用 `urllib.parse.urlsplit` 讀主機與名稱；入口再用建連線池時
+  同一個解析器（SQLAlchemy 的 `make_url`）讀一次，兩邊的主機與名稱不一樣就不啟動。SQLAlchemy 只准在 `radar.repo`
+  （import-linter），而 repo 的公開函式命名規則（既有測試）不收「不讀資料的解析函式」，所以放成 `Database.url_target`
+  靜態方法（`radar/repo/db.py`，`Database` 本來就在基礎設施例外清單），services 包一層給入口用。
+- **libpq 換目標的環境變數**：`PGHOSTADDR`、`PGSERVICE`、`PGSERVICEFILE` 設了就不啟動（網址寫了主機與資料庫，這幾個
+  仍然能把連線導到別的位址或帶進 `hostaddr`）。
+- **主機不檢查**（Codex H2 的另一半）：資料庫主機與物件儲存端點不比對固定值。要限定主機，整合測試（`127.0.0.1:55432`）
+  就要一個只給測試用的開關，規則不准；量測環境的主機是 compose 自己的 `db`、`rustfs` 服務名稱，`tests/arch` 逐服務守住
+  （並禁止 `extra_hosts`、`network_mode: host`、`include`、`extends` 等能把服務名稱指到別處的寫法）。
+- **所有 `radar` 指令共用**（2026-12-10 補，審查 sec2-4）：`RADAR_ENVIRONMENT=bench` 時 CLI 的共用入口先跑不連線的那幾道
+  （名稱、兩種解析器一致、金鑰、前綴、bucket、libpq 變數），`RADAR_MIGRATION_DATABASE_URL` 有設也要指到量測資料庫；
+  沒過退出碼 1。`bench.sh up` 跑的 `radar migrate` 因此也守住。`RADAR_ENVIRONMENT` 認不得時所有指令都不執行（訊息不含值）。
 - 順序：先看設定（1、3 與前綴），設定不對就停，不開連線；設定對了才開一條連線做第 2 道，做完關掉。
 - 訊息只有環境變數名稱、原因與數量，不含任何設定值與 email。
-- 金鑰清單沒漏：`tests/arch/test_bench_env.py` 要求 Settings 每個秘密欄位（`SecretStr`，或名字像金鑰的）都歸到
-  `MODEL_SERVICE_KEY_FIELDS` 或測試裡寫明理由的「不是模型或向量服務」清單；並掃 `bootstrap.py` 的
-  `build_llm_provider`、`build_query_translation_provider`、`build_embedding_provider` 讀的秘密欄位，都要在清單裡。
+- 金鑰清單沒漏：`tests/arch/test_bench_env.py` 要求 Settings 每個秘密欄位（`SecretStr`，或名字像金鑰、供應商、網址的）
+  都**逐欄**歸到 `MODEL_SERVICE_KEY_FIELDS`、「不是模型或向量服務的秘密」或「名字像但不是秘密」三份清單之一（沒有前綴
+  整批放過；新增普通字串的金鑰會失敗，有測試）；並掃 `bootstrap.py` 裡所有 `build_*llm*`／`*embedding*`／`*translation*`
+  函式（連同它們呼叫的 bootstrap 函式）讀的秘密欄位，都要在清單裡。
   OpenAlex 的金鑰不算（不是模型或向量服務；6.12 的量測要查 OpenAlex）。
+- `start_bench_session`：先驗身分（不是 `SystemViewer` 就在碰資料庫前拒絕），再在**同一個交易**裡重查第二道、建（或
+  沿用）成員、寫稽核、建 session；任何一步失敗整個退回，不留成員（2026-12-10 補，Codex H3）。沒有另外加鎖擋「盤點之後
+  別的行程同時寫進論文」：量測環境只有量測腳本會寫，ADR 記為限制。
 - 不改 LLM 與向量的閘門。驗收條件寫的「閘門一律跳過，只記一筆『量測環境跳過』」留給第一個會在量測環境呼叫模型的
   Story（顧問已定第 12 點）；6.1～6.3 不呼叫模型。
 - 「worker 沒有金鑰起不來的地方換成替身」：查過不需要。worker 啟動時不建 LLM 與向量的 provider（每個工作執行時才
@@ -61,9 +78,12 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
   `deploy/bench.sh up` 建（已經有就不動）並建同一份擴充套件；api、worker 只連 `radar_bench`（第一道保護也擋）。
   考慮過用 compose 的 `configs` 加一支初始化 SQL，但要把 `db-init` 改成逐檔掛載，而且只在第一次初始化跑；
   bench.sh 每次 `up` 都補建比較好懂，也測得到。
-- `sampler`：只給量測腳本用（`profiles: [measure]`，`up` 不會起它）。特權容器、`cgroup: host`、唯讀掛
-  `/sys/fs/cgroup`、沒有網路，照 ADR-0003 2026-11-14 那一節的量法讀容器的記憶體。量測腳本只給它 `radar-bench`
-  的 api、worker 容器 ID。
+- `sampler`：只給量測腳本用（`profiles: [measure]`，`up` 不會起它）。**不是特權容器**（2026-12-10 補，審查 sec1-2）：
+  `cgroup: host`、唯讀掛 `/sys/fs/cgroup`、`cap_drop: [ALL]`、`no-new-privileges`、`read_only`、沒有網路。2026-12-10
+  在這台 Mac（Docker Desktop）實測，以一般使用者（uid 10001）讀得到 api、worker 的 `memory.current`、`memory.peak`、
+  `memory.max`、`memory.events`，所以拿掉 `privileged`（ADR-0003 2026-11-14 的前例是特權容器，那時沒試過不用）。
+  量測腳本只給它 `radar-bench` 的 api、worker 的完整容器 ID（64 碼十六進位），cgroup 只接受
+  `/sys/fs/cgroup/docker/<ID>`、`/sys/fs/cgroup/system.slice/docker-<ID>.scope` 兩種標準路徑，找不到就停。
 - 測試（`tests/arch/test_bench_env.py`）證明：專案名、服務、volume 只有自己的；沒有 `env_file`、`.env`、變數替換；
   資料庫主機是自己的 `db`、名稱以 `_bench` 結尾；物件儲存是自己的 `rustfs`、前綴 `bench/`；埠只綁本機而且和開發、
   測試不撞；沒傳模型與向量的金鑰；compose 寫的值本身過得了第一、三道保護。
@@ -75,25 +95,45 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
   `docker` 跑 `up`、`down`，確認每一次呼叫都帶這三個參數。
 - `up`：建映像 → 起 db 與 RustFS（`--wait`）→ 建 `radar_bench` 與擴充套件 → 在量測的 api 映像裡對量測資料庫
   `radar migrate`（擁有者角色，trust，沒有密碼）→ 建 bucket → 起 api 與 worker（`--wait`；三道保護沒過時容器退出，
-  `--wait` 失敗）。
-- `down`：`docker compose … down`，不帶 `-v`：volume 留著。手動刪的方式寫在 `docs/bench.md`。
+  `--wait` 失敗）→ 在 api、worker 容器裡各跑一次 `radar bench check`（worker 沒有健康檢查，`--wait` 只看得到「在跑」）。
+- `down`：`docker compose … --profile measure down --remove-orphans`（連取樣容器一起停），不帶 `-v`：volume 留著。手動刪的
+  方式寫在 `docs/bench.md`。
+- 設了 `DOCKER_HOST` 或 `DOCKER_CONTEXT` 就不做（可能連到別台）。沒有改用固定的 context：Docker Desktop 的 context 名稱
+  （`desktop-linux`）每台不一樣；這台 Mac 只有本機 context，限制寫在這裡。
 
 ### 5. 量測腳本 `deploy/bench_measure.py`
 
 - 放 `deploy/`：和 `bench.sh` 一起，都是在主機上跑的工具。只用 Python 標準函式庫、不 import radar（主機上不需要
   radar 的設定與相依），`ruff` 與 `mypy --strict` 照樣檢查。
-- 開始前 `docker compose … exec api radar bench check`（同一套三道保護），沒過就不量；再
-  `radar bench session` 在量測資料庫建 `bench@example.test` 與 session（不經 Tunnel、Access），經
-  `127.0.0.1:18000` 建批次、上傳（沒勾下載聲明：讀完就刪，不進 `pdf/`）。
+- 開始前：設了 `DOCKER_HOST`、`DOCKER_CONTEXT` 就停；api、worker 容器的 compose 專案標籤是 `radar-bench`、工作目錄
+  標籤是這個 clone（只用 `docker inspect --format` 讀這兩個標籤，不帶 `--format` 會印出環境變數）；在 api、worker 兩個
+  容器裡各跑一次 `radar bench check`（同一套三道保護），沒過就不量。再 `radar bench session` 在量測資料庫建
+  `bench@example.test` 與 session（不經 Tunnel、Access），經 `127.0.0.1:18000` 建批次、上傳（沒勾下載聲明：讀完就刪，
+  不進 `pdf/`）。HTTP 不走代理、不跟轉址；結束時登出（撤銷 session）。查量測資料庫用 `psql` 變數帶值（項目 ID 先用
+  `uuid.UUID` 驗過）、`default_transaction_read_only`。
 - PDF 在執行時產生到暫存資料夾，量完就刪：`large-50mib`（3 頁、12 張圖，約 49.7 MiB，比單檔上限小一點）、
-  `images-many`（1,000 頁、每頁 3 張小圖，約 36 MiB）、`images-huge`（1 頁、2 張巨大的圖，約 48 MiB）。圖是隨機
-  內容、不壓縮；第一頁有標題與測試用的 DOI（`10.5555/…`）。
-- 量法：每一次量之前重啟那個容器（`memory.peak` 才是這一次的），`sampler` 每 50 ms 讀一次 `memory.current` 取最大值，
-  結束時讀 `memory.peak`；兩者都含檔案快取。子行程在 worker 容器的 cgroup 裡，所以 worker 的數字就是兩者合計。
-- 項目：api 閒置、api 收 50 MiB、worker 閒置、worker 讀 50 MiB、同時兩個 `radar enqueue sweep`、worker 讀兩份圖多的
-  PDF。每項 `--runs` 次（預設 3），結果寫成 JSON（含每次的辨認結果與讀不了的原因）與 Markdown 表。
-- 等待都有條件：api 等健康檢查、worker 等 `procrastinate_workers` 多一列、辨認等工作變成 `succeeded`／`failed`，
-  都有上限；只有「閒置量多久」是固定的量測時間窗。
+  `images-many`（1,000 頁、每頁 3 張小圖，約 36 MiB）、`images-huge`（1 頁、2 張巨大的圖，約 48 MiB）、`text-heavy`
+  （第一頁的內容流約 45 MiB 的文字繪製指令，不壓縮：讀前 3 頁抽文字時 pypdf 真的要配置記憶體；2026-12-10 補，Codex M11）。
+  圖是隨機內容、不壓縮；第一頁有標題與測試用的 DOI（`10.5555/…`）。
+- 量法（2026-12-10 改，Codex H6）：每一項量之前重啟那個容器，`memory.peak` 從那次重啟算起，**包含重啟到量完之間的啟動
+  峰值**。`sampler` 開始與結束時讀 `memory.max`、`memory.peak`、`memory.events`（`oom`、`oom_kill`），中間每 50 ms 讀一次
+  `memory.current` 取最大值；都含檔案快取。子行程在 worker 容器的 cgroup 裡，所以 worker 的數字就是兩者合計。
+  `memory.max` 不是 api 350 MiB（367,001,600 bytes）／worker 400 MiB 就停。**剩餘＝`memory.max − max(memory.peak,
+  取樣最大值)`**；表格分列取樣最大值、核心峰值、上限、剩餘、量測期間增加的 OOM 次數；OOM 有增加，那一次算失敗。
+- 項目：api 閒置、api 收 50 MiB、worker 閒置、worker 讀 50 MiB、同時兩個 `radar enqueue sweep`、**worker 讀 50 MiB 的
+  同時跑兩個 `radar enqueue sweep`**（Codex H7：ADR-0003「取捨」的重疊情境；先在 worker 容器裡看 `/proc` 等到
+  `radar.adapters.pdf.child` 的行程出現，同一個 `sh -c` 再同時起兩個 enqueue、各自 `wait`、收兩個結束碼；要兩個都 0、
+  一個排入一個「已經在排隊」、`id` 比開始時大的 sweep 都離開 todo／doing 而且全部 `succeeded`、PDF 讀成功、worker 還活著
+  且沒換容器）、worker 讀兩份圖多的 PDF、worker 讀 `text-heavy`。每項 `--runs` 次（預設 3），結果寫成 JSON 與
+  Markdown 表。
+- 每一次讀檔都驗證：工作 `succeeded`、項目 `identifying`、頁數對、有標題、暫存刪了、沒有讀不了的原因。任何一次不對就
+  不進餘裕表、另列「失敗」，腳本結束碼 1（2026-12-10 補，審查 test3-1）。`text-heavy` 讀不了而原因是 `memory_limit` 時
+  照實另列「讀不了」（這本身是要的數據），不算失敗。`--scale` 不是 1 時，項目名稱前加「試跑-」、檔名 `trial-bench-…`、
+  表格第一行標明「試跑，不是正式量測」。
+- 等待都有條件：api 等健康檢查、worker 等**這次重啟之後**才登記的 `procrastinate_workers`（重啟前先記下最大的 id）、
+  辨認等工作變成 `succeeded`／`failed`、取樣容器等 `ready`，都有上限；取樣容器名稱固定（`radar-bench-sampler`），沒在
+  期限內開始、結束不了或出錯時用 `compose kill` 停掉（`run --rm` 起的容器由 Docker 自動移除；`compose rm` 不處理
+  `run` 起的一次性容器）。只有「閒置量多久」是固定的量測時間窗。
 
 ### 6. crontab
 
@@ -112,7 +152,13 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
 ## 取捨
 
 - 量測環境的 db 容器裡多一個空的 `radar` 資料庫（共用的初始化腳本要它）。api、worker 不會連它（第一道保護）。
-- `sampler` 是特權容器：只在量測時用 `run --rm` 起來、沒有網路、只唯讀掛 cgroup。
+- `sampler` 用 `cgroup: host` 看得到這台 Docker 主機上所有容器的 cgroup（唯讀）：沒有特權、沒有 capability、沒有網路、
+  根目錄唯讀，只在量測時用 `run --rm` 起來。
+- 兩個同時的 `radar enqueue` 在 worker 容器裡跑，它們的記憶體也算進 worker 的 cgroup（這正是要量的）；重疊項目裡等子行程
+  的 `sh` 迴圈與 `grep` 也在 worker 的 cgroup 裡，只多幾 MiB。
+- 2026-12-10 用 `--runs 1 --scale 0.02` 試跑（數字不是正式量測）：九項都成功，重疊項目看到子行程、一個排入一個
+  「已經在排隊」、sweep 都 `succeeded`；試跑的兩個 enqueue 讓 worker 到約 280～290 MiB、和讀檔重疊時約 335 MiB
+  （每個 enqueue 都是完整的 Python 行程；試跑的 PDF 只有 1 MiB 左右）。正式數字由主對話量。
 - 每次量之前重啟容器：`memory.peak` 會含容器剛啟動那一段；取樣的最大值只算量測那一段，兩個都記。
 - 「開發資料庫量測前後完全一樣」做不了（不准連開發資料庫、不准跑 `-p radar` 的指令）：改用上面的靜態測試加三道
   保護的測試證明量測環境碰不到它；Kevin 事後可以照 `docs/bench.md` 自己數（唯讀）。

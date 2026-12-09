@@ -10,11 +10,20 @@ from radar.repo.visibility import visible_to_system_only
 
 # 論文只看有沒有（不數篇數：數論文的查詢只准在統計模組）。
 _HAS_PAPERS_TEMPLATE: Final = "SELECT EXISTS (SELECT 1 FROM paper WHERE {visible})"
-# 成員：沒有允許名單 email 的也算（認不出是不是測試成員，寧可擋下）。email 都是小寫（表的約束）。
+# 非測試成員（UNION 去重，同一位只算一次）：
+# - 成員沒有允許名單的 email（認不出是不是測試成員，寧可擋下），或 email 不是 `@example.test`；
+# - 允許名單裡任何 email 不是 `@example.test` 的列，不管它有沒有對到成員（`member_id` 現在是
+#   NOT NULL＋UNIQUE，之後放寬成「先允許、登入才建成員」也照樣擋）。
+# email 都是小寫（表的約束）。
 _NON_TEST_MEMBERS_TEMPLATE: Final = (
-    "SELECT count(*) FROM member AS m"
+    "SELECT count(*) FROM ("
+    " SELECT m.id AS who FROM member AS m"
     " LEFT JOIN allowed_email AS a ON a.member_id = m.id"
     " WHERE {visible} AND (a.email IS NULL OR right(a.email, :suffix_length) <> :suffix)"
+    " UNION"
+    " SELECT coalesce(a.member_id, a.id) AS who FROM allowed_email AS a"
+    " WHERE {visible} AND right(a.email, :suffix_length) <> :suffix"
+    ") AS blockers"
 )
 
 
@@ -22,7 +31,7 @@ def count_bench_blockers(viewer: SystemViewer, connection: Connection) -> BenchC
     """有沒有論文（只看有沒有，不數篇數）與 email 不是 `@example.test` 的成員數（開始前都要沒有）。
 
     系統身分（`visible_to_system_only`）：看得到全部，才數得準。只讀，不寫任何東西；兩句要在同一個
-    快照裡讀，呼叫端用唯讀的 REPEATABLE READ 交易。
+    快照或同一個交易裡讀（呼叫端開）。
 
     Raises:
         TypeError: `viewer` 不是 `SystemViewer`。

@@ -7,6 +7,7 @@
 import json
 import secrets
 import shutil
+import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +21,7 @@ from typer.testing import CliRunner
 import radar.entrypoints.api.main as api_main
 import radar.entrypoints.cli as cli
 import radar.entrypoints.worker.main as worker_main
+from radar.config import env_name
 from radar.domain.auth import SessionPolicy
 from radar.domain.auth_settings import Environment
 from radar.domain.bench import BENCH_MEMBER_EMAIL, MODEL_SERVICE_KEY_FIELDS
@@ -149,6 +151,80 @@ def test_non_test_member_refuses(
         assert email not in problems[0]  # 不印 email
 
 
+def test_several_non_test_members_are_each_counted(
+    bench_db: TestDatabase, database: Database
+) -> None:
+    for email in ("a@example.com", "b@example.org", None):
+        _add_member(bench_db, email)
+
+    problems = bench_database_problems(database)
+
+    assert problems == ["量測環境：資料庫裡有 3 位 email 不是 @example.test 的成員，不是量測資料庫"]
+
+
+def test_papers_and_non_test_members_both_reported(
+    bench_db: TestDatabase, database: Database
+) -> None:
+    _add_paper(bench_db)
+    _add_member(bench_db, "kevin@example.com")
+
+    assert bench_database_problems(database) == [
+        "量測環境：資料庫裡已經有論文，不是空的量測資料庫",
+        "量測環境：資料庫裡有 1 位 email 不是 @example.test 的成員，不是量測資料庫",
+    ]
+
+
+def test_schema_has_no_pre_allowlist_rows_or_second_email(bench_db: TestDatabase) -> None:
+    # 現在的表：允許名單的每一列都對到一位成員（member_id NOT NULL）、一位成員只有一個 email
+    # （UNIQUE）。下面兩條測試在拿掉這兩個約束的測試資料庫上，證明查詢在約束放寬後照樣擋。
+    with pytest.raises(psycopg.errors.NotNullViolation):
+        _execute(bench_db, "INSERT INTO allowed_email (email) VALUES ('pre@example.com')")
+    _add_member(bench_db, "one@example.test")
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        _execute(
+            bench_db,
+            "INSERT INTO allowed_email (email, member_id)"
+            " SELECT 'two@example.com', member_id FROM allowed_email",
+        )
+
+
+def test_pre_allowlisted_email_refuses_even_without_a_member(
+    bench_db: TestDatabase, database: Database
+) -> None:
+    # 「先允許、登入才建成員」的列（member_id 是空的）：沒有成員也要擋。
+    _execute(bench_db, "ALTER TABLE allowed_email ALTER COLUMN member_id DROP NOT NULL")
+    _execute(bench_db, "INSERT INTO allowed_email (email) VALUES ('pre@example.com')")
+    _execute(bench_db, "INSERT INTO allowed_email (email) VALUES ('pre@example.test')")
+
+    assert bench_database_problems(database) == [
+        "量測環境：資料庫裡有 1 位 email 不是 @example.test 的成員，不是量測資料庫"
+    ]
+
+
+def test_member_with_test_and_real_email_counted_once(
+    bench_db: TestDatabase, database: Database
+) -> None:
+    # 同一位成員兩個 email（一個測試、一個真的）：擋，而且只算一位。
+    _execute(bench_db, "ALTER TABLE allowed_email DROP CONSTRAINT uq_allowed_email_member_id")
+    _add_member(bench_db, "same@example.test")
+    _execute(
+        bench_db,
+        "INSERT INTO allowed_email (email, member_id)"
+        " SELECT 'same@example.com', member_id FROM allowed_email"
+        " WHERE email = 'same@example.test'",
+    )
+    _execute(
+        bench_db,
+        "INSERT INTO allowed_email (email, member_id)"
+        " SELECT 'same2@example.com', member_id FROM allowed_email"
+        " WHERE email = 'same@example.test'",
+    )
+
+    assert bench_database_problems(database) == [
+        "量測環境：資料庫裡有 1 位 email 不是 @example.test 的成員，不是量測資料庫"
+    ]
+
+
 def test_census_runs_read_only(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
     # 查詢一定在唯讀交易裡：把 count 換成會寫東西的查詢，PostgreSQL 要拒絕。
     import radar.services.bench as bench_service
@@ -207,12 +283,45 @@ def test_bench_session_refuses_non_empty_database_and_writes_nothing(
     assert _count(bench_db, "session") == 0
 
 
+def test_bench_session_last_step_failure_leaves_no_member(
+    bench_db: TestDatabase, database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 盤點、建成員、寫稽核、建 session 同一個交易：最後一步失敗，整個退回。
+    import radar.services.bench as bench_service
+
+    def failing_session(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("建 session 失敗")
+
+    monkeypatch.setattr(bench_service, "start_member_session", failing_session)
+
+    with pytest.raises(RuntimeError):
+        start_bench_session(SystemViewer(), database, now=NOW)
+
+    assert _count(bench_db, "member") == 0
+    assert _count(bench_db, "allowed_email") == 0
+    assert _count(bench_db, "audit_event") == 0
+    assert _count(bench_db, "session") == 0
+
+
+def test_bench_census_refuses_non_system_viewer(database: Database) -> None:
+    from radar.domain.viewer import MemberViewer
+    from radar.repo.bench import count_bench_blockers
+
+    actor = MemberViewer(member_id=uuid.uuid4(), is_admin=True)
+    with database.read_only_snapshot_transaction() as connection, pytest.raises(TypeError):
+        count_bench_blockers(actor, connection)  # type: ignore[arg-type]
+
+
 # --- 啟動檢查：真的連到 `_bench` 資料庫 ----------------------------------------------------------
 
 
 def _settings(bench_db: TestDatabase) -> Settings:
     return Settings.model_validate(
-        {"database_url": bench_db.app_url, "object_store_prefix": "bench/"}
+        {
+            "database_url": bench_db.app_url,
+            "object_store_prefix": "bench/",
+            "object_store_bucket": "radar-bench",
+        }
     )
 
 
@@ -245,16 +354,27 @@ def bench_env(
     monkeypatch.setenv("RADAR_CONFIG_DIR", str(config_dir))
     monkeypatch.setenv("DATABASE_URL", bench_db.app_url)
     monkeypatch.setenv("RADAR_ENVIRONMENT", "bench")
-    monkeypatch.setenv("RADAR_OBJECT_STORE_PREFIX", "bench/")
-    for field in MODEL_SERVICE_KEY_FIELDS:
-        monkeypatch.delenv(f"RADAR_{field.upper()}", raising=False)
-    monkeypatch.delenv("RADAR_FAKE_LOGIN", raising=False)
+    for name, value in OBJECT_STORE_ENV.items():
+        monkeypatch.setenv(name, value)
+    for field in (*MODEL_SERVICE_KEY_FIELDS, "fake_login", "site_origin", "google_login"):
+        monkeypatch.delenv(env_name(field), raising=False)
+    for variable in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "RADAR_MIGRATION_DATABASE_URL"):
+        monkeypatch.delenv(variable, raising=False)
     monkeypatch.setattr(api_main, "build_readiness_probes", _assembled)
     monkeypatch.setattr(worker_main, "build_worker", _assembled)
     return bench_db
 
 
 MAINS = {"api": api_main.main, "worker": worker_main.main}
+# 量測環境的物件儲存設定（bucket 要以 -bench 結尾；設了 bucket 就要整組）。低熵的測試值。
+OBJECT_STORE_ENV = {
+    "RADAR_OBJECT_STORE_PREFIX": "bench/",
+    "RADAR_OBJECT_STORE_BUCKET": "radar-bench",
+    "RADAR_OBJECT_STORE_ENDPOINT_URL": "http://rustfs:9000",
+    "RADAR_OBJECT_STORE_REGION": "us-east-1",
+    "RADAR_OBJECT_STORE_ACCESS_KEY_ID": "bench-local",
+    "RADAR_OBJECT_STORE_SECRET_ACCESS_KEY": "bench-local-only",
+}
 
 
 @pytest.mark.parametrize("process", sorted(MAINS))
@@ -266,7 +386,7 @@ def test_main_starts_on_empty_bench_database(bench_env: TestDatabase, process: s
 @pytest.mark.parametrize("process", sorted(MAINS))
 @pytest.mark.parametrize("blocker", ["paper", "member"])
 def test_main_refuses_non_empty_bench_database(
-    bench_env: TestDatabase, process: str, blocker: str
+    bench_env: TestDatabase, process: str, blocker: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     if blocker == "paper":
         _add_paper(bench_env)
@@ -274,6 +394,15 @@ def test_main_refuses_non_empty_bench_database(
         _add_member(bench_env, "kevin@example.com")
 
     assert MAINS[process]() == 1
+
+    captured = capsys.readouterr()
+    expected = (
+        "量測環境：資料庫裡已經有論文，不是空的量測資料庫"
+        if blocker == "paper"
+        else "量測環境：資料庫裡有 1 位 email 不是 @example.test 的成員，不是量測資料庫"
+    )
+    assert expected in captured.out
+    assert "kevin@example.com" not in captured.out + captured.err
 
 
 def test_bench_session_command_prints_a_working_token(bench_env: TestDatabase) -> None:
@@ -283,19 +412,35 @@ def test_bench_session_command_prints_a_working_token(bench_env: TestDatabase) -
     assert check.exit_code == 0, check.output
     assert result.exit_code == 0, result.output
     line = next(line for line in result.stdout.splitlines() if '"session_token"' in line)
-    token = json.loads(line)["session_token"]
+    printed = json.loads(line)
+    token = printed["session_token"]
     database = Database(bench_env.app_url, connect_timeout=5, pool_size=1)
     try:
-        assert authenticate_session(database, token, policy=_policy(), now=datetime.now(UTC))
+        member = authenticate_session(database, token, policy=_policy(), now=datetime.now(UTC))
+        assert member is not None
+        assert str(member.member_id) == printed["member_id"]
     finally:
         database.close_idle_connections()
+    # 日誌（其他行）不含 token 與量測成員的 email。
+    others = [other for other in result.output.splitlines() if other != line]
+    assert all(token not in other and BENCH_MEMBER_EMAIL not in other for other in others)
 
 
-def test_bench_session_command_refuses_non_empty_database(bench_env: TestDatabase) -> None:
-    _add_paper(bench_env)
+@pytest.mark.parametrize("command", ["check", "session"])
+@pytest.mark.parametrize("blocker", ["paper", "member"])
+def test_bench_commands_refuse_non_empty_database(
+    bench_env: TestDatabase, command: str, blocker: str
+) -> None:
+    if blocker == "paper":
+        _add_paper(bench_env)
+    else:
+        _add_member(bench_env, "kevin@example.com")
+    members = _count(bench_env, "member")
 
-    result = runner.invoke(cli.app, ["bench", "session"])
+    result = runner.invoke(cli.app, ["bench", command])
 
     assert result.exit_code == 1
-    assert "論文" in result.stderr
-    assert _count(bench_env, "member") == 0
+    assert ("論文" if blocker == "paper" else "1 位 email 不是 @example.test") in result.stderr
+    assert "kevin@example.com" not in result.output
+    assert _count(bench_env, "member") == members
+    assert _count(bench_env, "session") == 0

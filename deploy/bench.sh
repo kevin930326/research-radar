@@ -2,7 +2,7 @@
 # 量測環境的開關（Story 6.3、ADR-0079）。在 Mac 上、repo 的任何位置都可以執行：
 #
 #   deploy/bench.sh up     # 起 radar-bench：db 與 RustFS → 建量測資料庫 radar_bench → 遷移 → 建 bucket → api、worker
-#   deploy/bench.sh down   # 停掉 radar-bench 的容器；volume（量測資料庫與物件）留著
+#   deploy/bench.sh down   # 停掉 radar-bench 的容器（含 sampler）；volume（量測資料庫與物件）留著
 #
 # - 每一個 docker 指令都經下面的 bench_compose：一定帶 `-p radar-bench` 與 `-f compose.bench.yaml`，
 #   `--env-file /dev/null`（不讀 repo 根目錄的 .env）。不碰開發環境（radar）或任何別的 Compose 專案
@@ -22,6 +22,12 @@ on_error() {
   echo "量測環境：停在「$STEP」。" >&2
 }
 trap on_error ERR
+
+# 只用這台 Mac 本機的 Docker：設了 DOCKER_HOST 或 DOCKER_CONTEXT（可能指到遠端或別台）就不做。
+if [[ -n "${DOCKER_HOST:-}" || -n "${DOCKER_CONTEXT:-}" ]]; then
+  echo "量測環境：有設定 DOCKER_HOST 或 DOCKER_CONTEXT，不做（只用本機的 Docker）。" >&2
+  exit 1
+fi
 
 bench_compose() {
   docker compose --env-file /dev/null -p "$PROJECT" -f "$COMPOSE_FILE" "$@"
@@ -83,12 +89,19 @@ WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '$BENCH_DATABASE') \ge
   # api、worker 啟動時各自檢查三道保護，沒過就退出；--wait 會因此失敗。
   STEP="起 api 與 worker"
   bench_compose up --detach --wait api worker
+
+  # worker 沒有健康檢查，--wait 只看得到「在跑」：在 api、worker 兩個容器裡各跑一次同一套三道保護。
+  STEP="確認 api 與 worker 的三道保護"
+  bench_compose exec -T api radar bench check
+  bench_compose exec -T worker radar bench check
   echo "量測環境起來了：api 在 http://127.0.0.1:18000（只綁本機）。"
 }
 
 down() {
   STEP="停 radar-bench"
-  bench_compose down
+  # --profile measure：連量測時用的 sampler 一起停；--remove-orphans：清掉 compose 檔已經沒有的服務
+  # 留下的容器。都不帶 -v：volume 留著。
+  bench_compose --profile measure down --remove-orphans
   echo "量測環境停了（volume 留著；刪除方式見 docs/bench.md）。"
 }
 

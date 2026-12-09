@@ -3,8 +3,10 @@
 - `bench_database_problems`：唯讀交易裡只算數量（論文、email 不是 `@example.test` 的成員）。api、
   worker 啟動時與 `radar bench check` 都呼叫它。
 - `start_bench_session`：量測腳本要的成員 `bench@example.test` 與一個 session，不經 Tunnel 與
-  Access。動手前先在同一個交易裡再檢查一次第二道保護：資料庫不是空的量測資料庫就什麼都不寫。
-  只能由 `radar bench session` 呼叫（那個指令先確認 `RADAR_ENVIRONMENT=bench` 與三道保護）。
+  Access。先驗身分（不是 `SystemViewer` 就在碰資料庫之前拒絕），再在**同一個交易**裡重查第二道
+  保護、建（或沿用）成員、寫稽核、建 session：資料庫不是空的量測資料庫就什麼都不寫，中途任何一步
+  失敗整個退回（不留成員）。只能由 `radar bench session` 呼叫（那個指令先確認
+  `RADAR_ENVIRONMENT=bench` 與三道保護）。
 - 日誌只有成員 ID 與數量，不記 email、token。
 """
 
@@ -12,14 +14,22 @@ from datetime import datetime
 
 import structlog
 
+from radar.domain.audit import system_audit_event
 from radar.domain.auth import NewSession
-from radar.domain.bench import BENCH_MEMBER_EMAIL, BENCH_MEMBER_NAME, census_problems
+from radar.domain.bench import (
+    BENCH_MEMBER_EMAIL,
+    BENCH_MEMBER_NAME,
+    DatabaseTarget,
+    census_problems,
+)
+from radar.domain.permissions import Action, PermissionDeniedError
 from radar.domain.viewer import SystemViewer
+from radar.repo.audit import create_audit_event
 from radar.repo.bench import count_bench_blockers
 from radar.repo.db import Database
-from radar.repo.members import find_allowed_member_by_email
+from radar.repo.members import create_allowed_member, find_allowed_member_by_email
 from radar.services.auth import start_member_session
-from radar.services.members import allow_member
+from radar.services.members import ALLOW_MEMBER_ACTION, MEMBER_TARGET
 
 log = structlog.get_logger(__name__)
 
@@ -30,6 +40,13 @@ class BenchDatabaseNotEmptyError(Exception):
     def __init__(self, problems: list[str]) -> None:
         self.problems = problems
         super().__init__("；".join(problems))
+
+
+def connection_target(url: str) -> DatabaseTarget | None:
+    """建連線池用的解析器（SQLAlchemy）讀到的主機與資料庫名稱（入口拿來和第一道的讀法比對）。
+    不連線；解析不了回 None。"""
+    target = Database.url_target(url)
+    return None if target is None else DatabaseTarget(host=target[0], database=target[1])
 
 
 def bench_database_problems(database: Database) -> list[str]:
@@ -46,18 +63,31 @@ def bench_database_problems(database: Database) -> list[str]:
 def start_bench_session(actor: SystemViewer, database: Database, *, now: datetime) -> NewSession:
     """建（或沿用）成員 `bench@example.test`，替它開一個新的 session，回 cookie 要放的 token。
 
+    盤點、建成員（含稽核）、建 session 在同一個交易：任何一步失敗整個退回。
+
     Raises:
+        PermissionDeniedError: `actor` 不是 `SystemViewer`（還沒碰資料庫）。
         BenchDatabaseNotEmptyError: 資料庫不是空的量測資料庫（什麼都沒寫）。
-        PermissionDeniedError: `actor` 不是 `SystemViewer`。
     """
-    problems = bench_database_problems(database)
-    if problems:
-        raise BenchDatabaseNotEmptyError(problems)
-    allow_member(actor, database, email=BENCH_MEMBER_EMAIL, display_name=BENCH_MEMBER_NAME)
+    if not isinstance(actor, SystemViewer):
+        raise PermissionDeniedError(actor, Action.MANAGE_ALLOWLIST)
     with database.transaction() as connection:
+        problems = census_problems(count_bench_blockers(actor, connection))
+        if problems:
+            raise BenchDatabaseNotEmptyError(problems)
         member = find_allowed_member_by_email(connection, BENCH_MEMBER_EMAIL)
-        if member is None:  # 剛剛才建；被別人同時刪掉才會發生
-            raise BenchDatabaseNotEmptyError(["量測環境：量測成員不見了"])
+        if member is None:
+            member_id = create_allowed_member(
+                connection, email=BENCH_MEMBER_EMAIL, display_name=BENCH_MEMBER_NAME
+            )
+            create_audit_event(
+                connection,
+                system_audit_event(
+                    action=ALLOW_MEMBER_ACTION, target_type=MEMBER_TARGET, target_id=member_id
+                ),
+            )
+            member = find_allowed_member_by_email(connection, BENCH_MEMBER_EMAIL)
+            assert member is not None  # 同一個交易裡剛建的
         session = start_member_session(member.viewer, connection, now=now)
     log.info("量測環境：建了量測成員的 session", member_id=str(session.member_id))
     return session

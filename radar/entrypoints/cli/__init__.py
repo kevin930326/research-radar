@@ -125,7 +125,7 @@ from radar.entrypoints.bootstrap import (
     code_version,
 )
 from radar.entrypoints.cli.backup import backup, restore
-from radar.entrypoints.cli.bench import bench_app
+from radar.entrypoints.cli.bench import bench_app, bench_cli_problems
 from radar.entrypoints.cli.classification import classification_app
 from radar.entrypoints.cli.demo_export import export_demo
 from radar.entrypoints.cli.evaluation import eval_app
@@ -240,6 +240,11 @@ def _root() -> None:
         check_ai_config()
     except ConfigError as exc:
         _fail("AI 設定錯誤，沒有執行：", exc.problems)
+    # 量測環境（RADAR_ENVIRONMENT=bench，ADR-0079）：每個指令（`radar migrate` 也是）先過不連線的
+    # 那幾道保護（資料庫名稱、金鑰、物件儲存的前綴與 bucket；遷移的連線字串設了也要是量測資料庫）。
+    problems = bench_cli_problems()
+    if problems:
+        _fail("量測環境的保護沒過，沒有執行：", problems)
 
 
 @app.command()

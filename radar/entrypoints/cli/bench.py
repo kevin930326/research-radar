@@ -12,13 +12,17 @@ from typing import NoReturn
 import structlog
 import typer
 
-from radar.config import ConfigError, load_environment, load_settings
+from radar.config import ConfigError, load_environment, load_settings, migration_database_url
 from radar.domain.auth_settings import Environment
 from radar.domain.settings import Settings
 from radar.domain.viewer import SystemViewer
 from radar.entrypoints.bootstrap import build_database
 from radar.entrypoints.logging_config import configure_logging
-from radar.entrypoints.startup import bench_startup_problems
+from radar.entrypoints.startup import (
+    bench_config_problems,
+    bench_migration_url_problems,
+    bench_startup_problems,
+)
 from radar.services.bench import BenchDatabaseNotEmptyError, start_bench_session
 
 log = structlog.get_logger(__name__)
@@ -48,6 +52,7 @@ def session() -> None:
     """
     configure_logging()
     settings = _checked_settings()
+    database = None
     try:
         database = build_database(settings, pool_size=1)
         new_session = start_bench_session(SystemViewer(), database, now=datetime.now(UTC))
@@ -56,12 +61,35 @@ def session() -> None:
     except Exception as exc:
         # 例外訊息可能含主機或帳號，只記類別名稱。
         log.error("量測環境：建 session 失敗", error_type=type(exc).__name__)
-        _fail(f"建 session 失敗（{type(exc).__name__}）；細節見日誌")
+        _fail(f"建 session 失敗（{type(exc).__name__}）")
+    finally:
+        if database is not None:
+            database.close_idle_connections()
     typer.echo(
         json.dumps(
             {"member_id": str(new_session.member_id), "session_token": new_session.token},
             ensure_ascii=False,
         )
+    )
+
+
+def bench_cli_problems() -> list[str]:
+    """所有 `radar` 指令共用：量測環境時不連線的那幾道保護的問題（不是量測環境：空清單）。
+
+    `RADAR_ENVIRONMENT` 認不得、量測環境的設定讀不進來，也算問題（不執行）。訊息不含設定值。
+    """
+    try:
+        environment = load_environment()
+    except ConfigError as exc:
+        return exc.problems
+    if environment is not Environment.BENCH:
+        return []
+    try:
+        settings = load_settings()
+    except ConfigError as exc:
+        return exc.problems
+    return bench_config_problems(settings, environment) + bench_migration_url_problems(
+        migration_database_url(), environment
     )
 
 
