@@ -165,6 +165,21 @@ def visible_deleted_records(viewer: Viewer, *, alias: str = "deleted_record") ->
     return _owned_rows(viewer, _checked_alias(alias))
 
 
+def visible_own_uploads(viewer: Viewer, *, alias: str) -> str:
+    """上傳的三張表（`upload_batch`、`upload_item`、`pdf_file`，Story 6.1、AD-4、ADR-0075）的 SQL
+    條件，`alias` 是查詢裡那張表的名稱或別名。三張表都有 NOT NULL 的 `owner_id`。
+
+    - `MemberViewer`：只有自己的（`owner_id` 是自己）。管理者也一樣：上傳的 PDF 一律只有擁有者。
+    - `SystemViewer`：全部（辨認、清理這類沒有特定使用者的背景工作）。
+    - `PublicViewer`：沒有（`FALSE`）。
+
+    Raises:
+        ValueError: `alias` 不是小寫識別字。
+        TypeError: `viewer` 不是三種讀者身分之一。
+    """
+    return _owned_rows(viewer, _checked_alias(alias))
+
+
 def visible_owner_only_rows(viewer: Viewer, *, alias: str) -> str:
     """只有擁有者本人讀得到的私人列（問答紀錄 `qa_log`、每日題數 `qa_usage`，Story 5.3、
     ADR-0076）的 SQL 條件，`alias` 是查詢裡那張表的名稱或別名。
