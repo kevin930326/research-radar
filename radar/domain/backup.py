@@ -47,6 +47,8 @@ MEMBER_TABLES: Mapping[str, str] = {
     "judgment_event": "人工判斷事件（修正分類、回報中文重點）：記下是哪位成員",
     "library_item": "成員的個人文獻庫（owner_id，Story 3.16）",
     "deleted_record": "移出文獻庫前的封存（owner_id，Story 3.16）",
+    "qa_log": "成員的問答紀錄：問題原文與當時的回答（owner_id，Story 5.3）",
+    "qa_usage": "成員每天用掉幾題問答（owner_id，Story 5.3）",
     "procrastinate_jobs": _UNSURE_QUEUE,
     "procrastinate_events": _UNSURE_QUEUE,
     "procrastinate_periodic_defers": _UNSURE_QUEUE,

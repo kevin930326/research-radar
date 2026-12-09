@@ -17,6 +17,11 @@
 `citation` 事件）、串流的另外四種事件（`QaRouteEvent`、`QaStatusEvent`、`QaDoneEvent`、
 `QaErrorEvent`）與「可能相關、但沒有摘要」的一篇（`QaNoAbstractItem`），以及只用來把六種事件列進
 `openapi.json` 的目錄（`QaStreamEvents`）。
+
+問答紀錄與每日題數（Story 5.3、ADR-0076）定義的：紀錄清單的一筆（`QaHistoryItem`）與一頁
+（`QaHistoryPage`）、單筆的完整內容（`QaHistoryEntry`）、刪除的結果（`QaHistoryDeleted`），以及
+`GET /api/v1/me/status` 的回應（`MemberStatus`，這一輪只有問答的欄位）。`QaAnswer` 多一個可空的
+`topic_key`、`QaDoneEvent` 多一個可空的剩餘題數（都有預設值，既有的建構不用改）。
 """
 
 import uuid
@@ -927,6 +932,11 @@ class QaCitationSegment(BaseModel):
 QaSegment = Annotated[QaTextSegment | QaCitationSegment, Field(discriminator="kind")]
 
 
+def _no_topic_key() -> None:
+    """`QaAnswer.topic_key` 的預設值（見那一欄的說明）。"""
+    return None
+
+
 class QaAnswer(BaseModel):
     """保存下來的回答只有這一種形狀（ADR-0006 第 6 點）：成員的問答紀錄、展示問答、示範站的
     `qa.json` 都存它（存進資料表是 Story 5.3）。
@@ -936,6 +946,8 @@ class QaAnswer(BaseModel):
     - `dropped_citations`：拿掉幾個出處（沒通過驗證）。
     - `grounded`：有沒有依據（＝`route` 是 `answer`：至少一個通過驗證的出處）。
     - `provenance`：AI 標章的來歷；沒有呼叫模型（只檢索、沒有可以送的論文）時是 null。
+    - `topic_key`：計數題導流帶的主題 key（只有 `count_redirect`、而且是分類表裡的主題時有；
+      Story 5.3、ADR-0076）。
     """
 
     model_config = _FROZEN
@@ -945,6 +957,10 @@ class QaAnswer(BaseModel):
     dropped_citations: int = Field(ge=0)
     grounded: StrictBool
     provenance: Provenance | None
+    # 預設 None，但用 `default_factory`：寫成 `= None` 時 Pydantic 產生的 schema 帶
+    # `"default": null`、FastAPI 替回應模型（問答紀錄的單筆）產生的不帶，`openapi.json` 會對不上；
+    # `default_factory` 兩邊都不寫進 schema（Story 5.3）。
+    topic_key: _Text | None = Field(default_factory=_no_topic_key)
 
     @model_validator(mode="after")
     def _check(self) -> Self:
@@ -963,6 +979,8 @@ class QaAnswer(BaseModel):
             self.provenance is not None or self.dropped_citations
         ):
             raise ValueError("只檢索沒有呼叫模型")
+        if self.topic_key is not None and self.route is not QaRoute.COUNT_REDIRECT:
+            raise ValueError("只有 count_redirect 帶主題 key")
         return self
 
 
@@ -1010,7 +1028,8 @@ class QaDoneEvent(BaseModel):
 
     - `dropped_citations`、`grounded`、`provenance`：同 `QaAnswer`。
     - `no_abstract`：「可能相關、但沒有摘要」清單（`retrieval_only` 沒有檢索，是空的）。
-    - 剩餘題數是 Story 5.3 的事，這裡沒有。
+    - `remaining_questions`：這一題算完之後，提問的成員今天還能問幾題（台北時間的日期；Story 5.3、
+      ADR-0076）。問答紀錄沒有組進來時是 null。
     """
 
     model_config = _FROZEN
@@ -1019,6 +1038,7 @@ class QaDoneEvent(BaseModel):
     grounded: StrictBool
     provenance: Provenance | None
     no_abstract: tuple[QaNoAbstractItem, ...]
+    remaining_questions: int | None = Field(default=None, ge=0, strict=True)
 
 
 # `error` 事件會帶的代碼（全站共用的 `ErrorCode` 裡的這幾個；其他一律換成 `internal_error`）。
@@ -1080,3 +1100,78 @@ class QaStreamEvents(BaseModel):
     citation: QaCitationSegment
     done: QaDoneEvent
     error: QaErrorEvent
+
+
+# --- 問答紀錄與每日題數（Story 5.3、ADR-0076） ------------------------------------------------
+
+# 問題的範圍（＝`POST /api/v1/qa` 請求的 `scope`）。
+QaScopeName = Literal["personal", "lab", "tracked"]
+
+
+def _stored_route(route: QaRoute) -> QaRoute:
+    if route is QaRoute.RETRIEVAL_ONLY:
+        raise ValueError("只檢索不存問答紀錄")
+    return route
+
+
+# 存進問答紀錄的路由：四種（`retrieval_only` 不存，Kevin 2026-12-09 決定）。
+StoredQaRoute = Annotated[QaRoute, AfterValidator(_stored_route)]
+
+
+class QaHistoryItem(BaseModel):
+    """問答紀錄清單的一筆（摘要）：紀錄 ID、問題、路由、時間（UTC）。"""
+
+    model_config = _FROZEN
+
+    id: uuid.UUID
+    question: _Text
+    route: StoredQaRoute
+    created_at: UtcDateTime
+
+
+class QaHistoryPage(BaseModel):
+    """問答紀錄的一頁（照時間新到舊）：這一頁的筆、下一頁的位置（沒有下一頁是 null）、總筆數。"""
+
+    model_config = _FROZEN
+
+    items: tuple[QaHistoryItem, ...]
+    next_cursor: str | None
+    total: int = Field(ge=0)
+
+
+class QaHistoryEntry(BaseModel):
+    """一筆問答紀錄的完整內容：問題、範圍、當時的回答（`QaAnswer`）、「可能相關、但沒有摘要」
+    清單、時間（UTC）。論文只有 ID：標題由前端另外查（之後看不到的論文就是 404，ADR-0076）。"""
+
+    model_config = _FROZEN
+
+    id: uuid.UUID
+    question: _Text
+    scope: QaScopeName
+    answer: QaAnswer
+    no_abstract: tuple[QaNoAbstractItem, ...]
+    created_at: UtcDateTime
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        _stored_route(self.answer.route)
+        return self
+
+
+class QaHistoryDeleted(BaseModel):
+    """刪除問答紀錄的結果：刪了幾筆（刪單筆是 1；全部刪除可以是 0）。"""
+
+    model_config = _FROZEN
+
+    deleted_count: int = Field(ge=0, strict=True)
+
+
+class MemberStatus(BaseModel):
+    """`GET /api/v1/me/status`（架構文件「背景進度」）：這一輪只有問答的欄位——今天還能問幾題
+    （台北時間的日期）、每天的上限、問答是不是熔斷了（只檢索）。上傳的欄位是 Story 6.4 之後加。"""
+
+    model_config = _FROZEN
+
+    remaining_questions: int = Field(ge=0, strict=True)
+    daily_question_limit: int = Field(ge=1, strict=True)
+    qa_retrieval_only: StrictBool

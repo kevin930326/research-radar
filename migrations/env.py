@@ -26,6 +26,7 @@ import radar.repo.llm_batches  # batch_submission、batch_item
 import radar.repo.llm_ledger  # derivation_run、llm_call
 import radar.repo.members  # member、allowed_email
 import radar.repo.papers  # paper、external_id、paper_abstract、paper_keyword
+import radar.repo.qa_history  # qa_log、qa_usage
 import radar.repo.raw_fetches  # raw_fetch
 import radar.repo.retrieval  # paper_search_document
 import radar.repo.sessions  # session
