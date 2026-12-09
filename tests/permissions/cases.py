@@ -40,6 +40,7 @@ from radar.repo.judgments import create_judgment_event
 from radar.repo.library import create_library_item
 from radar.repo.qa_history import create_qa_log, upsert_qa_usage
 from radar.services.library import remove_library_item
+from radar.services.qa_history import usage_date
 from tests.integration.test_effective_views import insert_classification, insert_header
 from tests.integration.test_retrieval import put_vector
 from tests.llm_support import create_hidden_paper, create_paper, execute
@@ -487,11 +488,13 @@ def _delete_all_qa_history(ctx: PermissionContext) -> EndpointRequest:
 )
 def _member_status(ctx: PermissionContext) -> EndpointRequest:
     # A 有一筆含金絲雀的紀錄、今天用掉一題：B 看到的是自己的數字，回應裡沒有 A 的任何東西。
+    # 日期照正式的算法換成台北時間的那一天（審查 A12）；權限測試的時鐘
+    # （`tests/integration/test_permissions.py` 的 `NOW`，2026-11-15 12:00Z）也是台北的這一天。
     _owner_qa_log(ctx)
     with ctx.extras["database"].transaction() as connection:
         upsert_qa_usage(
             connection,
             owner_id=uuid.UUID(ctx.owner.member_id),
-            usage_date=_QA_LOG_AT.date(),
+            usage_date=usage_date(_QA_LOG_AT),
         )
     return EndpointRequest()

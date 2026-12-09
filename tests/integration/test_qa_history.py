@@ -1058,28 +1058,41 @@ def test_a_bad_cursor_or_id_is_rejected(
     assert (entry.status_code, entry.json()["code"]) == (404, "not_found")
 
 
-def test_a_corrupted_stored_answer_is_treated_as_missing(
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        # `answer` 的欄位型別不對（CHECK 只看 route）
+        "UPDATE qa_log SET answer = jsonb_set(answer, '{dropped_citations}', '\"many\"')"
+        " WHERE id = %s",
+        # 「可能相關、但沒有摘要」清單的一筆不合格式（CHECK 只看是不是陣列，審查 A9）
+        'UPDATE qa_log SET no_abstract = \'[{"paper_id": "not-a-uuid"}]\' WHERE id = %s',
+    ],
+    ids=["answer", "no_abstract"],
+)
+def test_a_corrupted_stored_record_is_treated_as_missing(
     db: TestDatabase,
     database: Database,
     owner: MemberViewer,
     other: MemberViewer,
     tracked: list[uuid.UUID],
+    corrupt: str,
 ) -> None:
-    # 讀回的 `answer` 當使用者輸入驗：欄位型別不對（CHECK 只看 route）→ 和不存在一樣。
-    (mine,) = put_logs(database, owner, tracked[0], 1, prefix="甲")
-    execute(
-        db,
-        "UPDATE qa_log SET answer = jsonb_set(answer, '{dropped_citations}', '\"many\"')"
-        " WHERE id = %s",
-        mine,
-    )
+    # 讀回的內容當使用者輸入驗：驗不過 → 和不存在完全一樣的 404（狀態碼、本文、標頭），日誌只有
+    # 錯誤類別、沒有問題與回答（審查 A9）。
+    canary = "canary-qa-history-corrupt-2d8a"
+    (mine,) = put_logs(database, owner, tracked[0], 1, prefix=canary)
+    execute(db, corrupt, mine)
     client_api = api(database, owner, other, qa_setup(replies()))
+    missing = problem_view(call(client_api, "owner", "GET", f"{HISTORY_PATH}/{uuid.uuid4()}"))
 
     with capture_logs() as logs:
         response = call(client_api, "owner", "GET", f"{HISTORY_PATH}/{mine}")
 
-    assert response.status_code == 404
+    assert problem_view(response) == missing
+    assert missing[0] == 404
     assert [entry["error_type"] for entry in logs if "error_type" in entry] == ["ValidationError"]
+    assert canary not in repr(logs)
+    assert str(tracked[0]) not in repr(logs)
 
 
 # --- 刪除 -------------------------------------------------------------------------------------
@@ -1092,16 +1105,25 @@ def test_delete_all_removes_all_45_of_mine_and_none_of_theirs(
     other: MemberViewer,
     tracked: list[uuid.UUID],
 ) -> None:
-    put_logs(database, owner, tracked[0], 45, prefix="甲")
+    # 甲的 45 筆問題與回答都帶金絲雀（審查 C-M3）：刪完之後哪一張表、日誌都沒有副本。
+    canary = "canary-qa-history-delete-all-71c4"
+    put_logs(database, owner, tracked[0], 45, prefix=f"甲 {canary}")
     put_logs(database, other, tracked[0], 3, prefix="乙")
     client_api = api(database, owner, other, qa_setup(replies()))
     assert (
         len(call(client_api, "owner", "GET", HISTORY_PATH).json()["items"]) == 20
     )  # 畫面只載入 20
+    assert tables_containing(db, canary) == ["qa_log"]
 
-    response = call(client_api, "owner", "DELETE", HISTORY_PATH)
+    with capture_logs() as logs:
+        response = call(client_api, "owner", "DELETE", HISTORY_PATH)
 
     assert (response.status_code, response.json()) == (200, {"deleted_count": 45})
+    assert response.headers["cache-control"] == "no-store"
+    assert tables_containing(db, canary) == []  # 直接刪：deleted_record、稽核都沒有副本
+    deleted = [entry for entry in logs if entry.get("event") == "已刪全部問答紀錄"]
+    assert [entry["deleted_count"] for entry in deleted] == [45]
+    assert canary not in repr(logs)
     owners = [row[0] for row in logs_of(db)]
     assert owners.count(owner.member_id) == 0
     assert owners.count(other.member_id) == 3
@@ -1159,6 +1181,39 @@ def test_deleting_needs_the_site_origin(
 
     assert (one.status_code, one.json()["code"]) == (403, "origin_rejected")
     assert (every.status_code, every.json()["code"]) == (403, "origin_rejected")
+    assert len(logs_of(db)) == 1
+
+
+def test_an_admin_cannot_read_list_or_delete_another_members_records(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    # 審查 A8：管理者也只看得到、刪得到自己的（刪問答紀錄＝只有本人）。
+    canary = "canary-qa-history-admin-0f9b"
+    (mine,) = put_logs(database, owner, tracked[0], 1, prefix=canary)
+    execute(db, "UPDATE member SET is_admin = true WHERE id = %s", other.member_id)
+    admin = MemberViewer(other.member_id, is_admin=True)
+    client_api = api(database, owner, other, qa_setup(replies()))
+    missing = problem_view(call(client_api, "other", "GET", f"{HISTORY_PATH}/{uuid.uuid4()}"))
+
+    read = call(client_api, "other", "GET", f"{HISTORY_PATH}/{mine}")
+    removed = call(client_api, "other", "DELETE", f"{HISTORY_PATH}/{mine}")
+    listed = call(client_api, "other", "GET", HISTORY_PATH)
+    every = call(client_api, "other", "DELETE", HISTORY_PATH)
+
+    assert problem_view(read) == missing
+    assert problem_view(removed)[:2] == missing[:2]
+    assert listed.json() == {"items": [], "next_cursor": None, "total": 0}
+    assert every.json() == {"deleted_count": 0}
+    # services 直接用管理者身分也一樣（不靠 session 有沒有讀到管理者旗標）。
+    assert qa_history_service.get_qa_history_entry(admin, database, mine) is None
+    assert qa_history_service.delete_qa_history_entry(admin, database, mine) is None
+    assert qa_history_service.delete_all_qa_history(admin, database).deleted_count == 0
+    assert qa_history_service.list_qa_history(admin, database, after=None).total == 0
+    assert tables_containing(db, canary) == ["qa_log"]
     assert len(logs_of(db)) == 1
 
 
@@ -1290,13 +1345,23 @@ def test_logs_never_carry_the_question_the_answer_or_paper_ids(
     llm = replies(fake_completion(f"answer\n信任 {answer_canary} [1]。"))
     client_api = api(database, owner, other, qa_setup(llm))
 
+    # 另外兩筆也帶金絲雀，全部刪除時真的刪到（審查 C-M3）。
+    put_logs(database, owner, tracked[1], 2, prefix=question_canary)
+
     with capture_logs() as logs:
         client_api.ask("owner", question=f"信任會影響忠誠度嗎 {question_canary}")
-        (item,) = call(client_api, "owner", "GET", HISTORY_PATH).json()["items"]
-        call(client_api, "owner", "GET", f"{HISTORY_PATH}/{item['id']}")
-        call(client_api, "owner", "DELETE", f"{HISTORY_PATH}/{item['id']}")
-        call(client_api, "owner", "DELETE", HISTORY_PATH)
+        items = call(client_api, "owner", "GET", HISTORY_PATH).json()["items"]
+        (asked,) = [item for item in items if item["question"].startswith("信任")]
+        read = call(client_api, "owner", "GET", f"{HISTORY_PATH}/{asked['id']}")
+        one = call(client_api, "owner", "DELETE", f"{HISTORY_PATH}/{asked['id']}")
+        every = call(client_api, "owner", "DELETE", HISTORY_PATH)
 
+    assert len(items) == 3
+    assert read.status_code == 200
+    assert answer_canary in read.text  # 真的讀到含金絲雀的內容
+    assert (one.status_code, one.json()) == (200, {"deleted_count": 1})
+    assert (every.status_code, every.json()) == (200, {"deleted_count": 2})
+    assert logs_of(db) == []
     saved = [entry for entry in logs if entry.get("event") == "問答：存紀錄"]
     assert [(entry["route"], entry["counted"]) for entry in saved] == [("answer", True)]
     # 紀錄 ID 只出現在共用的請求日誌路徑（和論文頁一樣），不算內容。
