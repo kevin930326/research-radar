@@ -397,7 +397,10 @@ def _qa(ctx: PermissionContext) -> EndpointRequest:
     # （`test_the_registered_qa_case_hides_my_private_paper_from_another_member`，ADR-0072）。
     owner_paper = _private_paper_in_owner_library(ctx)
     put_vector(ctx.extras["test_database"], owner_paper, _search_query_vector(), model=_MODEL)
-    return EndpointRequest(body={"question": QA_QUESTION, "scope": "personal"})
+    return EndpointRequest(
+        body={"question": QA_QUESTION, "scope": "personal"},
+        owner_paper_ids=frozenset({str(owner_paper)}),
+    )
 
 
 # --- 問答紀錄與成員狀態（Story 5.3、ADR-0076）--------------------------------------------------
