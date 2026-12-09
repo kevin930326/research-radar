@@ -5,7 +5,8 @@
 
 1. 評估的模組（`radar/**/evaluation.py`、`radar/domain/eval_split.py`）從自己出發、沿著 import
    （絕對與相對匯入都算，審查 C-M5）一路走到的模組裡，沒有問答紀錄的三個模組（repo、services、api
-   的 `qa_history`）。
+   的 `qa_history`）。匯入子模組時 Python 會先執行每一層上層套件的 `__init__.py`，所以走到一個模組
+   時，它的上層套件也算走到（審查 R-M1）。
 2. 評估的模組**和它們走得到的每一個模組**的字串常值裡，沒有 `qa_log`、`qa_usage` 這兩個表名（大小
    寫都算、要是完整的字；說明文字不算），擋「把查問答紀錄的 SQL 放進評估會呼叫的共用模組」
    （審查 C-M5）。唯一的例外：`radar.domain.backup` 的資料表清單用表名當鍵（整個字串就是表名，
@@ -74,8 +75,15 @@ def _imported(
     return {name for name in found if name in known}
 
 
+def _packages_above(module: str) -> list[str]:
+    """`module` 的每一層上層套件（`radar.repo.x` → `radar`、`radar.repo`）。"""
+    parts = module.split(".")
+    return [".".join(parts[:end]) for end in range(1, len(parts))]
+
+
 def _reachable(start: list[str], sources: dict[str, str]) -> set[str]:
-    """從 `start`（路徑）出發、沿著 import 走得到的所有 radar 模組。"""
+    """從 `start`（路徑）出發、沿著 import 走得到的所有 radar 模組（含匯入子模組時會被執行的上層
+    套件 `__init__.py`）。"""
     by_module = {_module_name(path): (source, path) for path, source in sources.items()}
     known = set(by_module)
     seen: set[str] = set()
@@ -87,7 +95,8 @@ def _reachable(start: list[str], sources: dict[str, str]) -> set[str]:
         seen.add(module)
         source, path = by_module[module]
         imported = _imported(source, known, module=module, is_package=path.endswith("/__init__.py"))
-        pending.extend(imported - seen)
+        # 執行這個模組之前，Python 已經先執行過它每一層上層套件的 `__init__.py`（審查 R-M1）。
+        pending.extend((imported | set(_packages_above(module))) - seen)
     return seen
 
 
@@ -198,6 +207,30 @@ def test_the_scan_follows_relative_imports() -> None:
         "radar.repo",
         "radar.repo.qa_history",
     }
+
+
+def test_importing_a_submodule_also_runs_its_package_inits() -> None:
+    # 審查 R-M1：評估只匯入 `radar.repo.inner.thing`，但 Python 會先執行 `radar/repo/__init__.py`
+    # 與 `radar/repo/inner/__init__.py`；兩個初始化檔一個匯入問答紀錄、一個寫了表名，都要抓到。
+    sources = {
+        "radar/services/evaluation.py": "from radar.repo.inner.thing import helper\n",
+        "radar/repo/__init__.py": 'SQL = "SELECT question FROM qa_log"\n',
+        "radar/repo/inner/__init__.py": "from radar.repo.qa_history import list_qa_logs\n",
+        "radar/repo/inner/thing.py": "",
+        "radar/repo/qa_history.py": "",
+    }
+
+    reachable = _reachable(["radar/services/evaluation.py"], sources)
+
+    assert reachable == {
+        "radar.services.evaluation",
+        "radar.repo",
+        "radar.repo.inner",
+        "radar.repo.inner.thing",
+        "radar.repo.qa_history",
+    }
+    assert reachable & QA_HISTORY_MODULES == {"radar.repo.qa_history"}
+    assert _table_mentions(sources["radar/repo/__init__.py"]) == ["qa_log"]
 
 
 def test_the_scan_catches_sql_in_a_shared_module_and_upper_case_names() -> None:
