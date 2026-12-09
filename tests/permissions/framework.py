@@ -848,9 +848,15 @@ def run_stream_cross_member_case(case: EndpointCase, ctx: PermissionContext) -> 
         AssertionError: 任何一項不符合。
     """
     request = case.call(ctx)
-    other = ctx.send(ctx.other, case.endpoint, request)
+    # 帶自己產生的 request ID，回應要剛好回同一個：伺服器自己產生的 ID 只驗得了格式，夾帶 A 的資料
+    # （例如筆數）也看不出來（Codex 第六次複查）。
+    request_id = uuid.uuid4().hex
+    other = ctx.send(ctx.other, case.endpoint, request, request_id=request_id)
     assert_reached(other, case.endpoint, "成員 B ")
     assert_stream_hidden_from_other_member(other.response)
+    assert other.response.headers.get(REQUEST_ID_HEADER) == request_id, (
+        f"回應的 {REQUEST_ID_HEADER} 不是送出去的那一個"
+    )
     owner = ctx.send(ctx.owner, case.endpoint, request)
     assert_reached(owner, case.endpoint, "對照（成員 A）")
     cited = assert_stream_visible_to_owner(owner.response)
