@@ -32,6 +32,8 @@
   閘門回 `llm_gateway_error` 也停下，帳本可能少記）。不管怎麼結束（全部跑完、中途停下、跑到一半
   第一次按 Ctrl+C、關閉連線時丟任何一種錯），已經跑完的題目都印進報告、「要人工看」那一行照列，
   沒有全部順利跑完的退出碼都是 1（審查 R4-H1、R5-H1、R5-H2；保證範圍見 ADR-0077 第 11 點）。
+  第一題開始之後，Ctrl+C 只在等某一題的問答時立刻中斷那一題；其他時候（兩題之間、收尾、關閉連線、
+  印報告）先記下來，報告印完才結束（審查 R6-H1）。
   印每題的題號、組別、預期與實際的路由、幾個比例、失敗的原因代碼、這次的花費（每題記帳費用的
   加總），不印問題原文與回答內容。「疑似有研究問題的文字」是固定規則的粗篩（會漏也會誤報）；
   `rq_request`、`rq_paraphrase` 兩組落到 `answer` 的每一題另外列在「要人工看」那一行，以那一行為準
@@ -42,11 +44,15 @@
 （Conventions「評估」）。題目、查詢內容不寫進日誌。
 """
 
+import signal
 import sys
+import threading
 import uuid
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from types import FrameType
 from typing import Annotated, NoReturn
 
 import structlog
@@ -113,7 +119,12 @@ from radar.services.evaluation import (
     run_search_eval_variants,
 )
 from radar.services.qa import QaSetup
-from radar.services.qa_smoke import SmokeMemberNotFoundError, find_smoke_member, run_qa_smoke
+from radar.services.qa_smoke import (
+    SmokeMemberNotFoundError,
+    SmokeProgress,
+    find_smoke_member,
+    run_qa_smoke,
+)
 from radar.services.query_translation import QueryTranslationSetup
 from radar.services.retrieval import MemberScope, RetrievalSetup
 
@@ -355,8 +366,10 @@ def qa_smoke(
     用 --member 指定的成員身分逐題問（不扣他的題數、不寫問答紀錄），帳照記；預算用完
     （retrieval_only）、檢索失敗、閘門出了非預期的錯（llm_gateway_error，帳本可能少記）或其他
     非預期的錯就停下、印已經跑完的題目、退出碼 1；跑到一半按 Ctrl+C 也一樣（原因寫「使用者
-    中斷」）。已經跑了題目、關閉服務連線時才出錯（不論哪一種錯）：報告照印、最後一行說明、
-    退出碼 1。不印問題原文與回答內容。
+    中斷」，停在正在跑或下一題）。已經跑了題目、關閉服務連線時才出錯（不論哪一種錯）：報告照印、
+    最後一行說明、退出碼 1。題目都跑完之後（收尾、印報告時）按 Ctrl+C：報告照樣印完、最後一行
+    說明、退出碼 1。第一題開始之前按 Ctrl+C：和以前一樣直接結束（退出碼 130）。不印問題原文與
+    回答內容。
 
     報告裡「疑似有研究問題的文字」是固定規則的粗篩，會漏也會誤報；「要人工看」那一行列出
     rq_request、rq_paraphrase 兩組落到 answer 的每一題（不論規則有沒有命中），以那一行為準：
@@ -390,54 +403,104 @@ def qa_smoke(
         if len(exc.problems) > MAX_SMOKE_PROBLEMS_SHOWN:
             shown.append(f"……還有 {len(exc.problems) - MAX_SMOKE_PROBLEMS_SHOWN} 個問題沒有列出")
         _fail(f"題目檔有 {len(exc.problems)} 個問題，一題都沒有跑：", shown)
+    progress = SmokeProgress()
     run: SmokeRun | None = None
     closing_error: str | None = None
-    try:
-        database = build_database(settings, pool_size=database_pool_size(settings, "cli"))
-        viewer = find_smoke_member(SystemViewer(), database, member_id)
-        with ExitStack() as stack:
-            # 金鑰缺了丟 ConfigError（訊息只有環境變數名稱）；兩個 provider 用完一起關。
-            embedding_provider = stack.enter_context(build_embedding_provider(settings, embedding))
-            llm_provider = stack.enter_context(build_llm_provider(settings))
-            setup = QaSetup(
-                retrieval=RetrievalSetup(
-                    embedding=embedding,
-                    retrieval=retrieval,
-                    cloud_policy=settings.cloud_policy,
-                    provider=embedding_provider,
+    wrap_up_error: str | None = None
+    with _smoke_interrupts(progress):
+        try:
+            database = build_database(settings, pool_size=database_pool_size(settings, "cli"))
+            viewer = find_smoke_member(SystemViewer(), database, member_id)
+            with ExitStack() as stack:
+                # 金鑰缺了丟 ConfigError（訊息只有環境變數名稱）；兩個 provider 用完一起關。
+                embedding_provider = stack.enter_context(
+                    build_embedding_provider(settings, embedding)
+                )
+                llm_provider = stack.enter_context(build_llm_provider(settings))
+                setup = QaSetup(
+                    retrieval=RetrievalSetup(
+                        embedding=embedding,
+                        retrieval=retrieval,
+                        cloud_policy=settings.cloud_policy,
+                        provider=embedding_provider,
+                        clock=_utc_now,
+                    ),
+                    provider=llm_provider,
+                    gateway=build_gateway_config(settings, models),
+                    budget=budget,
                     clock=_utc_now,
-                ),
-                provider=llm_provider,
-                gateway=build_gateway_config(settings, models),
-                budget=budget,
-                clock=_utc_now,
-                topic_keys=frozenset(item.key for item in taxonomy.items(TaxonomyField.TOPIC)),
+                    topic_keys=frozenset(item.key for item in taxonomy.items(TaxonomyField.TOPIC)),
+                )
+                run = run_qa_smoke(
+                    viewer, database, setup, questions, scope=chosen_scope, progress=progress
+                )
+        except BaseException as exc:
+            if run is None and not progress.started:
+                _smoke_failed_before_running(exc)
+            if run is None:
+                # 審查 R6-H1：題目開始跑了，跑題的收尾還沒把結果交回來就被打斷——照已經跑完的
+                # 題目組報告（還有題目沒跑完時，停在正在跑的那一題）。
+                run = progress.snapshot(cut_short_by=exc)
+                wrap_up_error = type(exc).__name__
+                log.error("冒煙題收尾時中斷", error_type=wrap_up_error)
+            else:
+                # 審查 R4-H1、R5-H1：已經拿到跑的結果，之後關閉模型或向量服務的連線時才出錯——
+                # 不論是哪一種例外（含 ConfigError、SmokeMemberNotFoundError、Ctrl+C），報告照印
+                # （要人工看的題號不能跟著消失），最後退出碼 1。例外訊息可能含主機與帳號，只記類別
+                # 名稱（ConfigError 也不印 problems）。
+                closing_error = type(exc).__name__
+                if run.stopped is None:
+                    log.error("冒煙題跑完、關閉連線時失敗", error_type=closing_error)
+                else:
+                    log.error("冒煙題中途停下、關閉連線時也失敗", error_type=closing_error)
+        typer.echo(
+            "組別："
+            + "、".join(f"{item.value}（{label}）" for item, label in SMOKE_SET_LABELS.items())
+        )
+        for line in render_qa_smoke(run):
+            typer.echo(line)
+        if closing_error is not None and run.stopped is None:
+            typer.echo(
+                f"題目都跑完了，但關閉模型或向量服務的連線時出錯（{closing_error}）；細節見日誌"
             )
-            run = run_qa_smoke(viewer, database, setup, questions, scope=chosen_scope)
-    except BaseException as exc:
-        if run is None:
-            _smoke_failed_before_running(exc)
-        # 審查 R4-H1、R5-H1：已經拿到跑的結果，之後關閉模型或向量服務的連線時才出錯——不論是
-        # 哪一種例外（含 ConfigError、SmokeMemberNotFoundError、Ctrl+C），報告照印（要人工看的
-        # 題號不能跟著消失），最後退出碼 1。例外訊息可能含主機與帳號，只記類別名稱
-        # （ConfigError 也不印 problems）。
-        closing_error = type(exc).__name__
-        if run.stopped is None:
-            log.error("冒煙題跑完、關閉連線時失敗", error_type=closing_error)
-        else:
-            log.error("冒煙題中途停下、關閉連線時也失敗", error_type=closing_error)
-    typer.echo(
-        "組別：" + "、".join(f"{item.value}（{label}）" for item, label in SMOKE_SET_LABELS.items())
-    )
-    for line in render_qa_smoke(run):
-        typer.echo(line)
-    if closing_error is not None and run.stopped is None:
-        typer.echo(f"題目都跑完了，但關閉模型或向量服務的連線時出錯（{closing_error}）；細節見日誌")
-    elif closing_error is not None:
-        # 審查 R5-L1：中途停下（上一行已經印了停在哪裡）之後關閉也出錯，不能說題目都跑完了。
-        typer.echo(f"中途停下之後，關閉模型或向量服務的連線時也出錯（{closing_error}）；細節見日誌")
-    if run.stopped is not None or closing_error is not None:
+        elif closing_error is not None:
+            # 審查 R5-L1：中途停下（上一行已經印了停在哪裡）之後關閉也出錯，不能說題目都跑完了。
+            typer.echo(
+                f"中途停下之後，關閉模型或向量服務的連線時也出錯（{closing_error}）；細節見日誌"
+            )
+        elif run.stopped is None and (
+            progress.interrupt_pending or wrap_up_error == KeyboardInterrupt.__name__
+        ):
+            # 審查 R6-H1：題目都跑完了，收尾或印報告時按了 Ctrl+C——報告照樣印完才結束。
+            typer.echo("題目都跑完了，之後按了 Ctrl+C；報告已經完整印出")
+        elif run.stopped is None and wrap_up_error is not None:
+            typer.echo(f"題目都跑完了，但收尾時出錯（{wrap_up_error}）；細節見日誌")
+    if run.stopped is not None or closing_error is not None or wrap_up_error is not None:
         raise typer.Exit(1)
+    if progress.interrupt_pending:
+        raise typer.Exit(1)
+
+
+@contextmanager
+def _smoke_interrupts(progress: SmokeProgress) -> Iterator[None]:
+    """冒煙題的 Ctrl+C（審查 R6-H1、R6-M1）：第一題開始之前、或正在等某一題的問答時，照原本的
+    做法丟 `KeyboardInterrupt`（還沒跑就照 Typer 原本的處理結束；跑到一半就停在那一題）；其他時候
+    （兩題之間、收尾、關閉連線、印報告）只記下來，下一題不跑，報告印完才以退出碼 1 結束。只在主
+    執行緒換（Python 只准主執行緒設訊號處理），離開時換回原本的處理。"""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def handle(signum: int, frame: FrameType | None) -> None:
+        if progress.asking or not progress.started:
+            raise KeyboardInterrupt
+        progress.interrupt_pending = True
+
+    previous = signal.signal(signal.SIGINT, handle)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def _smoke_failed_before_running(exc: BaseException) -> NoReturn:

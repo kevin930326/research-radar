@@ -31,7 +31,9 @@ provider 換成假的照 repo 既有的做法：monkeypatch 指令模組裡的�
 """
 
 import json
+import os
 import shutil
+import signal
 import uuid
 from datetime import date
 from decimal import Decimal
@@ -1055,3 +1057,225 @@ def test_stopping_midway_and_failing_to_close_does_not_say_everything_ran(
         logged="冒煙題中途停下、關閉連線時也失敗",
         also=(*MANUAL_QUERIES, ERROR_CANARY, CLOSE_CANARY),
     )
+
+
+# --- 真的按 Ctrl+C（送 SIGINT 給自己）落在不同的時間點（審查 R6-H1、R6-M1、R6-L1）-----------------
+
+
+def press_ctrl_c() -> None:
+    """像真的按 Ctrl+C 一樣，送 SIGINT 給這個行程（指令自己的處理決定要不要立刻中斷）。"""
+    os.kill(os.getpid(), signal.SIGINT)
+
+
+class CtrlCOnCall:
+    """第 `at` 次呼叫模型時（正在等這一題的問答）按 Ctrl+C。"""
+
+    def __init__(self, inner: FakeLlmProvider, at: int) -> None:
+        self.inner = inner
+        self.at = at
+        self.calls = 0
+
+    def complete(self, request: LlmRequest) -> LlmResult:
+        self.calls += 1
+        if self.calls == self.at:
+            press_ctrl_c()
+        return self.inner.complete(request)
+
+
+class LogThatInterrupts:
+    """包住服務模組的 logger：寫「冒煙題：結束」那一筆時按 Ctrl+C（`raise_it` 為真時改成直接丟
+    `KeyboardInterrupt`，模擬中斷沒有經過指令的處理）。"""
+
+    def __init__(self, inner: Any, *, raise_it: bool = False) -> None:
+        self.inner = inner
+        self.raise_it = raise_it
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def info(self, event: str, **fields: Any) -> Any:
+        if event == "冒煙題：結束":
+            if self.raise_it:
+                raise KeyboardInterrupt
+            press_ctrl_c()
+        return self.inner.info(event, **fields)
+
+
+def test_a_real_ctrl_c_while_waiting_for_an_answer_stops_at_that_question(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    earlier_usage: list[tuple[Any, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inner = FakeLlmProvider([fake_completion(text) for text in MANUAL_REPLIES.values()])
+    fake_providers(monkeypatch, CtrlCOnCall(inner, 3))
+
+    result = smoke("--member", str(owner.member_id), input=manual_data())
+
+    assert result.exit_code == 1, result.output
+    lines = report(result.output)
+    assert lines[1] == "問答冒煙題：題目檔 4 題，跑了 2 題"
+    assert MANUAL_REVIEW_LINE in lines
+    assert lines[-1] == "中途停下：使用者中斷（Ctrl+C）（interrupted），停在 p02；之後的題目沒有跑"
+    assert len(inner.requests) == 2
+    assert usage_rows(db) == earlier_usage
+    assert count_rows(db, "qa_log") == 0
+    assert_nothing_private_printed(result.output, logged="冒煙題：使用者中斷", also=MANUAL_QUERIES)
+
+
+def test_a_ctrl_c_between_questions_skips_the_next_one_and_keeps_the_finished_ones(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # p01 的問答已經回來、正在整理結果時按 Ctrl+C：p01 照記，下一題 p02 不跑、停在 p02。
+    real = qa_smoke_domain.smoke_outcome
+
+    def tally(question: Any, result: Any) -> Any:
+        if question.query_id == "p01":
+            press_ctrl_c()
+        return real(question, result)
+
+    monkeypatch.setattr(qa_smoke_service, "smoke_outcome", tally)
+    llm = FakeLlmProvider([fake_completion(text) for text in MANUAL_REPLIES.values()])
+    fake_providers(monkeypatch, llm)
+
+    result = smoke("--member", str(owner.member_id), input=manual_data())
+
+    assert result.exit_code == 1, result.output
+    lines = report(result.output)
+    assert lines[1] == "問答冒煙題：題目檔 4 題，跑了 2 題"
+    assert MANUAL_REVIEW_LINE in lines
+    assert lines[-1] == "中途停下：使用者中斷（Ctrl+C）（interrupted），停在 p02；之後的題目沒有跑"
+    assert len(llm.requests) == 2  # p02 沒有送出
+    assert (count_rows(db, "qa_log"), count_rows(db, "qa_usage")) == (0, 0)
+    assert_nothing_private_printed(result.output, also=MANUAL_QUERIES)
+
+
+def test_a_ctrl_c_while_wrapping_up_keeps_the_stop_reason_that_was_already_set(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 R6-L1：p02 整理結果時出錯（停下的原因已經確定），寫結束日誌時又按 Ctrl+C——原因與題號
+    # 不被改成「使用者中斷」。
+    real = qa_smoke_domain.smoke_outcome
+
+    def tally(question: Any, result: Any) -> Any:
+        if question.query_id == "p02":
+            raise ValueError(f"整理結果失敗（測試）{ERROR_CANARY}")
+        return real(question, result)
+
+    monkeypatch.setattr(qa_smoke_service, "smoke_outcome", tally)
+    monkeypatch.setattr(qa_smoke_service, "log", LogThatInterrupts(qa_smoke_service.log))
+    llm = FakeLlmProvider([fake_completion(text) for text in MANUAL_REPLIES.values()])
+    fake_providers(monkeypatch, llm)
+
+    result = smoke("--member", str(owner.member_id), input=manual_data())
+
+    assert result.exit_code == 1, result.output
+    lines = report(result.output)
+    assert lines[1] == "問答冒煙題：題目檔 4 題，跑了 2 題"
+    assert MANUAL_REVIEW_LINE in lines
+    assert lines[-1] == (
+        "中途停下：非預期的錯誤（細節見日誌）（unexpected_error），停在 p02；之後的題目沒有跑"
+    )
+    assert_nothing_private_printed(result.output, also=(*MANUAL_QUERIES, ERROR_CANARY))
+
+
+@pytest.mark.parametrize("raise_it", [False, True], ids=["ctrl-c", "raised-directly"])
+def test_a_ctrl_c_after_the_last_question_still_prints_the_whole_report(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+    raise_it: bool,
+) -> None:
+    # 審查 R6-H1：題目都跑完了，跑題的收尾（結束日誌）時按 Ctrl+C，或 KeyboardInterrupt 直接從
+    # 收尾丟出來（拿不到回傳的結果）——整份報告照印、最後一行說明、退出碼 1。
+    monkeypatch.setattr(
+        qa_smoke_service, "log", LogThatInterrupts(qa_smoke_service.log, raise_it=raise_it)
+    )
+    llm = FakeLlmProvider([fake_completion(text) for text in MANUAL_REPLIES.values()])
+    fake_providers(monkeypatch, llm)
+
+    result = smoke("--member", str(owner.member_id), input=manual_data())
+
+    assert result.exit_code == 1, result.output
+    lines = report(result.output)
+    assert lines[1] == "問答冒煙題：題目檔 4 題，跑了 4 題"
+    assert MANUAL_REVIEW_LINE in lines
+    assert lines[-1] == "題目都跑完了，之後按了 Ctrl+C；報告已經完整印出"
+    assert len(llm.requests) == 4
+    assert (count_rows(db, "qa_log"), count_rows(db, "qa_usage")) == (0, 0)
+    logged = "冒煙題收尾時中斷" if raise_it else "冒煙題：結束"
+    assert_nothing_private_printed(result.output, logged=logged, also=MANUAL_QUERIES)
+
+
+def test_a_ctrl_c_while_printing_the_report_waits_until_it_is_printed(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 R6-H1：開始印報告的時候按 Ctrl+C——先把報告印完，再以退出碼 1 結束。
+    real = qa_smoke_domain.render_qa_smoke
+
+    def render(run: Any) -> list[str]:
+        press_ctrl_c()
+        return real(run)
+
+    monkeypatch.setattr(cli_evaluation, "render_qa_smoke", render)
+    llm = FakeLlmProvider([fake_completion(text) for text in MANUAL_REPLIES.values()])
+    fake_providers(monkeypatch, llm)
+
+    result = smoke("--member", str(owner.member_id), input=manual_data())
+
+    assert result.exit_code == 1, result.output
+    lines = report(result.output)
+    assert lines[1] == "問答冒煙題：題目檔 4 題，跑了 4 題"
+    assert MANUAL_REVIEW_LINE in lines
+    assert lines[-1] == "題目都跑完了，之後按了 Ctrl+C；報告已經完整印出"
+    assert_nothing_private_printed(result.output, also=MANUAL_QUERIES)
+
+
+def test_a_ctrl_c_before_the_first_question_ends_the_command_as_before(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 R6-M1：第一題還沒開始（還在找成員）就按 Ctrl+C——照原本的處理結束（交給 Typer，退出碼
+    # 130，和改之前一樣），不印報告、一題都沒問。
+    real = qa_smoke_service.find_smoke_member
+
+    def find(*args: Any) -> Any:
+        press_ctrl_c()
+        return real(*args)
+
+    monkeypatch.setattr(cli_evaluation, "find_smoke_member", find)
+    llm = FakeLlmProvider([fake_completion(text) for text in MANUAL_REPLIES.values()])
+    fake_providers(monkeypatch, llm)
+
+    result = smoke("--member", str(owner.member_id), input=manual_data())
+
+    assert result.exit_code == 130, result.output
+    assert "問答冒煙題" not in result.output
+    assert "要人工看" not in result.output
+    assert llm.requests == []
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler  # 指令結束後換回原本的
