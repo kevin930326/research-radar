@@ -51,6 +51,8 @@ PROBLEM_STATUS: Final[Mapping[ErrorCode, HTTPStatus]] = MappingProxyType(
         # 問答（`POST /api/v1/qa`，Story 5.2、ADR-0072）：api 沒有 Anthropic 金鑰，問答做不到。和
         # 搜尋的兩種一樣是「伺服器這邊做不到」，503。
         ErrorCode.QA_NOT_CONFIGURED: HTTPStatus.SERVICE_UNAVAILABLE,
+        # 每日題數用完（Story 5.3、ADR-0076）：是這位成員自己今天送太多，429。搜尋與其他頁面照常。
+        ErrorCode.QA_DAILY_LIMIT_REACHED: HTTPStatus.TOO_MANY_REQUESTS,
     }
 )
 
@@ -78,6 +80,7 @@ ProblemCode = Literal[
     "not_authenticated",
     "not_found",
     "origin_rejected",
+    "qa_daily_limit_reached",
     "qa_not_configured",
     "request_invalid",
     "request_rejected",

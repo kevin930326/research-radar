@@ -31,6 +31,8 @@ class Action(StrEnum):
     MERGE_CONSTRUCTS = "merge_constructs"
     ADD_LIBRARY_ITEM = "add_library_item"
     REMOVE_LIBRARY_ITEM = "remove_library_item"
+    ASK_QUESTION = "ask_question"
+    DELETE_QA_LOG = "delete_qa_log"
     UPLOAD_PDF = "upload_pdf"
     DELETE_PDF = "delete_pdf"
     MANAGE_ALLOWLIST = "manage_allowlist"
@@ -54,6 +56,10 @@ PERMISSIONS: Mapping[Action, Rule] = MappingProxyType(
         # 加入／移出個人文獻庫：只有本人。
         Action.ADD_LIBRARY_ITEM: Rule.OWNER,
         Action.REMOVE_LIBRARY_ITEM: Rule.OWNER,
+        # 問答（Story 5.3、ADR-0076）：提問（存自己的問答紀錄、加自己的題數）任何成員；刪問答紀錄
+        # 只有本人（管理者也不能刪別人的）。
+        Action.ASK_QUESTION: Rule.ANY_MEMBER,
+        Action.DELETE_QA_LOG: Rule.OWNER,
         # 上傳 PDF：任何成員（上傳的人就是擁有者）；刪除 PDF：只有本人。
         Action.UPLOAD_PDF: Rule.ANY_MEMBER,
         Action.DELETE_PDF: Rule.OWNER,

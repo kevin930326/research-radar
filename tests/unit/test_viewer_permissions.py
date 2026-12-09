@@ -53,6 +53,9 @@ EXPECTED_TABLE: dict[Action, Rule] = {
     Action.MERGE_CONSTRUCTS: Rule.ADMIN,
     Action.ADD_LIBRARY_ITEM: Rule.OWNER,
     Action.REMOVE_LIBRARY_ITEM: Rule.OWNER,
+    # FR-31：提問任何成員；刪問答紀錄只有本人（Story 5.3）。
+    Action.ASK_QUESTION: Rule.ANY_MEMBER,
+    Action.DELETE_QA_LOG: Rule.OWNER,
     Action.UPLOAD_PDF: Rule.ANY_MEMBER,
     Action.DELETE_PDF: Rule.OWNER,
     Action.MANAGE_ALLOWLIST: Rule.ADMIN,

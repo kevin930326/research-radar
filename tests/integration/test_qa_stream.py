@@ -759,8 +759,8 @@ def test_the_answer_reaches_the_browser_but_not_the_database_or_the_logs(
     assert qa_ledger(db)[0][3] == "end_turn"  # 正常收完：照供應商的用量
     # 對照：`tables_containing` 真的掃得到 `llm_call`（寫進去的 request ID 找得到）。
     assert "llm_call" in tables_containing(db, "req_fake_0001")
-    assert tables_containing(db, answer_canary) == []
-    assert tables_containing(db, question_canary) == []
+    assert tables_containing(db, answer_canary) == ["qa_log"]
+    assert tables_containing(db, question_canary) == ["qa_log"]
     assert answer_canary not in repr(logs)
     assert question_canary not in repr(logs)
     # 送出的出處（論文 ID）也不進日誌（NFR-15，審查 A19）。

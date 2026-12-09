@@ -6,7 +6,8 @@
 `stream_question(viewer, database, setup, *, question, scope, emit, client_left, on_answer)`：
 同一題的串流版（Story 5.2、ADR-0006、ADR-0072），問答端點走這一條；見函式說明。兩條共用
 1～6 步（`_candidates`），第 7 步都經同一個閘門入口 `run_qa_answer_job`（串流版多給 `on_step` 與
-`client_left`）。問答紀錄、每日題數是 Story 5.3。
+`client_left`）。問答紀錄、每日題數（Story 5.3、ADR-0076）在 `services/qa_history.py`，由端點的
+組裝接在 `stream_question` 的 `on_answer`。
 
 **問答的檢索一律不翻譯**（Kevin 2026-12-08 決定、ADR-0072）：兩條都用 `_without_translation`
 把檢索設定的 `query_translate` 關掉、拿掉翻譯的 provider，翻譯開關只管「找論文」。問題的譯文因此
@@ -298,11 +299,18 @@ def _never_left() -> bool:
 class QaCompleted:
     """一題正常結束（送 `done` 之前）交給 `on_answer` 的東西（Story 5.3 接在這裡存問答紀錄）：
     保存用的 `QaAnswer`、這一題的 run（模型、prompt 版本、`derivation_run` 的 ID；沒有呼叫模型時是
-    None）、帳本的費用。中途離開或失敗時不會有。"""
+    None）、帳本的費用、「可能相關、但沒有摘要」清單（和 `done` 的一樣；`_done` 補上）。中途離開或
+    失敗時不會有。"""
 
     answer: QaAnswer
     run: QaProvenance | None
     cost_usd: Decimal | None
+    no_abstract: tuple[QaNoAbstractItem, ...] = ()
+
+
+# 正常結束、送 `done` 之前叫一次（Story 5.3：存問答紀錄、加題數）；回今天還剩幾題（放進 `done` 的
+# `remaining_questions`），或 None（`done` 的那一欄就是 null）。丟例外 → 改送 `error`、不送 `done`。
+type QaOnAnswer = Callable[[QaCompleted], int | None]
 
 
 def check_question(setup: QaSetup, question: object) -> str:
@@ -323,7 +331,7 @@ def stream_question(
     scope: MemberScope,
     emit: QaEmit,
     client_left: QaClientLeft = _never_left,
-    on_answer: Callable[[QaCompleted], None] | None = None,
+    on_answer: QaOnAnswer | None = None,
 ) -> QaCompleted | None:
     """一題問答，邊做邊用 `emit` 送事件（端點在工作執行緒裡呼叫；這裡不開著交易呼叫 `emit`）。
 
@@ -340,8 +348,8 @@ def stream_question(
        `route`（`count_redirect` 帶清單內的主題 key）；`answer` 的本文經 `domain/citations` 驗證，
        逐段送 `text` 與 `citation`；其他路由模型寫的字一個都不送。
     5. 正常結束：`on_answer(QaCompleted)` → `done`（拿掉幾個出處、`grounded`、來歷、沒有摘要的
-       清單）。`answer` 一個通過驗證的出處都沒有 → `grounded` 為假，`QaAnswer.route` 記成
-       `not_found`。
+       清單、`on_answer` 回的剩餘題數）。`answer` 一個通過驗證的出處都沒有 → `grounded` 為假，
+       `QaAnswer.route` 記成 `not_found`。
     6. 失敗：`error`（只帶代碼），之後不再送 `done`。瀏覽器離開（`emit` 回 False 或
        `client_left()` 是 True）：什麼都不再送。`done` 沒送出去時回 None。
 
@@ -381,7 +389,7 @@ class _QaStream:
         setup: QaSetup,
         emit: QaEmit,
         client_left: QaClientLeft,
-        on_answer: Callable[[QaCompleted], None] | None,
+        on_answer: QaOnAnswer | None,
     ) -> None:
         self.viewer = viewer
         self.database = database
@@ -574,6 +582,8 @@ class _QaStream:
             dropped_citations=dropped,
             grounded=grounded,
             provenance=provenance,
+            # 計數題導流帶的主題 key（解析器只在 `count_redirect`、清單內的 key 時給；Story 5.3）。
+            topic_key=job.parsed.topic_key if route is QaRoute.COUNT_REDIRECT else None,
         )
         self._finished_log(
             answer.route,
@@ -589,26 +599,29 @@ class _QaStream:
     def _done(
         self, completed: QaCompleted, no_abstract: Sequence[NoAbstractPaper]
     ) -> QaCompleted | None:
-        """正常結束：先交給 `on_answer`（Story 5.3 存紀錄），再送 `done`。瀏覽器已經離開（叫
-        `on_answer` 之前看取消旗標，審查 C3）就都不做、回 None；`done` 沒送出去也回 None。"""
+        """正常結束：先交給 `on_answer`（Story 5.3 存紀錄、加題數），再送 `done`（帶 `on_answer`
+        回的剩餘題數）。瀏覽器已經離開（叫 `on_answer` 之前看取消旗標，審查 C3）就都不做、回 None；
+        `done` 沒送出去也回 None（`on_answer` 已經叫過：照存、照扣，ADR-0072、ADR-0076）。"""
         if not self.still_connected():
             return None
-        if self.on_answer is not None:
-            self.on_answer(completed)
+        items = tuple(
+            QaNoAbstractItem(
+                paper_id=paper.paper_id,
+                cited_by_count=paper.cited_by_count,
+                publication_year=paper.publication_year,
+            )
+            for paper in no_abstract
+        )
+        completed = replace(completed, no_abstract=items)
+        remaining = None if self.on_answer is None else self.on_answer(completed)
         answer = completed.answer
         delivered = self.send(
             QaDoneEvent(
                 dropped_citations=answer.dropped_citations,
                 grounded=answer.grounded,
                 provenance=answer.provenance,
-                no_abstract=tuple(
-                    QaNoAbstractItem(
-                        paper_id=paper.paper_id,
-                        cited_by_count=paper.cited_by_count,
-                        publication_year=paper.publication_year,
-                    )
-                    for paper in no_abstract
-                ),
+                no_abstract=items,
+                remaining_questions=remaining,
             )
         )
         return completed if delivered else None

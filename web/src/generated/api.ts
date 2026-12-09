@@ -18,10 +18,15 @@ import type {
   LibraryPageResponse,
   ListLibraryParams,
   ListPapersParams,
+  ListQaHistoryParams,
   MemberResponse,
+  MemberStatus,
   PaperListResponse,
   PaperPageResponse,
   ProblemDetails,
+  QaHistoryDeleted,
+  QaHistoryEntry,
+  QaHistoryPage,
   QaQuestionBody,
   SummaryReportBody,
   SummaryReportResponse
@@ -1112,7 +1117,8 @@ export const getAskQuestionUrl = () => {
  * `citation`、`done`（失敗是 `error`）。開串流之前：問題或範圍不收 422 `request_invalid`，
  * 沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和
  * 登入的成員不同 409 `member_changed`、格式不對 400 `expected_member_invalid`；問答做不到
- * 503；同時在跑的問答到上限 429。
+ * 503；同時在跑的問答到上限 429 `request_rejected`；今天的題數用完 429
+ * `qa_daily_limit_reached`。
  * @summary Ask Question
  */
 export const askQuestion = async (qaQuestionBody: QaQuestionBody, options?: RequestInit): Promise<askQuestionResponse> => {
@@ -1145,4 +1151,278 @@ const res = await fetch(getAskQuestionUrl(),
 
   const data: askQuestionResponse['data'] = body ? JSON.parse(body) : undefined
   return { data, status: res.status, headers: res.headers } as askQuestionResponse
+}
+
+
+
+export type listQaHistoryResponse200 = {
+  data: QaHistoryPage
+  status: 200
+}
+
+export type listQaHistoryResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type listQaHistoryResponseSuccess = (listQaHistoryResponse200) & {
+  headers: Headers;
+};
+export type listQaHistoryResponseError = (listQaHistoryResponseDefault) & {
+  headers: Headers;
+};
+
+export type listQaHistoryResponse = (listQaHistoryResponseSuccess | listQaHistoryResponseError)
+
+export const getListQaHistoryUrl = (params?: ListQaHistoryParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/v1/qa/history?${stringifiedParams}` : `/api/v1/qa/history`
+}
+
+/**
+ * 自己的問答紀錄的一頁（一次 20 筆，新到舊）：`items`、`next_cursor`、`total`；`cursor` 是
+ * 上一頁的 `next_cursor`，格式不對 422，沒登入 401；`X-Radar-Expected-Member` 和登入的成員
+ * 不同 409 `member_changed`、格式不對 400 `expected_member_invalid`；問答紀錄沒有組進來
+ * 503。
+ * @summary List Qa History
+ */
+export const listQaHistory = async (params?: ListQaHistoryParams, options?: RequestInit): Promise<listQaHistoryResponse> => {
+
+  const res = await fetch(getListQaHistoryUrl(params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: listQaHistoryResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as listQaHistoryResponse
+}
+
+
+
+export type deleteAllQaHistoryResponse200 = {
+  data: QaHistoryDeleted
+  status: 200
+}
+
+export type deleteAllQaHistoryResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type deleteAllQaHistoryResponseSuccess = (deleteAllQaHistoryResponse200) & {
+  headers: Headers;
+};
+export type deleteAllQaHistoryResponseError = (deleteAllQaHistoryResponseDefault) & {
+  headers: Headers;
+};
+
+export type deleteAllQaHistoryResponse = (deleteAllQaHistoryResponseSuccess | deleteAllQaHistoryResponseError)
+
+export const getDeleteAllQaHistoryUrl = () => {
+
+
+
+
+  return `/api/v1/qa/history`
+}
+
+/**
+ * 刪掉自己的全部問答紀錄（包含還沒列到畫面上的；直接刪，無法復原；今天用掉的題數不變），
+ * 回刪了幾筆（沒有紀錄是 0）。沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；
+ * `X-Radar-Expected-Member` 和登入的成員不同 409、格式不對 400；問答紀錄沒有組進來 503。
+ * @summary Delete All Qa History
+ */
+export const deleteAllQaHistory = async ( options?: RequestInit): Promise<deleteAllQaHistoryResponse> => {
+
+  const res = await fetch(getDeleteAllQaHistoryUrl(),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: deleteAllQaHistoryResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as deleteAllQaHistoryResponse
+}
+
+
+
+export type getQaHistoryEntryResponse200 = {
+  data: QaHistoryEntry
+  status: 200
+}
+
+export type getQaHistoryEntryResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type getQaHistoryEntryResponseSuccess = (getQaHistoryEntryResponse200) & {
+  headers: Headers;
+};
+export type getQaHistoryEntryResponseError = (getQaHistoryEntryResponseDefault) & {
+  headers: Headers;
+};
+
+export type getQaHistoryEntryResponse = (getQaHistoryEntryResponseSuccess | getQaHistoryEntryResponseError)
+
+export const getGetQaHistoryEntryUrl = (entryId: string,) => {
+
+
+
+
+  return `/api/v1/qa/history/${entryId}`
+}
+
+/**
+ * 自己的一筆問答紀錄的完整內容（問題、範圍、當時的回答、沒有摘要的清單、時間）。不存在、
+ * 別人的、ID 不是 UUID 都回同一個 404，沒登入 401；`X-Radar-Expected-Member` 和登入的成員
+ * 不同 409、格式不對 400；問答紀錄沒有組進來 503。
+ * @summary Get Qa History Entry
+ */
+export const getQaHistoryEntry = async (entryId: string, options?: RequestInit): Promise<getQaHistoryEntryResponse> => {
+
+  const res = await fetch(getGetQaHistoryEntryUrl(entryId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getQaHistoryEntryResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getQaHistoryEntryResponse
+}
+
+
+
+export type deleteQaHistoryEntryResponse200 = {
+  data: QaHistoryDeleted
+  status: 200
+}
+
+export type deleteQaHistoryEntryResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type deleteQaHistoryEntryResponseSuccess = (deleteQaHistoryEntryResponse200) & {
+  headers: Headers;
+};
+export type deleteQaHistoryEntryResponseError = (deleteQaHistoryEntryResponseDefault) & {
+  headers: Headers;
+};
+
+export type deleteQaHistoryEntryResponse = (deleteQaHistoryEntryResponseSuccess | deleteQaHistoryEntryResponseError)
+
+export const getDeleteQaHistoryEntryUrl = (entryId: string,) => {
+
+
+
+
+  return `/api/v1/qa/history/${entryId}`
+}
+
+/**
+ * 刪掉自己的一筆問答紀錄（直接刪，無法復原；今天用掉的題數不變），回刪了幾筆。不存在、
+ * 別人的、ID 不是 UUID 都回同一個 404，沒登入 401；`Origin` 缺少或不是本站 403
+ * `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409、格式不對 400；問答紀錄
+ * 沒有組進來 503。
+ * @summary Delete Qa History Entry
+ */
+export const deleteQaHistoryEntry = async (entryId: string, options?: RequestInit): Promise<deleteQaHistoryEntryResponse> => {
+
+  const res = await fetch(getDeleteQaHistoryEntryUrl(entryId),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: deleteQaHistoryEntryResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as deleteQaHistoryEntryResponse
+}
+
+
+
+export type getMemberStatusResponse200 = {
+  data: MemberStatus
+  status: 200
+}
+
+export type getMemberStatusResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type getMemberStatusResponseSuccess = (getMemberStatusResponse200) & {
+  headers: Headers;
+};
+export type getMemberStatusResponseError = (getMemberStatusResponseDefault) & {
+  headers: Headers;
+};
+
+export type getMemberStatusResponse = (getMemberStatusResponseSuccess | getMemberStatusResponseError)
+
+export const getGetMemberStatusUrl = () => {
+
+
+
+
+  return `/api/v1/me/status`
+}
+
+/**
+ * 我的狀態：今天還能問幾題（台北時間的日期）、每天的上限、問答是否熔斷（只檢索）。沒登入
+ * 401；`X-Radar-Expected-Member` 和登入的成員不同 409、格式不對 400；問答紀錄沒有組進來
+ * 503。
+ * @summary Get Member Status
+ */
+export const getMemberStatus = async ( options?: RequestInit): Promise<getMemberStatusResponse> => {
+
+  const res = await fetch(getGetMemberStatusUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getMemberStatusResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getMemberStatusResponse
 }

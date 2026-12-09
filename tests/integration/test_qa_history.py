@@ -1,0 +1,874 @@
+"""問答紀錄與每日題數對真的 PostgreSQL（Story 5.3、FR-31、FR-35、NFR-16、AD-13、AD-26、ADR-0076）。
+
+經正式的組裝（`install_api_routes` ＋ `build_qa_routes`）問答，看 `qa_log`、`qa_usage`、`done`
+的剩餘題數與五個新端點：
+
+- 存哪些：`answer`、`not_found`、`count_redirect`（帶主題 key）、`research_question` 各存一筆
+  （問題、範圍、`QaAnswer`、沒有摘要的清單、時間）；`retrieval_only` 什麼都不存。
+- 扣哪些：只有有出處的 `answer` 加一；沒有出處的 `answer` 記成 `not_found`、不扣。
+- 不存不扣：中途離開、逾時、模型失敗、存紀錄失敗、加一失敗（同一個交易：紀錄也不留）。
+- 兩題同時結束：兩題都算到（原子的 upsert）。
+- 刪紀錄（單筆、全部）之後題數不變；全部刪除只刪自己的（45 筆＋別人的 3 筆）。
+- 第 101 題：429 `qa_daily_limit_reached`、沒有開串流、沒有檢索、沒有呼叫模型、沒有記帳。
+- 日期是台北時間：台北午夜（UTC 16:00）那一刻換日；UTC 還是同一天時題數已經算在台北的隔天。
+- 清單一次 20 筆、新到舊、`next_cursor` 與 `total`；單筆是完整內容；別人的紀錄 404、清單是空的。
+- 沒有 Anthropic 金鑰：問答 503，紀錄端點與 `/me/status` 照樣能用；沒組問答紀錄：五個端點 503。
+- `/me/status`：A 用掉的題數不影響 B 看到的剩餘題數；熔斷時 `qa_retrieval_only` 是真。
+- 日誌、稽核事件不帶問題、回答、論文 ID；讀回的 `answer` 不合格式 → 和不存在一樣 404。
+
+模型一律是假的；問題、回答、向量都是測試自己編的。同步用 `threading.Barrier`（有上限），不固定等。
+"""
+
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import UTC, date, datetime
+from typing import Any
+
+import anyio
+import pytest
+from fastapi.testclient import TestClient
+from structlog.testing import capture_logs
+
+from radar.adapters.fake import FakeLlmProvider
+from radar.adapters.fake.llm import fake_completion
+from radar.adapters.fake.login import pick_member_identity
+from radar.domain.ai_outputs import InputKind, LlmTask
+from radar.domain.auth_settings import AuthSettings, Environment
+from radar.domain.contracts import (
+    Provenance,
+    QaAnswer,
+    QaCitationSegment,
+    QaErrorEvent,
+    QaNoAbstractItem,
+    QaTextSegment,
+)
+from radar.domain.llm import LlmServerError, LlmTimeoutError
+from radar.domain.qa import QaRoute
+from radar.domain.retrieval import RetrievalScope
+from radar.domain.viewer import MemberViewer
+from radar.entrypoints.api.app import create_app
+from radar.entrypoints.api.auth import SESSION_COOKIE, build_auth_routes
+from radar.entrypoints.api.main import install_api_routes
+from radar.entrypoints.api.qa import build_qa_routes
+from radar.repo import qa_history as qa_history_repo
+from radar.repo.db import Database
+from radar.repo.qa_history import create_qa_log
+from radar.services import qa_history as qa_history_service
+from radar.services.qa import QaCompleted, QaSetup
+from radar.services.qa_history import QaHistorySetup, record_qa_answer
+from tests.database import TestDatabase
+from tests.integration.test_embeddings import NOW
+from tests.integration.test_paper_list_api import DEV_ORIGIN
+from tests.integration.test_qa import (
+    ANSWER,
+    QUESTION,
+    bare,
+    qa_calls,
+    qa_runs,
+    qa_setup,
+    replies,
+    tables_containing,
+    tracked,
+)
+from tests.integration.test_qa_stream import (
+    LONG_TEXT,
+    QA_PATH,
+    WAIT_LIMIT,
+    Exchange,
+    StreamApi,
+    drive,
+    events_of,
+    names,
+    only_done,
+    payloads,
+)
+from tests.integration.test_retrieval import QueryVectors, database, db, other, owner, published
+from tests.llm_support import (
+    budget_config,
+    execute,
+    insert_ledger,
+    library_routes,
+    paper_list_routes,
+    paper_routes,
+)
+
+# fixture 從 test_retrieval、test_qa 借來
+__all__ = ["bare", "database", "db", "other", "owner", "published", "tracked"]
+
+HISTORY_PATH = "/api/v1/qa/history"
+STATUS_PATH = "/api/v1/me/status"
+LIMIT = 100  # config/retrieval.yaml 的 qa_daily_question_limit（測試的檢索設定沿用預設值）
+TODAY = NOW.date()  # NOW 是 2026-11-15 04:00Z＝台北 12:00，同一天
+
+
+# --- 組裝與讀表 -------------------------------------------------------------------------------
+
+
+def api(database: Database, owner: MemberViewer, other: MemberViewer, setup: QaSetup) -> StreamApi:
+    return StreamApi(database, setup, members={"owner": owner.member_id, "other": other.member_id})
+
+
+def call(api: StreamApi, who: str, method: str, path: str, **kwargs: Any) -> Any:
+    """`who` 帶自己的 session 與本站的 Origin 送一個請求。"""
+    api.client.cookies.clear()
+    headers = {
+        "Origin": DEV_ORIGIN,
+        "Cookie": f"{SESSION_COOKIE}={api.tokens[who]}",
+        **kwargs.pop("headers", {}),
+    }
+    return api.client.request(method, path, headers=headers, **kwargs)
+
+
+def logs_of(db: TestDatabase) -> list[tuple[Any, ...]]:
+    return execute(
+        db,
+        "SELECT owner_id, question, scope, route, answer, no_abstract, created_at FROM qa_log"
+        " ORDER BY created_at, id",
+    )
+
+
+def usage_of(db: TestDatabase) -> list[tuple[Any, ...]]:
+    return execute(
+        db,
+        "SELECT owner_id, usage_date, question_count FROM qa_usage ORDER BY owner_id, usage_date",
+    )
+
+
+def set_usage(db: TestDatabase, member: MemberViewer, day: date, count: int) -> None:
+    execute(
+        db,
+        "INSERT INTO qa_usage (owner_id, usage_date, question_count) VALUES (%s, %s, %s)",
+        member.member_id,
+        day,
+        count,
+    )
+
+
+def qa_audit(db: TestDatabase) -> list[tuple[Any, ...]]:
+    return execute(
+        db,
+        "SELECT action, target_type, target_id, detail FROM audit_event"
+        " WHERE target_type = 'qa_log' ORDER BY created_at, id",
+    )
+
+
+class Clock:
+    """測試可以撥的時鐘（`QaSetup.clock` 與題數都用它）。"""
+
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def at(setup: QaSetup, clock: Clock) -> QaSetup:
+    return replace(setup, clock=clock)
+
+
+def grounded(paper_id: uuid.UUID, text: str = "回答 ") -> QaAnswer:
+    return QaAnswer(
+        route=QaRoute.ANSWER,
+        segments=(QaTextSegment(text=text), QaCitationSegment(number=1, paper_id=paper_id)),
+        dropped_citations=0,
+        grounded=True,
+        provenance=Provenance(
+            model="fake-model",
+            generated_at=NOW,
+            input_kind=InputKind.ABSTRACT,
+            human_verified=False,
+        ),
+        topic_key=None,
+    )
+
+
+def put_logs(
+    database: Database, member: MemberViewer, paper_id: uuid.UUID, count: int, *, prefix: str
+) -> list[uuid.UUID]:
+    """直接寫 `count` 筆紀錄（時間每筆差一分鐘），回 ID（舊到新）。"""
+    ids: list[uuid.UUID] = []
+    with database.transaction() as connection:
+        for number in range(count):
+            ids.append(
+                create_qa_log(
+                    connection,
+                    owner_id=member.member_id,
+                    question=f"{prefix} 第 {number} 題",
+                    scope="tracked",
+                    answer=grounded(paper_id, f"{prefix} 回答 {number} "),
+                    no_abstract=(),
+                    created_at=datetime(2026, 11, 15, 1, number, tzinfo=UTC),
+                )
+            )
+    return ids
+
+
+# --- 存哪些、扣哪些 ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("output", "route", "key", "remaining"),
+    [
+        (ANSWER, QaRoute.ANSWER, None, LIMIT - 1),
+        ("not_found\n找不到", QaRoute.NOT_FOUND, None, LIMIT),
+        ("research_question\n研究問題：", QaRoute.RESEARCH_QUESTION, None, LIMIT),
+        (
+            "count_redirect fintech_blockchain\n數量",
+            QaRoute.COUNT_REDIRECT,
+            "fintech_blockchain",
+            LIMIT,
+        ),
+    ],
+    ids=["answer", "not_found", "research_question", "count_redirect"],
+)
+def test_each_finished_route_is_saved_and_only_a_grounded_answer_counts(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+    bare: uuid.UUID,
+    output: str,
+    route: QaRoute,
+    key: str | None,
+    remaining: int,
+) -> None:
+    _, events = api(database, owner, other, qa_setup(replies(fake_completion(output)))).ask(
+        "owner", scope="tracked"
+    )
+
+    done = only_done(events)
+    assert done.remaining_questions == remaining
+    ((owner_id, question, scope, stored_route, answer, no_abstract, created_at),) = logs_of(db)
+    assert (owner_id, question, scope, stored_route) == (
+        owner.member_id,
+        QUESTION,
+        "tracked",
+        route,
+    )
+    stored = QaAnswer.model_validate(answer)
+    assert (stored.route, stored.topic_key, stored.grounded) == (
+        route,
+        key,
+        route is QaRoute.ANSWER,
+    )
+    assert stored.provenance == done.provenance
+    assert [QaNoAbstractItem.model_validate(item) for item in no_abstract] == list(done.no_abstract)
+    assert [item.paper_id for item in done.no_abstract] == [bare]
+    assert created_at == NOW
+    counted = [(owner.member_id, TODAY, 1)] if route is QaRoute.ANSWER else []
+    assert usage_of(db) == counted
+
+
+def test_retrieval_only_saves_nothing(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    insert_ledger(db, tracked[0], LlmTask.ZH_SUMMARY, "50", NOW)  # 熔斷
+    _, events = api(database, owner, other, qa_setup(replies(fake_completion(ANSWER)))).ask("owner")
+
+    assert names(events) == ["status", "route", "done"]
+    assert only_done(events).remaining_questions == LIMIT
+    assert logs_of(db) == []
+    assert usage_of(db) == []
+
+
+def test_an_answer_without_a_valid_citation_is_saved_as_not_found_and_not_counted(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    llm = replies(fake_completion("answer\n沒有出處的回答 [8]。"))
+    _, events = api(database, owner, other, qa_setup(llm)).ask("owner")
+
+    assert only_done(events).grounded is False
+    assert only_done(events).remaining_questions == LIMIT
+    ((_, _, _, route, answer, _, _),) = logs_of(db)
+    assert route == QaRoute.NOT_FOUND
+    assert QaAnswer.model_validate(answer).dropped_citations == 1
+    assert usage_of(db) == []
+
+
+# --- 不存不扣 ---------------------------------------------------------------------------------
+
+
+def test_leaving_midway_saves_nothing_and_counts_nothing(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    llm = FakeLlmProvider([fake_completion(f"answer\n{LONG_TEXT}")], stream_chunk_size=4)
+    client_api = api(database, owner, other, qa_setup(llm))
+    exchange = Exchange()
+
+    def leave_after_two_texts(current: Exchange) -> None:
+        if len(payloads(events_of(bytes(current.received)), QaTextSegment)) >= 2:
+            current.leave.set()
+
+    anyio.run(drive, client_api.app, client_api.tokens["owner"], exchange, leave_after_two_texts)
+
+    assert "done" not in names(events_of(bytes(exchange.received)))
+    assert qa_runs(db) == [(None, "query", "failed", "qa_client_disconnected")]
+    assert logs_of(db) == []
+    assert usage_of(db) == []
+
+
+def test_a_timeout_saves_nothing_and_counts_nothing(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    llm = replies(LlmTimeoutError("開串流時逾時（測試）"))
+    _, events = api(database, owner, other, qa_setup(llm)).ask("owner")
+
+    assert payloads(events, QaErrorEvent) == [QaErrorEvent(code="llm_timeout")]
+    assert "done" not in names(events)
+    assert logs_of(db) == []
+    assert usage_of(db) == []
+
+
+def test_a_model_failure_saves_nothing_and_counts_nothing(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    llm = FakeLlmProvider([fake_completion(f"answer\n{LONG_TEXT}")], stream_chunk_size=6)
+    llm.stream_error_after = (4, LlmServerError("供應商出錯（測試）", status=529))
+    _, events = api(database, owner, other, qa_setup(llm)).ask("owner")
+
+    assert payloads(events, QaErrorEvent) == [QaErrorEvent(code="llm_server_error")]
+    assert logs_of(db) == []
+    assert usage_of(db) == []
+
+
+def test_a_failed_save_sends_an_error_and_keeps_nothing(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(*_args: object, **_kwargs: object) -> uuid.UUID:
+        raise RuntimeError("存紀錄失敗（測試）")
+
+    monkeypatch.setattr(qa_history_service, "create_qa_log", broken)
+    _, events = api(database, owner, other, qa_setup(replies(fake_completion(ANSWER)))).ask("owner")
+
+    assert names(events)[-1] == "error"
+    assert "done" not in names(events)
+    assert payloads(events, QaErrorEvent) == [QaErrorEvent(code="internal_error")]
+    assert logs_of(db) == []
+    assert usage_of(db) == []
+
+
+def test_a_failed_count_rolls_back_the_saved_record(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(*_args: object, **_kwargs: object) -> int:
+        raise RuntimeError("加一失敗（測試）")
+
+    monkeypatch.setattr(qa_history_service, "upsert_qa_usage", broken)
+    _, events = api(database, owner, other, qa_setup(replies(fake_completion(ANSWER)))).ask("owner")
+
+    assert "done" not in names(events)
+    assert payloads(events, QaErrorEvent) == [QaErrorEvent(code="internal_error")]
+    assert logs_of(db) == []  # 紀錄和加一在同一個交易：一起退回
+    assert usage_of(db) == []
+
+
+def test_two_answers_finishing_together_are_both_counted(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    tracked: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 兩條都寫好紀錄、停在加一之前，再一起加一（各自開著交易）：兩題都要算到。
+    together = threading.Barrier(2, timeout=WAIT_LIMIT)
+    real = qa_history_repo.upsert_qa_usage
+
+    def add_together(connection: Any, **kwargs: Any) -> int:
+        together.wait()
+        return real(connection, **kwargs)
+
+    monkeypatch.setattr(qa_history_service, "upsert_qa_usage", add_together)
+    history = QaHistorySetup(daily_limit=LIMIT, budget=budget_config(), clock=lambda: NOW)
+    completed = QaCompleted(grounded(tracked[0]), None, None)
+
+    def finish(_: int) -> int:
+        return record_qa_answer(
+            owner,
+            database,
+            history,
+            question=QUESTION,
+            scope=RetrievalScope.TRACKED,
+            completed=completed,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        remaining = sorted(pool.map(finish, range(2)))
+
+    assert remaining == [LIMIT - 2, LIMIT - 1]
+    assert usage_of(db) == [(owner.member_id, TODAY, 2)]
+    assert len(logs_of(db)) == 2
+
+
+# --- 刪紀錄不動題數 ---------------------------------------------------------------------------
+
+
+def test_deleting_records_keeps_todays_count(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    client_api = api(
+        database, owner, other, qa_setup(replies(fake_completion(ANSWER), fake_completion(ANSWER)))
+    )
+    client_api.ask("owner")
+    client_api.ask("owner")
+    first = call(client_api, "owner", "GET", HISTORY_PATH).json()["items"][0]["id"]
+
+    assert call(client_api, "owner", "DELETE", f"{HISTORY_PATH}/{first}").status_code == 200
+    assert usage_of(db) == [(owner.member_id, TODAY, 2)]
+    assert call(client_api, "owner", "DELETE", HISTORY_PATH).json() == {"deleted_count": 1}
+    assert logs_of(db) == []
+    assert usage_of(db) == [(owner.member_id, TODAY, 2)]
+    assert call(client_api, "owner", "GET", STATUS_PATH).json()["remaining_questions"] == LIMIT - 2
+
+
+# --- 題數用完 ---------------------------------------------------------------------------------
+
+
+def test_the_101st_question_is_blocked_before_the_stream(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    set_usage(db, owner, TODAY, LIMIT - 1)
+    llm = replies(fake_completion(ANSWER), fake_completion(ANSWER))
+    vectors = QueryVectors()
+    client_api = api(database, owner, other, qa_setup(llm, embedding=vectors))
+
+    _, events = client_api.ask("owner")  # 第 100 題照常
+    assert only_done(events).remaining_questions == 0
+    runs, calls, queries = qa_runs(db), qa_calls(db), list(vectors.queries)
+
+    blocked = client_api.post("owner", QUESTION, "tracked", {})  # 第 101 題
+
+    assert blocked.status_code == 429
+    assert blocked.headers["content-type"].startswith("application/problem+json")
+    assert blocked.headers["cache-control"] == "no-store"
+    assert blocked.json()["code"] == "qa_daily_limit_reached"
+    assert len(llm.requests) == 1  # 第 101 題沒有呼叫模型
+    assert vectors.queries == queries  # 沒有檢索
+    assert (qa_runs(db), qa_calls(db)) == (runs, calls)  # 沒有新的 run、沒有記帳
+    assert len(logs_of(db)) == 1
+    assert usage_of(db) == [(owner.member_id, TODAY, LIMIT)]
+    # 別人照常（題數是每個人自己的）。
+    assert client_api.post("other", QUESTION, "tracked", {}).status_code == 200
+
+
+def test_the_day_turns_at_midnight_taipei_time(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    clock = Clock(datetime(2026, 12, 9, 15, 59, 59, tzinfo=UTC))  # 台北 12-09 23:59:59
+    set_usage(db, owner, date(2026, 12, 9), LIMIT)
+    client_api = api(database, owner, other, at(qa_setup(replies(fake_completion(ANSWER))), clock))
+
+    assert client_api.post("owner", QUESTION, "tracked", {}).status_code == 429
+    clock.now = datetime(2026, 12, 9, 16, 0, tzinfo=UTC)  # 台北 12-10 00:00:00
+    _, events = client_api.ask("owner")
+
+    assert only_done(events).remaining_questions == LIMIT - 1
+    assert usage_of(db) == [
+        (owner.member_id, date(2026, 12, 9), LIMIT),
+        (owner.member_id, date(2026, 12, 10), 1),
+    ]
+
+
+def test_the_date_is_taipei_not_utc(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    # UTC 還是 12-09，台北已經是 12-10 00:30：算在 12-10。
+    clock = Clock(datetime(2026, 12, 9, 16, 30, tzinfo=UTC))
+    client_api = api(database, owner, other, at(qa_setup(replies(fake_completion(ANSWER))), clock))
+
+    client_api.ask("owner")
+
+    assert usage_of(db) == [(owner.member_id, date(2026, 12, 10), 1)]
+
+
+# --- 清單、單筆 -------------------------------------------------------------------------------
+
+
+def test_history_lists_twenty_at_a_time_newest_first_with_the_total(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    ids = put_logs(database, owner, tracked[0], 45, prefix="甲")
+    client_api = api(database, owner, other, qa_setup(replies()))
+
+    seen: list[str] = []
+    cursor: str | None = None
+    sizes: list[int] = []
+    for _ in range(3):
+        params = {} if cursor is None else {"cursor": cursor}
+        response = call(client_api, "owner", "GET", HISTORY_PATH, params=params)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        page = response.json()
+        assert page["total"] == 45
+        sizes.append(len(page["items"]))
+        seen += [item["id"] for item in page["items"]]
+        cursor = page["next_cursor"]
+
+    assert sizes == [20, 20, 5]
+    assert cursor is None
+    assert seen == [str(item) for item in reversed(ids)]  # 新到舊
+    first = call(client_api, "owner", "GET", HISTORY_PATH).json()["items"][0]
+    assert first == {
+        "id": str(ids[-1]),
+        "question": "甲 第 44 題",
+        "route": "answer",
+        "created_at": "2026-11-15T01:44:00Z",
+    }
+
+
+def test_one_record_has_the_whole_answer(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+    bare: uuid.UUID,
+) -> None:
+    llm = replies(fake_completion("count_redirect fintech_blockchain\n數量"))
+    client_api = api(database, owner, other, qa_setup(llm))
+    client_api.ask("owner", scope="lab")
+    (item,) = call(client_api, "owner", "GET", HISTORY_PATH).json()["items"]
+
+    response = call(client_api, "owner", "GET", f"{HISTORY_PATH}/{item['id']}")
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    entry = response.json()
+    assert (entry["question"], entry["scope"]) == (QUESTION, "lab")
+    assert entry["answer"]["route"] == "count_redirect"
+    assert entry["answer"]["topic_key"] == "fintech_blockchain"
+    assert [paper["paper_id"] for paper in entry["no_abstract"]] == [str(bare)]
+    assert entry["created_at"] == "2026-11-15T04:00:00Z"
+
+
+def test_another_members_record_is_not_found_and_not_listed(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    (mine,) = put_logs(database, owner, tracked[0], 1, prefix="甲")
+    client_api = api(database, owner, other, qa_setup(replies()))
+    not_found = {"type": "about:blank", "title": "Not Found", "status": 404, "code": "not_found"}
+
+    read = call(client_api, "other", "GET", f"{HISTORY_PATH}/{mine}")
+    removed = call(client_api, "other", "DELETE", f"{HISTORY_PATH}/{mine}")
+    listed = call(client_api, "other", "GET", HISTORY_PATH)
+
+    assert (read.status_code, read.json()) == (404, not_found)
+    assert (removed.status_code, removed.json()) == (404, not_found)
+    assert listed.json() == {"items": [], "next_cursor": None, "total": 0}
+    assert len(logs_of(db)) == 1  # A 的那一筆還在
+    assert qa_audit(db) == []
+
+
+def test_a_bad_cursor_or_id_is_rejected(
+    database: Database, owner: MemberViewer, other: MemberViewer
+) -> None:
+    client_api = api(database, owner, other, qa_setup(replies()))
+
+    cursor = call(client_api, "owner", "GET", HISTORY_PATH, params={"cursor": "not-a-cursor"})
+    entry = call(client_api, "owner", "GET", f"{HISTORY_PATH}/not-a-uuid")
+
+    assert (cursor.status_code, cursor.json()["code"]) == (422, "request_invalid")
+    assert (entry.status_code, entry.json()["code"]) == (404, "not_found")
+
+
+def test_a_corrupted_stored_answer_is_treated_as_missing(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    # 讀回的 `answer` 當使用者輸入驗：欄位型別不對（CHECK 只看 route）→ 和不存在一樣。
+    (mine,) = put_logs(database, owner, tracked[0], 1, prefix="甲")
+    execute(
+        db,
+        "UPDATE qa_log SET answer = jsonb_set(answer, '{dropped_citations}', '\"many\"')"
+        " WHERE id = %s",
+        mine,
+    )
+    client_api = api(database, owner, other, qa_setup(replies()))
+
+    with capture_logs() as logs:
+        response = call(client_api, "owner", "GET", f"{HISTORY_PATH}/{mine}")
+
+    assert response.status_code == 404
+    assert [entry["error_type"] for entry in logs if "error_type" in entry] == ["ValidationError"]
+
+
+# --- 刪除 -------------------------------------------------------------------------------------
+
+
+def test_delete_all_removes_all_45_of_mine_and_none_of_theirs(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    put_logs(database, owner, tracked[0], 45, prefix="甲")
+    put_logs(database, other, tracked[0], 3, prefix="乙")
+    client_api = api(database, owner, other, qa_setup(replies()))
+    assert (
+        len(call(client_api, "owner", "GET", HISTORY_PATH).json()["items"]) == 20
+    )  # 畫面只載入 20
+
+    response = call(client_api, "owner", "DELETE", HISTORY_PATH)
+
+    assert (response.status_code, response.json()) == (200, {"deleted_count": 45})
+    owners = [row[0] for row in logs_of(db)]
+    assert owners.count(owner.member_id) == 0
+    assert owners.count(other.member_id) == 3
+    assert qa_audit(db) == [("delete_all_qa_logs", "qa_log", None, {"deleted_count": 45})]
+    again = call(client_api, "owner", "DELETE", HISTORY_PATH)
+    assert again.json() == {"deleted_count": 0}
+    assert len(qa_audit(db)) == 1  # 沒刪到不寫稽核
+
+
+def test_deleting_one_record_returns_a_body_and_audits_only_the_count(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    canary = "canary-qa-history-delete-5e1a"
+    with database.transaction() as connection:
+        mine = create_qa_log(
+            connection,
+            owner_id=owner.member_id,
+            question=f"問題 {canary}",
+            scope="personal",
+            answer=grounded(tracked[0], f"回答 {canary} "),
+            no_abstract=(),
+            created_at=NOW,
+        )
+    client_api = api(database, owner, other, qa_setup(replies()))
+
+    response = call(client_api, "owner", "DELETE", f"{HISTORY_PATH}/{mine}")
+
+    assert (response.status_code, response.json()) == (200, {"deleted_count": 1})
+    assert response.headers["cache-control"] == "no-store"
+    assert qa_audit(db) == [("delete_qa_log", "qa_log", None, {"deleted_count": 1})]
+    assert tables_containing(db, canary) == []  # 直接刪：deleted_record、稽核都沒有副本
+    assert tables_containing(db, str(mine)) == []
+    # 稽核事件沒有論文 ID（引用的論文只在紀錄裡）。
+    assert "audit_event" not in tables_containing(db, str(tracked[0]))
+    assert call(client_api, "owner", "DELETE", f"{HISTORY_PATH}/{mine}").status_code == 404
+
+
+def test_deleting_needs_the_site_origin(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    (mine,) = put_logs(database, owner, tracked[0], 1, prefix="甲")
+    client_api = api(database, owner, other, qa_setup(replies()))
+    elsewhere = {"Origin": "https://evil.example.com"}
+
+    one = call(client_api, "owner", "DELETE", f"{HISTORY_PATH}/{mine}", headers=elsewhere)
+    every = call(client_api, "owner", "DELETE", HISTORY_PATH, headers=elsewhere)
+
+    assert (one.status_code, one.json()["code"]) == (403, "origin_rejected")
+    assert (every.status_code, every.json()["code"]) == (403, "origin_rejected")
+    assert len(logs_of(db)) == 1
+
+
+# --- 組裝 -------------------------------------------------------------------------------------
+
+
+def _app(database: Database, owner: MemberViewer, qa_routes: Any) -> tuple[TestClient, str]:
+    settings = AuthSettings(environment=Environment.DEVELOPMENT, fake_login=True)
+    app = create_app(readiness_check=lambda: True)
+    install_api_routes(
+        app,
+        auth_routes=build_auth_routes(database, settings, pick_member_identity, lambda: NOW),
+        paper_routes=paper_routes(database),
+        library_routes=library_routes(database),
+        paper_list_routes=paper_list_routes(database),
+        qa_routes=qa_routes,
+    )
+    client = TestClient(app, base_url="https://testserver")
+    response = client.post(
+        "/api/v1/auth/fake-login",
+        json={"member_id": str(owner.member_id)},
+        headers={"Origin": DEV_ORIGIN},
+    )
+    assert response.status_code == 200
+    client.cookies.clear()
+    token = response.headers["set-cookie"].partition("=")[2].split(";", 1)[0]
+    return client, token
+
+
+def test_history_and_status_work_without_an_anthropic_key(
+    db: TestDatabase, database: Database, owner: MemberViewer, tracked: list[uuid.UUID]
+) -> None:
+    put_logs(database, owner, tracked[0], 1, prefix="甲")
+    history = QaHistorySetup(daily_limit=LIMIT, budget=budget_config(), clock=lambda: NOW)
+    client, token = _app(
+        database, owner, build_qa_routes(database, None, max_streams=4, history=history)
+    )
+    headers = {"Origin": DEV_ORIGIN, "Cookie": f"{SESSION_COOKIE}={token}"}
+
+    asked = client.post(QA_PATH, json={"question": QUESTION, "scope": "lab"}, headers=headers)
+    listed = client.get(HISTORY_PATH, headers=headers)
+    status = client.get(STATUS_PATH, headers=headers)
+
+    assert (asked.status_code, asked.json()["code"]) == (503, "qa_not_configured")
+    assert (listed.status_code, listed.json()["total"]) == (200, 1)
+    assert status.json() == {
+        "remaining_questions": LIMIT,
+        "daily_question_limit": LIMIT,
+        "qa_retrieval_only": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", HISTORY_PATH),
+        ("GET", f"{HISTORY_PATH}/{uuid.UUID(int=1)}"),
+        ("DELETE", f"{HISTORY_PATH}/{uuid.UUID(int=1)}"),
+        ("DELETE", HISTORY_PATH),
+        ("GET", STATUS_PATH),
+    ],
+)
+def test_without_the_history_assembly_the_endpoints_say_not_configured(
+    database: Database, owner: MemberViewer, method: str, path: str
+) -> None:
+    client, token = _app(database, owner, None)
+
+    response = client.request(
+        method, path, headers={"Origin": DEV_ORIGIN, "Cookie": f"{SESSION_COOKIE}={token}"}
+    )
+
+    assert (response.status_code, response.json()["code"]) == (503, "qa_not_configured")
+
+
+# --- /me/status -------------------------------------------------------------------------------
+
+
+def test_my_used_questions_do_not_change_what_another_member_sees(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    set_usage(db, owner, TODAY, 3)
+    client_api = api(database, owner, other, qa_setup(replies()))
+
+    mine = call(client_api, "owner", "GET", STATUS_PATH)
+    theirs = call(client_api, "other", "GET", STATUS_PATH)
+
+    assert mine.headers["cache-control"] == "no-store"
+    assert mine.json() == {
+        "remaining_questions": LIMIT - 3,
+        "daily_question_limit": LIMIT,
+        "qa_retrieval_only": False,
+    }
+    assert theirs.json() == {
+        "remaining_questions": LIMIT,
+        "daily_question_limit": LIMIT,
+        "qa_retrieval_only": False,
+    }
+
+
+def test_status_reports_the_breaker(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    insert_ledger(db, tracked[0], LlmTask.ZH_SUMMARY, "50", NOW)  # 熔斷
+    client_api = api(database, owner, other, qa_setup(replies()))
+
+    assert call(client_api, "owner", "GET", STATUS_PATH).json()["qa_retrieval_only"] is True
+
+
+# --- 日誌 -------------------------------------------------------------------------------------
+
+
+def test_logs_never_carry_the_question_the_answer_or_paper_ids(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    question_canary = "canary-qa-history-question-90c2"
+    answer_canary = "canary-qa-history-answer-4d7e"
+    llm = replies(fake_completion(f"answer\n信任 {answer_canary} [1]。"))
+    client_api = api(database, owner, other, qa_setup(llm))
+
+    with capture_logs() as logs:
+        client_api.ask("owner", question=f"信任會影響忠誠度嗎 {question_canary}")
+        (item,) = call(client_api, "owner", "GET", HISTORY_PATH).json()["items"]
+        call(client_api, "owner", "GET", f"{HISTORY_PATH}/{item['id']}")
+        call(client_api, "owner", "DELETE", f"{HISTORY_PATH}/{item['id']}")
+        call(client_api, "owner", "DELETE", HISTORY_PATH)
+
+    saved = [entry for entry in logs if entry.get("event") == "問答：存紀錄"]
+    assert [(entry["route"], entry["counted"]) for entry in saved] == [("answer", True)]
+    # 紀錄 ID 只出現在共用的請求日誌路徑（和論文頁一樣），不算內容。
+    text = repr(logs)
+    for secret in (question_canary, answer_canary, str(tracked[0]), str(tracked[1])):
+        assert secret not in text, secret

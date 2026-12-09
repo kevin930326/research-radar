@@ -12,7 +12,8 @@ import type { QaNoAbstractItem } from './qaNoAbstractItem.ts';
  *
  * - `dropped_citations`、`grounded`、`provenance`：同 `QaAnswer`。
  * - `no_abstract`：「可能相關、但沒有摘要」清單（`retrieval_only` 沒有檢索，是空的）。
- * - 剩餘題數是 Story 5.3 的事，這裡沒有。
+ * - `remaining_questions`：這一題算完之後，提問的成員今天還能問幾題（台北時間的日期；Story 5.3、
+ *   ADR-0076）。問答紀錄沒有組進來時是 null。
  */
 export interface QaDoneEvent {
   /** @minimum 0 */
@@ -20,4 +21,5 @@ export interface QaDoneEvent {
   grounded: boolean;
   provenance: Provenance | null;
   no_abstract: QaNoAbstractItem[];
+  remaining_questions?: number | null;
 }
