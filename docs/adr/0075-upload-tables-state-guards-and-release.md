@@ -80,25 +80,32 @@ Story 6.1 先把表、狀態函式、「有沒有人要」「算不算配額」�
 
 | 規則 | 誰擋 | 測試 |
 |---|---|---|
-| `status`、`prior_status` 只收 13 個值 | 資料庫（CHECK） | `test_migration_0028.py::test_upload_item_checks` |
-| 新建的列一定是 `received`、沒有上一個狀態 | 資料庫（CHECK `initial_status`）；`create_upload_item` 也只寫 `received` | 同上 |
-| `prior_status` 不會等於 `status` | 資料庫（CHECK） | 同上 |
+| `status`、`prior_status` 只收 13 個值 | 資料庫（CHECK） | `test_migration_0028.py::test_status_checks_hold_without_the_trigger` |
+| 新建的列一定是 `received`、沒有上一個狀態、還沒放掉 | 資料庫（觸發器管新增；CHECK `initial_status` 是第二道）；`create_upload_item` 也只寫 `received` | `test_new_item_must_start_received_with_nothing_before`、同上 |
+| `prior_status` 不會等於 `status` | 資料庫（CHECK） | `test_status_checks_hold_without_the_trigger` |
 | 改狀態時 `prior_status` 一定是改之前的值；狀態沒變時 `prior_status` 不能改 | 資料庫（觸發器）＋狀態函式 | `test_prior_status_must_be_the_status_before`、`test_uploads.py` 的性質測試 |
 | `released_at` 填了不能清空或改 | 資料庫（觸發器）＋狀態函式（已放掉的不能再轉換） | `test_released_item_cannot_be_brought_back_or_changed`、`test_upload_states.py` |
 | 終點狀態（`matched`、`duplicate`、`declined`、`expired`、`over_quota`）不能再變 | 資料庫（觸發器）＋狀態函式 | 同上兩處、`test_terminal_state_cannot_change` |
-| 放掉 ⇔ 終點狀態（進終點那一步同時填 `released_at`） | 資料庫（CHECK `released_iff_terminal`）＋狀態函式 | `test_terminal_item_must_be_released`、`test_each_allowed_transition_records_prior_and_release` |
-| `failed`、`replace_confirm` 一定有保留期起算時間 | 資料庫（CHECK）＋狀態函式（進這兩個狀態時設成現在） | `test_upload_item_checks`、`test_transition_records_prior_status_time_release_and_retention` |
+| 放掉 ⇔ 終點狀態（進終點那一步同時填 `released_at`） | 資料庫（CHECK `released_iff_terminal`）＋狀態函式 | `test_terminal_item_must_be_released`（五個終點各一）、`test_each_allowed_transition_records_prior_and_release` |
+| `failed`、`replace_confirm` 一定有保留期起算時間 | 資料庫（CHECK）＋狀態函式（進這兩個狀態時設成現在） | `test_status_checks_hold_without_the_trigger`、`test_transition_records_prior_status_time_release_and_retention`、`test_replace_confirm_starts_the_retention_clock` |
+| `received`、`identifying` 的項目 `stored_at` 有值就不會變成 `expired` | 資料庫（CHECK `expired_unstored`，看同一列的 `prior_status`）＋狀態函式 | `test_stored_item_cannot_expire_from_receiving_or_identifying`、`test_stored_item_does_not_expire_while_receiving_or_identifying` |
+| 項目的 `stored_at`、`tmp_deleted_at` 填了不能清空或改 | 資料庫（觸發器） | `test_stored_and_tmp_deleted_times_cannot_be_cleared_or_moved` |
 | `pdf_file` 標成已刪除不能還原 | 資料庫（觸發器） | `test_deleted_pdf_file_cannot_be_restored` |
-| `upload_item` 的 `id`／`owner_id`／`batch_id`、`pdf_file` 的 `id`／`owner_id`／`object_id` 不能改 | 資料庫（觸發器） | `test_item_owner_cannot_be_changed_to_follow_another_batch`、`test_deleted_pdf_file_cannot_be_restored` |
+| `upload_item` 的 `id`／`owner_id`／`batch_id`、`pdf_file` 的 `id`／`owner_id`／`object_id`／`paper_id`／`sha256`／`size_bytes` 不能改 | 資料庫（觸發器） | `test_item_owner_cannot_be_changed_to_follow_another_batch`、`test_pdf_file_identity_and_content_cannot_change` |
+| 批次建好之後只能記看過結果的時間（`declared`、`share_out_of_scope`、擁有者不能改） | 資料庫（觸發器） | `test_batch_cannot_change_after_it_is_created` |
+| **`pdf_file` 只能交接還沒放掉、勾了聲明、已經保存好的項目** | 資料庫（`pdf_file` 新增的觸發器，`FOR SHARE` 鎖住來源項目） | `test_released_item_cannot_get_a_pdf_file`、`test_undeclared_item_cannot_get_a_pdf_file`、`test_unstored_item_cannot_get_a_pdf_file`、`test_pdf_file_insert_waits_for_a_concurrent_release_and_is_refused` |
 | 擁有者一致（項目＝批次、`pdf_file`＝項目） | 資料庫（複合外鍵） | `test_item_owner_must_be_the_batch_owner`、`test_pdf_file_owner_must_be_the_item_owner` |
-| `share_out_of_scope` 只有沒勾聲明時可以為真；SHA-256 格式；大小正數；`pdf_file` 的固定選項 | 資料庫（CHECK） | `test_declared_batch_cannot_share_out_of_scope`、`test_upload_item_checks`、`test_pdf_file_checks` |
+| `share_out_of_scope` 只有沒勾聲明時可以為真；SHA-256 格式；大小正數；`pdf_file` 的固定選項 | 資料庫（CHECK） | `test_declared_batch_cannot_share_out_of_scope`、`test_upload_item_value_checks`、`test_pdf_file_checks` |
 | 物件編號唯一；（擁有者, 論文）只算還沒刪的唯一 | 資料庫（UNIQUE、部分唯一索引） | `test_object_id_is_unique`、`test_one_live_pdf_per_owner_and_paper` |
 | **哪一步可以走**（轉換表本身） | **只由狀態函式** | `test_table_matches_adr_row_by_row`、`test_every_other_transition_is_rejected`、兩個性質測試 |
-| **勾了聲明、`stored_at` 是空的不能變成 `matched`、`replace_confirm`** | **只由狀態函式**（`declared` 在批次那一列，CHECK 只能看同一列） | `test_declared_but_not_stored_cannot_become_matched_or_replace_confirm`、`test_declared_item_without_stored_at_cannot_be_matched` |
-| **沒勾聲明的不能變成 `duplicate`、`replace_confirm`** | **只由狀態函式**（同上） | `test_undeclared_item_never_compares_with_saved_pdfs` |
+| **勾了聲明、`stored_at` 是空的不能變成 `matched`、`duplicate`、`replace_confirm`** | **只由狀態函式**（`declared` 在批次那一列，CHECK 只能看同一列） | `test_declared_but_not_stored_cannot_become_matched_duplicate_or_replace_confirm`、`test_declared_item_without_stored_at_cannot_be_matched` |
+| **沒勾聲明的不能變成 `duplicate`、`replace_confirm`** | **只由狀態函式**（同上） | `test_undeclared_item_never_compares_with_saved_pdfs`、`test_undeclared_item_never_becomes_duplicate_or_replace_confirm` |
+| **兩個交易同時改同一項：後到的照提交後的狀態判斷** | **服務層的列鎖**（`find_upload_item_state(lock=True)` 鎖住重讀，UPDATE 再比一次舊狀態） | `test_concurrent_change_waits_and_decides_on_the_committed_state`、`test_stale_state_changes_nothing` |
 | **`status_changed_at` 每次改狀態都更新** | **只由狀態函式**（`update_upload_item_status` 寫 `clock_timestamp()`） | `test_transition_records_prior_status_time_release_and_retention` |
 
-資料庫守的是「放掉了不能變回來」與值的範圍：這幾條一被打破，不上鎖的 `release_stored_pdf` 就可能刪錯，所以多一道。
+資料庫守的是「放掉了不能變回來」、交接的前提與值的範圍：這幾條一被打破，不上鎖的 `release_stored_pdf` 就可能
+刪錯，所以多一道。CHECK 在資料庫裡的名稱照專案的命名規則是 `ck_<表>_` 再接上表裡寫的名字（例如
+`ck_upload_item_ck_upload_item_expired_unstored`，和遷移 0022 一樣）。
 轉換表交給狀態函式：寫兩份會不一致，而且後面的 Story 補轉換時只改一個地方。
 
 **沒勾聲明的項目怎麼算**：一樣進終點那一步填 `released_at`（`expired`、`declined` 是 ADR-0013 明寫的；`matched` 是這裡
@@ -111,8 +118,9 @@ Story 6.1 先把表、狀態函式、「有沒有人要」「算不算配額」�
   `stored_at`**），或有 `deleted_at` 是空的 `pdf_file` 物件編號是它。只給 `SystemViewer`。
 - `repo/uploads.count_upload_quota(viewer, 連線, owner_id=…)`：回（已經算進配額的, 收進來還沒算的），單位位元組。
   已經算的＝還沒刪的 `pdf_file` ＋ `needs_manual`／`mismatch_confirm`／`failed` 的項目；還沒算的＝`received`／
-  `identifying`／`needs_confirm`／`lookup_deferred`／`replace_confirm` 的項目。項目只算勾了聲明的批次、還沒放掉的；
-  有 `pdf_file` 指著的項目不算（一個物件只算一次）。配額的上限、鎖住上傳者、`over_quota` 的判斷是 6.2、6.4 的事。
+  `identifying`／`needs_confirm`／`lookup_deferred`／`replace_confirm` 的項目。項目與 `pdf_file` 都只算勾了聲明的
+  批次（`pdf_file` 看來源項目的批次；觸發器本來就不讓沒勾聲明的建 `pdf_file`，查詢再擋一次）；項目只算還沒放掉的；
+  有 `pdf_file` 指著的項目不算（交接的交易裡 `pdf_file` 先建、項目才放掉，一個物件只算一次）。配額的上限、鎖住上傳者、`over_quota` 的判斷是 6.2、6.4 的事。
 
 ### 放掉保存的 PDF
 
@@ -123,13 +131,23 @@ Story 6.1 先把表、狀態函式、「有沒有人要」「算不算配額」�
 3. 有人要：記一筆只有 ID 的日誌，什麼都不做，回 False。
 4. 沒人要：交易外呼叫 `object_store.delete(鍵)`（刪不存在的不算錯），回 True。
 
-不上鎖、不在開著的交易裡呼叫物件儲存。查一次就夠，是因為「有人要」只會變成「沒人要」：資料庫的觸發器守著
-`released_at` 與 `pdf_file.deleted_at` 不能還原、ID 不能改，項目的 ID 不重用。`owner_id` 只用來組鍵：「有沒有人要」
+不上鎖、不在開著的交易裡呼叫物件儲存。查一次就夠，是因為「沒人要」一旦成立就不會再變回「有人要」（Codex 與 agy
+審查 PR 220 指出原本少了第三點，補上）：
+
+1. 項目放掉之後不能變回沒放掉（觸發器守 `released_at`），項目的 ID 不重用（主鍵、收回 DELETE）。
+2. `pdf_file` 標成已刪除之後不能還原，`object_id` 不能改（觸發器）。
+3. **已經放掉的項目不能再建 `pdf_file`**：`pdf_file` 新增的觸發器用 `FOR SHARE` 鎖住來源項目，要求它還沒放掉
+   （還要勾了聲明、已經保存好）。正在放掉它的交易還沒提交時，新增要等，提交後看到已經放掉就被擋。
+
+所以交接（6.4、6.5 會寫）一定是「同一個交易裡先建 `pdf_file`、再把項目改成 `matched`」：先放掉再建會被觸發器擋，
+不會出現「項目放掉了、`pdf_file` 還沒建」的空窗讓清理刪掉物件。`owner_id` 只用來組鍵：「有沒有人要」
 只看物件編號，所以傳錯的擁有者也刪不到別人還要的物件（測試 `test_release_with_a_wrong_owner_cannot_delete_a_wanted_object`）。
 
 架構測試（`tests/arch/test_upload_rules.py`）：`radar/` 裡呼叫 `.delete(` 的只有 `release_stored_pdf`（FastAPI 的
-`router.delete` 路由裝飾器除外）；`tmp/`、`pdf/` 的鍵只由 `storage_keys.py` 產生；改 `upload_item` 狀態的 SQL 只在
-`update_upload_item_status`，它只有 `services/uploads.py` 呼叫；讀三張表的 SQL 只在 `repo/uploads.py`。
+`router.delete` 路由裝飾器除外），而且不在任何 `with` 區塊裡；SDK 的 `delete_object`／`delete_objects` 只在
+`radar/adapters/object_store/`；`tmp/`、`pdf/` 的鍵只由 `storage_keys.py` 產生；改 `upload_item` 狀態的 SQL 只在
+`update_upload_item_status`，它只有 `services/uploads.py` 呼叫；讀三張表的 SQL 與三個 `Table` 物件只在
+`repo/uploads.py`。SQL 的表名寫成 `public.pdf_file` 或加雙引號也抓得到。另有整合測試證明它不等別人的列鎖。
 
 物件儲存的 `delete`：S3 adapter 用一個 `delete_object` 請求，可重試的錯誤照既有的重試；回「找不到」也當成功（S3 與 R2
 本來就回成功，有的相容服務回 404）。替身刪不存在的鍵也不丟錯，並記在 `deletes`。
@@ -137,7 +155,8 @@ Story 6.1 先把表、狀態函式、「有沒有人要」「算不算配額」�
 ### 前綴
 
 `RADAR_OBJECT_STORE_PREFIX`（`Settings.object_store_prefix`，預設空字串）。`storage_keys.check_object_prefix` 只收空
-字串或 `[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/`；設定讀取與每次產生鍵都檢查。產生鍵的兩個函式
+字串或 `[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/`，而且不能是已經有的頂層區域（`raw/`、`backup/`、`tmp/`、`pdf/`：
+量測環境與正式環境共用 bucket 時，設成這些會讓量測的物件落進正式的區域）；設定讀取與每次產生鍵都檢查。產生鍵的兩個函式
 `upload_tmp_key(項目 ID, prefix=…)`、`stored_pdf_key(上傳者 ID, 項目 ID, prefix=…)` 只收 `uuid.UUID`。上限類的設定
 （份數、大小、配額、保留期）是 `config/` 的 YAML，這一輪用不到、不加。
 
@@ -166,9 +185,18 @@ Story 6.1 先把表、狀態函式、「有沒有人要」「算不算配額」�
 - 「從論文頁上傳」這件事記在哪裡（`mismatch_confirm` 要知道是哪一篇）：6.5。
 - sweep 的登記與 `STATUS_TABLE_EXCEPTIONS` 那一行：6.2。
 - 物件儲存的「複製」與 `tmp/` 的刪除函式：6.2、6.3。
+- **交接要在一個交易裡、先建 `pdf_file` 再改 `matched`**（上面「放掉保存的 PDF」第 3 點；觸發器只准這個順序）：6.4、
+  6.5。
+- **清理工作把 `failed`、`replace_confirm` 標成 `expired` 時，要在鎖住重讀的列上用 `retention_started_at` 判斷有沒有
+  到期**（重試之後起算時間會重設；保留天數是設定值，狀態函式不知道）：6.6。狀態函式已經擋住「收檔、辨認中的已保存
+  項目被標成過期」。
+- 呼叫端傳錯擁有者時 `release_stored_pdf` 刪的是不存在的鍵、回 True（agy 審查提的低）：安全不受影響（只看物件編號），
+  漏刪的由 6.6 的補刪找到；6.6 補刪時若需要，再讓它比對紀錄上的擁有者。
 
 ## 名詞
 
 - **複合外鍵**：用兩個欄位一起指向另一張表的兩個欄位；這裡用來保證「項目的擁有者」和「批次的擁有者」是同一個人。
-- **觸發器**：資料庫在改資料之前自動執行的一小段檢查；這裡用來擋「放掉了又改回來」。
+- **觸發器**：資料庫在改資料之前自動執行的一小段檢查；這裡用來擋「放掉了又改回來」、擋對已放掉的項目補建
+  `pdf_file`。
+- **`FOR SHARE` 鎖**：讀一列時順便放一個「別人可以讀、不能改」的鎖；有人正在改那一列時要等它提交，才看得到最新值。
 - **部分唯一索引**：只對符合條件的列要求唯一；這裡只算還沒刪的 `pdf_file`。

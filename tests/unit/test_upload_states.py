@@ -3,9 +3,10 @@
 - 逐列對照 ADR-0013 補上的轉換表（`ADR_TABLE` 是照 ADR 那一張表抄的，不是從程式算的）。
 - property-based testing：隨機的轉換序列（含不允許的目標），每一步不是照表走、就是被拒絕而且什麼都
   不變；`prior_status` 永遠是上一步的狀態；已放掉的項目不會回到沒放掉；放掉 ⇔ 終點狀態。
-- 聲明與保存的條件、保留期起算、配額兩群的分法。
+- 聲明與保存的條件（含「已保存的不會過期」）、保留期起算、配額兩群的分法。
 """
 
+import dataclasses
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -22,6 +23,7 @@ from radar.domain.uploads import (
     InvalidUploadTransitionError,
     UploadItemState,
     UploadStatus,
+    UploadTransition,
     apply_transition,
     plan_transition,
 )
@@ -107,7 +109,9 @@ def test_released_item_cannot_change_even_if_status_is_not_terminal(target: Uplo
 def test_each_allowed_transition_records_prior_and_release(
     current: UploadStatus, target: UploadStatus
 ) -> None:
-    plan = plan_transition(_state(current), target)
+    # 收檔、辨認中的項目只有還沒保存的才會過期；其餘用已保存的項目（聲明的條件另外測）。
+    unstored = target is S.EXPIRED and current in {S.RECEIVED, S.IDENTIFYING}
+    plan = plan_transition(_state(current, stored=not unstored), target)
 
     assert plan.prior_status is current
     assert plan.target is target
@@ -124,9 +128,16 @@ def test_every_other_transition_is_rejected(current: UploadStatus, target: Uploa
         plan_transition(_state(current, released=current in TERMINAL_STATUSES), target)
 
 
-@pytest.mark.parametrize("target", [S.MATCHED, S.REPLACE_CONFIRM])
-@pytest.mark.parametrize("current", [S.IDENTIFYING, S.NEEDS_CONFIRM])
-def test_declared_but_not_stored_cannot_become_matched_or_replace_confirm(
+@pytest.mark.parametrize(
+    ("current", "target"),
+    [
+        (c, t)
+        for c, ts in ADR_TABLE.items()
+        for t in ts
+        if t in {S.MATCHED, S.DUPLICATE, S.REPLACE_CONFIRM}
+    ],
+)
+def test_declared_but_not_stored_cannot_become_matched_duplicate_or_replace_confirm(
     current: UploadStatus, target: UploadStatus
 ) -> None:
     with pytest.raises(InvalidUploadTransitionError, match="還沒保存好"):
@@ -134,8 +145,23 @@ def test_declared_but_not_stored_cannot_become_matched_or_replace_confirm(
 
 
 def test_declared_but_not_stored_can_still_fail_expire_or_wait() -> None:
-    for target in (S.FAILED, S.EXPIRED, S.NEEDS_MANUAL, S.LOOKUP_DEFERRED, S.DUPLICATE):
+    for target in (S.FAILED, S.EXPIRED, S.NEEDS_MANUAL, S.LOOKUP_DEFERRED, S.MISMATCH_CONFIRM):
         plan_transition(_state(S.IDENTIFYING, declared=True, stored=False), target)
+
+
+@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize("current", [S.RECEIVED, S.IDENTIFYING])
+def test_stored_item_does_not_expire_while_receiving_or_identifying(
+    current: UploadStatus, declared: bool
+) -> None:
+    with pytest.raises(InvalidUploadTransitionError, match="不會過期"):
+        plan_transition(_state(current, declared=declared, stored=True), S.EXPIRED)
+    plan_transition(_state(current, declared=declared, stored=False), S.EXPIRED)
+
+
+@pytest.mark.parametrize("current", [S.FAILED, S.REPLACE_CONFIRM])
+def test_waiting_items_expire_after_retention_even_when_stored(current: UploadStatus) -> None:
+    assert plan_transition(_state(current, stored=True), S.EXPIRED).release
 
 
 @pytest.mark.parametrize("target", [S.DUPLICATE, S.REPLACE_CONFIRM])
@@ -150,7 +176,19 @@ def test_undeclared_item_becomes_matched_without_stored_at_and_is_released() -> 
     assert plan.release
 
 
-def test_apply_transition_keeps_existing_release_time_and_rejects_wrong_start() -> None:
+def test_apply_transition_keeps_an_existing_release_time() -> None:
+    # 狀態函式不會對已放掉的項目做出計畫；這裡直接組一個，確認套用時不會改掉已經填的時間。
+    state = _state(S.NEEDS_MANUAL, released=True)
+    plan = UploadTransition(
+        current=S.NEEDS_MANUAL, target=S.DECLINED, release=True, start_retention=False
+    )
+
+    after = apply_transition(state, plan, now=T0 + timedelta(hours=1))
+
+    assert after.released_at == T0
+
+
+def test_apply_transition_fills_release_time_and_rejects_wrong_start() -> None:
     state = _state(S.NEEDS_MANUAL)
     plan = plan_transition(state, S.DECLINED)
     later = T0 + timedelta(hours=1)
@@ -182,62 +220,79 @@ def test_quota_groups_split_the_non_terminal_states() -> None:
 # --- property-based testing -------------------------------------------------------------------
 
 
+STORE = "store"  # 序列裡的「物件搬好了、填 stored_at」這一步（不是狀態轉換）
+
+
+def _expected_allowed(state: UploadItemState) -> set[UploadStatus]:
+    """照 ADR-0013 的表與 ADR-0075 的條件算：這個狀態可以去哪裡（和程式分開寫，當對照）。"""
+    if state.released_at is not None:
+        return set()
+    allowed = set(ADR_TABLE[state.status])
+    if not state.declared:
+        allowed -= {S.DUPLICATE, S.REPLACE_CONFIRM}
+    if state.declared and state.stored_at is None:
+        allowed -= {S.MATCHED, S.DUPLICATE, S.REPLACE_CONFIRM}
+    if state.stored_at is not None and state.status in {S.RECEIVED, S.IDENTIFYING}:
+        allowed -= {S.EXPIRED}
+    return allowed
+
+
 @given(
     declared=st.booleans(),
-    stored=st.booleans(),
-    targets=st.lists(st.sampled_from(sorted(UploadStatus)), max_size=40),
+    steps=st.lists(st.sampled_from([*sorted(UploadStatus), STORE]), max_size=40),
 )
 def test_random_transition_sequences_never_leave_the_table(
-    declared: bool, stored: bool, targets: list[UploadStatus]
+    declared: bool, steps: list[UploadStatus | str]
 ) -> None:
-    state = _state(S.RECEIVED, declared=declared, stored=stored)
+    # 物件在序列中途才搬好（STORE），模擬「先收檔、辨認中才保存好」。
+    state = _state(S.RECEIVED, declared=declared, stored=False)
     now = T0
-    for target in targets:
+    for step in steps:
         now += timedelta(seconds=1)
-        before = state
+        if step == STORE:
+            if state.stored_at is None and state.released_at is None:
+                state = dataclasses.replace(state, stored_at=now)
+            continue
+        target = UploadStatus(step)
+        allowed = _expected_allowed(state)
         try:
             plan = plan_transition(state, target)
         except InvalidUploadTransitionError:
-            # 被拒絕：什麼都不變（狀態函式沒有副作用，下一步從同一個狀態開始）。
-            assert state == before
+            assert target not in allowed
             continue
+        assert target in allowed
+        before = state
         state = apply_transition(state, plan, now=now)
 
-        assert target in ADR_TABLE[before.status]
         assert state.status is target
         assert state.prior_status is before.status
-        # 已放掉的不會回到沒放掉；放掉的時間不變。
-        if before.released_at is not None:
-            raise AssertionError("已放掉的項目不該還能轉換")
         assert (state.released_at is not None) == (target in TERMINAL_STATUSES)
-        if not declared:
-            assert target not in {S.DUPLICATE, S.REPLACE_CONFIRM}
-        if declared and not stored:
-            assert target not in {S.MATCHED, S.REPLACE_CONFIRM}
+        assert plan.start_retention == (target in {S.FAILED, S.REPLACE_CONFIRM})
 
 
 @given(
     declared=st.booleans(),
-    walk=st.lists(st.integers(min_value=0, max_value=50), max_size=40),
+    stored=st.booleans(),
+    walk=st.lists(st.integers(min_value=0, max_value=50), min_size=1, max_size=40),
 )
-def test_random_walks_along_allowed_edges_reach_a_terminal_state_only_once(
-    declared: bool, walk: list[int]
+def test_random_walks_along_allowed_edges_are_accepted_and_end_for_good(
+    declared: bool, stored: bool, walk: list[int]
 ) -> None:
-    # 只沿著允許的邊走（每一步從允許的目標裡挑一個），確認走得通的序列都被接受，而且一旦終點就停。
-    state = _state(S.RECEIVED, declared=declared, stored=True)
-    released_once: datetime | None = None
+    # 只沿著允許的邊走（每一步從允許的目標裡挑一個）：走得通的每一步都被接受；走到終點之後，
+    # 13 個目標全部被拒絕、狀態和放掉的時間都不再變。
+    state = _state(S.RECEIVED, declared=declared, stored=stored)
     now = T0
     for pick in walk:
-        allowed = sorted(
-            ADR_TABLE[state.status] - ({S.DUPLICATE, S.REPLACE_CONFIRM} if not declared else set())
-        )
+        allowed = sorted(_expected_allowed(state))
         if not allowed:
-            assert state.status in TERMINAL_STATUSES
-            assert state.released_at == released_once
             break
         now += timedelta(seconds=1)
         target = allowed[pick % len(allowed)]
         state = apply_transition(state, plan_transition(state, target), now=now)
-        if state.released_at is not None and released_once is None:
-            released_once = state.released_at
-        assert state.released_at == released_once
+    if state.status in TERMINAL_STATUSES:
+        assert state.released_at is not None
+        for target in UploadStatus:
+            with pytest.raises(InvalidUploadTransitionError):
+                plan_transition(state, target)
+    else:
+        assert state.released_at is None

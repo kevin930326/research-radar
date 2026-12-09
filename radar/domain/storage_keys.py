@@ -41,18 +41,24 @@ def raw_object_key(source: RawSource | str, sha256: str) -> str:
 # 一個斜線（量測環境的 `bench/`）。只有這一段，不收多段、不收開頭的斜線。
 _OBJECT_PREFIX = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/")
 _UPLOAD_SUFFIX = ".pdf"
+# 已經有的頂層區域不能當前綴：量測環境和正式環境共用一個 bucket 時，設成這些會讓量測的物件落進
+# 正式環境的區域（`raw/` 原始資料、`backup/` 備份、上傳的兩區）。
+_RESERVED_PREFIXES = frozenset({"raw/", "backup/", "tmp/", "pdf/"})
 
 
 def check_object_prefix(prefix: str) -> str:
     """前綴合規就原樣回傳。
 
     Raises:
-        ValueError: 不是空字串，也不是「一段小寫英數與連字號、結尾一個斜線」。
+        ValueError: 不是空字串，也不是「一段小寫英數與連字號、結尾一個斜線」；或是已經有的區域
+            （`raw/`、`backup/`、`tmp/`、`pdf/`）。
     """
     if not isinstance(prefix, str) or (prefix and not _OBJECT_PREFIX.fullmatch(prefix)):
         raise ValueError(
             "物件儲存的前綴要是空字串，或一段小寫英數與連字號加結尾斜線（例如 bench/）"
         )
+    if prefix in _RESERVED_PREFIXES:
+        raise ValueError(f"物件儲存的前綴不能用已經有的區域：{prefix}")
     return prefix
 
 

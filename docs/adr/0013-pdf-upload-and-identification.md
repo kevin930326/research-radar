@@ -203,14 +203,14 @@
 |---|---|---|
 | （新建） | `received` | 「傳到一半的檔案」第 2 點 |
 | `received` | `identifying` | 狀態表「`identifying` 正在讀檔或查外部來源」；辨認工作開始（Story 6.3） |
-| `received` | `expired` | 「三道防線」：`purge-tmp` 把 `received` 而 `stored_at` 空的標成 `expired`；「傳到一半的檔案」第 4 點：複製時來源不在、`stored_at` 沒有值 |
+| `received` | `expired` | 「三道防線」：`purge-tmp` 把 `received` 而 `stored_at` 空的標成 `expired`；「傳到一半的檔案」第 4 點：複製時來源不在、`stored_at` 沒有值（只限 `stored_at` 是空的） |
 | `identifying` | `matched`、`duplicate`、`replace_confirm` | 「同一篇的第二份 PDF」第 1 點；「辨認」第 5 點；Story 6.4 |
 | `identifying` | `needs_confirm`、`needs_manual` | 「辨認」第 3 點；Story 6.4 |
 | `identifying` | `mismatch_confirm` | 狀態表；Story 6.5「論文頁上傳的項目讀出是另一篇」 |
 | `identifying` | `lookup_deferred` | 狀態表；Story 6.4 |
 | `identifying` | `failed` | 「辨認」第 1 點；Story 6.3 |
 | `identifying` | `over_quota` | 「保存的 PDF」第 9 點（變成 `needs_manual`、`mismatch_confirm`、`failed` 或建立 `pdf_file` 的那一刻超過配額）；Story 6.4 |
-| `identifying` | `expired` | 「三道防線」：`identifying` 而 `stored_at` 空的被清；辨認工作開始時發現檔案已經不在 |
+| `identifying` | `expired` | 「三道防線」：`identifying` 而 `stored_at` 空的被清；辨認工作開始時發現檔案已經不在（只限 `stored_at` 是空的） |
 | `lookup_deferred` | `identifying` | 狀態表「稍後自動再查」、「保存的 PDF」那張位置表「之後落到上面其中一種」；再查就是重新進「查外部來源」，所以先回 `identifying`（顧問草稿列的兩種讀法都說得通時選這一種） |
 | `needs_confirm` | `matched`、`duplicate`、`replace_confirm` | 「同一篇的第二份 PDF」第 1 點「不管是…使用者按了『是這一篇』」；Story 6.5 |
 | `needs_confirm` | `needs_manual` | 「不加入」第 1 點（按「不是」）；Story 6.5 |
@@ -233,8 +233,11 @@
 - 進終點狀態的那一步填 `released_at`（「保存的 PDF」第 4 點：交給 `pdf_file`、`duplicate`、`declined`、`expired`、
   `over_quota`）。沒勾聲明的項目也一樣：它沒有保存的 PDF，填了表示這個項目不再要任何物件（ADR-0075）。
 - 進 `failed`、`replace_confirm` 的那一步重設保留期的起算時間（「保留 7 天」第 1 點）。
-- 勾了聲明、`stored_at` 是空的不能變成 `matched`、`replace_confirm`（「同一篇的第二份 PDF」第 1 點）；沒勾聲明的不能
-  變成 `duplicate`、`replace_confirm`（同一點「沒勾聲明的項目不走這一節」）。
+- 勾了聲明、`stored_at` 是空的不能變成 `matched`、`duplicate`、`replace_confirm`（「同一篇的第二份 PDF」第 1 點：
+  這一節只適用已經保存好的，`duplicate` 也是這一節比對的結果）；沒勾聲明的不能變成 `duplicate`、`replace_confirm`
+  （同一點「沒勾聲明的項目不走這一節」）。
+- `received`、`identifying` 變成 `expired` 只限 `stored_at` 是空的（「三道防線」只把物件還沒保存的標成 `expired`；
+  已經保存好的要走辨認的結果）。`failed`、`replace_confirm` 的過期看保留期，不看 `stored_at`。
 
 讀過、沒有放進表的三種（之後的 Story 需要時，用同樣的「日期＋補」寫依據再加）：
 

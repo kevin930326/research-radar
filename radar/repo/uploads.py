@@ -128,6 +128,12 @@ upload_item_table = Table(
         "status NOT IN ('failed', 'replace_confirm') OR retention_started_at IS NOT NULL",
         name="retention_when_waiting",
     ),
+    # 收檔、辨認中的項目只有物件還沒保存（`stored_at` 空的）才會過期（ADR-0013「三道防線」）。
+    CheckConstraint(
+        "NOT (status = 'expired' AND prior_status IN ('received', 'identifying')"
+        " AND stored_at IS NOT NULL)",
+        name="expired_unstored",
+    ),
     CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="sha256_format"),
     CheckConstraint("size_bytes > 0", name="size_positive"),
     CheckConstraint("length(original_filename) > 0", name="original_filename_not_empty"),
@@ -478,8 +484,10 @@ def count_upload_quota(
       的項目。
     - 收進來還沒算的＝停在 `received`／`identifying`／`needs_confirm`／`lookup_deferred`／
       `replace_confirm` 的項目。
-    - 項目只算勾了聲明的批次、還沒放掉的。一個物件只算一次：項目交給 `pdf_file` 之後（`matched`、
-      已放掉）只算 `pdf_file`；萬一有 `pdf_file` 指著一個還在這兩群的項目，那個項目不算。
+    - 項目與 `pdf_file` 都只算勾了聲明的批次（`pdf_file` 看來源項目的批次；資料庫的觸發器本來就
+      不讓沒勾聲明的項目建 `pdf_file`，這裡再擋一次）；項目只算還沒放掉的。
+    - 一個物件只算一次：項目交給 `pdf_file` 之後（`matched`、已放掉）只算 `pdf_file`；交接的
+      交易裡 `pdf_file` 先建、項目才放掉，那一刻項目還在這兩群，所以有 `pdf_file` 指著的項目不算。
 
     `viewer` 看不到的列不算（成員查別人的會得到 0）。
     """
@@ -498,8 +506,10 @@ def count_upload_quota(
                 ")"
                 " SELECT"
                 " COALESCE((SELECT sum(pdf_file.size_bytes) FROM pdf_file"
+                " JOIN upload_item AS source ON source.id = pdf_file.object_id"
+                " JOIN upload_batch AS source_batch ON source_batch.id = source.batch_id"
                 f" WHERE {pdf_visible} AND pdf_file.owner_id = :owner_id"
-                " AND pdf_file.deleted_at IS NULL), 0)"
+                " AND source_batch.declared AND pdf_file.deleted_at IS NULL), 0)"
                 " + COALESCE((SELECT sum(size_bytes) FROM items"
                 " WHERE status = ANY (:counted)), 0) AS counted,"
                 " COALESCE((SELECT sum(size_bytes) FROM items"

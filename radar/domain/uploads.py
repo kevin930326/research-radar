@@ -84,8 +84,13 @@ TRANSITIONS: Final[Mapping[UploadStatus, frozenset[UploadStatus]]] = {
 # 起算；等確認取代從變成 `replace_confirm` 起算）。
 RETENTION_STATUSES: Final = frozenset({_S.FAILED, _S.REPLACE_CONFIRM})
 
-# 勾了聲明、`stored_at` 還是空的項目不能進這兩個狀態（ADR-0013「同一篇的第二份 PDF」第 1 點）。
-REQUIRES_STORED_WHEN_DECLARED: Final = frozenset({_S.MATCHED, _S.REPLACE_CONFIRM})
+# 勾了聲明、`stored_at` 還是空的項目不能進這三個狀態（ADR-0013「同一篇的第二份 PDF」第 1 點：
+# 這一節只適用已經保存好的；`duplicate` 是這一節比對的結果）。
+REQUIRES_STORED_WHEN_DECLARED: Final = frozenset({_S.MATCHED, _S.DUPLICATE, _S.REPLACE_CONFIRM})
+
+# 收檔、辨認中的項目只有物件還沒保存（`stored_at` 空的）才會過期（ADR-0013「三道防線」）；資料庫的
+# CHECK `ck_upload_item_expired_unstored` 是第二道。
+EXPIRES_ONLY_UNSTORED_FROM: Final = frozenset({_S.RECEIVED, _S.IDENTIFYING})
 
 # 沒勾聲明的項目不能進這兩個狀態：它不看、不建、不取代 `pdf_file`（ADR-0013「同一篇的第二份 PDF」
 # 第 1 點「沒勾聲明的項目不走這一節」、Story 6.4 驗收條件）。
@@ -142,8 +147,9 @@ def plan_transition(state: UploadItemState, target: UploadStatus) -> UploadTrans
     檢查（任何一項不過就丟例外、什麼都不改）：
     1. `target` 在 `TRANSITIONS[state.status]` 裡（終點狀態沒有任何可去的狀態）。
     2. 已經放掉（`released_at` 有值）的項目不能再變（放掉了只會是終點狀態；這條是第二道）。
-    3. 勾了聲明、`stored_at` 是空的：不能變成 `matched`、`replace_confirm`。
+    3. 勾了聲明、`stored_at` 是空的：不能變成 `matched`、`duplicate`、`replace_confirm`。
     4. 沒勾聲明：不能變成 `duplicate`、`replace_confirm`。
+    5. `received`、`identifying` 的項目 `stored_at` 有值：不能變成 `expired`。
 
     Raises:
         InvalidUploadTransitionError: 上面任何一項不成立。
@@ -158,6 +164,12 @@ def plan_transition(state: UploadItemState, target: UploadStatus) -> UploadTrans
         raise InvalidUploadTransitionError(current, target, "勾了聲明的 PDF 還沒保存好")
     if not state.declared and target in DECLARED_ONLY_STATUSES:
         raise InvalidUploadTransitionError(current, target, "沒勾聲明的項目不比對既有的 PDF")
+    if (
+        target is UploadStatus.EXPIRED
+        and current in EXPIRES_ONLY_UNSTORED_FROM
+        and state.stored_at is not None
+    ):
+        raise InvalidUploadTransitionError(current, target, "PDF 已經保存好，不會過期")
     return UploadTransition(
         current=current,
         target=target,
