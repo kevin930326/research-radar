@@ -29,7 +29,9 @@
   `domain/qa_smoke.py`）**只從標準輸入讀、不存資料庫**（Kevin 2026-12-09 決定）；`--member` 指定一位
   既有成員（不存在或不在允許名單就不跑），用他的身分逐題跑一次拿完的問答（`answer_question`）。
   不扣這位成員的題數、不寫問答紀錄；帳照記、受預算限制（回 `retrieval_only` 就停下，退出碼 1；
-  閘門回 `llm_gateway_error` 也停下，帳本可能少記）。
+  閘門回 `llm_gateway_error` 也停下，帳本可能少記）。不管怎麼結束（全部跑完、中途停下、跑到一半
+  第一次按 Ctrl+C、關閉連線時丟任何一種錯），已經跑完的題目都印進報告、「要人工看」那一行照列，
+  沒有全部順利跑完的退出碼都是 1（審查 R4-H1、R5-H1、R5-H2；保證範圍見 ADR-0077 第 11 點）。
   印每題的題號、組別、預期與實際的路由、幾個比例、失敗的原因代碼、這次的花費（每題記帳費用的
   加總），不印問題原文與回答內容。「疑似有研究問題的文字」是固定規則的粗篩（會漏也會誤報）；
   `rq_request`、`rq_paraphrase` 兩組落到 `answer` 的每一題另外列在「要人工看」那一行，以那一行為準
@@ -352,7 +354,8 @@ def qa_smoke(
 
     用 --member 指定的成員身分逐題問（不扣他的題數、不寫問答紀錄），帳照記；預算用完
     （retrieval_only）、檢索失敗、閘門出了非預期的錯（llm_gateway_error，帳本可能少記）或其他
-    非預期的錯就停下、印已經跑完的題目、退出碼 1。題目都跑完、關閉服務連線時才出錯：報告照印、
+    非預期的錯就停下、印已經跑完的題目、退出碼 1；跑到一半按 Ctrl+C 也一樣（原因寫「使用者
+    中斷」）。已經跑了題目、關閉服務連線時才出錯（不論哪一種錯）：報告照印、最後一行說明、
     退出碼 1。不印問題原文與回答內容。
 
     報告裡「疑似有研究問題的文字」是固定規則的粗篩，會漏也會誤報；「要人工看」那一行列出
@@ -411,26 +414,42 @@ def qa_smoke(
                 topic_keys=frozenset(item.key for item in taxonomy.items(TaxonomyField.TOPIC)),
             )
             run = run_qa_smoke(viewer, database, setup, questions, scope=chosen_scope)
-    except ConfigError as exc:
-        log.error("設定錯誤，無法跑冒煙題", problems=exc.problems)
-        _fail("設定錯誤，沒有跑：", exc.problems)
-    except SmokeMemberNotFoundError:
-        _fail("找不到這位成員，或他不在允許名單；一題都沒有跑")
-    except Exception as exc:
-        # 例外訊息可能含主機與帳號，只記類別名稱。
+    except BaseException as exc:
         if run is None:
-            log.error("冒煙題失敗", error_type=type(exc).__name__)
-            _fail(f"冒煙題失敗（{type(exc).__name__}）；細節見日誌")
-        # 審查 R4-H1：題目都跑完了，關閉模型或向量服務的連線時才出錯——報告照印（要人工看的題號
-        # 不能跟著消失），最後退出碼 1。
+            _smoke_failed_before_running(exc)
+        # 審查 R4-H1、R5-H1：已經拿到跑的結果，之後關閉模型或向量服務的連線時才出錯——不論是
+        # 哪一種例外（含 ConfigError、SmokeMemberNotFoundError、Ctrl+C），報告照印（要人工看的
+        # 題號不能跟著消失），最後退出碼 1。例外訊息可能含主機與帳號，只記類別名稱
+        # （ConfigError 也不印 problems）。
         closing_error = type(exc).__name__
-        log.error("冒煙題跑完、關閉連線時失敗", error_type=closing_error)
+        if run.stopped is None:
+            log.error("冒煙題跑完、關閉連線時失敗", error_type=closing_error)
+        else:
+            log.error("冒煙題中途停下、關閉連線時也失敗", error_type=closing_error)
     typer.echo(
         "組別：" + "、".join(f"{item.value}（{label}）" for item, label in SMOKE_SET_LABELS.items())
     )
     for line in render_qa_smoke(run):
         typer.echo(line)
-    if closing_error is not None:
+    if closing_error is not None and run.stopped is None:
         typer.echo(f"題目都跑完了，但關閉模型或向量服務的連線時出錯（{closing_error}）；細節見日誌")
+    elif closing_error is not None:
+        # 審查 R5-L1：中途停下（上一行已經印了停在哪裡）之後關閉也出錯，不能說題目都跑完了。
+        typer.echo(f"中途停下之後，關閉模型或向量服務的連線時也出錯（{closing_error}）；細節見日誌")
     if run.stopped is not None or closing_error is not None:
         raise typer.Exit(1)
+
+
+def _smoke_failed_before_running(exc: BaseException) -> NoReturn:
+    """還沒拿到跑的結果時的錯（設定錯誤、找不到成員、其他錯）：訊息維持原樣、一題都沒有印。
+    Ctrl+C 等不是 `Exception` 的照原樣往外丟。"""
+    if isinstance(exc, ConfigError):
+        log.error("設定錯誤，無法跑冒煙題", problems=exc.problems)
+        _fail("設定錯誤，沒有跑：", exc.problems)
+    if isinstance(exc, SmokeMemberNotFoundError):
+        _fail("找不到這位成員，或他不在允許名單；一題都沒有跑")
+    if isinstance(exc, Exception):
+        # 例外訊息可能含主機與帳號，只記類別名稱。
+        log.error("冒煙題失敗", error_type=type(exc).__name__)
+        _fail(f"冒煙題失敗（{type(exc).__name__}）；細節見日誌")
+    raise exc

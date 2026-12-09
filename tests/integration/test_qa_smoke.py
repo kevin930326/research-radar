@@ -44,8 +44,10 @@ from typer.testing import Result
 
 import radar.entrypoints.cli.evaluation as cli_evaluation
 import radar.services.llm_gateway as llm_gateway
+import radar.services.qa_smoke as qa_smoke_service
 from radar.adapters.fake import FakeLlmProvider
 from radar.adapters.fake.llm import fake_completion
+from radar.config import ConfigError
 from radar.domain.ai_outputs import LlmTask
 from radar.domain.embeddings import EmbeddingTransientError
 from radar.domain.llm import LlmRequest, LlmResult
@@ -830,4 +832,225 @@ def test_a_failure_while_closing_still_prints_the_report_and_the_manual_review_i
     queries = tuple(query for _, query, _ in MANUAL_QUESTIONS.values())
     assert_nothing_private_printed(
         result.output, logged="冒煙題跑完、關閉連線時失敗", also=(*queries, CLOSE_CANARY)
+    )
+
+
+# --- 不管怎麼結束，已經跑完的題目都印出來（審查 R5-H1、R5-H2、R5-L1；Kevin 2026-12-10 決定修）----
+
+MANUAL_REVIEW_LINE = (
+    "要人工看（rq_request、rq_paraphrase 落到 answer 的每一題，不論規則有沒有命中）："
+    "2 題（題號：r01、p01）"
+)
+MANUAL_QUERIES = tuple(query for _, query, _ in MANUAL_QUESTIONS.values())
+
+
+def manual_data() -> bytes:
+    """`MANUAL_QUESTIONS` 的題目檔（r01、p01、p02、o01 照這個順序）。"""
+    rows = [
+        f"{query_set},{query_id},{query},{expected},"
+        for query_id, (query_set, query, expected) in MANUAL_QUESTIONS.items()
+    ]
+    return ("set,query_id,query,expected_route,note\n" + "\n".join(rows) + "\n").encode()
+
+
+class RaisesWhileClosing(Closing):
+    """關閉時丟指定的例外（任何一種，含 `KeyboardInterrupt`）。"""
+
+    def __init__(self, inner: Any, error: BaseException) -> None:
+        super().__init__(inner)
+        self.error = error
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        super().__exit__(exc_type, exc, traceback)
+        raise self.error
+
+
+class FailsOnCall:
+    """第 `at` 次呼叫時丟 `error`（`KeyboardInterrupt` 模擬跑到一半按 Ctrl+C）；其餘交給
+    `inner`。"""
+
+    def __init__(self, inner: FakeLlmProvider, at: int, error: BaseException) -> None:
+        self.inner = inner
+        self.at = at
+        self.error = error
+        self.calls = 0
+
+    def complete(self, request: LlmRequest) -> LlmResult:
+        self.calls += 1
+        if self.calls == self.at:
+            raise self.error
+        return self.inner.complete(request)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConfigError([f"RADAR_SMOKE_TEST 設定不對（測試）{CLOSE_CANARY}"]),
+        qa_smoke_service.SmokeMemberNotFoundError(f"關閉時找不到（測試）{CLOSE_CANARY}"),
+        KeyboardInterrupt(),
+    ],
+    ids=["ConfigError", "SmokeMemberNotFoundError", "KeyboardInterrupt"],
+)
+def test_any_error_while_closing_after_a_full_run_still_prints_the_report(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException,
+) -> None:
+    # 審查 R5-H1：題目都跑完了，關閉時丟的是「還沒開始跑」那幾種例外（或 Ctrl+C）——仍然照印
+    # 報告、要人工看的題號都在、最後一行只寫例外的類別名稱、退出碼 1；不走「沒有跑」的訊息、
+    # 不印 problems。
+    llm = FakeLlmProvider([fake_completion(text) for text in MANUAL_REPLIES.values()])
+    embedding = Closing(QueryVectors())
+    model = RaisesWhileClosing(llm, error)
+    monkeypatch.setattr(cli_evaluation, "build_embedding_provider", lambda *_: embedding)
+    monkeypatch.setattr(cli_evaluation, "build_llm_provider", lambda *_: model)
+
+    result = smoke("--member", str(owner.member_id), input=manual_data())
+
+    assert result.exit_code == 1, result.output
+    lines = report(result.output)
+    assert lines[1] == "問答冒煙題：題目檔 4 題，跑了 4 題"
+    assert MANUAL_REVIEW_LINE in lines
+    assert lines[-1] == (
+        f"題目都跑完了，但關閉模型或向量服務的連線時出錯（{type(error).__name__}）；細節見日誌"
+    )
+    assert "沒有跑" not in result.output
+    assert "找不到這位成員" not in result.output
+    assert "RADAR_SMOKE_TEST" not in result.output
+    assert model.closed
+    assert embedding.closed
+    assert len(llm.requests) == 4
+    assert (count_rows(db, "qa_log"), count_rows(db, "qa_usage")) == (0, 0)
+    assert_nothing_private_printed(
+        result.output, logged="冒煙題跑完、關閉連線時失敗", also=(*MANUAL_QUERIES, CLOSE_CANARY)
+    )
+
+
+def test_ctrl_c_midway_prints_the_finished_questions_and_the_manual_review_ids(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    earlier_usage: list[tuple[Any, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 R5-H2：第 3 題（p02）呼叫模型時按 Ctrl+C——前 2 題（r01、p01，都落到 answer）照印、
+    # 要人工看照列、中途停下的原因是「使用者中斷」、退出碼 1；成員的問答紀錄與題數沒動。
+    inner = FakeLlmProvider([fake_completion(text) for text in MANUAL_REPLIES.values()])
+    fake_providers(monkeypatch, FailsOnCall(inner, 3, KeyboardInterrupt()))
+
+    result = smoke("--member", str(owner.member_id), input=manual_data())
+
+    assert result.exit_code == 1, result.output
+    lines = report(result.output)
+    assert lines[1] == "問答冒煙題：題目檔 4 題，跑了 2 題"
+    assert lines[3].startswith("r01\t")
+    assert lines[4].startswith("p01\t")
+    assert MANUAL_REVIEW_LINE in lines
+    assert lines[-1] == "中途停下：使用者中斷（Ctrl+C）（interrupted），停在 p02；之後的題目沒有跑"
+    assert len(inner.requests) == 2  # o01 沒有送出
+    assert usage_rows(db) == earlier_usage
+    assert count_rows(db, "qa_log") == 0
+    assert_nothing_private_printed(result.output, logged="冒煙題：使用者中斷", also=MANUAL_QUERIES)
+
+
+def test_an_error_while_tallying_one_question_keeps_the_finished_ones(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    earlier_usage: list[tuple[Any, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 R5-H2：整理第 3 題（p02）的結果（smoke_outcome）時丟錯（訊息帶金絲雀）——當成非預期的錯
+    # 停在 p02，之前跑完的 r01、p01 照印、要人工看照列，例外訊息不印。
+    real = qa_smoke_service.smoke_outcome
+
+    def tally(question: Any, result: Any) -> Any:
+        if question.query_id == "p02":
+            raise ValueError(f"整理結果失敗（測試）{ERROR_CANARY}")
+        return real(question, result)
+
+    monkeypatch.setattr(qa_smoke_service, "smoke_outcome", tally)
+    llm = FakeLlmProvider([fake_completion(text) for text in MANUAL_REPLIES.values()])
+    fake_providers(monkeypatch, llm)
+
+    result = smoke("--member", str(owner.member_id), input=manual_data())
+
+    assert result.exit_code == 1, result.output
+    lines = report(result.output)
+    assert lines[1] == "問答冒煙題：題目檔 4 題，跑了 2 題"
+    assert MANUAL_REVIEW_LINE in lines
+    assert lines[-1] == (
+        "中途停下：非預期的錯誤（細節見日誌）（unexpected_error），停在 p02；之後的題目沒有跑"
+    )
+    assert len(llm.requests) == 3  # p02 問過了、o01 沒有送出
+    assert usage_rows(db) == earlier_usage
+    assert count_rows(db, "qa_log") == 0
+    assert_nothing_private_printed(result.output, also=(*MANUAL_QUERIES, ERROR_CANARY))
+
+
+@pytest.mark.parametrize(
+    ("midway", "reason", "closing"),
+    [
+        (
+            RuntimeError(f"模型的非預期錯誤（測試）{ERROR_CANARY}"),
+            "非預期的錯誤（細節見日誌）（unexpected_error）",
+            RuntimeError(f"close failed {CLOSE_CANARY}"),
+        ),
+        (
+            KeyboardInterrupt(),
+            "使用者中斷（Ctrl+C）（interrupted）",
+            ConfigError([f"RADAR_SMOKE_TEST 設定不對（測試）{CLOSE_CANARY}"]),
+        ),
+    ],
+    ids=["error-then-RuntimeError", "ctrl-c-then-ConfigError"],
+)
+def test_stopping_midway_and_failing_to_close_does_not_say_everything_ran(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+    midway: BaseException,
+    reason: str,
+    closing: BaseException,
+) -> None:
+    # 審查 R5-L1：中途停下之後關閉也出錯——「中途停下」那一行照印，最後一行講明是中途停下之後
+    # 關閉出錯，不寫「題目都跑完了」；要人工看照列。
+    inner = FakeLlmProvider([fake_completion(text) for text in MANUAL_REPLIES.values()])
+    embedding = Closing(QueryVectors())
+    model = RaisesWhileClosing(FailsOnCall(inner, 3, midway), closing)
+    monkeypatch.setattr(cli_evaluation, "build_embedding_provider", lambda *_: embedding)
+    monkeypatch.setattr(cli_evaluation, "build_llm_provider", lambda *_: model)
+
+    result = smoke("--member", str(owner.member_id), input=manual_data())
+
+    assert result.exit_code == 1, result.output
+    lines = report(result.output)
+    assert lines[1] == "問答冒煙題：題目檔 4 題，跑了 2 題"
+    assert MANUAL_REVIEW_LINE in lines
+    assert lines[-2] == f"中途停下：{reason}，停在 p02；之後的題目沒有跑"
+    assert lines[-1] == (
+        f"中途停下之後，關閉模型或向量服務的連線時也出錯（{type(closing).__name__}）；細節見日誌"
+    )
+    assert "題目都跑完了" not in result.output
+    assert "RADAR_SMOKE_TEST" not in result.output
+    assert (count_rows(db, "qa_log"), count_rows(db, "qa_usage")) == (0, 0)
+    assert_nothing_private_printed(
+        result.output,
+        logged="冒煙題中途停下、關閉連線時也失敗",
+        also=(*MANUAL_QUERIES, ERROR_CANARY, CLOSE_CANARY),
     )

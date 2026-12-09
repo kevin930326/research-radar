@@ -48,7 +48,8 @@
 請求有幾題落到 `answer`、其中疑似有研究問題文字的題號；**要人工看的題號**（`rq_request`、
 `rq_paraphrase` 兩組實際落到 `answer` 的每一題，不論規則有沒有命中；Kevin 2026-12-09 決定，見
 `manual_review`）；失敗的題號與原因代碼；這次的花費（每題 `QaResult.cost_usd` 的加總）；中途停下的
-原因（閘門出了非預期的錯時另外標明帳本可能少記）。**不印問題原文、不印回答內容。**
+原因（閘門出了非預期的錯時另外標明帳本可能少記；按 Ctrl+C 是「使用者中斷」，審查 R5-H2）。
+**不印問題原文、不印回答內容。**
 """
 
 import csv
@@ -638,6 +639,8 @@ class SmokeStop(StrEnum):
     # 閘門回 llm_gateway_error（例如模型已經回覆、記帳卻失敗）：帳本可能少記，之後的預算檢查也
     # 看不到這筆，所以停下（審查 P-H1）。
     LLM_GATEWAY_ERROR = "llm_gateway_error"
+    # 跑到一半按 Ctrl+C（審查 R5-H2）：已經跑完的題目照印報告。
+    INTERRUPTED = "interrupted"
 
 
 SMOKE_STOP_LABELS: Final[Mapping[SmokeStop, str]] = {
@@ -649,6 +652,7 @@ SMOKE_STOP_LABELS: Final[Mapping[SmokeStop, str]] = {
     SmokeStop.LLM_GATEWAY_ERROR: (
         "閘門出了非預期的錯（例如記帳失敗）；帳本可能少記這一題的費用，這次的花費可能少算，先看日誌"
     ),
+    SmokeStop.INTERRUPTED: "使用者中斷（Ctrl+C）",
 }
 
 
