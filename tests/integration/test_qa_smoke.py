@@ -585,10 +585,18 @@ def test_an_error_midway_stops_without_leaking_the_message_or_touching_the_histo
     assert lines[1] == "問答冒煙題：題目檔 11 題，跑了 1 題"
     assert lines[-1] == f"中途停下：{reason}，停在 c02；之後的題目沒有跑"
     assert len(inner.requests) == 1  # 第二題之後沒有再送出任何請求
+    # 審查 Q-M3：報告的花費等於帳本（含第一題已經記的那一筆）。
+    assert qa_run_count(db) >= 1
+    cost = qa_ledger_cost(db)
+    assert cost > 0
+    assert f"這次的花費（每題記帳的費用加總）：US${cost:.6f}" in lines
     assert usage_rows(db) == earlier_usage
     assert count_rows(db, "qa_log") == 0
     assert_no_question_in_the_database(db)
-    assert_nothing_private_printed(result.output, also=(ERROR_CANARY,))
+    # 審查 Q-M3：輸出與日誌都沒有測試論文的 ID（第一題送出去的摘要確實是這兩篇的）。
+    assert "Trust increases loyalty." in "\n".join(sent_texts(inner.requests[0]))
+    paper_ids = tuple(text for paper in papers for text in (str(paper), paper.hex))
+    assert_nothing_private_printed(result.output, also=(ERROR_CANARY, *paper_ids))
 
 
 INLINE_QUERY = "trust loyalty canary-smoke-query-1a7f"

@@ -203,10 +203,13 @@ def test_html_images_and_links_in_the_answer_stream_as_plain_text_segments(
 
     raw, events = api_for(database, owner, qa_setup(llm)).ask("owner")
 
+    # 假模型那一端真的把回答切成很多段送進伺服器（3 個字元一段；審查 Q-M1：分段數在輸入端確認，
+    # 不要求伺服器送出幾個 text 段——伺服器把文字併成幾段都可以，只要順序與文字對）。
+    assert llm.streamed_chunks == -(-len(HOSTILE_ANSWER) // 3)
+    assert llm.streamed_chunks > 2
     # 事件只有這幾種、這個順序：出處只有合法的 [1]，其他字全部是 text 段。`names` 把連續的 text
-    # 併成一個（`test_qa_stream.py`），所以不靠剛好的分段數（審查 P-H3）；下一行確認真的分成很多段。
+    # 併成一個（`test_qa_stream.py`），所以不靠伺服器送出的分段數（審查 P-H3、Q-M1）。
     assert names(events) == ["status", "status", "route", "text", "citation", "text", "done"]
-    assert len(payloads(events, QaTextSegment)) > 2
     citations = payloads(events, QaCitationSegment)
     assert [(item.number, item.paper_id) for item in citations] == [(1, injected)]
     # 文字一字不差（沒有轉義成 &lt;、沒有加任何 HTML、沒有刪掉網址或圖片語法）。
