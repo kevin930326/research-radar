@@ -22,6 +22,7 @@ import type {
   PaperListResponse,
   PaperPageResponse,
   ProblemDetails,
+  QaQuestionBody,
   SummaryReportBody,
   SummaryReportResponse
 } from './model';
@@ -1065,4 +1066,83 @@ export const cube = async ( options?: RequestInit): Promise<cubeResponse> => {
 
   const data: cubeResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as cubeResponse
+}
+
+
+
+export type askQuestionResponse200 = {
+  data: void
+  status: 200
+}
+
+export type askQuestionResponse429 = {
+  data: ProblemDetails
+  status: 429
+}
+
+export type askQuestionResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type askQuestionResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 429 | 503>
+}
+
+export type askQuestionResponseSuccess = (askQuestionResponse200) & {
+  headers: Headers;
+};
+export type askQuestionResponseError = (askQuestionResponse429 | askQuestionResponse503 | askQuestionResponseDefault) & {
+  headers: Headers;
+};
+
+export type askQuestionResponse = (askQuestionResponseSuccess | askQuestionResponseError)
+
+export const getAskQuestionUrl = () => {
+
+
+
+
+  return `/api/v1/qa`
+}
+
+/**
+ * 問一題（提問的人是登入的成員自己），回 SSE：事件依序是 `status`、`route`、`text`／
+ * `citation`、`done`（失敗是 `error`）。開串流之前：問題或範圍不收 422 `request_invalid`，
+ * 沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和
+ * 登入的成員不同 409 `member_changed`、格式不對 400 `expected_member_invalid`；問答做不到
+ * 503；同時在跑的問答到上限 429。
+ * @summary Ask Question
+ */
+export const askQuestion = async (qaQuestionBody: QaQuestionBody, options?: RequestInit): Promise<askQuestionResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getAskQuestionUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(qaQuestionBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: askQuestionResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as askQuestionResponse
 }

@@ -52,6 +52,7 @@ text_match: all
 # 開關：true＝打開、false＝關著（現在的行為）。這一輪不打開：Kevin 用 radar eval search 量過才開。
 # 打開時 api 要有 RADAR_ANTHROPIC_API_KEY（沒有就照原文搜尋、啟動時寫一筆警告），查詢字會送到
 # Anthropic（Claude Haiku）翻譯、記帳、占 config/budget.yaml 的 query_translate 預算。
+# 問答不受這個開關影響：問答的檢索一律不翻譯（Kevin 2026-12-08 決定、ADR-0072）。
 query_translate: false
 
 # 翻譯最多等幾秒（含重試的總時限；字串避免浮點數失真，大於 0、不超過 3、最多 3 位小數）。翻譯和
