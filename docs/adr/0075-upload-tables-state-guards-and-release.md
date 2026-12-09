@@ -93,7 +93,8 @@ Story 6.1 先把表、狀態函式、「有沒有人要」「算不算配額」�
 | `pdf_file` 標成已刪除不能還原 | 資料庫（觸發器） | `test_deleted_pdf_file_cannot_be_restored` |
 | `upload_item` 的 `id`／`owner_id`／`batch_id`、`pdf_file` 的 `id`／`owner_id`／`object_id`／`paper_id`／`sha256`／`size_bytes` 不能改 | 資料庫（觸發器） | `test_item_owner_cannot_be_changed_to_follow_another_batch`、`test_pdf_file_identity_and_content_cannot_change` |
 | 批次建好之後只能記看過結果的時間（`declared`、`share_out_of_scope`、擁有者不能改） | 資料庫（觸發器） | `test_batch_cannot_change_after_it_is_created` |
-| **`pdf_file` 只能交接還沒放掉、勾了聲明、已經保存好的項目** | 資料庫（`pdf_file` 新增的觸發器，`FOR SHARE` 鎖住來源項目） | `test_released_item_cannot_get_a_pdf_file`、`test_undeclared_item_cannot_get_a_pdf_file`、`test_unstored_item_cannot_get_a_pdf_file`、`test_pdf_file_insert_waits_for_a_concurrent_release_and_is_refused` |
+| **`pdf_file` 只能交接還沒放掉、勾了聲明、已經保存好的項目**（查不到來源也擋） | 資料庫（`pdf_file` 新增的觸發器，`FOR SHARE` 鎖住來源項目） | `test_released_item_cannot_get_a_pdf_file`、`test_undeclared_item_cannot_get_a_pdf_file`、`test_unstored_item_cannot_get_a_pdf_file`、`test_pdf_file_for_a_missing_item_is_refused`、`test_pdf_file_insert_waits_for_a_concurrent_release_and_is_refused` |
+| **勾了聲明的項目要先有還沒刪的 `pdf_file` 指著它，才能變成 `matched`** | 資料庫（項目的觸發器；同一個交易裡先建的 `pdf_file` 看得到） | `test_declared_item_cannot_become_matched_without_a_live_pdf_file`、`test_handover_in_one_transaction_is_accepted`、`test_declared_item_cannot_be_matched_before_its_pdf_file_exists` |
 | 擁有者一致（項目＝批次、`pdf_file`＝項目） | 資料庫（複合外鍵） | `test_item_owner_must_be_the_batch_owner`、`test_pdf_file_owner_must_be_the_item_owner` |
 | `share_out_of_scope` 只有沒勾聲明時可以為真；SHA-256 格式；大小正數；`pdf_file` 的固定選項 | 資料庫（CHECK） | `test_declared_batch_cannot_share_out_of_scope`、`test_upload_item_value_checks`、`test_pdf_file_checks` |
 | 物件編號唯一；（擁有者, 論文）只算還沒刪的唯一 | 資料庫（UNIQUE、部分唯一索引） | `test_object_id_is_unique`、`test_one_live_pdf_per_owner_and_paper` |
@@ -139,8 +140,9 @@ Story 6.1 先把表、狀態函式、「有沒有人要」「算不算配額」�
 3. **已經放掉的項目不能再建 `pdf_file`**：`pdf_file` 新增的觸發器用 `FOR SHARE` 鎖住來源項目，要求它還沒放掉
    （還要勾了聲明、已經保存好）。正在放掉它的交易還沒提交時，新增要等，提交後看到已經放掉就被擋。
 
-所以交接（6.4、6.5 會寫）一定是「同一個交易裡先建 `pdf_file`、再把項目改成 `matched`」：先放掉再建會被觸發器擋，
-不會出現「項目放掉了、`pdf_file` 還沒建」的空窗讓清理刪掉物件。`owner_id` 只用來組鍵：「有沒有人要」
+所以交接（6.4、6.5 會寫）一定是「同一個交易裡先建 `pdf_file`、再把項目改成 `matched`」，兩頭都由資料庫守
+（Codex 複查 PR 220 時補上第二頭）：先放掉再建，`pdf_file` 的觸發器擋；勾了聲明的項目沒有還沒刪的 `pdf_file` 就要
+改成 `matched`，項目的觸發器擋。不會出現「項目放掉了、`pdf_file` 還沒建」的空窗讓清理刪掉物件。`owner_id` 只用來組鍵：「有沒有人要」
 只看物件編號，所以傳錯的擁有者也刪不到別人還要的物件（測試 `test_release_with_a_wrong_owner_cannot_delete_a_wanted_object`）。
 
 架構測試（`tests/arch/test_upload_rules.py`）：`radar/` 裡呼叫 `.delete(` 的只有 `release_stored_pdf`（FastAPI 的

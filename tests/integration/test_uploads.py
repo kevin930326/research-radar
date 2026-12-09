@@ -20,7 +20,9 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+import psycopg
 import pytest
+import sqlalchemy.exc
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -259,6 +261,23 @@ def test_stored_item_does_not_expire_while_identifying(
     assert _row(db, item)[:3] == ("identifying", "received", None)
 
 
+def test_declared_item_cannot_be_matched_before_its_pdf_file_exists(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    """交接的順序由資料庫守：勾了聲明的項目沒有 `pdf_file` 就改成 matched，被觸發器擋、什麼都
+    不改。"""
+    item = _item(database, alice, stored=True, db=db)
+    _walk(alice, database, item, S.IDENTIFYING)
+    before = _row(db, item)
+
+    with pytest.raises(sqlalchemy.exc.IntegrityError) as caught:
+        change_upload_item_status(alice, database, item, S.MATCHED)
+
+    assert isinstance(caught.value.orig, psycopg.errors.CheckViolation)
+    assert caught.value.orig.diag.constraint_name == "tg_upload_item_release_guard"
+    assert _row(db, item) == before
+
+
 def test_undeclared_item_is_matched_without_stored_at_and_released(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
@@ -416,6 +435,8 @@ def test_random_sequences_through_the_database_match_the_rules(
                 change_upload_item_status(alice, database, item, target)
             assert _row(db, item) == before  # 被拒絕：資料庫一個字都沒變
             continue
+        if target is S.MATCHED and declared:
+            _pdf(db, alice, item)  # 交接：勾了聲明的先建 pdf_file 才能變成 matched
         assert change_upload_item_status(alice, database, item, target) is not None
         new_status, new_prior, new_released, new_retention, new_changed = _row(db, item)
         assert (new_status, new_prior) == (target.value, current.value)

@@ -160,7 +160,7 @@ def test_stored_item_does_not_expire_while_receiving_or_identifying(
 
 
 @pytest.mark.parametrize("current", [S.FAILED, S.REPLACE_CONFIRM])
-def test_waiting_items_expire_after_retention_even_when_stored(current: UploadStatus) -> None:
+def test_waiting_items_may_expire_even_when_stored(current: UploadStatus) -> None:
     assert plan_transition(_state(current, stored=True), S.EXPIRED).release
 
 

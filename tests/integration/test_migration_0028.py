@@ -451,10 +451,22 @@ def test_pdf_file_owner_must_be_the_item_owner(db: TestDatabase, owner: uuid.UUI
     other = _member(db, "測試乙")
     item = _item(db, _batch(db, owner), owner)
     _ready(db, item)
+    paper = _paper(db)
 
+    # 觸發器先擋（用擁有者＋物件編號找來源，找不到就擋）；拿掉這個觸發器時複合外鍵一樣擋
+    # （外鍵本身也是靠系統觸發器，所以這裡只關掉 `tg_pdf_file_insert_guard` 這一個）。
+    with _refused_by(PDF_INSERT_GUARD, "來源項目不存在或擁有者不同"):
+        _pdf(db, other, paper, item)
+    with connect_admin(db.name) as admin:
+        admin.execute(f"ALTER TABLE pdf_file DISABLE TRIGGER {PDF_INSERT_GUARD}")
     with pytest.raises(psycopg.errors.ForeignKeyViolation) as caught:
-        _pdf(db, other, _paper(db), item)
+        _pdf(db, other, paper, item)
     assert caught.value.diag.constraint_name == "fk_pdf_file_object_id_upload_item"
+
+
+def test_pdf_file_for_a_missing_item_is_refused(db: TestDatabase, owner: uuid.UUID) -> None:
+    with _refused_by(PDF_INSERT_GUARD, "來源項目不存在或擁有者不同"):
+        _pdf(db, owner, _paper(db), uuid.uuid4())
 
 
 def test_object_id_is_unique(db: TestDatabase, owner: uuid.UUID) -> None:
@@ -495,7 +507,8 @@ def test_one_live_pdf_per_owner_and_paper(db: TestDatabase, owner: uuid.UUID) ->
 
 
 def _released(db: TestDatabase, owner: uuid.UUID, terminal: str) -> uuid.UUID:
-    """照規則走到 `terminal`（每一步都寫對 prior_status；`expired` 走沒保存的那條）。"""
+    """照規則走到 `terminal`（每一步都寫對 prior_status；`expired` 走沒保存的那條；`matched` 先交接
+    一筆 `pdf_file`）。"""
     item = _item(db, _batch(db, owner), owner)
     if terminal != "expired":
         _app(db, "UPDATE upload_item SET stored_at = now() WHERE id = %s", item)
@@ -504,6 +517,8 @@ def _released(db: TestDatabase, owner: uuid.UUID, terminal: str) -> uuid.UUID:
         "UPDATE upload_item SET status = 'identifying', prior_status = 'received' WHERE id = %s",
         item,
     )
+    if terminal == "matched":
+        _pdf(db, owner, _paper(db), item)
     _app(
         db,
         "UPDATE upload_item SET status = %s, prior_status = 'identifying', released_at = now()"
@@ -604,7 +619,53 @@ def test_pdf_file_identity_and_content_cannot_change(
 # --- 觸發器：pdf_file 只能交接還在的、勾了聲明的、已保存的項目 --------------------------------
 
 
-@pytest.mark.parametrize("terminal", ["matched", "duplicate", "declined", "over_quota"])
+def test_declared_item_cannot_become_matched_without_a_live_pdf_file(
+    db: TestDatabase, owner: uuid.UUID
+) -> None:
+    """交接一定是先建 `pdf_file` 再改 matched：沒有（或只有已刪除的）`pdf_file` 時改成 matched
+    被擋，不會留下「項目放掉了、物件沒人要」的空窗。沒勾聲明的項目沒有保存的 PDF，不受這條限制。"""
+    item = _item(db, _batch(db, owner), owner)
+    _ready(db, item)
+    with _refused_by(ITEM_GUARD, "要先有 pdf_file 才能變成 matched"):
+        _release_as_matched(db, item)
+
+    pdf = _pdf(db, owner, _paper(db), item)
+    _app(db, "UPDATE pdf_file SET deleted_at = now() WHERE id = %s", pdf)
+    with _refused_by(ITEM_GUARD, "要先有 pdf_file 才能變成 matched"):
+        _release_as_matched(db, item)
+
+    undeclared = _item(db, _batch(db, owner, declared=False), owner)
+    _app(
+        db,
+        "UPDATE upload_item SET status = 'identifying', prior_status = 'received' WHERE id = %s",
+        undeclared,
+    )
+    _release_as_matched(db, undeclared)
+
+
+def test_handover_in_one_transaction_is_accepted(db: TestDatabase, owner: uuid.UUID) -> None:
+    item = _item(db, _batch(db, owner), owner)
+    _ready(db, item)
+    paper = _paper(db)
+    with db.connect(APP_ROLE, autocommit=False) as connection:
+        connection.execute(
+            "INSERT INTO pdf_file (owner_id, paper_id, object_id, sha256, size_bytes,"
+            " original_filename, uploaded_at, declared_at)"
+            " VALUES (%s, %s, %s, %s, 1000, 'x.pdf', now(), now())",
+            (owner, paper, item, SHA),
+        )
+        connection.execute(
+            "UPDATE upload_item SET status = 'matched', prior_status = 'identifying',"
+            " released_at = now() WHERE id = %s",
+            (item,),
+        )
+        connection.commit()
+
+    assert _app(db, "SELECT status FROM upload_item WHERE id = %s", item) == [("matched",)]
+
+
+# matched 不在這裡：勾了聲明的 matched 一定已經有一筆 `pdf_file`（物件編號唯一，再建一筆先撞唯一）。
+@pytest.mark.parametrize("terminal", ["duplicate", "declined", "over_quota"])
 def test_released_item_cannot_get_a_pdf_file(
     db: TestDatabase, owner: uuid.UUID, terminal: str
 ) -> None:

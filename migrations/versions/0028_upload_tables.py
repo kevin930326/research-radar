@@ -16,11 +16,14 @@
   `released_at` 填了不能清空或改、終點狀態不能再變、改狀態時 `prior_status` 一定是改之前的值、
   `id`／`owner_id`／`batch_id` 不能改；`pdf_file` 的 `deleted_at` 填了不能清空或改、
   `id`／`owner_id`／`object_id` 不能改。項目的觸發器也管新增：新增時一定是 `received`、
-  `prior_status`、`released_at` 是空的。轉換表本身只在 `radar/domain/uploads.py`（ADR-0075）。
+  `prior_status`、`released_at` 是空的；勾了聲明的項目要先有還沒刪的 `pdf_file` 指著它，才能變成
+  `matched`（交接一定是同一個交易裡先建 `pdf_file` 再改狀態）。轉換表本身只在
+  `radar/domain/uploads.py`（ADR-0075）。
 - `upload_batch` 的觸發器：建好之後只准改看過結果的時間（`declared`、`share_out_of_scope`、
   擁有者都不能改）。項目的 `stored_at`、`tmp_deleted_at` 填了不能清空或改；`pdf_file` 的
   `paper_id`、`sha256`、`size_bytes` 不能改。
-- `pdf_file` 新增的觸發器：鎖住來源項目，只准交接還沒放掉、批次勾了聲明、已經保存好的項目，所以
+- `pdf_file` 新增的觸發器：鎖住來源項目，只准交接還沒放掉、批次勾了聲明、已經保存好的項目（查不到
+  來源也擋），所以
   「沒人要」一旦成立就不會再變回「有人要」（ADR-0075）。
 - CHECK：收檔、辨認中的項目只有 `stored_at` 空的才會變成 `expired`。
 - 三張表都收回應用程式角色的 DELETE：列只新增、改狀態或標成已刪除（UPDATE 要留：改狀態、記看過的
@@ -103,6 +106,14 @@ BEGIN
     RAISE EXCEPTION '狀態沒變時 prior_status 不能改'
       USING ERRCODE = 'check_violation', CONSTRAINT = '{_ITEM_TRIGGER}', TABLE = 'upload_item';
   END IF;
+  IF NEW.status = 'matched' AND OLD.status IS DISTINCT FROM 'matched'
+      AND EXISTS (SELECT 1 FROM public.upload_batch AS batch
+                  WHERE batch.id = NEW.batch_id AND batch.declared)
+      AND NOT EXISTS (SELECT 1 FROM public.pdf_file AS handed
+                      WHERE handed.object_id = NEW.id AND handed.deleted_at IS NULL) THEN
+    RAISE EXCEPTION 'upload_item 勾了聲明的要先有 pdf_file 才能變成 matched'
+      USING ERRCODE = 'check_violation', CONSTRAINT = '{_ITEM_TRIGGER}', TABLE = 'upload_item';
+  END IF;
   RETURN NEW;
 END;
 $$
@@ -159,7 +170,8 @@ BEGIN
     WHERE item.id = NEW.object_id AND item.owner_id = NEW.owner_id
     FOR SHARE OF item;
   IF NOT FOUND THEN
-    RETURN NEW;
+    RAISE EXCEPTION 'pdf_file 的來源項目不存在或擁有者不同'
+      USING ERRCODE = 'check_violation', CONSTRAINT = '{_PDF_INSERT_TRIGGER}', TABLE = 'pdf_file';
   END IF;
   IF source_released IS NOT NULL THEN
     RAISE EXCEPTION 'pdf_file 只能交接還沒放掉的項目'
