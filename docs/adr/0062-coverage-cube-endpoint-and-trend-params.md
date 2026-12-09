@@ -2,6 +2,7 @@
 
 - 狀態：已接受（Story 3.15；PR #134 合併）
 - 日期：2026-11-26
+- 更新：2026-12-09（示範站 `DemoCube` 改收六種列，主題類四種只算分類標籤公開的論文；見 ADR-0074，Story 9.2）
 - 對應：Story 3.15；ADR-0007（示範站匯出的自我檢查）、ADR-0011（計數在資料庫、比例在前端一個模組）、ADR-0061（示範站匯出的檔案）；AD-19、AD-20；FR-40
 - 補 ADR-0011／AD-19 沒寫到的細節：計數方塊從哪個端點、哪個檔拿；規則的設定值放哪裡、怎麼傳給前端；示範站的 cube.json 怎麼自我檢查。
 
@@ -50,6 +51,10 @@ Story 1.10 已經在資料庫算好計數方塊（`radar/repo/stats.py` 的 `lis
   `DEMO_FORMAT_VERSION` 從 1 改成 2，只是標明檔案格式改了；前端不讀這個版本號（實際的保護是：前端照 manifest 找
   `cube.json`，舊 manifest 沒有列它，涵蓋範圍頁顯示「沒有載入成功」）。共用的 `CubeRow` 形狀和成員版 `openapi.json`
   一樣（產生 schema 時拿掉 `default: null`，不改模型）。
+
+  **2026-12-09 註**：「`DemoCube` 只收 `total` 與 `with_abstract`」這句已被 ADR-0074 取代（原文保留）：成員版回應與
+  `cube.json` 都放六種列；示範站的 `topic`、`method`、`topic_pair`、`pending_classification` 只算分類標籤公開的論文，
+  所以成員版和 `cube.json` 只有 `total`、`with_abstract` 兩種列整份相同。`DEMO_FORMAT_VERSION` 仍是 2。
 - 自我檢查另外核對 manifest：列的檔和實際要寫的檔是同一批（列了卻沒有、有了卻沒列都失敗），`summary` 的篇數、
   有摘要篇數、有完整內容篇數用 `papers-index.json` 重算。
 - 不改 #130 的鎖、接手、換 manifest 流程，只在換 manifest 之前多寫一個檔。讀「現在的 manifest」時，新版的模型

@@ -135,7 +135,12 @@ from radar.repo.papers import (
     list_demo_publisher_facts,
 )
 from radar.repo.snapshots import find_latest_published_snapshot
-from radar.repo.stats import list_cube_counts
+from radar.repo.stats import (
+    list_cube_counts,
+    list_demo_cube_key_counts,
+    list_demo_cube_pending_counts,
+    list_demo_cube_topic_pair_counts,
+)
 from radar.services.ai_blocks import demo_ai_block_settings
 
 log = structlog.get_logger(__name__)
@@ -418,13 +423,21 @@ def _build_and_check(
             # 舊的 demo_eligible 還是 true、但出版社或期刊在排除清單裡（清單改了還沒 reparse）。
             log.warning("示範站可用的舊判定和排除清單不一致，這幾篇不給完整內容", count=stale)
         files = _data_files(setup, ref, export_id, papers)
-        # 計數方塊（Story 3.15）：同一個交易、同一個訪客身分經 repo 數（AD-5、AD-19），和成員版的
-        # 計數方塊同一個查詢；自我檢查再用 papers-index.json 重算每一格。
+        # 計數方塊（Story 3.15、9.2）：同一個交易、同一個訪客身分經 repo 數（AD-5、AD-19）。
+        # `total`、`with_abstract` 和成員版同一個查詢；主題類四種列只算分類標籤公開的論文
+        # （ADR-0074：標籤不公開的論文不算主題、也不算還沒分類）。自我檢查再用 papers-index.json
+        # 重算每一格。
         cube = DemoCube(
             snapshot=ref,
             export_id=export_id,
             params=setup.params,
-            rows=build_cube_rows(list_cube_counts(viewer, connection), setup.journals),
+            rows=build_cube_rows(
+                list_cube_counts(viewer, connection),
+                setup.journals,
+                key_cells=list_demo_cube_key_counts(viewer, connection),
+                pair_cells=list_demo_cube_topic_pair_counts(viewer, connection),
+                pending_cells=list_demo_cube_pending_counts(viewer, connection),
+            ),
         )
         files[data_file_path(export_id, CUBE_FILE)] = dump_demo_file(cube)
         manifest = DemoManifest(

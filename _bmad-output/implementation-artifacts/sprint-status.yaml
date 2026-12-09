@@ -321,9 +321,9 @@ development_status:
   8-8-部署並跑完整評估-判定-fr-20: backlog
   epic-8-retrospective: optional
 
-  epic-9: backlog
-  9-1-趨勢的計算模組與-23-個答案檔: backlog
-  9-2-計數方塊補主題組合-點數字列出論文: backlog
+  epic-9: in-progress
+  9-1-趨勢的計算模組與-23-個答案檔: done  # PR 216 已合併
+  9-2-計數方塊補主題組合-點數字列出論文: review  # 2026-12-09 PR 開著等合併；四種列一起補、示範站只算標籤公開的論文（ADR-0074）
   9-3-主題趨勢-成長最快-六張小圖-主圖: backlog
   9-4-原始篇數與對照-用表格看-展開各期刊: backlog
   9-5-主題交叉: backlog

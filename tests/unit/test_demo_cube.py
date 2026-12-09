@@ -95,7 +95,14 @@ def test_the_preview_cube_matches_the_index_and_the_summary() -> None:
     # 範例 60 篇、其中 51 篇有摘要（manifest 的 summary，寫死在 test_demo_preview_fixture）。
     assert sum(row["n"] for row in rows if row["dim"] == "total") == 60
     assert sum(row["n"] for row in rows if row["dim"] == "with_abstract") == 51
-    assert {row["dim"] for row in rows} == {"total", "with_abstract"}
+    assert {row["dim"] for row in rows} == {
+        "total",
+        "with_abstract",
+        "pending_classification",
+        "topic",
+        "topic_pair",
+        "method",
+    }
     assert cube["params"] == PARAMS
     assert cube["snapshot"] == json.loads(files[INDEX])["snapshot"]
     # manifest 的 summary 也用索引重算過（第 9 項），範例的讀數對得上。
@@ -224,9 +231,9 @@ def test_demo_cube_model_accepts_matching_pairs() -> None:
         [_row("total", 4), _row("with_abstract", 5)],  # 有摘要比總數多
         [_row("total", 0), _row("with_abstract", 0)],  # 沒有論文的格子不列
         [_row("total", 4), _row("with_abstract", 1), _row("total", 4)],  # 重複
-        [_row("total", 4), _row("with_abstract", 1), {**_row("topic", 1), "key_a": "ai"}],
+        [_row("total", 4), _row("with_abstract", 1), {**_row("topic", 5), "key_a": "erp"}],
     ],
-    ids=["缺 with_abstract", "有摘要比總數多", "0 篇的格子", "重複的列", "其他種類的列"],
+    ids=["缺 with_abstract", "有摘要比總數多", "0 篇的格子", "重複的列", "主題篇數比總數多"],
 )
 def test_demo_cube_model_rejects_bad_rows(rows: list[dict[str, Any]]) -> None:
     with pytest.raises(ValidationError):
@@ -440,7 +447,7 @@ def _drop_a_zero_abstract_row(data: dict[str, Any]) -> None:
 
 def _add_an_other_kind_of_row(data: dict[str, Any]) -> None:
     first = data["rows"][0]
-    data["rows"].append({**first, "dim": "topic", "key_a": "ai", "n": 1})
+    data["rows"].append({**first, "dim": "keyword", "key_a": "ai", "n": 1})
 
 
 @pytest.mark.parametrize(
@@ -448,7 +455,7 @@ def _add_an_other_kind_of_row(data: dict[str, Any]) -> None:
     [
         (_split_a_total_into_two_rows, "同一格的同一種列重複"),
         (_drop_a_zero_abstract_row, "有一格缺 total 或 with_abstract 的列"),
-        (_add_an_other_kind_of_row, "有 total、with_abstract 以外的列"),
+        (_add_an_other_kind_of_row, "有認不得的種類的列"),
     ],
     ids=["重複的列加起來剛好", "漏了 0 篇的 with_abstract", "其他種類的列"],
 )
