@@ -381,6 +381,21 @@ def test_only_an_answer_is_checked_for_research_question_text() -> None:
     assert ANSWER_CANARY not in repr(flagged)
 
 
+@pytest.mark.parametrize(
+    "result",
+    [
+        lambda: QaResult(QaRoute.RESEARCH_QUESTION, answer_text="研究問題：信任如何影響忠誠度？"),
+        lambda: QaResult(QaRoute.COUNT_REDIRECT, answer_text="研究問題"),
+        lambda: QaResult(None, failure_reason=ErrorCode.QA_ROUTE_INVALID, answer_text="研究問題"),
+    ],
+)
+def test_a_result_other_than_answer_cannot_carry_answer_text(result: object) -> None:
+    # 審查 P-A5：非 answer 的結果帶不了本文（`QaResult` 的不變量），所以 `smoke_outcome` 只看得到
+    # answer 的本文；上一條的 `other` 不帶文字不是漏測，而是這個不變量讓它沒有別的寫法。
+    with pytest.raises(ValueError, match="只有 answer 帶本文"):
+        result()  # type: ignore[operator]
+
+
 def sample_run(*, stopped: SmokeStop | None = None) -> SmokeRun:
     outcomes = (
         SmokeOutcome(

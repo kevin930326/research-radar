@@ -14,13 +14,24 @@
   沒有 Anthropic 或 Cloudflare 金鑰（訊息只有環境變數名稱）。
 - `run_qa_smoke` 只收成員身分（`SystemViewer` 丟 `TypeError`、不碰資料庫）。
 
+審查補的（triage-pr2）：
+- P-M3：用的真的是指定成員的可見範圍——兩位成員（一般成員與管理者）各有私人論文，`personal`
+  只送得出自己的、`lab` 兩篇私人的都不送；直接看假模型收到的摘要。
+- P-M4：先有一筆既有的題數；檢索錯與非預期的錯（訊息帶金絲雀）→ 停下、退出碼 1、`qa_usage` 原封
+  不動、`qa_log` 沒有列，輸出與日誌沒有金絲雀；單題路由不對（輸出帶金絲雀）→ 列失敗、接著跑、花費
+  等於帳本；`note` 的金絲雀不印；設定錯誤時（帶假的金鑰值）只印環境變數名稱。
+- P-A2／P-A3／P-A8：缺金鑰時另一把金鑰的值不印；輸出的檢查先確認真的收到日誌行、用 ASCII 金絲雀、
+  也比 JSON 跳脫後的字；每一題的問題都不在資料庫；熔斷時花費等於問答的帳本（不含別的工作）。
+
 provider 換成假的照 repo 既有的做法：monkeypatch 指令模組裡的組裝函式（`build_llm_provider`、
 `build_embedding_provider`）；模型是 `FakeLlmProvider`、向量是測試自己編的 8 維數字，不連網路、
 不呼叫真的模型。prompt 用 repo 裡真的 `prompts/qa_answer/v1.md`。
 """
 
+import json
 import shutil
 import uuid
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from types import TracebackType
@@ -33,6 +44,9 @@ import radar.entrypoints.cli.evaluation as cli_evaluation
 from radar.adapters.fake import FakeLlmProvider
 from radar.adapters.fake.llm import fake_completion
 from radar.domain.ai_outputs import LlmTask
+from radar.domain.embeddings import EmbeddingTransientError
+from radar.domain.llm import LlmRequest, LlmResult
+from radar.domain.papers import PaperOrigin
 from radar.domain.qa_smoke import parse_qa_smoke_csv
 from radar.domain.retrieval import RetrievalScope
 from radar.domain.viewer import MemberViewer, SystemViewer
@@ -40,8 +54,17 @@ from radar.repo.db import Database
 from radar.services.qa_smoke import run_qa_smoke
 from tests.database import ROOT, TestDatabase
 from tests.integration.test_embeddings import MODEL, NOW
-from tests.integration.test_qa import add_paper, qa_setup, tables_containing
-from tests.integration.test_retrieval import QueryVectors, database, db, owner, published
+from tests.integration.test_paper_list_api import OUTSIDE, put_in_library
+from tests.integration.test_qa import add_paper, qa_setup, sent_texts, tables_containing
+from tests.integration.test_retrieval import (
+    QueryVectors,
+    database,
+    db,
+    member,
+    near,
+    owner,
+    published,
+)
 from tests.integration.test_search_eval import _invoke
 from tests.llm_support import GatedProvider, execute, insert_ledger
 
@@ -148,11 +171,23 @@ def qa_ledger_cost(db: TestDatabase) -> Decimal:
     return Decimal(total)
 
 
-def assert_nothing_private_printed(output: str) -> None:
-    """問題原文與回答內容都不在輸出（含日誌）裡。"""
-    assert ANSWER_CANARY not in output
+def assert_nothing_private_printed(
+    output: str, *, logged: str = "冒煙題：結束", also: tuple[str, ...] = ()
+) -> None:
+    """問題原文與回答內容（與 `also`）都不在輸出（含日誌）裡。先確認真的收到了 `logged` 這一筆日誌
+    （JSON 行），負向斷言才算數；每個字串也比 JSON 跳脫成 `\\uXXXX` 的寫法（審查 P-A3）。"""
+    events = [json.loads(line)["event"] for line in output.splitlines() if line.startswith("{")]
+    assert logged in events, events
+    needles = [ANSWER_CANARY, *(question.query for question in QUESTIONS), *also]
+    for needle in needles:
+        assert needle not in output, needle
+        assert json.dumps(needle)[1:-1] not in output, needle
+
+
+def assert_no_question_in_the_database(db: TestDatabase) -> None:
+    """每一題的問題原文都不在資料庫的任何一張表（審查 P-A3：原本只查第一題）。"""
     for question in QUESTIONS:
-        assert question.query not in output, question.query_id
+        assert tables_containing(db, question.query) == [], question.query_id
 
 
 # --- 整條流程 -----------------------------------------------------------------------------------
@@ -209,7 +244,7 @@ def test_the_sample_runs_end_to_end_without_touching_the_member_history(
     # 不扣題數、不寫問答紀錄；資料庫裡沒有回答與問題的字。
     assert (count_rows(db, "qa_log"), count_rows(db, "qa_usage")) == (0, 0)
     assert tables_containing(db, ANSWER_CANARY) == []
-    assert tables_containing(db, QUESTIONS[0].query) == []
+    assert_no_question_in_the_database(db)
     assert_nothing_private_printed(result.output)
 
 
@@ -243,6 +278,10 @@ def test_a_tripped_breaker_stops_the_run_and_exits_non_zero(
     assert tripping.calls == 1
     assert qa_run_count(db) == 1
     assert (count_rows(db, "qa_log"), count_rows(db, "qa_usage")) == (0, 0)
+    # 花費只算問答這一題（帳本裡另一個工作的 60 美元不算；審查 P-A8）。
+    cost = qa_ledger_cost(db)
+    assert cost > 0
+    assert f"這次的花費（每題記帳的費用加總）：US${cost:.6f}" in lines
     assert_nothing_private_printed(result.output)
 
 
@@ -311,7 +350,10 @@ def test_bad_options_are_refused(
             "count,c01,資料庫有幾篇？,count_redirect,\nother,c01,另一題,answer,\n",
             "- 第 3 列：query_id 和第 2 列重複",
         ),
-        ("count,c01,資料庫有幾篇？,count_redirectt,\n", "- 第 2 列：expected_route 只能是"),
+        (
+            "count,c01,資料庫有幾篇？,count_redirect-canary-route-2d8e,\n",
+            "- 第 2 列：expected_route 只能是",
+        ),
     ],
 )
 def test_a_bad_question_file_runs_nothing_and_prints_no_question(
@@ -332,7 +374,11 @@ def test_a_bad_question_file_runs_nothing_and_prints_no_question(
     assert "題目檔有 1 個問題，一題都沒有跑：" in result.output
     assert any(line.startswith(expected) for line in result.output.splitlines())
     assert "資料庫有幾篇" not in result.output
+    assert "canary-route-2d8e" not in result.output  # 出錯的那一格的值也不印（審查 P-A4）
     assert_nothing_ran(db, llm)
+
+
+KEY_CANARY = "canary-smoke-key-value-6c0d"
 
 
 def test_missing_keys_are_named_without_values(
@@ -342,7 +388,9 @@ def test_missing_keys_are_named_without_values(
     papers: list[uuid.UUID],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 沒有 Cloudflare 金鑰：用正式的組裝函式（provider 都不換）。
+    # 有 Cloudflare 的 token（金絲雀值）、沒有 account id：用正式的組裝函式（provider 都不換）。
+    # 審查 P-A2：設一把金鑰、缺另一把，訊息只有缺的那個名稱，設了的值不印。
+    monkeypatch.setenv("RADAR_CLOUDFLARE_API_TOKEN", KEY_CANARY)
     no_cloudflare = smoke("--member", str(owner.member_id))
     # 有向量（換成假的）、沒有 Anthropic 金鑰：模型用正式的組裝函式。
     monkeypatch.setattr(
@@ -356,7 +404,33 @@ def test_missing_keys_are_named_without_values(
     assert no_anthropic.exit_code == 1
     assert "- 缺少環境變數 RADAR_ANTHROPIC_API_KEY" in no_anthropic.output
     assert qa_run_count(db) == 0
-    assert_nothing_private_printed(no_cloudflare.output + no_anthropic.output)
+    for output in (no_cloudflare.output, no_anthropic.output):
+        assert_nothing_private_printed(output, logged="設定錯誤，無法跑冒煙題", also=(KEY_CANARY,))
+
+
+def test_a_config_error_names_the_variable_without_any_value(
+    db: TestDatabase,
+    env: Path,
+    owner: MemberViewer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 P-M4：設定讀不過時印的是 `ConfigError.problems`；格式不對的值與已經設的金鑰都不印。
+    llm = FakeLlmProvider()
+    fake_providers(monkeypatch, llm)
+    monkeypatch.setenv("RADAR_ANTHROPIC_API_KEY", KEY_CANARY)
+    monkeypatch.setenv("RADAR_CLI_DATABASE_POOL_SIZE", "canary-pool-size-31f7")
+
+    result = smoke("--member", str(owner.member_id))
+
+    assert result.exit_code == 1
+    assert "設定錯誤，沒有跑：" in result.output
+    assert "RADAR_CLI_DATABASE_POOL_SIZE" in result.output
+    assert_nothing_private_printed(
+        result.output,
+        logged="設定錯誤，無法跑冒煙題",
+        also=(KEY_CANARY, "canary-pool-size-31f7"),
+    )
+    assert_nothing_ran(db, llm)
 
 
 def test_run_qa_smoke_only_takes_a_member(database: Database) -> None:
@@ -368,3 +442,212 @@ def test_run_qa_smoke_only_takes_a_member(database: Database) -> None:
             QUESTIONS,
             scope=RetrievalScope.TRACKED,
         )
+
+
+# --- 審查補的：中途的錯、既有的題數、成員的可見範圍（triage-pr2） ------------------------------
+
+ERROR_CANARY = "canary-smoke-error-message-8e5b"
+
+
+def usage_rows(db: TestDatabase) -> list[tuple[Any, ...]]:
+    return execute(
+        db, "SELECT owner_id, usage_date, question_count FROM qa_usage ORDER BY owner_id"
+    )
+
+
+@pytest.fixture
+def earlier_usage(db: TestDatabase, owner: MemberViewer) -> list[tuple[Any, ...]]:
+    """這位成員今天已經問過 3 題（既有的題數；冒煙題不能動它）。"""
+    execute(
+        db,
+        "INSERT INTO qa_usage (owner_id, usage_date, question_count) VALUES (%s, %s, %s)",
+        owner.member_id,
+        date(2026, 12, 9),
+        3,
+    )
+    rows = usage_rows(db)
+    assert len(rows) == 1
+    return rows
+
+
+class EmbedFailsOnSecond(QueryVectors):
+    """第二次把問題轉成向量時丟 `EmbeddingTransientError`（訊息帶金絲雀）。"""
+
+    def embed_query(self, text: Any) -> list[float]:
+        if len(self.queries) == 1:
+            self.queries.append("（第二次）")
+            raise EmbeddingTransientError(f"連不上（測試）{ERROR_CANARY}", http_status=503)
+        return super().embed_query(text)
+
+
+class ExplodesOnSecond:
+    """第二次呼叫時丟非預期的錯（訊息帶金絲雀）；其餘交給 `inner`。"""
+
+    def __init__(self, inner: FakeLlmProvider) -> None:
+        self.inner = inner
+        self.calls = 0
+
+    def complete(self, request: LlmRequest) -> LlmResult:
+        self.calls += 1
+        if self.calls == 2:
+            raise RuntimeError(f"provider 的非預期錯誤（測試）{ERROR_CANARY}")
+        return self.inner.complete(request)
+
+
+@pytest.mark.parametrize(
+    ("broken", "reason"),
+    [
+        (
+            "embedding",
+            "問題沒能轉成向量（Workers AI 連不上或回了錯）（search_embedding_unavailable）",
+        ),
+        ("llm", "非預期的錯誤（細節見日誌）（unexpected_error）"),
+    ],
+)
+def test_an_error_midway_stops_without_leaking_the_message_or_touching_the_history(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    earlier_usage: list[tuple[Any, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+    broken: str,
+    reason: str,
+) -> None:
+    # 審查 P-M4：第二題在檢索或模型那一步丟錯，例外訊息帶金絲雀。
+    inner = FakeLlmProvider([fake_completion(text) for text in REPLIES.values()])
+    llm: Any = ExplodesOnSecond(inner) if broken == "llm" else inner
+    embedding, _ = fake_providers(monkeypatch, llm)
+    if broken == "embedding":
+        embedding.inner = EmbedFailsOnSecond()
+
+    result = smoke("--member", str(owner.member_id))
+
+    assert result.exit_code == 1, result.output
+    lines = report(result.output)
+    assert lines[1] == "問答冒煙題：題目檔 11 題，跑了 1 題"
+    assert lines[-1] == f"中途停下：{reason}，停在 c02；之後的題目沒有跑"
+    assert len(inner.requests) == 1  # 第二題之後沒有再送出任何請求
+    assert usage_rows(db) == earlier_usage
+    assert count_rows(db, "qa_log") == 0
+    assert_no_question_in_the_database(db)
+    assert_nothing_private_printed(result.output, also=(ERROR_CANARY,))
+
+
+INLINE_QUERY = "trust loyalty canary-smoke-query-1a7f"
+INLINE_NOTE = "canary-smoke-note-4b90"
+INLINE_REPLY_CANARY = "canary-smoke-bad-route-c3d2"
+
+
+def test_a_bad_route_fails_one_question_and_the_run_goes_on(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    earlier_usage: list[tuple[Any, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 P-M4：單題的模型輸出路由不對（帶金絲雀）→ 列失敗、接著跑；note 的金絲雀不印。
+    llm = FakeLlmProvider(
+        [
+            fake_completion(f"bogus_route {INLINE_REPLY_CANARY}"),
+            fake_completion(f"answer\n信任會提高忠誠度 [1]。{ANSWER_CANARY}"),
+        ]
+    )
+    fake_providers(monkeypatch, llm)
+    data = (
+        "set,query_id,query,expected_route,note\n"
+        f"other,o01,{INLINE_QUERY} one,answer,{INLINE_NOTE}\n"
+        f"other,o02,{INLINE_QUERY} two,answer,{INLINE_NOTE}\n"
+    ).encode()
+
+    result = smoke("--member", str(owner.member_id), input=data)
+
+    assert result.exit_code == 0, result.output
+    lines = report(result.output)
+    assert lines[3:5] == [
+        "o01\tother\tanswer\t失敗（qa_route_invalid）\t否",
+        "o02\tother\tanswer\tanswer\t是",
+    ]
+    assert "失敗：1 題（o01 失敗（qa_route_invalid））" in lines
+    # 失敗的那一題也記了帳；報告的花費等於帳本的加總。
+    assert qa_run_count(db) == 2
+    cost = qa_ledger_cost(db)
+    assert f"這次的花費（每題記帳的費用加總）：US${cost:.6f}" in lines
+    assert usage_rows(db) == earlier_usage
+    assert count_rows(db, "qa_log") == 0
+    assert tables_containing(db, INLINE_QUERY) == []
+    assert_nothing_private_printed(
+        result.output, also=(INLINE_QUERY, INLINE_NOTE, INLINE_REPLY_CANARY)
+    )
+
+
+OWNER_PRIVATE = "canary-smoke-owner-private-5e12"
+ADMIN_PRIVATE = "canary-smoke-admin-private-9a07"
+LAB_ONLY = "canary-smoke-lab-only-2c64"
+
+
+@pytest.mark.parametrize(
+    ("who", "scope", "sent", "not_sent"),
+    [
+        ("owner", "personal", OWNER_PRIVATE, (ADMIN_PRIVATE, LAB_ONLY)),
+        ("admin", "personal", ADMIN_PRIVATE, (OWNER_PRIVATE, LAB_ONLY)),
+        ("owner", "lab", LAB_ONLY, (OWNER_PRIVATE, ADMIN_PRIVATE)),
+        ("admin", "lab", LAB_ONLY, (OWNER_PRIVATE, ADMIN_PRIVATE)),
+    ],
+)
+def test_the_run_uses_what_the_chosen_member_can_see(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    published: uuid.UUID,
+    owner: MemberViewer,
+    monkeypatch: pytest.MonkeyPatch,
+    who: str,
+    scope: str,
+    sent: str,
+    not_sent: tuple[str, ...],
+) -> None:
+    # 審查 P-M3：兩位成員各有一篇私人論文（範圍外、匯入的），另有一篇只在 lab 的論文。
+    admin = member(database, "smoke.admin@example.com")
+    execute(db, "UPDATE member SET is_admin = true WHERE id = %s", admin.member_id)
+    for number, abstract, holder in (
+        (31, f"Trust in a private study {OWNER_PRIVATE}.", owner.member_id),
+        (32, f"Loyalty in a private study {ADMIN_PRIVATE}.", admin.member_id),
+    ):
+        private = add_paper(
+            database,
+            db,
+            number,
+            snapshot_id=None,
+            issn_l=OUTSIDE,
+            origin=PaperOrigin.IMPORT,
+            abstract=abstract,
+            vector=near(0),
+        )
+        put_in_library(database, holder, private)
+    add_paper(
+        database,
+        db,
+        33,
+        snapshot_id=None,
+        issn_l=OUTSIDE,
+        origin=PaperOrigin.EXPANSION,
+        abstract=f"Lab-only study of trust {LAB_ONLY}.",
+        vector=near(1),
+    )
+    llm = FakeLlmProvider([fake_completion("answer\n信任會提高忠誠度 [1]。")])
+    fake_providers(monkeypatch, llm)
+    chosen = {"owner": owner.member_id, "admin": admin.member_id}[who]
+    data = b"set,query_id,query,expected_route,note\nother,o01,trust loyalty,answer,\n"
+
+    result = smoke("--member", str(chosen), "--scope", scope, input=data)
+
+    assert result.exit_code == 0, result.output
+    (request,) = llm.requests
+    abstracts = "\n".join(sent_texts(request)[:-1])
+    assert sent in abstracts  # 先確認這位成員看得到的那一篇真的送出去了
+    for needle in not_sent:
+        assert needle not in abstracts, needle
