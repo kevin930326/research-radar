@@ -18,7 +18,9 @@ import pytest
 from httpx2 import Response
 
 from radar.entrypoints.api.openapi import build_schema_app
+from radar.entrypoints.api.web import security_headers
 from tests.permissions.framework import (
+    STREAM_FIXED_HEADERS,
     Endpoint,
     assert_stream_hidden_from_other_member,
     assert_stream_visible_to_owner,
@@ -50,8 +52,31 @@ def sse(*events: tuple[str, dict[str, Any]], comment: bool = False) -> bytes:
     return "".join(blocks).encode()
 
 
-def stream(body: bytes, *, status: int = 200, media: str = "text/event-stream") -> Response:
-    return Response(status, headers={"content-type": f"{media}; charset=utf-8"}, content=body)
+def fixed_headers() -> list[tuple[str, str]]:
+    """端點真的會送的標頭：固定的三個、全站安全標頭、request ID。"""
+    return [
+        *STREAM_FIXED_HEADERS.items(),
+        *security_headers().items(),
+        ("x-request-id", "0123abcd"),
+    ]
+
+
+def stream(
+    body: bytes,
+    *,
+    status: int = 200,
+    media: str = "text/event-stream",
+    headers: list[tuple[str, str]] | None = None,
+) -> Response:
+    if headers is None:
+        headers = [
+            (name, f"{media}; charset=utf-8" if name == "content-type" else value)
+            for name, value in fixed_headers()
+        ]
+    response = Response(status, headers=headers, content=body)
+    # 真的串流回應沒有 content-length（邊產生邊送）；httpx 依 `content` 自動補的拿掉。
+    response.headers.pop("content-length", None)
+    return response
 
 
 HIDDEN: list[tuple[str, dict[str, Any]]] = [
@@ -261,3 +286,49 @@ def test_the_owner_stream_with_two_done_is_not_a_valid_control() -> None:
 
     with pytest.raises(AssertionError, match="剛好一個 done"):
         assert_stream_visible_to_owner(stream(body))
+
+
+# --- 第五次複查補的：B 的串流的標頭只能是固定的那幾個（H4） --------------------------------------
+
+
+def _with(headers: list[tuple[str, str]]) -> Response:
+    return stream(sse(*HIDDEN), headers=headers)
+
+
+def test_an_extra_header_in_the_other_members_stream_fails() -> None:
+    with pytest.raises(AssertionError, match="多了標頭"):
+        assert_stream_hidden_from_other_member(_with([*fixed_headers(), ("x-result-count", "1")]))
+
+
+def test_a_changed_fixed_header_value_fails() -> None:
+    headers = [
+        (name, "no-store, no-transform, owner=1" if name == "cache-control" else value)
+        for name, value in fixed_headers()
+    ]
+
+    with pytest.raises(AssertionError, match="值不是固定的"):
+        assert_stream_hidden_from_other_member(_with(headers))
+
+
+def test_a_repeated_header_fails() -> None:
+    with pytest.raises(AssertionError, match="重複的標頭"):
+        assert_stream_hidden_from_other_member(
+            _with([*fixed_headers(), ("x-accel-buffering", "no")])
+        )
+
+
+def test_a_missing_fixed_header_fails() -> None:
+    headers = [(name, value) for name, value in fixed_headers() if name != "x-accel-buffering"]
+
+    with pytest.raises(AssertionError, match="少了固定的標頭"):
+        assert_stream_hidden_from_other_member(_with(headers))
+
+
+@pytest.mark.parametrize("request_id", [None, "has space", "x" * 65])
+def test_the_request_id_must_be_there_and_well_formed(request_id: str | None) -> None:
+    headers = [(name, value) for name, value in fixed_headers() if name != "x-request-id"]
+    if request_id is not None:
+        headers.append(("x-request-id", request_id))
+
+    with pytest.raises(AssertionError, match=r"(?i)x-request-id"):
+        assert_stream_hidden_from_other_member(_with(headers))

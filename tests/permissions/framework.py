@@ -59,7 +59,7 @@ from radar.entrypoints.api.app import REQUEST_ID_HEADER
 from radar.entrypoints.api.auth import SESSION_COOKIE
 from radar.entrypoints.api.problems import PROBLEM_MEDIA_TYPE, PROBLEM_TYPE
 from radar.entrypoints.api.qa import EVENT_NAMES as QA_EVENT_NAMES
-from radar.entrypoints.api.web import is_web_shell
+from radar.entrypoints.api.web import is_web_shell, security_headers
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OPENAPI_PATH = REPO_ROOT / "openapi.json"
@@ -690,6 +690,15 @@ STREAM_HIDDEN_PREFIX: tuple[tuple[str, BaseModel], ...] = (
 )
 # 端點唯一會送的註解行（`radar/entrypoints/api/qa.py` 的 `KEEP_ALIVE`）。
 STREAM_KEEP_ALIVE = ": keep-alive"
+# B 的「看不到」串流的標頭（第五次複查 H4）：只准端點固定的這幾個（值要剛好一樣）、全站中介層的
+# 安全標頭（`security_headers()`，值要剛好一樣）、request ID（格式同 `app.py`）；每個標頭只能出現
+# 一次。多一個標頭（例如筆數）、值不一樣都算可能帶出 A 的資料。
+STREAM_FIXED_HEADERS: Mapping[str, str] = {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-store, no-transform",
+    "x-accel-buffering": "no",
+}
+_STREAM_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _STREAM_EVENT_MODELS: Mapping[str, type[BaseModel]] = {
     name: model for model, name in QA_EVENT_NAMES.items()
 }
@@ -776,10 +785,36 @@ def assert_stream_hidden_from_other_member(response: Response) -> None:
     )
     done = events[-1][1]
     assert isinstance(done, QaDoneEvent)
+    assert_stream_headers_are_fixed(response)
     assert done.no_abstract == (), f"成員 B 的 done 帶了論文清單：{response.text}"
     assert done.grounded is False, f"成員 B 的回答有根據（找到了論文）：{response.text}"
     assert done.dropped_citations == 0, f"成員 B 的回答丟過出處（模型寫過字）：{response.text}"
     assert done.provenance is None, f"成員 B 的問題呼叫了模型（檢索到了論文）：{response.text}"
+
+
+def assert_stream_headers_are_fixed(response: Response) -> None:
+    """B 的串流的標頭只能是固定的那幾個（`STREAM_FIXED_HEADERS`、全站安全標頭、request ID）。
+
+    Raises:
+        AssertionError: 多了別的標頭、同一個標頭出現兩次、值和固定的不一樣、少了固定的標頭。
+    """
+    expected = {name.lower(): value for name, value in security_headers().items()}
+    expected |= STREAM_FIXED_HEADERS
+    names = [name.lower() for name, _ in response.headers.multi_items()]
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    assert not repeated, f"成員 B 的串流有重複的標頭 {repeated}"
+    actual = {name.lower(): value for name, value in response.headers.multi_items()}
+    request_id = actual.pop(REQUEST_ID_HEADER.lower(), None)
+    assert request_id is not None, f"成員 B 的串流沒有 {REQUEST_ID_HEADER}"
+    assert _STREAM_REQUEST_ID.fullmatch(request_id), (
+        f"成員 B 的串流的 {REQUEST_ID_HEADER} 格式不對：{request_id!r}"
+    )
+    extra = sorted(actual.keys() - expected.keys())
+    assert not extra, f"成員 B 的串流多了標頭 {extra}（可能帶出成員 A 的資料）"
+    missing = sorted(expected.keys() - actual.keys())
+    assert not missing, f"成員 B 的串流少了固定的標頭 {missing}"
+    different = sorted(name for name in expected if actual[name] != expected[name])
+    assert not different, f"成員 B 的串流這些標頭的值不是固定的：{different}"
 
 
 def assert_stream_visible_to_owner(response: Response) -> frozenset[str]:
