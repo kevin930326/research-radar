@@ -193,6 +193,58 @@
 | `over_quota` | 收下來了，但認出論文之後發現是新的一篇、而且空間不夠；這一份已經刪掉，清出空間後要重新上傳（2026-11-13 補）。終點狀態 |
 | `expired` | PDF 已經不在了，要重新上傳。三種來源：還沒讀完，暫存檔就被清掉；勾了聲明、處理失敗，保留 7 天沒有處理；等確認取代，7 天沒有人確認 |
 
+### 狀態轉換表（2026-12-09 補，Story 6.1、ADR-0075）
+
+上面的狀態表只有每個狀態的意思，轉換散在各節。下面把各節寫到的轉換收成一張表；**程式裡唯一的一份在
+`radar/domain/uploads.py` 的 `TRANSITIONS`**，`tests/unit/test_upload_states.py` 照這張表逐列對照。規則：文件有明寫、
+或後面 Story 的驗收條件做得到所必需的轉換才放；想得到但文件沒寫的不放。原文各節沒有改。
+
+| 從 | 可以變成 | 依據 |
+|---|---|---|
+| （新建） | `received` | 「傳到一半的檔案」第 2 點 |
+| `received` | `identifying` | 狀態表「`identifying` 正在讀檔或查外部來源」；辨認工作開始（Story 6.3） |
+| `received` | `expired` | 「三道防線」：`purge-tmp` 把 `received` 而 `stored_at` 空的標成 `expired`；「傳到一半的檔案」第 4 點：複製時來源不在、`stored_at` 沒有值 |
+| `identifying` | `matched`、`duplicate`、`replace_confirm` | 「同一篇的第二份 PDF」第 1 點；「辨認」第 5 點；Story 6.4 |
+| `identifying` | `needs_confirm`、`needs_manual` | 「辨認」第 3 點；Story 6.4 |
+| `identifying` | `mismatch_confirm` | 狀態表；Story 6.5「論文頁上傳的項目讀出是另一篇」 |
+| `identifying` | `lookup_deferred` | 狀態表；Story 6.4 |
+| `identifying` | `failed` | 「辨認」第 1 點；Story 6.3 |
+| `identifying` | `over_quota` | 「保存的 PDF」第 9 點（變成 `needs_manual`、`mismatch_confirm`、`failed` 或建立 `pdf_file` 的那一刻超過配額）；Story 6.4 |
+| `identifying` | `expired` | 「三道防線」：`identifying` 而 `stored_at` 空的被清；辨認工作開始時發現檔案已經不在 |
+| `lookup_deferred` | `identifying` | 狀態表「稍後自動再查」、「保存的 PDF」那張位置表「之後落到上面其中一種」；再查就是重新進「查外部來源」，所以先回 `identifying`（顧問草稿列的兩種讀法都說得通時選這一種） |
+| `needs_confirm` | `matched`、`duplicate`、`replace_confirm` | 「同一篇的第二份 PDF」第 1 點「不管是…使用者按了『是這一篇』」；Story 6.5 |
+| `needs_confirm` | `needs_manual` | 「不加入」第 1 點（按「不是」）；Story 6.5 |
+| `needs_confirm` | `over_quota` | 「保存的 PDF」第 9 點（從還沒算的變成算進配額的：建立 `pdf_file` 或變成 `needs_manual`） |
+| `needs_manual` | `matched` | 「保存的 PDF」第 9 點最後一段（存檔是交接）；Story 6.5 |
+| `needs_manual` | `declined` | 「不加入」第 5 點 |
+| `mismatch_confirm` | `matched` | 「保存的 PDF」第 9 點最後一段（放在這一篇是交接）；Story 6.5 |
+| `mismatch_confirm` | `declined` | 「還沒定的事」（換一個 PDF）；狀態表 `declined` 的來源 |
+| `replace_confirm` | `matched`、`duplicate` | 「同一篇的第二份 PDF」第 4 點（按確認時重新判斷：舊的沒有了直接 `matched`，內容相同 `duplicate`） |
+| `replace_confirm` | `declined` | 「同一篇的第二份 PDF」第 5 點（不換） |
+| `replace_confirm` | `expired` | 「同一篇的第二份 PDF」第 6 點、「保留 7 天」第 2 點 |
+| `failed` | `identifying` | 狀態表「可以重試」；Story 6.5「重試」 |
+| `failed` | `declined` | 「保留 7 天」第 3 點（刪除） |
+| `failed` | `expired` | 「保留 7 天」第 1、2 點（勾了聲明、已保存）；「三道防線」（`stored_at` 空的被清） |
+| `matched`、`duplicate`、`declined`、`expired`、`over_quota` | 不能再變 | 「保存的 PDF」第 3、4 點；狀態表；Story 6.1 驗收條件 |
+
+同一步要一起做的（狀態函式守，ADR-0075 列了資料庫另外擋的幾條）：
+
+- 每一步把改之前的狀態寫進 `prior_status`（「畫面怎麼分得出」第 1 點）。
+- 進終點狀態的那一步填 `released_at`（「保存的 PDF」第 4 點：交給 `pdf_file`、`duplicate`、`declined`、`expired`、
+  `over_quota`）。沒勾聲明的項目也一樣：它沒有保存的 PDF，填了表示這個項目不再要任何物件（ADR-0075）。
+- 進 `failed`、`replace_confirm` 的那一步重設保留期的起算時間（「保留 7 天」第 1 點）。
+- 勾了聲明、`stored_at` 是空的不能變成 `matched`、`replace_confirm`（「同一篇的第二份 PDF」第 1 點）；沒勾聲明的不能
+  變成 `duplicate`、`replace_confirm`（同一點「沒勾聲明的項目不走這一節」）。
+
+讀過、沒有放進表的三種（之後的 Story 需要時，用同樣的「日期＋補」寫依據再加）：
+
+- `needs_manual` 存檔時對到一篇已經有 PDF 的論文（→ `duplicate`／`replace_confirm`）：不需要。手填的書目是一筆新的、
+  只有本人看得到的書目（「辨認」第 3 點、「同一篇的第二份 PDF」第 2 點「手填的是另一筆書目」），不會已經有這位成員的
+  `pdf_file`。
+- `mismatch_confirm` 按「放在這一篇」而那一篇已經有 PDF（→ `replace_confirm`／`duplicate`）：文件沒寫。「配額的另外
+  幾個測試情境」第四列只寫了對到還沒有 PDF 的論文；留給 Story 6.5。
+- `needs_confirm` 確認後發現是論文頁上傳的另一篇（→ `mismatch_confirm`）：文件沒寫；留給 Story 6.5。
+
 ### 不加入（2026-11-13 補，UX 文件決定清單第 31、34 項）
 
 手填書目那一張有「不加入」。按了之後那一張變成「沒有加入」＋「復原」；還在那一頁時可以復原，離開之後不能復原，勾了下載聲明、已經保存的 PDF 這時要一起刪掉。UX 文件把「離開怎麼判定」留給架構，原則是不可以留下使用者找不到、刪不掉的 PDF。
