@@ -2,8 +2,8 @@
 UNIQUE、外鍵。
 
 - 降到 0027 後兩張表都不在，再升回來都在（空的）。
-- 應用程式角色：`qa_log` 只能讀、新增、刪（不能改）；`qa_usage` 只能讀、新增、改（不能刪：刪問答
-  紀錄不會讓題數歸零）。
+- 應用程式角色：`qa_log` 只能讀、新增、刪（不能改、不能 TRUNCATE）；`qa_usage` 只能讀、新增、改
+  `question_count` 一欄（不能刪、不能 TRUNCATE、不能改成員與日期：刪問答紀錄不會讓題數歸零）。
 - `qa_log`：`owner_id` NOT NULL；`retrieval_only` 與其他路由值不收；`answer` 裡的 `route` 要和
   `route` 欄一樣；範圍只收三種；問題 1 到 2000 字；`no_abstract` 是 JSON 陣列。
 - `qa_usage`：（成員, 日期）唯一；題數不能是負的；`owner_id` NOT NULL；外鍵到成員。
@@ -25,7 +25,8 @@ from tests.database import APP_ROLE, ROOT, TestDatabase, connect_admin, head_rev
 
 BIN = Path(sys.executable).parent
 TABLES = ("qa_log", "qa_usage")
-TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE")
+# 表層級的權限全部逐項核對（TRUNCATE、REFERENCES、TRIGGER 也要確定沒有，審查 A3）。
+TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 ANSWER = {"route": "answer", "segments": []}  # CHECK 只看 `route`；完整格式由應用程式驗
 
 
@@ -144,14 +145,59 @@ def test_qa_log_can_be_added_and_deleted_but_not_changed(db: TestDatabase) -> No
     assert _app(db, "SELECT count(*) FROM qa_log") == [(0,)]
 
 
+def _column_update(db: TestDatabase, relation: str) -> set[str]:
+    """應用程式角色能 UPDATE 的欄位（表層級沒有 UPDATE 時，只有逐欄給的那幾欄）。"""
+    with connect_admin(db.name) as admin:
+        columns = admin.execute(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_schema = 'public' AND table_name = %s",
+            (relation,),
+        ).fetchall()
+        return {
+            column
+            for (column,) in columns
+            if admin.execute(
+                "SELECT has_column_privilege(%s, %s, %s, 'UPDATE')", (APP_ROLE, relation, column)
+            ).fetchone()
+            == (True,)
+        }
+
+
 def test_qa_usage_can_be_counted_up_but_not_deleted(db: TestDatabase) -> None:
-    assert _granted(db, "qa_usage") == {"SELECT", "INSERT", "UPDATE"}
-    _usage(db, _member(db))
+    assert _granted(db, "qa_usage") == {"SELECT", "INSERT"}
+    assert _column_update(db, "qa_usage") == {"question_count"}
+    first, second = _member(db), _member(db, "測試乙")
+    _usage(db, first)
 
     _app(db, "UPDATE qa_usage SET question_count = question_count + 1")
+    # 加一的那一句 upsert（`repo/qa_history`）只要 `question_count` 的 UPDATE。
+    _app(
+        db,
+        "INSERT INTO qa_usage (owner_id, usage_date, question_count) VALUES (%s, %s, 1)"
+        " ON CONFLICT (owner_id, usage_date)"
+        " DO UPDATE SET question_count = qa_usage.question_count + 1",
+        first,
+        date(2026, 11, 15),
+    )
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         _app(db, "DELETE FROM qa_usage")
-    assert _app(db, "SELECT question_count FROM qa_usage") == [(2,)]
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        _app(db, "TRUNCATE qa_usage")
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        _app(db, "UPDATE qa_usage SET usage_date = usage_date + 1")
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        _app(db, "UPDATE qa_usage SET owner_id = %s", second)
+    assert _app(db, "SELECT owner_id, usage_date, question_count FROM qa_usage") == [
+        (first, date(2026, 11, 15), 3)
+    ]
+
+
+def test_qa_log_cannot_be_truncated(db: TestDatabase) -> None:
+    _log(db, _member(db))
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        _app(db, "TRUNCATE qa_log")
+    assert _app(db, "SELECT count(*) FROM qa_log") == [(1,)]
 
 
 # --- qa_log ------------------------------------------------------------------------------------
@@ -218,8 +264,24 @@ def test_qa_log_no_abstract_must_be_an_array(db: TestDatabase, no_abstract: str)
 
 
 def test_qa_log_time_has_no_default(db: TestDatabase) -> None:
+    # 不寫 `created_at` 這一欄（不是明寫 NULL：明寫 NULL 本來就不會套預設值，審查 A13）：沒有預設
+    # 值可以補，NOT NULL 擋下；資料表裡也查得到這一欄沒有預設值。
+    owner_id = _member(db)
     with pytest.raises(psycopg.errors.NotNullViolation):
-        _log(db, _member(db), created_at=None)
+        _app(
+            db,
+            "INSERT INTO qa_log (owner_id, question, scope, route, answer, no_abstract)"
+            " VALUES (%s, '假問題', 'tracked', 'answer', %s, '[]')",
+            owner_id,
+            json.dumps(ANSWER),
+        )
+    with connect_admin(db.name) as admin:
+        default = admin.execute(
+            "SELECT column_default FROM information_schema.columns"
+            " WHERE table_schema = 'public' AND table_name = 'qa_log'"
+            " AND column_name = 'created_at'"
+        ).fetchone()
+    assert default == (None,)
 
 
 # --- qa_usage ----------------------------------------------------------------------------------

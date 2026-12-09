@@ -10,8 +10,10 @@
   慣例是 uuid（不用複合主鍵，schema 體檢不用加例外）；（`owner_id`, `usage_date`）UNIQUE（加一的
   upsert 靠它，也當 `owner_id` 外鍵的索引）。日期欄不叫 `*_at`（`*_at` 一定是 timestamptz）。
 - 權限：`qa_log` 收回應用程式角色的 UPDATE（只新增、刪除；使用者刪自己的紀錄是直接刪，不複製到
-  `deleted_record`，AD-26 的例外）。`qa_usage` 收回應用程式角色的 DELETE（UPDATE 要留給加一的
-  upsert）：刪問答紀錄不會讓已經用掉的題數歸零（AD-13）。
+  `deleted_record`，AD-26 的例外）。`qa_usage` 收回應用程式角色的 DELETE：刪問答紀錄不會讓已經
+  用掉的題數歸零（AD-13）；UPDATE 縮到只有 `question_count` 一欄（加一的 upsert 只改它；成員、
+  日期改不了，審查 A3）。TRUNCATE、REFERENCES、TRIGGER 本來就沒有（0001 的預設權限只給
+  SELECT、INSERT、UPDATE、DELETE），遷移測試逐項核對。
 - 只建新表，不改任何既有的表。
 
 和 `radar/repo/qa_history.py` 的表定義一致（`alembic check` 比對）；CHECK 約束 autogenerate 不比，
@@ -81,9 +83,10 @@ def upgrade() -> None:
         sa.CheckConstraint("question_count >= 0", name="ck_qa_usage_question_count_not_negative"),
     )
 
-    # 問答紀錄只新增、刪除；題數不能被刪（刪紀錄不會讓題數歸零），加一要 UPDATE。
+    # 問答紀錄只新增、刪除；題數不能被刪（刪紀錄不會讓題數歸零），加一只改 `question_count`。
     op.execute(f"REVOKE UPDATE ON qa_log FROM {APP_ROLE}")
-    op.execute(f"REVOKE DELETE ON qa_usage FROM {APP_ROLE}")
+    op.execute(f"REVOKE UPDATE, DELETE ON qa_usage FROM {APP_ROLE}")
+    op.execute(f"GRANT UPDATE (question_count) ON qa_usage TO {APP_ROLE}")
 
 
 def downgrade() -> None:
