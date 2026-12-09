@@ -1,6 +1,7 @@
 """組裝：唯一建立 adapter 與資料庫連線的地方（AD-1）。"""
 
 import importlib.metadata
+import tempfile
 import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -339,7 +340,8 @@ class LazyObjectStore:
 class LazyJobEnqueuer:
     """第一次排入時才開佇列的連線池（最多 `max_connections` 條）；`close` 關掉。執行緒安全。
 
-    api 排入辨認工作用（Story 6.2、ADR-0078）：api 啟動時不連佇列。開失敗時下一次再試。
+    api 排入辨認工作用（Story 6.2、ADR-0078）：api 啟動時不連佇列。開失敗時下一次再試。`close` 之後
+    不再開（關機時還有收檔在跑，也不會開一個沒人關的連線池），排入丟 `RuntimeError`。
     """
 
     def __init__(self, settings: Settings, *, max_connections: int) -> None:
@@ -348,9 +350,12 @@ class LazyJobEnqueuer:
         self._lock = threading.Lock()
         self._stack: ExitStack | None = None
         self._enqueue: Enqueue | None = None
+        self._closed = False
 
     def __call__(self, job: JobSpec, ids: Mapping[str, uuid.UUID]) -> bool:
         with self._lock:
+            if self._closed:
+                raise RuntimeError("佇列的連線池已經關了")
             if self._enqueue is None:
                 stack = ExitStack()
                 try:
@@ -367,13 +372,19 @@ class LazyJobEnqueuer:
     def close(self) -> None:
         """關掉佇列的連線池（沒開過是空動作）。"""
         with self._lock:
+            self._closed = True
             stack, self._stack, self._enqueue = self._stack, None, None
         if stack is not None:
             stack.close()
 
 
+# worker 讀上傳的 PDF 時放本機暫存檔的資料夾（系統暫存資料夾底下；每次讀之前清空）。
+PDF_WORK_DIR_NAME = "radar-upload"
+
+
 def build_pdf_head_reader(config: UploadsConfig) -> Callable[[ObjectStore, str], PdfHead]:
-    """worker 讀上傳的 PDF 前幾頁的函式（子行程＋pypdf，上限來自 `config/uploads.yaml`）。
+    """worker 讀上傳的 PDF 前幾頁的函式（子行程＋pypdf，上限來自 `config/uploads.yaml`；本機暫存檔
+    放在系統暫存資料夾底下的 `PDF_WORK_DIR_NAME`，寫超過單檔上限就停）。
 
     pypdf 只在子行程裡載入；這裡只載入開子行程的 adapter。
     """
@@ -383,6 +394,8 @@ def build_pdf_head_reader(config: UploadsConfig) -> Callable[[ObjectStore, str],
         max_pages=config.read_pages,
         memory_limit_bytes=config.reader_memory_bytes,
         timeout_seconds=float(config.reader_timeout_seconds),
+        max_file_bytes=config.max_file_bytes,
+        work_dir=Path(tempfile.gettempdir()) / PDF_WORK_DIR_NAME,
     )
     return reader.read_head
 

@@ -414,7 +414,7 @@ def _start_upload_batch(_ctx: PermissionContext) -> EndpointRequest:
 @REGISTRY.case("PUT", "/api/v1/uploads/{batch_id}/items")
 def _upload_item(ctx: PermissionContext) -> EndpointRequest:
     # 不豁免：A 建一批（經 API），B 把檔案送進 A 的批次要得到和不存在一樣的 404、什麼都不寫；A 自己
-    # 送同一份請求收得下（200）。本文是執行時組出來的 PDF，檔名有金絲雀。
+    # 送同一份請求收得下（201）。本文是執行時組出來的 PDF，檔名有金絲雀。
     created = ctx.as_owner(
         "POST",
         "/api/v1/uploads",
@@ -424,5 +424,6 @@ def _upload_item(ctx: PermissionContext) -> EndpointRequest:
     return EndpointRequest(
         path_params={"batch_id": created.json()["id"]},
         content=UPLOAD_CONTENT,
-        headers={"X-Radar-Filename": UPLOAD_FILENAME},
+        headers={"X-Radar-Filename": UPLOAD_FILENAME, "Content-Type": "application/pdf"},
+        owner_status=201,
     )

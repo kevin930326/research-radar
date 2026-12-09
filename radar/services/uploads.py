@@ -31,6 +31,7 @@ from radar.domain.permissions import Action, require
 from radar.domain.storage_keys import ObjectNotFoundError, stored_pdf_key, upload_tmp_key
 from radar.domain.uploads import (
     PdfHead,
+    PdfMemoryGuard,
     PdfReadError,
     PdfReadFailure,
     UploadBatch,
@@ -139,12 +140,21 @@ def release_stored_pdf(
 # --- 刪暫存檔（Story 6.2、ADR-0078） ---------------------------------------------------------
 
 
+class UploadTmpNotDiscardedError(Exception):
+    """沒勾聲明的暫存檔讀完卻沒刪掉（物件儲存暫時出錯）：辨認工作失敗、交給工作層重試（重跑時
+    「已經讀過」那一段補刪、補記刪除時間）。訊息只有項目 ID。"""
+
+    def __init__(self, item_id: uuid.UUID) -> None:
+        super().__init__(f"暫存檔沒有刪掉：{item_id}")
+        self.item_id = item_id
+
+
 def discard_upload_tmp(object_store: ObjectStore, *, prefix: str, item_id: uuid.UUID) -> bool:
-    """刪掉 `item_id` 的暫存檔（`<前綴>tmp/<item_id>.pdf`）：**刪暫存檔的唯一入口**（架構測試：
+    """刪掉 `item_id` 的暫存檔（鍵是 `upload_tmp_key(item_id)`）：**刪暫存檔的唯一入口**（架構測試：
     `radar/` 裡只有這裡呼叫 `discard_tmp`）。刪保存的 PDF 仍然只有 `release_stored_pdf`。
 
-    刪不存在的不算錯。物件儲存出錯時只記一筆警告、回 False（暫存區由 6.6 的清理補上），不往上丟：
-    呼叫它的地方多半是在收拾另一個錯誤。
+    刪不存在的不算錯。物件儲存出錯時只記一筆警告、回 False，不往上丟：呼叫它的地方多半是在收拾
+    另一個錯誤。一定要刪掉的（沒勾聲明的讀完之後）由呼叫端看回傳值決定要不要讓工作失敗。
     """
     key = upload_tmp_key(item_id, prefix=prefix)
     error_type: str | None = None
@@ -229,12 +239,16 @@ def start_upload_batch(
 
 
 class _CheckedUploadStream:
-    """收檔的串流：邊讀邊算 SHA-256、看開頭是不是 `%PDF-`、累計大小，不合就在讀的那一刻丟
-    `UploadRejectedError`（物件儲存的寫入因此作廢）。`next_chunk` 回空的 bytes 表示讀完了。"""
+    """收檔的串流：邊讀邊算 SHA-256、看開頭是不是 `%PDF-`、累計大小（有宣告 `expected` 的，實收
+    超過或讀完時不一樣都不收），不合就在讀的那一刻丟 `UploadRejectedError`（物件儲存的寫入因此
+    作廢）。`next_chunk` 回空的 bytes 表示讀完了。"""
 
-    def __init__(self, next_chunk: Callable[[], bytes], max_bytes: int) -> None:
+    def __init__(
+        self, next_chunk: Callable[[], bytes], max_bytes: int, *, expected: int | None
+    ) -> None:
         self._next_chunk = next_chunk
         self._max_bytes = max_bytes
+        self._expected = expected
         self._buffer = bytearray()
         self._head = bytearray()
         self._sha256 = StreamingSha256()
@@ -247,10 +261,14 @@ class _CheckedUploadStream:
             self._eof = True
             if bytes(self._head) != _PDF_MAGIC:
                 raise UploadRejectedError(ErrorCode.UPLOAD_NOT_PDF)
+            if self._expected is not None and self.size != self._expected:
+                raise UploadRejectedError(ErrorCode.REQUEST_INVALID)
             return
         self.size += len(chunk)
         if self.size > self._max_bytes:
             raise UploadRejectedError(ErrorCode.UPLOAD_TOO_LARGE)
+        if self._expected is not None and self.size > self._expected:
+            raise UploadRejectedError(ErrorCode.REQUEST_INVALID)
         if len(self._head) < len(_PDF_MAGIC):
             self._head += chunk[: len(_PDF_MAGIC) - len(self._head)]
             if not _PDF_MAGIC.startswith(bytes(self._head)):
@@ -292,21 +310,25 @@ def receive_upload(
 
     1. 權限、檔名（`decode_upload_filename`）、宣告的大小、這一批看不看得到與份數，在讀內容之前
        先擋。
-    2. 項目的 ID 在這裡產生（UUIDv7），內容邊收邊檢查、串流寫到 `<前綴>tmp/<ID>.pdf`。檢查沒過、
-       斷線（`next_chunk` 丟出的例外）或寫入失敗：寫入作廢、刪掉暫存檔、不建列，原本的例外往上丟。
+    2. 項目的 ID 在這裡產生（UUIDv7），內容邊收邊檢查、串流寫到暫存區（`upload_tmp_key`）。檢查
+       沒過、有宣告大小而實收的不一樣、斷線或太久沒收到（`next_chunk` 丟出的例外）或寫入失敗：寫入
+       作廢、刪掉暫存檔、不建列，原本的例外往上丟。
     3. 一個交易：先鎖住這位上傳者，重新確認批次、份數與（勾了聲明的）配額，才寫 `upload_item`
-       （`received`）。不過就刪暫存檔、丟 `UploadRejectedError`。
+       （`received`）。不過就刪暫存檔、丟 `UploadRejectedError`。這個交易丟出例外時先另開交易查
+       這一份有沒有寫進去：確定沒有才刪暫存檔；寫進去了（提交了、只是回應沒收到）或查不到，暫存檔
+       留著（停在 `received` 的由 sweep 補排；沒有列的由 6.6 清孤兒暫存）。
     4. 交易完成之後：勾了聲明的搬到 `pdf/`、記 `stored_at`、刪暫存檔（`store_declared_upload`），
        才排入辨認工作；沒勾聲明的直接排入。這一段任何一步失敗都只記警告、停下（不排入），回收下的
        項目：停在 `received` 的由 sweep 補排、辨認工作補搬（ADR-0078 的當掉結果表）。
 
-    檔名、內容都不寫日誌。
+    檔名、內容都不寫日誌。回傳的是寫紀錄那一刻的項目（第 4 點之後記的 `stored_at` 不在裡面）。
 
     Raises:
         PermissionDeniedError: `actor` 不能上傳。
         InvalidUploadFilenameError: 檔名不收。
         UploadBatchNotFoundError: 批次不存在或是別人的。
-        UploadRejectedError: 份數、大小、不是 PDF、配額。
+        UploadRejectedError: 份數、大小、不是 PDF、配額；宣告的大小和實收的不同
+            （`request_invalid`）。
     """
     require(actor, Action.UPLOAD_PDF, actor.member_id)
     filename = decode_upload_filename(filename_header)
@@ -324,7 +346,7 @@ def receive_upload(
 
     store = setup.object_store()
     item_id = uuid.uuid7()
-    stream = _CheckedUploadStream(next_chunk, config.max_file_bytes)
+    stream = _CheckedUploadStream(next_chunk, config.max_file_bytes, expected=content_length)
     try:
         store.put_stream(
             upload_tmp_key(item_id, prefix=setup.prefix), stream, content_type=_PDF_CONTENT_TYPE
@@ -363,7 +385,10 @@ def receive_upload(
                     original_filename=filename,
                 )
     except BaseException:
-        discard_upload_tmp(store, prefix=setup.prefix, item_id=item_id)
+        if _row_surely_absent(actor, database, item_id):
+            discard_upload_tmp(store, prefix=setup.prefix, item_id=item_id)
+        else:
+            log.warning("寫紀錄的結果不明，暫存檔留著", upload_item_id=str(item_id))
         raise
     if item is None:
         discard_upload_tmp(store, prefix=setup.prefix, item_id=item_id)
@@ -379,6 +404,16 @@ def receive_upload(
     )
     _after_receive(actor, database, setup, store, item, declared=locked_batch.declared)
     return item
+
+
+def _row_surely_absent(actor: MemberViewer, database: Database, item_id: uuid.UUID) -> bool:
+    """寫紀錄的交易丟出例外之後：另開交易確認 `item_id` 沒有寫進去。查不到（資料庫也不通）當成
+    不確定、回 False。"""
+    try:
+        with database.transaction() as connection:
+            return find_upload_item(actor, connection, item_id) is None
+    except Exception:
+        return False
 
 
 def _after_receive(
@@ -397,12 +432,7 @@ def _after_receive(
     try:
         if declared:
             outcome = store_declared_upload(
-                actor,
-                database,
-                store,
-                prefix=setup.prefix,
-                owner_id=item.owner_id,
-                item_id=item.id,
+                actor, database, store, prefix=setup.prefix, item_id=item.id
             )
             if outcome is not StoreOutcome.STORED:
                 # 搬的時候項目已經放掉或過期（同時被清理）：沒有東西要辨認。
@@ -426,7 +456,7 @@ class StoreOutcome(StrEnum):
     STORED = "stored"  # 搬好了（這一次搬的，或另一邊已經搬好）
     RELEASED = "released"  # 項目已經放掉：剛複製的那一份放掉
     EXPIRED = "expired"  # 來源不在、也還沒搬好：項目標成 `expired`
-    GONE = "gone"  # 項目不存在（看不到）
+    GONE = "gone"  # 項目不存在、看不到，或不是勾了聲明的（沒有要搬的）
 
 
 def store_declared_upload(
@@ -435,19 +465,35 @@ def store_declared_upload(
     object_store: ObjectStore,
     *,
     prefix: str,
-    owner_id: uuid.UUID,
     item_id: uuid.UUID,
 ) -> StoreOutcome:
-    """勾了聲明的 PDF 從暫存區搬到保存的位置（ADR-0013「傳到一半的檔案」第 4 點）：(1) 複製（一個
-    請求）；(2) 短交易鎖住這一列重讀，還沒放掉才記 `stored_at`，已經放掉就在交易之後放掉剛複製的
-    那一份；(3) 刪暫存檔。可以重做（來源與目的地都由項目的 ID 決定）。
+    """勾了聲明的 PDF 從暫存區搬到保存的位置（ADR-0013「傳到一半的檔案」第 4 點）：
 
-    複製時來源已經不在：重讀這一列，`stored_at` 有值就當搬好了；沒有才標成 `expired`。
-    收檔（成員自己）與辨認工作的補搬（系統）都用這一個。
+    0. 短交易鎖住這一列重讀：`actor` 看不到（不存在、別人的）或不是勾了聲明的 → `GONE`；已經放掉
+       → `RELEASED`；已經搬好 → 再刪一次暫存檔、`STORED`。這三種都不複製。擁有者與聲明都從這一列
+       取，不信呼叫端。
+    1. 複製（一個請求）。
+    2. 短交易鎖住這一列重讀，還沒放掉才記 `stored_at`；已經放掉就在交易之後放掉剛複製的那一份。
+    3. 刪暫存檔。
+
+    可以重做（來源與目的地都由項目的 ID 與擁有者決定）。複製時來源已經不在：重讀這一列，已經放掉
+    就不動；`stored_at` 有值就當搬好了；都不是才標成 `expired`，並在交易之後放掉保存的位置可能有的
+    那一份（之前複製好、還沒記 `stored_at` 就當掉留下的）。收檔（成員自己）與辨認工作的補搬
+    （系統）都用這一個。
 
     Raises:
         其他物件儲存或資料庫的錯誤原樣往上丟（項目停在原來的狀態，之後再補搬）。
     """
+    with database.transaction() as connection:
+        state = find_upload_item_state(actor, connection, item_id, lock=True)
+    if state is None or not state.declared:
+        return StoreOutcome.GONE
+    if state.released_at is not None:
+        return StoreOutcome.RELEASED
+    if state.stored_at is not None:
+        discard_upload_tmp(object_store, prefix=prefix, item_id=item_id)
+        return StoreOutcome.STORED
+    owner_id = state.owner_id
     source = upload_tmp_key(item_id, prefix=prefix)
     target = stored_pdf_key(owner_id, item_id, prefix=prefix)
     missing = False
@@ -460,12 +506,15 @@ def store_declared_upload(
             state = find_upload_item_state(actor, connection, item_id, lock=True)
             if state is None:
                 return StoreOutcome.GONE
-            if state.stored_at is not None:
-                return StoreOutcome.STORED
             if state.released_at is not None:
                 return StoreOutcome.RELEASED
+            if state.stored_at is not None:
+                return StoreOutcome.STORED
             _change_status_in(connection, actor, item_id, UploadStatus.EXPIRED)
         log.info("暫存檔不在、也還沒搬好，標成過期", upload_item_id=str(item_id))
+        release_stored_pdf(
+            database, object_store, prefix=prefix, owner_id=owner_id, object_id=item_id
+        )
         return StoreOutcome.EXPIRED
 
     released = False
@@ -512,14 +561,17 @@ def identify_upload(
 ) -> None:
     """辨認工作 `identify_upload(upload_item_id)`（這一輪做到讀前幾頁）：
 
-    1. 項目不存在、已經放掉、不是 `received`／`identifying`：什麼都不做。
+    1. 項目不存在、已經放掉、不是 `received`／`identifying`：什麼都不做。之後每次改狀態都先鎖住
+       重讀，讀檔期間被別人改掉（放掉、改成別的狀態）的安靜結束、不改。
     2. 勾了聲明而 `stored_at` 是空的：先補搬（`store_declared_upload`）；來源不在而沒搬好的標成
        `expired`、結束。已經搬好的再刪一次暫存檔（收檔時刪暫存之前當掉留下的）。
     3. `received` → `identifying`。
-    4. 已經讀過（頁數有值）：沒勾聲明而暫存檔還沒刪的刪掉，結束（重試或補排時不重讀）。
+    4. 已經讀過（頁數有值）：沒勾聲明而暫存檔還沒刪的刪掉（刪不掉同樣丟例外），結束（重試或補排時
+       不重讀）。
     5. 開子行程讀前幾頁（勾了聲明讀保存的那一份、沒勾讀暫存檔）。
-       - 讀好了：存 DOI、標題、頁數；沒勾聲明的立刻刪暫存檔並記刪除時間（FR-49）。狀態留在
-         `identifying`（拿 DOI 對論文是 6.4）。
+       - 讀好了：存 DOI、標題、頁數；沒勾聲明的立刻刪暫存檔並記刪除時間（FR-49）。刪不掉就丟
+         `UploadTmpNotDiscardedError`（工作層重試，重跑走第 4 點補刪）。狀態留在 `identifying`
+         （拿 DOI 對論文是 6.4）。
        - 讀不了（損壞、超過記憶體或時間上限、輸出不對）：`identifying` → `failed`；勾了聲明的同一個
          交易先鎖住上傳者、檢查配額（「保存的 PDF」第 9 點），超過就改成 `over_quota` 並在交易之後
          放掉保存的那一份。讀檔失敗的暫存檔不刪（留給重試）。
@@ -541,9 +593,7 @@ def identify_upload(
     prefix = setup.prefix
     if state.declared:
         if state.stored_at is None:
-            outcome = store_declared_upload(
-                actor, database, store, prefix=prefix, owner_id=item.owner_id, item_id=item_id
-            )
+            outcome = store_declared_upload(actor, database, store, prefix=prefix, item_id=item_id)
             if outcome is not StoreOutcome.STORED:
                 log.info("辨認：補搬沒成", upload_item_id=str(item_id), outcome=outcome.value)
                 return
@@ -551,8 +601,11 @@ def identify_upload(
             discard_upload_tmp(store, prefix=prefix, item_id=item_id)
     if state.status is UploadStatus.RECEIVED:
         with database.transaction() as connection:
-            changed = _change_status_in(connection, actor, item_id, UploadStatus.IDENTIFYING)
+            changed = _change_if_still(
+                connection, actor, item_id, {UploadStatus.RECEIVED}, UploadStatus.IDENTIFYING
+            )
         if changed is None:
+            log.info("辨認：項目已經被改掉，不做", upload_item_id=str(item_id))
             return
     if item.page_count is not None:
         if not state.declared and item.tmp_deleted_at is None:
@@ -566,6 +619,7 @@ def identify_upload(
         else upload_tmp_key(item_id, prefix=prefix)
     )
     failure: PdfReadFailure | None = None
+    detail: PdfMemoryGuard | None = None
     head: PdfHead | None = None
     try:
         head = setup.read_head(store, key)
@@ -575,15 +629,27 @@ def identify_upload(
             return
         failure = PdfReadFailure.UNREADABLE
     except PdfReadError as exc:
-        failure = exc.reason
+        failure, detail = exc.reason, exc.detail
     if head is None:
         assert failure is not None
-        _fail_reading(database, actor, setup, item, declared=state.declared, reason=failure)
+        _fail_reading(
+            database, actor, setup, item, declared=state.declared, reason=failure, detail=detail
+        )
         return
     with database.transaction() as connection:
-        update_upload_item_reading(
-            connection, item_id, doi=head.doi, title=head.title, page_count=head.page_count
+        current = find_upload_item_state(actor, connection, item_id, lock=True)
+        written = (
+            current is not None
+            and current.released_at is None
+            and current.status is UploadStatus.IDENTIFYING
+            and update_upload_item_reading(
+                connection, item_id, doi=head.doi, title=head.title, page_count=head.page_count
+            )
         )
+    if not written:
+        # 讀檔期間被放掉、改成別的狀態（或另一次已經寫好）：不動；暫存檔由 6.6 的清理收拾。
+        log.info("辨認：讀好了，但項目已經被改掉，不寫", upload_item_id=str(item_id))
+        return
     log.info(
         "辨認：讀好了",
         upload_item_id=str(item_id),
@@ -598,19 +664,45 @@ def identify_upload(
 def _discard_undeclared_tmp(
     database: Database, store: ObjectStore, *, prefix: str, item_id: uuid.UUID
 ) -> None:
-    """沒勾聲明的暫存檔：刪掉、刪成功才記刪除時間（ADR-0013「三道防線」第 1 道、FR-49）。"""
+    """沒勾聲明的暫存檔：刪掉、刪成功才記刪除時間（ADR-0013「三道防線」第 1 道、FR-49）。
+
+    Raises:
+        UploadTmpNotDiscardedError: 刪不掉（工作層重試）。
+    """
     if not discard_upload_tmp(store, prefix=prefix, item_id=item_id):
-        return
+        raise UploadTmpNotDiscardedError(item_id)
     with database.transaction() as connection:
         update_upload_item_tmp_deleted(connection, item_id)
     log.info("沒勾聲明的暫存檔已刪除", upload_item_id=str(item_id))
 
 
+def _change_if_still(
+    connection: DbConnection,
+    actor: Viewer,
+    item_id: uuid.UUID,
+    expected: set[UploadStatus],
+    target: UploadStatus,
+) -> UploadItemState | None:
+    """在呼叫端的交易裡鎖住重讀：還在 `expected` 的狀態、還沒放掉才改成 `target`；否則回 None、
+    不改（讀檔期間被別人改掉的，安靜結束）。"""
+    state = find_upload_item_state(actor, connection, item_id, lock=True)
+    if state is None or state.released_at is not None or state.status not in expected:
+        return None
+    changed = update_upload_item_status(connection, state, target)
+    if changed is None:
+        raise UploadItemChangedError
+    return changed
+
+
 def _expire_unread(database: Database, actor: SystemViewer, item_id: uuid.UUID) -> None:
-    """沒勾聲明、暫存檔已經不在（還沒讀就被清了）：`identifying` → `expired`。"""
+    """沒勾聲明、暫存檔已經不在（還沒讀就被清了）：`identifying` → `expired`（已經被改掉的
+    不動）。"""
     with database.transaction() as connection:
-        _change_status_in(connection, actor, item_id, UploadStatus.EXPIRED)
-    log.info("辨認：暫存檔已經不在，標成過期", upload_item_id=str(item_id))
+        changed = _change_if_still(
+            connection, actor, item_id, {UploadStatus.IDENTIFYING}, UploadStatus.EXPIRED
+        )
+    if changed is not None:
+        log.info("辨認：暫存檔已經不在，標成過期", upload_item_id=str(item_id))
 
 
 def _fail_reading(
@@ -621,9 +713,10 @@ def _fail_reading(
     *,
     declared: bool,
     reason: PdfReadFailure,
+    detail: PdfMemoryGuard | None,
 ) -> None:
     """讀不了：`failed`；勾了聲明的先檢查配額（第 9 點），超過改 `over_quota` 並放掉保存的
-    那一份。"""
+    那一份。讀檔期間項目被別人改掉（不是 `identifying` 或已經放掉）的不動。"""
     target = UploadStatus.FAILED
     with database.transaction() as connection:
         if declared:
@@ -631,11 +724,12 @@ def _fail_reading(
             usage = count_upload_quota(actor, connection, owner_id=item.owner_id)
             if not counted_quota_allows(usage, item.size_bytes, setup.config):
                 target = UploadStatus.OVER_QUOTA
-        changed = _change_status_in(connection, actor, item.id, target)
+        changed = _change_if_still(connection, actor, item.id, {UploadStatus.IDENTIFYING}, target)
     log.info(
         "辨認：讀不了",
         upload_item_id=str(item.id),
         reason=reason.value,
+        detail=detail.value if detail is not None else None,
         status=target.value if changed is not None else None,
     )
     if changed is not None and target is UploadStatus.OVER_QUOTA:

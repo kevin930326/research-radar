@@ -128,6 +128,12 @@ class EndpointRequest:
     # `headers` 是這個端點要的標頭（例如原始檔名），兩位成員送的一樣。
     content: bytes | None = None
     headers: Mapping[str, str] = field(default_factory=dict)
+    # 成員 A 自己送這一份要拿到的狀態碼（剛好這個值）：讀取是 200；收檔的 PUT 建一筆新的，是 201。
+    owner_status: int = 200
+
+    def __post_init__(self) -> None:
+        if self.content is not None and self.body is not None:
+            raise ValueError("content 與 body 只能給一個")
 
 
 @dataclass(frozen=True)
@@ -553,13 +559,14 @@ def snapshot_is_well_formed(value: object) -> bool:
     return True
 
 
-def assert_visible_to_owner(response: Response) -> None:
-    """對照的預期：成員 A 自己打同一筆資料，200 且有內容（清單的話 `items` 不是空的）。
+def assert_visible_to_owner(response: Response, *, status: int = 200) -> None:
+    """對照的預期：成員 A 自己打同一筆資料，剛好 `status`（預設 200）且有內容（清單的話 `items`
+    不是空的）。
 
     Raises:
         AssertionError: 拿不到（路徑打錯、資料沒建成、權限寫錯把主人也擋掉）。
     """
-    assert response.status_code == 200, (
+    assert response.status_code == status, (
         f"對照失敗：成員 A 自己也拿不到（{response.status_code}），換人測試的 404 不能當證據："
         f"{response.text}"
     )
@@ -590,7 +597,7 @@ def run_cross_member_case(case: EndpointCase, ctx: PermissionContext) -> None:
     )
     owner = ctx.send(ctx.owner, case.endpoint, request)
     assert_reached(owner, case.endpoint, "對照（成員 A）")
-    assert_visible_to_owner(owner.response)
+    assert_visible_to_owner(owner.response, status=request.owner_status)
 
 
 def request_log_records(logs: str, request_id: str) -> list[dict[str, Any]]:

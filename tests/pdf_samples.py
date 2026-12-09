@@ -4,7 +4,7 @@
 - `memory_bomb_pdf`：一頁的內容由好幾個壓縮過的內容串流組成，每個解壓後約 60 MB 的空白（pypdf
   單一串流的解壓上限是 75 MB，所以每個都會解開），讀第一頁的文字時要先把它們接起來，實際用到的
   記憶體遠超過 200 MB。壓縮後只有幾百 KB。
-- `slow_pdf`：一頁有很多文字運算子，抽文字要好幾秒（逾時的測試用很短的時間上限）。
+- `slow_pdf`：好幾頁、每頁有很多文字運算子，全部抽完要十幾秒（逾時的測試用很短的時間上限）。
 - `broken_pdf`：開頭是 `%PDF-`，後面不是 PDF。
 """
 
@@ -84,13 +84,18 @@ def make_pdf(
     return _assemble(objects, root=1, info=info)
 
 
-def memory_bomb_pdf(*, streams: int = 6, stream_bytes: int = 60_000_000) -> bytes:
-    return make_pdf([], contents=[[b" " * stream_bytes for _ in range(streams)]])
+def memory_bomb_pdf(*, text_bytes: int = 70_000_000) -> bytes:
+    """壓縮後幾十 KB、一頁裡一個解開來 70 MB 的字串：抽文字時記憶體一路長到超過 1 GB（沒有上限時要
+    讀十秒左右）。解開後的大小故意低於 pypdf 自己的單一串流上限（75 MB），不然 pypdf 會先丟它自己的
+    錯誤（變成「讀不了」），和看門的執行緒搶先後。"""
+    return make_pdf([], contents=[[b"BT /F1 12 Tf (" + b"A" * text_bytes + b") Tj ET"]])
 
 
-def slow_pdf(*, repeats: int = 400_000) -> bytes:
+def slow_pdf(*, pages: int = 10, repeats: int = 50_000) -> bytes:
+    """`pages` 頁、每頁 `repeats` 個文字運算子：一頁抽文字要一秒多（記憶體遠低於上限），讀十頁要
+    十幾秒。"""
     line = b"BT /F1 12 Tf 72 720 Td (slow text for the timeout test) Tj ET\n"
-    return make_pdf([], contents=[[line * repeats]])
+    return make_pdf([], contents=[[line * repeats] for _ in range(pages)])
 
 
 def broken_pdf() -> bytes:

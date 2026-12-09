@@ -15,6 +15,7 @@
 """
 
 import json
+import re
 import unicodedata
 import uuid
 from collections.abc import Mapping
@@ -318,6 +319,8 @@ class UploadsConfig(BaseModel):
     read_pages: int = Field(ge=1, le=20, strict=True)
     reader_memory_mib: int = Field(ge=64, le=4096, strict=True)
     reader_timeout_seconds: int = Field(ge=1, le=600, strict=True)
+    max_concurrent_uploads: int = Field(ge=1, le=16, strict=True)
+    receive_idle_seconds: int = Field(ge=1, le=600, strict=True)
 
     @property
     def max_file_bytes(self) -> int:
@@ -368,28 +371,37 @@ class InvalidUploadFilenameError(ValueError):
         super().__init__("原始檔名不收")
 
 
+# 百分比編碼裡不合規的 `%`：後面不是兩個十六進位字元（`unquote` 會把它原樣留著）。
+_BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
+# 只有點的檔名（`.`、`..`）：之後下載時當檔名會變成目前或上一層的資料夾。
+_DOT_NAMES: Final = frozenset({".", ".."})
+
+
 def decode_upload_filename(header: str) -> str:
     """`X-Radar-Filename` 的值 → 原始檔名（當使用者輸入驗證）。
 
-    標頭只收 ASCII、最多 `MAX_FILENAME_HEADER_LENGTH` 個字元；百分比解碼要是合法的 UTF-8；解碼後
-    轉成 NFC、去頭尾空白，要有 1～`MAX_FILENAME_LENGTH` 個字元，不含控制字元、看不見的格式字元
-    （`member_text_characters` 的共用清單）與路徑分隔字元（`/`、`\\`）。
+    標頭只收 ASCII、最多 `MAX_FILENAME_HEADER_LENGTH` 個字元，每個 `%` 後面都是兩個十六進位字元；
+    百分比解碼要是合法的 UTF-8；解碼後轉成 NFC，整串（含頭尾）不含控制字元、看不見的格式字元
+    （`member_text_characters` 的共用清單）與路徑分隔字元（`/`、`\\`）；去掉頭尾空白後要有
+    1～`MAX_FILENAME_LENGTH` 個字元，不能只有點（`.`、`..`）。
 
     Raises:
         InvalidUploadFilenameError: 上面任何一項不成立。
     """
     if not isinstance(header, str) or len(header) > MAX_FILENAME_HEADER_LENGTH:
         raise InvalidUploadFilenameError
-    if not header.isascii():
+    if not header.isascii() or _BAD_PERCENT.search(header):
         raise InvalidUploadFilenameError
     try:
         name = unquote(header, encoding="utf-8", errors="strict")
     except UnicodeDecodeError:
         raise InvalidUploadFilenameError from None
-    name = unicodedata.normalize("NFC", name).strip()
-    if not name or len(name) > MAX_FILENAME_LENGTH or looks_blank(name):
-        raise InvalidUploadFilenameError
+    name = unicodedata.normalize("NFC", name)
+    # 先看整串再去頭尾空白：`strip` 會把頭尾的換行等控制字元默默去掉。
     if any(char in "/\\" or is_rejected_character(char) for char in name):
+        raise InvalidUploadFilenameError
+    name = name.strip()
+    if not name or len(name) > MAX_FILENAME_LENGTH or looks_blank(name) or name in _DOT_NAMES:
         raise InvalidUploadFilenameError
     return name
 
@@ -399,9 +411,14 @@ MAX_READ_TITLE_LENGTH: Final = 500
 MAX_READ_PAGE_COUNT: Final = 100_000
 MAX_READ_DOI_LENGTH: Final = 300
 # 讀 PDF 的子行程的結束碼（`adapters/pdf/child.py` 用、`adapters/pdf` 認）：0 是讀好了。
+# 記憶體分三種：配置的那一刻被位址空間上限擋下（`MemoryError`，只有 Linux）、看門的執行緒取樣看到
+# 超過、設不了位址空間的上限（Linux 上不讀）。父行程前兩種都對到 `memory_limit`，細分的原因放在
+# `PdfReadError.detail`。
 READER_EXIT_USAGE: Final = 2
 READER_EXIT_UNREADABLE: Final = 3
 READER_EXIT_MEMORY: Final = 4
+READER_EXIT_MEMORY_SAMPLED: Final = 5
+READER_EXIT_LIMIT_UNAVAILABLE: Final = 6
 # 子行程的輸出最多讀幾個位元組（JSON；標題 500 字元的 UTF-8 加上跳脫也放得下）。
 MAX_READ_OUTPUT_BYTES: Final = 16 * 1024
 
@@ -409,18 +426,29 @@ MAX_READ_OUTPUT_BYTES: Final = 16 * 1024
 class PdfReadFailure(StrEnum):
     """讀 PDF 失敗的原因（只寫日誌；項目一律變成 `failed`）。"""
 
-    UNREADABLE = "unreadable"  # 損壞、加密、不是 PDF、子行程自己出錯
+    UNREADABLE = "unreadable"  # 損壞、加密、不是 PDF、子行程自己出錯、本機檔超過單檔上限
     MEMORY_LIMIT = "memory_limit"  # 超過子行程的記憶體上限
+    MEMORY_LIMIT_UNAVAILABLE = "memory_limit_unavailable"  # Linux：設不了位址空間的上限，不讀
     TIME_LIMIT = "time_limit"  # 超過子行程的時間上限（整個行程群組被結束）
-    OUTPUT_INVALID = "output_invalid"  # 子行程的輸出不是約定的形狀（當使用者輸入驗證沒過）
+    OUTPUT_INVALID = "output_invalid"  # 子行程的輸出不是約定的形狀，或超過長度上限
+
+
+class PdfMemoryGuard(StrEnum):
+    """`memory_limit` 是哪一道擋下的（`PdfReadError.detail`，寫進日誌）。"""
+
+    ADDRESS_SPACE = "address_space"  # Linux 的位址空間上限：配置的那一刻失敗
+    SAMPLED = "sampled"  # 看門的執行緒取樣看到實際用到的記憶體超過
+    KILLED = "killed"  # 被 SIGKILL 結束、不是父行程送的（容器的 OOM killer）
 
 
 class PdfReadError(Exception):
-    """讀 PDF 失敗。訊息只有原因代碼，不帶 PDF 的任何內容。"""
+    """讀 PDF 失敗。訊息只有原因代碼，不帶 PDF 的任何內容。`detail` 是細分的原因（目前只有
+    `memory_limit` 用：哪一道擋下的）。"""
 
-    def __init__(self, reason: PdfReadFailure) -> None:
+    def __init__(self, reason: PdfReadFailure, detail: PdfMemoryGuard | None = None) -> None:
         super().__init__(f"讀 PDF 失敗（{reason.value}）")
         self.reason = reason
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -436,6 +464,14 @@ class PdfHead:
 _HEAD_KEYS: Final = frozenset({"doi", "title", "page_count"})
 
 
+def _encodes(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def parse_pdf_head(payload: bytes) -> PdfHead:
     """子行程的輸出 → `PdfHead`（當使用者輸入驗證：長度、型別、頁數範圍）。
 
@@ -445,15 +481,18 @@ def parse_pdf_head(payload: bytes) -> PdfHead:
       的字串。
     - `doi`：null，或最多 `MAX_READ_DOI_LENGTH` 個字元的字串；用 `normalize_doi` 正規化，看不懂的
       當成沒有（規則式比對本來就可能抓到不是 DOI 的字）。
+    - 字串都要編得成 UTF-8（JSON 的 `\\uD800` 這種跳脫會解出落單的代理字元，資料庫存不進去）。
 
     Raises:
-        PdfReadError: 原因 `output_invalid`（超過長度、不是 JSON、型別或範圍不對、多鍵或少鍵）。
+        PdfReadError: 原因 `output_invalid`（超過長度、不是 JSON、數字位數超過 Python 的上限、型別
+            或範圍不對、多鍵或少鍵、字串編不成 UTF-8）。
     """
     if not isinstance(payload, bytes) or len(payload) > MAX_READ_OUTPUT_BYTES:
         raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
     try:
         value = json.loads(payload.decode("utf-8"))
-    except UnicodeDecodeError, json.JSONDecodeError, RecursionError:
+    except ValueError, RecursionError:
+        # ValueError 含 UnicodeDecodeError、JSONDecodeError 與超長整數（超過 4300 位）。
         raise PdfReadError(PdfReadFailure.OUTPUT_INVALID) from None
     if not isinstance(value, dict) or set(value) != _HEAD_KEYS:
         raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
@@ -474,6 +513,8 @@ def parse_pdf_head(payload: bytes) -> PdfHead:
         raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
     raw_doi = value["doi"]
     if raw_doi is not None and (not isinstance(raw_doi, str) or len(raw_doi) > MAX_READ_DOI_LENGTH):
+        raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
+    if not all(_encodes(text) for text in (title, raw_doi) if text is not None):
         raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
     doi: str | None = None
     if raw_doi is not None:

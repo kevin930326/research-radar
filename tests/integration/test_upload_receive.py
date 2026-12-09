@@ -14,13 +14,18 @@ PostgreSQL 與假的物件儲存：
 資料全是測試自己編的。
 """
 
+import hashlib
 import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from io import Reader
 
 import pytest
+from sqlalchemy import Connection
+from structlog.testing import capture_logs
 
 from radar.adapters.fake import FakeObjectStore
 from radar.domain.errors import ErrorCode
@@ -45,6 +50,7 @@ from radar.services.uploads import (
     IdentifySetup,
     InvalidUploadBatchError,
     UploadBatchNotFoundError,
+    UploadReceiveSetup,
     UploadRejectedError,
     change_upload_item_status,
     identify_upload,
@@ -108,6 +114,7 @@ def test_undeclared_upload_waits_in_tmp_and_is_enqueued(
 
     assert item.status is S.RECEIVED
     assert item.size_bytes == len(SMALL)
+    assert item.sha256 == hashlib.sha256(SMALL).hexdigest()
     assert item.original_filename == "paper.pdf"
     assert store.objects == {tmp_key(item.id): SMALL}
     assert store.copies == []
@@ -175,6 +182,18 @@ def test_oversized_upload_stops_reading_at_the_limit(
     assert len(store.discards) == 1
 
 
+def test_one_byte_over_in_odd_chunks_is_too_large(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    store, enqueued = FakeObjectStore(), Enqueued()
+    made = batch(database, alice, declared=False)
+    chunks = Chunks(pdf_bytes(CONFIG.max_file_bytes + 1), size=1_000_003)
+    with pytest.raises(UploadRejectedError) as caught:
+        receive(database, setup_for(store, enqueued), alice, made.id, chunks)
+    assert caught.value.code is ErrorCode.UPLOAD_TOO_LARGE
+    _assert_nothing_kept(db, store, enqueued)
+
+
 def test_declared_length_over_the_limit_is_rejected_before_reading(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
@@ -199,6 +218,9 @@ def test_exactly_the_limit_is_accepted_in_bounded_pieces(
     database: Database, alice: MemberViewer
 ) -> None:
     sizes: list[int] = []
+    leads: list[int] = []
+    data = pdf_bytes(CONFIG.max_file_bytes)
+    chunks = Chunks(data, size=PIECE)
 
     class RecordingStore(FakeObjectStore):
         def put_stream(self, key: str, stream: Reader[bytes], *, content_type: str) -> None:
@@ -206,19 +228,33 @@ def test_exactly_the_limit_is_accepted_in_bounded_pieces(
                 def read(self, size: int = -1, /) -> bytes:
                     piece = stream.read(size)
                     sizes.append(len(piece))
+                    # 從瀏覽器那一側讀進來、還沒交給物件儲存的量（api 記憶體裡最多放多少）。
+                    leads.append(min(chunks.pulls * PIECE, len(data)) - sum(sizes))
                     return piece
 
             super().put_stream(key, Recorded(), content_type=content_type)
 
     store, enqueued = RecordingStore(), Enqueued()
     made = batch(database, alice, declared=False)
-    data = pdf_bytes(CONFIG.max_file_bytes)
 
-    item = receive(database, setup_for(store, enqueued), alice, made.id, Chunks(data, size=PIECE))
+    item = receive(database, setup_for(store, enqueued), alice, made.id, chunks)
 
     assert item.size_bytes == CONFIG.max_file_bytes
+    assert item.sha256 == hashlib.sha256(data).hexdigest()
     assert sum(sizes) == CONFIG.max_file_bytes
     assert max(sizes) <= PIECE
+    # 邊讀邊寫：不會整份先讀進記憶體。
+    assert max(leads) <= PIECE
+
+
+def test_tiny_chunks_are_accepted(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    store, enqueued = FakeObjectStore(), Enqueued()
+    made = batch(database, alice, declared=False)
+    item = receive(database, setup_for(store, enqueued), alice, made.id, Chunks(SMALL, size=1))
+    assert store.objects == {tmp_key(item.id): SMALL}
+    assert item_row(db, item.id)["size_bytes"] == len(SMALL)
 
 
 @pytest.mark.parametrize(
@@ -237,33 +273,73 @@ def test_non_pdf_is_rejected_without_a_row_or_tmp(
 
 
 def test_wrong_header_is_rejected_on_the_first_bytes(
-    database: Database, alice: MemberViewer
+    db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
     store, enqueued = FakeObjectStore(), Enqueued()
     made = batch(database, alice, declared=False)
     chunks = Chunks(b"GIF89a" + b"0" * (5 * PIECE))
-    with pytest.raises(UploadRejectedError):
+    with pytest.raises(UploadRejectedError) as caught:
         receive(database, setup_for(store, enqueued), alice, made.id, chunks)
+    assert caught.value.code is ErrorCode.UPLOAD_NOT_PDF
     assert chunks.pulls == 1
+    _assert_nothing_kept(db, store, enqueued)
+
+
+@pytest.mark.parametrize("declared_length", [len(SMALL) - 1, len(SMALL) + 1])
+def test_declared_length_must_match_what_arrives(
+    db: TestDatabase, database: Database, alice: MemberViewer, declared_length: int
+) -> None:
+    store, enqueued = FakeObjectStore(), Enqueued()
+    made = batch(database, alice, declared=True)
+    chunks = Chunks(SMALL)
+    with pytest.raises(UploadRejectedError) as caught:
+        receive(
+            database, setup_for(store, enqueued), alice, made.id, chunks, length=declared_length
+        )
+    assert caught.value.code is ErrorCode.REQUEST_INVALID
+    _assert_nothing_kept(db, store, enqueued)
+    assert len(store.discards) == 1
+
+
+def test_matching_declared_length_is_accepted(database: Database, alice: MemberViewer) -> None:
+    store, enqueued = FakeObjectStore(), Enqueued()
+    made = batch(database, alice, declared=False)
+    item = receive(
+        database, setup_for(store, enqueued), alice, made.id, Chunks(SMALL), length=len(SMALL)
+    )
+    assert item.size_bytes == len(SMALL)
 
 
 class _DisconnectedError(Exception):
     """模擬瀏覽器中途離開（api 那一側是 starlette 的 ClientDisconnect）。"""
 
 
-def test_disconnect_midway_leaves_nothing(
-    db: TestDatabase, database: Database, alice: MemberViewer
+class _KilledError(BaseException):
+    """模擬請求被取消（不是一般的 Exception）。"""
+
+
+@pytest.mark.parametrize(
+    ("at", "error"),
+    [(0, _DisconnectedError), (5, _DisconnectedError), (5, _KilledError)],
+    ids=["first-chunk", "midway", "midway-base-exception"],
+)
+def test_disconnect_leaves_nothing(
+    db: TestDatabase,
+    database: Database,
+    alice: MemberViewer,
+    at: int,
+    error: type[BaseException],
 ) -> None:
     store, enqueued = FakeObjectStore(), Enqueued()
     made = batch(database, alice, declared=True)
     chunks = Chunks(pdf_bytes(2 * MIB))
 
     def broken() -> bytes:
-        if chunks.pulls == 5:
-            raise _DisconnectedError
+        if chunks.pulls == at:
+            raise error
         return chunks()
 
-    with pytest.raises(_DisconnectedError):
+    with pytest.raises(error):
         receive(database, setup_for(store, enqueued), alice, made.id, broken)
     _assert_nothing_kept(db, store, enqueued)
     assert len(store.discards) == 1
@@ -329,6 +405,26 @@ def test_batch_file_count_is_capped(database: Database, alice: MemberViewer) -> 
     assert caught.value.code is ErrorCode.UPLOAD_TOO_MANY_FILES
 
 
+def test_batch_at_the_file_count_cap_is_accepted(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    made = start_upload_batch(
+        alice,
+        database,
+        CONFIG,
+        declared=False,
+        share_out_of_scope=True,
+        file_count=CONFIG.max_files_per_batch,
+    )
+    assert (made.declared, made.share_out_of_scope) == (False, True)
+    rows = app_sql(
+        db, "SELECT owner_id, declared, share_out_of_scope FROM upload_batch WHERE id = %s", made.id
+    )
+    assert [(uuid.UUID(str(owner)), declared, share) for owner, declared, share in rows] == [
+        (alice.member_id, False, True)
+    ]
+
+
 @pytest.mark.parametrize(("declared", "share", "count"), [(True, True, 1), (False, False, 0)])
 def test_invalid_batches_are_rejected(
     database: Database, alice: MemberViewer, declared: bool, share: bool, count: int
@@ -352,10 +448,32 @@ def test_a_full_batch_takes_no_more_files(
     made = batch(database, alice, declared=False, files=2)
     for _ in range(2):
         receive(database, setup_for(store, enqueued, config), alice, made.id, Chunks(SMALL))
+    kept = dict(store.objects)
+    chunks = Chunks(SMALL)
     with pytest.raises(UploadRejectedError) as caught:
-        receive(database, setup_for(store, enqueued, config), alice, made.id, Chunks(SMALL))
+        receive(database, setup_for(store, enqueued, config), alice, made.id, chunks)
     assert caught.value.code is ErrorCode.UPLOAD_TOO_MANY_FILES
+    assert chunks.pulls == 0  # 讀內容之前就擋
     assert item_count(db) == 2
+    assert store.objects == kept
+    assert len(enqueued.calls) == 2
+
+
+def test_a_batch_filled_at_once_takes_only_the_cap(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 沒勾聲明（不查配額）、三份同時送進只收兩份的批次：寫紀錄時鎖住重數，只收兩份。
+    config = CONFIG.model_copy(update={"max_files_per_batch": 2})
+    store, enqueued = FakeObjectStore(), Enqueued()
+    made = batch(database, alice, declared=False, files=2)
+    accepted, rejected = _at_once(
+        database, alice, setup_for(store, enqueued, config), made.id, SMALL, size=PIECE
+    )
+    assert len(accepted) == 2
+    assert rejected == [ErrorCode.UPLOAD_TOO_MANY_FILES]
+    assert item_count(db) == 2
+    assert set(store.objects) == {tmp_key(item) for item in accepted}
+    assert sorted(enqueued.items) == sorted(accepted)
 
 
 # --- 配額（ADR-0013「一次傳多份的測試情境」前四列、「配額的另外幾個測試情境」通用檢查）
@@ -380,12 +498,16 @@ def test_quota_rows_one_to_three(db: TestDatabase, database: Database, alice: Me
     assert item_count(db) == 3  # 先前那一份＋收下的兩份
 
 
-def _three_at_once(
-    database: Database, alice: MemberViewer, setup_store: FakeObjectStore, enqueued: Enqueued
+def _at_once(
+    database: Database,
+    alice: MemberViewer,
+    setup: UploadReceiveSetup,
+    batch_id: uuid.UUID,
+    data: bytes,
+    *,
+    size: int,
 ) -> tuple[list[uuid.UUID], list[ErrorCode]]:
     """三份同時送出：三份都讀完內容才一起進寫紀錄的那一步（`Barrier`），收下的與被拒的。"""
-    made = batch(database, alice, declared=True)
-    setup = setup_for(setup_store, enqueued)
     barrier = threading.Barrier(3)
     accepted: list[uuid.UUID] = []
     rejected: list[ErrorCode] = []
@@ -396,8 +518,8 @@ def _three_at_once(
 
     def one() -> None:
         try:
-            chunks = Chunks(THIRTY, size=MIB, before_end=all_read)
-            accepted.append(receive(database, setup, alice, made.id, chunks).id)
+            chunks = Chunks(data, size=size, before_end=all_read)
+            accepted.append(receive(database, setup, alice, batch_id, chunks).id)
         except UploadRejectedError as exc:
             rejected.append(exc.code)
         except BaseException as exc:
@@ -408,8 +530,17 @@ def _three_at_once(
         thread.start()
     for thread in threads:
         thread.join(timeout=120)
+    assert not any(thread.is_alive() for thread in threads)
     assert errors == []
+    assert len(accepted) + len(rejected) == 3
     return accepted, rejected
+
+
+def _three_at_once(
+    database: Database, alice: MemberViewer, setup_store: FakeObjectStore, enqueued: Enqueued
+) -> tuple[list[uuid.UUID], list[ErrorCode]]:
+    made = batch(database, alice, declared=True)
+    return _at_once(database, alice, setup_for(setup_store, enqueued), made.id, THIRTY, size=MIB)
 
 
 def test_three_at_once_with_identification_paused_accepts_two(
@@ -423,7 +554,20 @@ def test_three_at_once_with_identification_paused_accepts_two(
     assert len(accepted) == 2
     assert rejected == [ErrorCode.UPLOAD_QUOTA_EXCEEDED]
     assert item_count(db) == 3
-    assert {key for key in store.objects if "/tmp/" in f"/{key}"} == set()
+    assert set(store.objects) == {stored_key(alice, item) for item in accepted}
+    assert sorted(enqueued.items) == sorted(accepted)
+    assert len(store.discards) == 3  # 兩份搬完刪暫存、被拒的那份刪暫存
+
+
+def test_quota_is_per_member(
+    db: TestDatabase, database: Database, alice: MemberViewer, bob: MemberViewer
+) -> None:
+    counted_item(database, bob, mib=1550)  # 別人的配額滿了
+    store, enqueued = FakeObjectStore(), Enqueued()
+    made = batch(database, alice, declared=True)
+    item = receive(database, setup_for(store, enqueued), alice, made.id, Chunks(THIRTY, size=MIB))
+    assert item.status is S.RECEIVED
+    assert stored_key(alice, item.id) in store.objects
 
 
 def test_undeclared_uploads_skip_the_quota(
@@ -454,11 +598,23 @@ def test_quota_invariant_holds_while_identification_runs(
 
     identify = IdentifySetup(config=CONFIG, object_store=store, read_head=unreadable, prefix=PREFIX)
     violations: list[QuotaUsage] = []
+    watch_errors: list[BaseException] = []
+    samples = 0
     stop = threading.Event()
 
     def watch() -> None:
+        nonlocal samples
+        try:
+            _watch()
+        except BaseException as exc:
+            watch_errors.append(exc)
+
+    def _watch() -> None:
+        nonlocal samples
         while not stop.is_set():
             usage = _usage(database, alice)
+            samples += 1
+            stop.wait(0.001)  # 讓出一下，不要整個佔住連線池
             if (
                 usage.counted + usage.pending > CONFIG.quota_bytes + CONFIG.grace_bytes
                 or usage.counted > CONFIG.quota_bytes
@@ -479,13 +635,19 @@ def test_quota_invariant_holds_while_identification_runs(
         stop.set()
         watcher.join(timeout=30)
 
+    assert not watcher.is_alive()
+    assert watch_errors == []
+    assert samples > 0
     assert violations == []
+    # 收下兩份；辨認跑得快、第一份已經變 over_quota（放掉、不再佔「等著的」）時第三份也收得下。
+    assert len(accepted) in (2, 3)
     final = _usage(database, alice)
     assert final.counted <= CONFIG.quota_bytes
     assert final.counted + final.pending <= CONFIG.quota_bytes + CONFIG.grace_bytes
     statuses = sorted(item_row(db, item)["status"] for item in accepted)
-    # 每一份最後不是 failed（放得下）就是 over_quota（放不下、保存的那一份已經刪掉）。
-    assert set(statuses) <= {"failed", "over_quota"}
+    # 先前的 1480 MiB 已經算進配額，再加 30 MiB 就超過：讀不了的每一份都是 over_quota（保存的那一份
+    # 已經刪掉），不會有一份 failed 算進配額。
+    assert set(statuses) == {"over_quota"}
     for item in accepted:
         if item_row(db, item)["status"] == "over_quota":
             assert stored_key(alice, item) not in store.objects
@@ -541,6 +703,7 @@ def _sweep_and_identify(database: Database, store: FakeObjectStore) -> list[uuid
     setup = IdentifySetup(config=CONFIG, object_store=store, read_head=read, prefix=PREFIX)
     for item_id in enqueued.items:
         identify_upload(SystemViewer(), database, setup, item_id)
+    assert len(reader_calls) == len(enqueued.items)
     return enqueued.items
 
 
@@ -624,3 +787,132 @@ def test_item_released_while_storing_does_not_get_stored_at(
     assert store.objects == {}
     assert store.deletes == [stored_key(alice, item.id)]
     assert enqueued.calls == []
+
+
+def test_undeclared_crash_before_enqueue_is_recovered_by_sweep(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    store = FakeObjectStore()
+    made = batch(database, alice, declared=False)
+    with pytest.raises(_Crash):
+        receive(database, setup_for(store, CrashingEnqueue()), alice, made.id, Chunks(SMALL))
+    ((raw_id,),) = app_sql(db, "SELECT id FROM upload_item")
+    item_id = uuid.UUID(str(raw_id))
+    assert item_row(db, item_id)["status"] == "received"
+    assert store.objects == {tmp_key(item_id): SMALL}
+
+    assert _sweep_and_identify(database, store) == [item_id]
+
+    row = item_row(db, item_id)
+    assert (row["status"], row["page_count"]) == ("identifying", 2)
+    assert row["tmp_deleted_at"] is not None
+    assert store.objects == {}
+
+
+class _FailingEnqueue(Enqueued):
+    def __call__(self, job: object, ids: object) -> bool:
+        raise OSError("queue down")
+
+
+def test_error_after_commit_is_logged_and_left_for_sweep(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    store = FakeObjectStore()
+    made = batch(database, alice, declared=True)
+    with capture_logs() as logs:
+        item = receive(database, setup_for(store, _FailingEnqueue()), alice, made.id, Chunks(SMALL))
+    warnings = [entry for entry in logs if entry["log_level"] == "warning"]
+    assert [(entry["step"], entry["error_type"]) for entry in warnings] == [("enqueue", "OSError")]
+    row = item_row(db, item.id)
+    assert row["status"] == "received"
+    assert row["stored_at"] is not None
+
+    assert _sweep_and_identify(database, store) == [item.id]
+    assert item_row(db, item.id)["page_count"] == 2
+
+
+# --- 寫紀錄的交易結果不明（H5） ------------------------------------------------------------------
+
+
+class _LosesReplyOnSecondTransaction(Database):
+    """第 2 個交易（收檔寫紀錄的那一個）：`commit_first` 時提交了才丟（回應沒收到），否則在提交之前
+    丟（退回）。`check_fails` 時之後的交易（確認有沒有寫進去）一開始就丟。"""
+
+    def __init__(self, url: str, *, commit_first: bool, check_fails: bool = False) -> None:
+        super().__init__(url, connect_timeout=5, pool_size=4)
+        self.commit_first = commit_first
+        self.check_fails = check_fails
+        self.calls = 0
+
+    @contextmanager
+    def transaction(self) -> Iterator[Connection]:
+        self.calls += 1
+        call = self.calls
+        if call > 2 and self.check_fails:
+            raise OSError("database down")
+        if call == 2 and not self.commit_first:
+            with super().transaction() as connection:
+                yield connection
+                raise OSError("connection lost before commit")
+        with super().transaction() as connection:
+            yield connection
+        if call == 2:
+            raise OSError("connection lost after commit")
+
+
+@pytest.mark.parametrize(
+    ("commit_first", "check_fails", "row_left", "tmp_left"),
+    [(True, False, True, True), (True, True, True, True), (False, False, False, False)],
+    ids=["committed", "committed-check-fails", "rolled-back"],
+)
+def test_unknown_commit_keeps_tmp_unless_surely_absent(
+    db: TestDatabase,
+    alice: MemberViewer,
+    commit_first: bool,
+    check_fails: bool,
+    row_left: bool,
+    tmp_left: bool,
+) -> None:
+    plain = Database(db.app_url, connect_timeout=5, pool_size=2)
+    made = batch(plain, alice, declared=False)
+    flaky = _LosesReplyOnSecondTransaction(
+        db.app_url, commit_first=commit_first, check_fails=check_fails
+    )
+    store, enqueued = FakeObjectStore(), Enqueued()
+
+    with pytest.raises(OSError, match="connection lost"):
+        receive(flaky, setup_for(store, enqueued), alice, made.id, Chunks(SMALL))
+
+    assert item_count(db) == (1 if row_left else 0)
+    assert (len(store.objects) == 1) is tmp_left
+    assert enqueued.calls == []
+    if row_left:
+        ((raw_id,),) = app_sql(db, "SELECT id FROM upload_item")
+        assert set(store.objects) == {tmp_key(uuid.UUID(str(raw_id)))}
+
+
+# --- sweep 的門檻（M10） --------------------------------------------------------------------------
+
+
+def test_sweep_waits_for_the_real_threshold(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    (entry,) = [item for item in SWEEP_REGISTRY if item.table == "upload_item"]
+    store = FakeObjectStore()
+    made = batch(database, alice, declared=False)
+    fresh = receive(database, setup_for(store, Enqueued()), alice, made.id, Chunks(SMALL))
+    old = receive(database, setup_for(store, Enqueued()), alice, made.id, Chunks(SMALL))
+    almost = receive(database, setup_for(store, Enqueued()), alice, made.id, Chunks(SMALL))
+    for item, minutes in ((old, 31), (almost, 29)):
+        app_sql(
+            db,
+            "UPDATE upload_item SET status_changed_at = status_changed_at - %s WHERE id = %s",
+            timedelta(minutes=minutes),
+            item.id,
+        )
+
+    enqueued = Enqueued()
+    sweep(database, [entry], enqueued, lambda: 0, lambda _check: None)
+
+    assert enqueued.items == [old.id]
+    assert fresh.id not in enqueued.items

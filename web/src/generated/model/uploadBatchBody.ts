@@ -11,9 +11,6 @@
 export interface UploadBatchBody {
   declared: boolean;
   share_out_of_scope: boolean;
-  /**
-     * @minimum 1
-     * @maximum 1000000
-     */
+  /** @minimum 1 */
   file_count: number;
 }

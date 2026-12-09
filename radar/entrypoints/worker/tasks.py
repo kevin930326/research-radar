@@ -49,6 +49,7 @@ from radar.domain.settings import Settings
 from radar.domain.sweep import SWEEP_REGISTRY
 from radar.domain.viewer import SystemViewer
 from radar.entrypoints.bootstrap import (
+    LazyObjectStore,
     WorkerParts,
     build_backup_tools,
     build_embedding_provider,
@@ -406,14 +407,17 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
             # 抓取時的錯誤不經過上面的轉換：由 service 處理、原樣往上丟。
             yield setup
 
+    # 辨認上傳的 PDF 共用一個物件儲存：第一次辨認才建（worker 啟動時不連物件儲存、不載入 boto3），
+    # 之後每一份都用同一個（不每份重建連線池）。
+    upload_store = LazyObjectStore(settings)
+
     def identify_upload_job(upload_item_id: uuid.UUID) -> None:
         # 辨認上傳的 PDF（Story 6.2、6.3、ADR-0078）：api 收好一份之後排入、停在 received 太久的由
-        # sweep 補排。物件儲存與讀 PDF 的子行程在這裡才建（worker 啟動時不連物件儲存）；上限每次
-        # 從 config/uploads.yaml 讀（啟動時已驗證過一次）。
+        # sweep 補排。上限每次從 config/uploads.yaml 讀（啟動時已驗證過一次）。
         error_type: str | None = None
         try:
             config = load_uploads_config()
-            store = build_object_store(settings)
+            store = upload_store()
             read_head = build_pdf_head_reader(config)
         except ConfigError:
             raise

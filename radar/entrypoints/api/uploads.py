@@ -9,28 +9,33 @@
 - `PUT /api/v1/uploads/{batch_id}/items`（operationId `upload_item`）：**本文就是 PDF 的原始內容**
   （不用 multipart）；原始檔名放 `X-Radar-Filename`（百分比編碼的 UTF-8，當使用者輸入驗證，不寫
   日誌）。項目的 ID 由 api 產生（ADR-0013「傳到一半的檔案」第 1 點），所以是對批次底下的「項目」
-  集合送 PUT、回 200 與收下的項目。批次不存在、是別人的、ID 不是 UUID → 同一個 404（讀內容之前
-  就擋）；檔名沒有或不收 → 422 `request_invalid`；超過單檔上限 → 413 `upload_too_large`
-  （`Content-Length` 宣告超過的不讀內容就擋，沒宣告的收到超過的那一刻中斷）；開頭不是 `%PDF-`
-  → 422 `upload_not_pdf`；這一批已經滿了 → 422 `upload_too_many_files`；勾了聲明、超過
-  「配額＋寬限」→ 409 `upload_quota_exceeded`。不接受的都不建紀錄、暫存的部分刪掉。
+  集合送 PUT、回 201 與收下的項目。批次不存在、是別人的、ID 不是 UUID → 同一個 404（讀內容之前
+  就擋）；檔名標頭沒有、出現不只一次或不收 → 422 `request_invalid`（路由自己讀標頭，不經 FastAPI
+  的標頭驗證：那一套的錯誤內容會帶原值）；`Content-Length` 寫錯、重複，或實收的和它不同 → 422
+  `request_invalid`；超過單檔上限 → 413 `upload_too_large`（`Content-Length` 宣告超過的不讀內容
+  就擋，沒宣告的收到超過的那一刻中斷）；開頭不是 `%PDF-` → 422 `upload_not_pdf`；這一批已經滿了
+  → 422 `upload_too_many_files`；勾了聲明、超過「配額＋寬限」→ 409 `upload_quota_exceeded`。不接受
+  的都不建紀錄、暫存的部分刪掉。
 - 收檔在工作執行緒裡跑（`anyio.to_thread.run_sync`）：services 每要一塊內容就經
   `anyio.from_thread.run` 回事件迴圈讀 `request.stream()` 的下一塊，所以記憶體裡只有正在交給物件
-  儲存的那一段。瀏覽器中途斷線（`ClientDisconnect`）在讀的那一刻丟出，寫入作廢、暫存檔刪掉、不建列。
+  儲存的那一段。同時收幾份有上限（`UploadRoutes.limiter`，`config/uploads.yaml` 的
+  `max_concurrent_uploads`）：超過的在事件迴圈裡排隊，不佔執行緒、不讀本文；收檔用的執行緒也不算在
+  共用的那 40 條裡。瀏覽器中途斷線（`ClientDisconnect`），或等下一塊超過 `receive_idle_seconds`
+  沒收到，在讀的那一刻丟出，寫入作廢、暫存檔刪掉、不建列，回 400 `request_rejected`。
 - 上傳路由沒組（`openapi.json`、沒組上傳的測試，或 api 沒有物件儲存的設定）：兩個端點照樣在，
   一律回 503 `upload_not_configured`（端點清單不因為有沒有物件儲存而不同）。
 - 這裡只做形狀轉換與錯誤代碼的對應，權限與檢查在 `services/uploads`。一定要在 `mount_web` 之前裝。
 """
 
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated, Any, Final
 
 import anyio
 import anyio.from_thread
 import anyio.to_thread
-from fastapi import APIRouter, Depends, FastAPI, Header, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import ClientDisconnect
 
@@ -42,6 +47,7 @@ from radar.domain.uploads import (
     InvalidUploadFilenameError,
     UploadBatch,
     UploadItem,
+    UploadsConfig,
     UploadStatus,
 )
 from radar.domain.viewer import MemberViewer
@@ -65,6 +71,8 @@ from radar.services.uploads import (
 
 FILENAME_HEADER: Final = "X-Radar-Filename"
 PDF_MEDIA_TYPE: Final = "application/pdf"
+# `Content-Length` 最多幾位數（再長就是寫錯；也擋住超長數字讓 `int()` 丟例外）。
+_MAX_LENGTH_DIGITS: Final = 20
 
 # 建一批：（成員, declared, share_out_of_scope, 份數）→ 這一批。
 type StartBatch = Callable[[MemberViewer, bool, bool, int], UploadBatch]
@@ -77,11 +85,14 @@ type ReceiveItem = Callable[
 @dataclass(frozen=True)
 class UploadRoutes:
     """上傳路由要用的函式（`build_upload_routes` 組；測試換成假的函式）。`unavailable` 不是 None
-    時兩個端點一律回這個代碼。"""
+    時兩個端點一律回這個代碼。`limiter` 是同時收幾份的上限（收檔的執行緒用它、不用共用的那一組）；
+    `idle_seconds` 是等下一塊最多幾秒。"""
 
     unavailable: ErrorCode | None
     start_batch: StartBatch
     receive: ReceiveItem
+    limiter: anyio.CapacityLimiter
+    idle_seconds: float
 
 
 def _never_called(*_args: object) -> Any:
@@ -94,7 +105,14 @@ def upload_routes_unavailable() -> UploadRoutes:
         unavailable=ErrorCode.UPLOAD_NOT_CONFIGURED,
         start_batch=_never_called,
         receive=_never_called,
+        limiter=anyio.CapacityLimiter(1),
+        idle_seconds=1.0,
     )
+
+
+def receive_limits(config: UploadsConfig) -> tuple[anyio.CapacityLimiter, float]:
+    """`config/uploads.yaml` 的同時份數與閒置時限 → 路由用的上限與秒數。"""
+    return anyio.CapacityLimiter(config.max_concurrent_uploads), float(config.receive_idle_seconds)
 
 
 def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) -> UploadRoutes:
@@ -102,6 +120,7 @@ def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) ->
     if setup is None:
         return upload_routes_unavailable()
     ready = setup
+    limiter, idle_seconds = receive_limits(ready.config)
 
     def start_batch(
         viewer: MemberViewer, declared: bool, share_out_of_scope: bool, file_count: int
@@ -132,7 +151,13 @@ def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) ->
             next_chunk=next_chunk,
         )
 
-    return UploadRoutes(unavailable=None, start_batch=start_batch, receive=receive)
+    return UploadRoutes(
+        unavailable=None,
+        start_batch=start_batch,
+        receive=receive,
+        limiter=limiter,
+        idle_seconds=idle_seconds,
+    )
 
 
 class UploadBatchBody(BaseModel):
@@ -142,7 +167,8 @@ class UploadBatchBody(BaseModel):
 
     declared: bool
     share_out_of_scope: bool
-    file_count: int = Field(ge=1, le=1_000_000)
+    # 上限不寫在這裡：超過 `max_files_per_batch` 的由 services 回 `upload_too_many_files`。
+    file_count: int = Field(ge=1)
 
 
 class UploadBatchResponse(BaseModel):
@@ -177,13 +203,33 @@ def _problem(code: ErrorCode) -> ApiProblemError:
 
 
 def _content_length(request: Request) -> int | None:
-    """宣告的大小；沒有是 None。寫錯（不是非負整數、重複出現）丟 `request_invalid`。"""
+    """宣告的大小；沒有是 None。寫錯（不是非負整數、超過 20 位數、重複出現）丟
+    `request_invalid`。"""
     values = request.headers.getlist("content-length")
     if not values:
         return None
-    if len(values) != 1 or not values[0].isascii() or not values[0].isdigit():
+    value = values[0]
+    if (
+        len(values) != 1
+        or not value.isascii()
+        or not value.isdigit()
+        or len(value) > _MAX_LENGTH_DIGITS
+    ):
         raise _problem(ErrorCode.REQUEST_INVALID)
-    return int(values[0])
+    return int(value)
+
+
+def _filename_header(request: Request) -> str:
+    """`X-Radar-Filename` 的原值（解碼與驗證在 services）。沒有或出現不只一次丟 `request_invalid`；
+    錯誤內容不帶原值。"""
+    values = request.headers.getlist(FILENAME_HEADER)
+    if len(values) != 1:
+        raise _problem(ErrorCode.REQUEST_INVALID)
+    return values[0]
+
+
+class UploadReceiveIdleError(Exception):
+    """等下一塊超過閒置時限：當成斷線（寫入作廢、暫存檔刪掉、不建列）。"""
 
 
 _PROBLEM_SCHEMA: Final = {"$ref": f"#/components/schemas/{ProblemDetails.__name__}"}
@@ -206,17 +252,26 @@ _ITEM_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
     409: _problem_response("勾了聲明、超過配額加寬限（`upload_quota_exceeded`）"),
     413: _problem_response("超過單檔上限（`upload_too_large`）"),
     422: _problem_response(
-        "檔名不收（`request_invalid`）、開頭不是 `%PDF-`（`upload_not_pdf`）或這一批已經滿了"
-        "（`upload_too_many_files`）"
+        "檔名或 `Content-Length` 不收、實收的大小和宣告的不同（`request_invalid`）、開頭不是 "
+        "`%PDF-`（`upload_not_pdf`）或這一批已經滿了（`upload_too_many_files`）"
     ),
     503: _problem_response("api 沒有組上傳（`upload_not_configured`）"),
 }
-# PUT 的本文是 PDF 的原始內容（FastAPI 看不到它，因為處理函式自己讀 `request.stream()`）。
+# PUT 的本文是 PDF 的原始內容、檔名標頭由處理函式自己讀（FastAPI 看不到這兩樣），文件在這裡補。
 _ITEM_REQUEST_BODY: Final[dict[str, Any]] = {
+    "parameters": [
+        {
+            "name": FILENAME_HEADER,
+            "in": "header",
+            "required": True,
+            "description": "原始檔名（百分比編碼的 UTF-8，只能出現一次）",
+            "schema": {"type": "string", "maxLength": MAX_FILENAME_HEADER_LENGTH},
+        }
+    ],
     "requestBody": {
         "required": True,
         "content": {PDF_MEDIA_TYPE: {"schema": {"type": "string", "format": "binary"}}},
-    }
+    },
 }
 
 
@@ -266,49 +321,54 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         )
 
     @router.put(
-        "/uploads/{batch_id}/items", responses=_ITEM_RESPONSES, openapi_extra=_ITEM_REQUEST_BODY
+        "/uploads/{batch_id}/items",
+        status_code=201,
+        responses=_ITEM_RESPONSES,
+        openapi_extra=_ITEM_REQUEST_BODY,
     )
     async def upload_item(
         batch_id: str,
         request: Request,
         member: Annotated[AuthenticatedMember, Depends(acting_member)],
         response: Response,
-        x_radar_filename: Annotated[
-            str | None, Header(max_length=MAX_FILENAME_HEADER_LENGTH)
-        ] = None,
     ) -> UploadItemResponse:
         """收一份 PDF（本文是 PDF 的原始內容，原始檔名放 `X-Radar-Filename`，百分比編碼的 UTF-8）
-        進自己的批次，回 200 與收下的項目。批次不存在、是別人的 404；檔名沒有或不收 422
-        `request_invalid`；超過單檔上限 413 `upload_too_large`；開頭不是 `%PDF-` 422
-        `upload_not_pdf`；這一批已經滿了 422 `upload_too_many_files`；勾了聲明、超過配額加寬限
-        409 `upload_quota_exceeded`；沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；
-        `X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對 400
-        `expected_member_invalid`；api 沒有組上傳 503。"""
+        進自己的批次，回 201 與收下的項目。批次不存在、是別人的 404；檔名沒有、重複或不收 422
+        `request_invalid`；`Content-Length` 寫錯或和實收的不同 422 `request_invalid`；超過單檔上限
+        413 `upload_too_large`；開頭不是 `%PDF-` 422 `upload_not_pdf`；這一批已經滿了 422
+        `upload_too_many_files`；勾了聲明、超過配額加寬限 409 `upload_quota_exceeded`；中途斷線或
+        太久沒收到下一塊 400 `request_rejected`；沒登入 401；`Origin` 缺少或不是本站 403
+        `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
+        400 `expected_member_invalid`；api 沒有組上傳 503。"""
         if routes.unavailable is not None:
             raise _problem(routes.unavailable)
         try:
             batch = uuid.UUID(batch_id)
         except ValueError:
             raise _not_found() from None
-        if x_radar_filename is None:
-            raise _problem(ErrorCode.REQUEST_INVALID)
+        filename = _filename_header(request)
         declared_length = _content_length(request)
-        chunks: AsyncIterator[bytes] = request.stream().__aiter__()
+        body = request.stream()
+        idle_seconds = routes.idle_seconds
 
         async def next_chunk() -> bytes:
             try:
-                return await anext(chunks)
+                with anyio.fail_after(idle_seconds):
+                    return await anext(body)
             except StopAsyncIteration:
                 return b""
+            except TimeoutError:
+                raise UploadReceiveIdleError from None
 
         def pull() -> bytes:
             return anyio.from_thread.run(next_chunk)
 
         viewer = member.viewer
-        filename = x_radar_filename
         try:
+            # 同時收幾份的上限在這裡：等的人在事件迴圈裡排隊（不佔執行緒、還沒讀本文）。
             item = await anyio.to_thread.run_sync(
-                lambda: routes.receive(viewer, batch, filename, declared_length, pull)
+                lambda: routes.receive(viewer, batch, filename, declared_length, pull),
+                limiter=routes.limiter,
             )
         except UploadBatchNotFoundError:
             raise _not_found() from None
@@ -316,9 +376,11 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
             raise _problem(ErrorCode.REQUEST_INVALID) from None
         except UploadRejectedError as exc:
             raise _problem(exc.code) from None
-        except ClientDisconnect:
-            # 瀏覽器已經離開：寫入已作廢、暫存檔已刪，回什麼都沒人收。
+        except ClientDisconnect, UploadReceiveIdleError:
+            # 瀏覽器已經離開或太久沒送：寫入已作廢、暫存檔已刪，回什麼多半沒人收。
             raise _problem(ErrorCode.REQUEST_REJECTED) from None
+        finally:
+            await body.aclose()
         response.headers.update(NO_STORE)
         return UploadItemResponse(
             id=item.id, batch_id=item.batch_id, status=item.status, size_bytes=item.size_bytes

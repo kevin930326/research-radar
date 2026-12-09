@@ -23,7 +23,8 @@ from tests.database import APP_ROLE, TestDatabase
 CONFIG = load_uploads_config()
 PIECE = 64 * 1024
 SHA = "c" * 64
-PREFIX = ""
+# 用非空的前綴：鍵的組法少了前綴（或多了）的錯才抓得到。
+PREFIX = "bench/"
 
 
 def app_sql(db: TestDatabase, sql: str, *params: object) -> list[tuple[Any, ...]]:
@@ -156,9 +157,17 @@ def stored_key(owner: MemberViewer, item: uuid.UUID) -> str:
 
 
 def counted_item(
-    database: Database, owner: MemberViewer, *, mib: int, status: UploadStatus = UploadStatus.FAILED
+    database: Database,
+    owner: MemberViewer,
+    *,
+    mib: int = 0,
+    size_bytes: int | None = None,
+    status: UploadStatus = UploadStatus.FAILED,
 ) -> uuid.UUID:
-    """這位成員一個已經算進配額的項目（勾了聲明、停在 `failed`），大小 `mib` MiB（只有紀錄）。"""
+    """這位成員一個勾了聲明的項目（只有紀錄），經過 `identifying` 停在 `status`；大小 `size_bytes`
+    位元組，沒給就是 `mib` MiB。"""
+    if status is UploadStatus.IDENTIFYING:
+        raise ValueError("counted_item 一定經過 identifying，status 要給之後的狀態")
     with database.transaction() as connection:
         made = create_upload_batch(
             connection, owner_id=owner.member_id, declared=True, share_out_of_scope=False
@@ -169,7 +178,7 @@ def counted_item(
             batch_id=made.id,
             owner_id=owner.member_id,
             sha256=SHA,
-            size_bytes=mib * MIB,
+            size_bytes=size_bytes if size_bytes is not None else mib * MIB,
             original_filename="先前.pdf",
         )
     for target in (UploadStatus.IDENTIFYING, status):

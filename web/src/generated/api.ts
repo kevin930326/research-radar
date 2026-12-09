@@ -1230,9 +1230,9 @@ const res = await fetch(getCreateUploadBatchUrl(),
 
 
 
-export type uploadItemResponse200 = {
+export type uploadItemResponse201 = {
   data: UploadItemResponse
-  status: 200
+  status: 201
 }
 
 export type uploadItemResponse409 = {
@@ -1257,10 +1257,10 @@ export type uploadItemResponse503 = {
 
 export type uploadItemResponseDefault = {
   data: ProblemDetails
-  status: Exclude<HTTPStatusCodes, 200 | 409 | 413 | 422 | 503>
+  status: Exclude<HTTPStatusCodes, 201 | 409 | 413 | 422 | 503>
 }
 
-export type uploadItemResponseSuccess = (uploadItemResponse200) & {
+export type uploadItemResponseSuccess = (uploadItemResponse201) & {
   headers: Headers;
 };
 export type uploadItemResponseError = (uploadItemResponse409 | uploadItemResponse413 | uploadItemResponse422 | uploadItemResponse503 | uploadItemResponseDefault) & {
@@ -1279,12 +1279,13 @@ export const getUploadItemUrl = (batchId: string,) => {
 
 /**
  * 收一份 PDF（本文是 PDF 的原始內容，原始檔名放 `X-Radar-Filename`，百分比編碼的 UTF-8）
- * 進自己的批次，回 200 與收下的項目。批次不存在、是別人的 404；檔名沒有或不收 422
- * `request_invalid`；超過單檔上限 413 `upload_too_large`；開頭不是 `%PDF-` 422
- * `upload_not_pdf`；這一批已經滿了 422 `upload_too_many_files`；勾了聲明、超過配額加寬限
- * 409 `upload_quota_exceeded`；沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；
- * `X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對 400
- * `expected_member_invalid`；api 沒有組上傳 503。
+ * 進自己的批次，回 201 與收下的項目。批次不存在、是別人的 404；檔名沒有、重複或不收 422
+ * `request_invalid`；`Content-Length` 寫錯或和實收的不同 422 `request_invalid`；超過單檔上限
+ * 413 `upload_too_large`；開頭不是 `%PDF-` 422 `upload_not_pdf`；這一批已經滿了 422
+ * `upload_too_many_files`；勾了聲明、超過配額加寬限 409 `upload_quota_exceeded`；中途斷線或
+ * 太久沒收到下一塊 400 `request_rejected`；沒登入 401；`Origin` 缺少或不是本站 403
+ * `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
+ * 400 `expected_member_invalid`；api 沒有組上傳 503。
  * @summary Upload Item
  */
 export const uploadItem = async (batchId: string,

@@ -22,3 +22,10 @@ read_pages: 3
 # worker 照常處理下一份。機制與數字的對應寫在 ADR-0078；第二個 PR 量過再定案。
 reader_memory_mib: 200
 reader_timeout_seconds: 30
+
+# api 同時收幾份（每份在 api 裡最多放約 8 MiB 的分段加上物件儲存那一段的複本；超過的在事件迴圈裡排隊，
+# 不佔執行緒、不讀內容）。數字的理由寫在 ADR-0078「同時收幾份、多久沒收到算斷線」。
+max_concurrent_uploads: 2
+
+# 收檔時多久沒收到下一塊就當成斷線（秒）：作廢這次寫入、刪暫存、不建列。
+receive_idle_seconds: 30
