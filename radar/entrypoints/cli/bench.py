@@ -75,19 +75,16 @@ def session() -> None:
 
 def bench_cli_problems() -> list[str]:
     """所有 `radar` 指令共用：量測環境時不連線的那幾道保護的問題（不是量測環境：空清單）。
+    訊息不含設定值。
 
-    `RADAR_ENVIRONMENT` 認不得、量測環境的設定讀不進來，也算問題（不執行）。訊息不含設定值。
+    Raises:
+        ConfigError: `RADAR_ENVIRONMENT` 認不得，或量測環境的設定讀不進來（呼叫端當設定錯誤、
+            不執行；不說成保護沒過）。
     """
-    try:
-        environment = load_environment()
-    except ConfigError as exc:
-        return exc.problems
+    environment = load_environment()
     if environment is not Environment.BENCH:
         return []
-    try:
-        settings = load_settings()
-    except ConfigError as exc:
-        return exc.problems
+    settings = load_settings()
     return bench_config_problems(settings, environment) + bench_migration_url_problems(
         migration_database_url(), environment
     )

@@ -303,6 +303,73 @@ def test_bench_session_last_step_failure_leaves_no_member(
     assert _count(bench_db, "session") == 0
 
 
+def test_bench_session_creates_the_member_through_allow_member_in_the_same_transaction(
+    bench_db: TestDatabase, database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Opus L3：建成員走既有的 `allow_member`（不複製它的本體），而且它拿到的是外層同一條連線。
+    import radar.services.bench as bench_service
+    from radar.repo.bench import count_bench_blockers as real_census
+    from radar.services.members import allow_member as real_allow_member
+
+    seen: list[Any] = []
+    outer: list[Any] = []
+
+    def spy(actor: Any, wrapped: Any, **kwargs: Any) -> Any:
+        with wrapped.transaction() as connection:
+            seen.append(connection)
+        return real_allow_member(actor, wrapped, **kwargs)
+
+    def census_spy(viewer: Any, connection: Any) -> Any:
+        outer.append(connection)
+        return real_census(viewer, connection)
+
+    monkeypatch.setattr(bench_service, "allow_member", spy)
+    monkeypatch.setattr(bench_service, "count_bench_blockers", census_spy)
+
+    start_bench_session(SystemViewer(), database, now=NOW)
+
+    assert len(seen) == 1
+    assert seen[0] is outer[0]
+    assert _count(bench_db, "member") == 1
+    assert _count(bench_db, "audit_event") == 1  # allow_member 寫的那一筆
+
+
+def test_bench_session_census_reads_one_snapshot(
+    bench_db: TestDatabase, database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Opus L2：建 session 那個（會寫的）交易裡，兩句盤點在 REPEATABLE READ（同一個快照）。
+    from sqlalchemy import text
+
+    import radar.services.bench as bench_service
+    from radar.repo.bench import count_bench_blockers as real_census
+
+    levels: list[str] = []
+
+    def census_spy(viewer: Any, connection: Any) -> Any:
+        census = real_census(viewer, connection)
+        levels.append(connection.execute(text("SHOW transaction_isolation")).scalar_one())
+        return census
+
+    monkeypatch.setattr(bench_service, "count_bench_blockers", census_spy)
+
+    start_bench_session(SystemViewer(), database, now=NOW)
+
+    assert levels == ["repeatable read"]
+    assert _count(bench_db, "member") == 1  # 同一個交易照常寫得進去
+
+
+def test_bench_census_must_be_the_first_statement(database: Database) -> None:
+    # 不是交易的第一句：PostgreSQL 拒絕設隔離層級，不會悄悄用 READ COMMITTED 讀兩個快照。
+    from sqlalchemy import text
+
+    from radar.repo.bench import count_bench_blockers
+
+    with database.transaction() as connection:
+        connection.execute(text("SELECT 1"))
+        with pytest.raises(Exception, match="SET TRANSACTION ISOLATION LEVEL"):
+            count_bench_blockers(SystemViewer(), connection)
+
+
 def test_bench_census_refuses_non_system_viewer(database: Database) -> None:
     from radar.domain.viewer import MemberViewer
     from radar.repo.bench import count_bench_blockers

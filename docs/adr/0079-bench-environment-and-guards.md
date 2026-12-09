@@ -126,7 +126,28 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
   一個排入一個「已經在排隊」、`id` 比開始時大的 sweep 都離開 todo／doing 而且全部 `succeeded`、PDF 讀成功、worker 還活著
   且沒換容器）、worker 讀兩份圖多的 PDF、worker 讀 `text-heavy`。每項 `--runs` 次（預設 3），結果寫成 JSON 與
   Markdown 表。
-- 每一次讀檔都驗證：工作 `succeeded`、項目 `identifying`、頁數對、有標題、暫存刪了、沒有讀不了的原因。任何一次不對就
+- 2026-12-10 第二輪（Codex 複查 N1～N7、Opus L6）：
+  - **重啟要是新的一次啟動**：重啟前後用 `docker inspect --format` 讀 `.State.StartedAt`，沒變就停；記下這次的
+    `StartedAt` 與 `RestartCount`，量完（與等待的每一輪）再比一次，容器結束、換了、重啟過，那一次算失敗。
+    `memory.max` 在**負載開始之前**就核對（取樣容器一開始印的那一行）。OOM 改用重啟之後的絕對值，`oom`、`oom_kill`
+    分開記、都要是 0（就緒前、取樣開始前發生的也算）。Docker 若沒有在重啟時重建 cgroup，舊的 OOM 次數與峰值會留著，
+    結果只會偏保守（判失敗、剩餘偏少）。
+  - **重疊要證明**：worker 容器裡同一個 `sh -c` 用 `date +%s%N`（同一個時鐘）記讀檔子行程與兩個 enqueue 的區間。
+    子行程的開始是「第一次在 `/proc` 看到它之後」、結束是「最後一次還看得到它的那一輪開始時」，一定落在它真正的生命期
+    之內；enqueue 的區間是子 shell 在啟動 `radar enqueue` 前後記的，比行程本身多出啟動與回收的那一點時間（毫秒以下）。
+    三者沒有共同區間（或長度不是正的），那一次算失敗；結果 JSON 記三個區間與共同區間長度，表格多一欄。子行程綁到這次
+    上傳的方法是「這段時間只有這一份在讀」：`id` 比開始時大的 `identify_upload` 工作恰好一筆、而且是這次上傳的項目
+    （`pdf` 佇列同時只跑一個；子行程的指令列只有隨機的本機暫存路徑，沒有項目 ID）。
+  - **兩個 enqueue 逐行程判斷**：各自的結束碼與輸出分開收；一個印「已排入」、另一個印「已經在排隊」；排入的那個的
+    日誌帶工作 ID，`id` 比開始時大的 sweep 要恰好是那一筆、而且 `succeeded`。外層 `sh` 的結束碼也要是 0。
+  - **讀檔結果從同一個項目讀**：成功、失敗都讀 worker 日誌裡這個項目的「讀好了／讀不了」紀錄（等到出現，有期限），
+    再看 worker 本機的暫存資料夾清空了沒；有讀不了的紀錄就不算成功。`text-heavy` 的 `memory_limit` 只在工作
+    `succeeded`、項目與紀錄都是 `failed`、沒有頁數、暫存照規則留著給重試、本機暫存清空時才算「照實記錄」。
+  - 重疊情境另外用 `text-heavy` 再跑一組（`worker-read-text-heavy-with-two-enqueues`，同樣每項 `--runs` 次）。
+  - 某一次量測中途出錯（例如 worker 被核心砍掉、容器結束）：已經量好的結果照寫，那一次記失敗、之後的不量，結束碼 1。
+    登出失敗也讓結束碼變 1（報告照寫）。
+- 每一次讀檔都驗證：工作 `succeeded`、項目 `identifying`、頁數對、有標題、暫存刪了、沒有讀不了的原因（2026-12-10
+  第二輪起從同一個項目的日誌讀，見上一條）。任何一次不對就
   不進餘裕表、另列「失敗」，腳本結束碼 1（2026-12-10 補，審查 test3-1）。`text-heavy` 讀不了而原因是 `memory_limit` 時
   照實另列「讀不了」（這本身是要的數據），不算失敗。`--scale` 不是 1 時，項目名稱前加「試跑-」、檔名 `trial-bench-…`、
   表格第一行標明「試跑，不是正式量測」。
@@ -156,6 +177,14 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
   根目錄唯讀，只在量測時用 `run --rm` 起來。
 - 兩個同時的 `radar enqueue` 在 worker 容器裡跑，它們的記憶體也算進 worker 的 cgroup（這正是要量的）；重疊項目裡等子行程
   的 `sh` 迴圈與 `grep` 也在 worker 的 cgroup 裡，只多幾 MiB。
+- 重疊項目的 `sh` 迴圈不睡、一直用 `grep` 看 `/proc`（要記得準），會吃一點 CPU、讓讀檔慢一點；記憶體只多幾 MiB。
+- `radar bench session` 建量測成員改呼叫既有的 `allow_member`：它只收 `Database`、自己開交易，所以用一個把外層同一條
+  連線直接交出去的小包裝（`services/bench.py` 的 `_OpenTransaction`，只支援 `transaction()`），既有函式不用改。
+- 盤點的兩句（有沒有論文、非測試成員數）在同一個快照：`count_bench_blockers` 第一句把交易設成 REPEATABLE READ（不合成
+  一句查詢：讀 `paper` 又帶 `count` 的字串只准在統計模組，`tests/arch/test_stats_queries.py`）。
+- 排隊鎖只在第一筆 sweep 還是 `todo` 時擋第二筆：worker 一拿走第一筆，晚幾毫秒的第二個 enqueue 就會再排一筆。
+  2026-12-10 第二輪兩次試跑六組裡四組是「兩個都排入」（照現在的判定算失敗、不進表）；要不要放寬交給主對話決定
+  （`docs/runs/epic-6b/reviews/fix-notes-pr2.md` 第二輪岔路 1）。
 - 2026-12-10 用 `--runs 1 --scale 0.02` 試跑（數字不是正式量測）：九項都成功，重疊項目看到子行程、一個排入一個
   「已經在排隊」、sweep 都 `succeeded`；試跑的兩個 enqueue 讓 worker 到約 280～290 MiB、和讀檔重疊時約 335 MiB
   （每個 enqueue 都是完整的 Python 行程；試跑的 PDF 只有 1 MiB 左右）。正式數字由主對話量。

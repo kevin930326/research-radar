@@ -561,7 +561,7 @@ def _function(tree: ast.Module, name: str) -> ast.FunctionDef:
     return next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
 
 
-DOCKER_PREFIXES = ("COMPOSE", "DOCKER_INSPECT_LABELS")
+DOCKER_PREFIXES = ("COMPOSE", "DOCKER_INSPECT")
 
 
 def test_measure_script_docker_prefixes_are_radar_bench_only() -> None:
@@ -571,7 +571,7 @@ def test_measure_script_docker_prefixes_are_radar_bench_only() -> None:
         for node in ast.walk(tree)
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value == "docker"
     ]
-    assert len(docker) == 2  # COMPOSE 與 DOCKER_INSPECT_LABELS 開頭各一個
+    assert len(docker) == 2  # COMPOSE 與 DOCKER_INSPECT 開頭各一個
     assert _assigned_tuple(tree, "COMPOSE") == [
         "'docker'",
         "'compose'",
@@ -582,7 +582,7 @@ def test_measure_script_docker_prefixes_are_radar_bench_only() -> None:
         "'-f'",
         "str(COMPOSE_FILE)",
     ]
-    inspect = _assigned_tuple(tree, "DOCKER_INSPECT_LABELS")
+    inspect = _assigned_tuple(tree, "DOCKER_INSPECT")
     assert inspect[:3] == ["'docker'", "'inspect'", "'--format'"]  # 一定帶 --format
     source = BENCH_MEASURE.read_text(encoding="utf-8")
     assert re.search(r'^PROJECT = "radar-bench"$', source, re.M)
@@ -621,7 +621,7 @@ def _docker_call_problems(tree: ast.AST) -> list[str]:
             and isinstance(command.elts[0].value, ast.Name)
             and command.elts[0].value.id in DOCKER_PREFIXES
         ):
-            problems.append(f"{line}: 命令開頭不是 *COMPOSE／*DOCKER_INSPECT_LABELS")
+            problems.append(f"{line}: 命令開頭不是 *COMPOSE／*DOCKER_INSPECT")
             continue
         for element in command.elts[1:]:
             if isinstance(element, ast.Constant) and element.value in OVERRIDE_FLAGS:
@@ -639,7 +639,79 @@ def _docker_call_problems(tree: ast.AST) -> list[str]:
             for port in DEV_HOST_PORTS:
                 if re.search(rf"(127\.0\.0\.1|localhost):{port}\b", node.value):
                     problems.append(f"{node.lineno}: 指到開發的埠 {port}")
+    return problems + _other_process_problems(tree) + _loose_flag_problems(tree)
+
+
+# 開子行程的其他寫法（不經 `subprocess.<函式>` 的屬性寫法，上面的檢查看不到）：一律不准。
+OS_PROCESS_CALLS = frozenset({"system", "popen", "fork", "forkpty"})
+OS_PROCESS_PREFIXES = ("exec", "spawn", "posix_spawn")
+PROCESS_MODULES = frozenset({"pty", "asyncio", "multiprocessing", "concurrent"})
+
+
+def _is_os_process_name(name: str) -> bool:
+    return name in OS_PROCESS_CALLS or name.startswith(OS_PROCESS_PREFIXES)
+
+
+def _other_process_problems(tree: ast.AST) -> list[str]:
+    """`from subprocess import …`、`import subprocess as …`、`os.system`／`os.exec*`／`os.spawn*`、
+    `pty`／`asyncio` 這類開子行程的寫法（Opus L5）。"""
+    problems: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            module = (node.module or "").split(".")[0]
+            if module == "subprocess":
+                problems.append(f"{node.lineno}: from subprocess import（要用 subprocess.<函式>）")
+            if module == "os" and any(_is_os_process_name(a.name) for a in node.names):
+                problems.append(f"{node.lineno}: 從 os 匯入開子行程的函式")
+            if module in PROCESS_MODULES:
+                problems.append(f"{node.lineno}: 匯入 {module}")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top == "subprocess" and alias.asname:
+                    problems.append(f"{node.lineno}: import subprocess as {alias.asname}")
+                if top in PROCESS_MODULES:
+                    problems.append(f"{node.lineno}: 匯入 {top}")
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "os"
+            and _is_os_process_name(node.attr)
+        ):
+            problems.append(f"{node.lineno}: os.{node.attr}")
     return problems
+
+
+def _compose_prefix_constants(tree: ast.AST) -> set[int]:
+    """`COMPOSE = (...)` 那一段裡的常數（id）：只有那裡准出現 `-p`、`-f`、`--env-file`。"""
+    allowed: set[int] = set()
+    for node in ast.walk(tree):
+        targets: list[ast.expr]
+        if isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        elif isinstance(node, ast.Assign):
+            targets, value = list(node.targets), node.value
+        else:
+            continue
+        if value is not None and any(
+            isinstance(t, ast.Name) and t.id == "COMPOSE" for t in targets
+        ):
+            allowed |= {id(n) for n in ast.walk(value)}
+    return allowed
+
+
+def _loose_flag_problems(tree: ast.AST) -> list[str]:
+    """`COMPOSE` 以外的地方出現換專案、compose 檔、env 檔或刪 volume 的旗標字串（例如先放進變數再
+    帶給 `compose()`；Opus L5）。"""
+    allowed = _compose_prefix_constants(tree)
+    return [
+        f"{node.lineno}: COMPOSE 以外出現 {node.value}"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in allowed
+        and _override_flags(node.value if node.value.startswith("-") else "")
+    ]
 
 
 def test_measure_script_only_runs_radar_bench_docker_commands() -> None:
@@ -655,10 +727,30 @@ def test_measure_script_only_runs_radar_bench_docker_commands() -> None:
         'subprocess.run([*COMPOSE, "-p", "radar", "ps"])',
         'compose("-f", "compose.yaml", "ps")',
         'API = "http://127.0.0.1:8000"',
+        # Opus L5：換一種寫法開子行程、或先把旗標放進變數。
+        'from subprocess import run\nrun(["docker", "compose", "ps"])',
+        'import subprocess as sp\nsp.run(["docker", "compose", "ps"])',
+        'import os\nos.system("docker compose ps")',
+        'import os\nos.execvp("docker", ["docker", "compose", "ps"])',
+        "from os import posix_spawn",
+        "import asyncio",
+        'FLAG = "-p"\ncompose(FLAG, "radar", "ps")',
+        'ARGS = ["--file=compose.yaml"]\ncompose(*ARGS, "ps")',
     ],
 )
 def test_measure_script_check_catches_escapes(snippet: str) -> None:
     assert _docker_call_problems(ast.parse(snippet))
+
+
+# 量測腳本在主機上用 `python3` 跑（不是專案的 3.14）：這台 Mac 的是 3.12。
+HOST_PYTHON = (3, 12)
+
+
+def test_measure_script_parses_on_the_host_python() -> None:
+    # ruff format 會照專案的 3.14 把 `except (A, B):` 改成 3.14 才有的寫法（2026-12-10 試跑踩到）。
+    ast.parse(BENCH_MEASURE.read_text(encoding="utf-8"), feature_version=HOST_PYTHON)
+    with pytest.raises(SyntaxError):
+        ast.parse("try:\n    pass\nexcept A, B:\n    pass\n", feature_version=HOST_PYTHON)
 
 
 def test_measure_script_checks_guards_before_anything_else() -> None:
@@ -698,7 +790,7 @@ def test_measure_script_checks_guards_before_anything_else() -> None:
     # 也檢查設了 DOCKER_HOST／DOCKER_CONTEXT 就停、核對容器的 compose 標籤。
     preflight_source = ast.unparse(preflight)
     assert "DOCKER_TARGET_VARIABLES" in preflight_source
-    assert "container_labels" in preflight_source
+    assert "container_info" in preflight_source
     imported = {
         alias.name.split(".")[0]
         for node in ast.walk(tree)

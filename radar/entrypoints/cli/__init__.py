@@ -242,7 +242,11 @@ def _root() -> None:
         _fail("AI 設定錯誤，沒有執行：", exc.problems)
     # 量測環境（RADAR_ENVIRONMENT=bench，ADR-0079）：每個指令（`radar migrate` 也是）先過不連線的
     # 那幾道保護（資料庫名稱、金鑰、物件儲存的前綴與 bucket；遷移的連線字串設了也要是量測資料庫）。
-    problems = bench_cli_problems()
+    # `RADAR_ENVIRONMENT` 認不得、量測環境的設定讀不進來是設定錯誤，不說成「保護沒過」（Opus L7）。
+    try:
+        problems = bench_cli_problems()
+    except ConfigError as exc:
+        _fail("設定錯誤，沒有執行：", exc.problems)
     if problems:
         _fail("量測環境的保護沒過，沒有執行：", problems)
 

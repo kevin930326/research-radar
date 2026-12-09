@@ -4,17 +4,18 @@
   worker 啟動時與 `radar bench check` 都呼叫它。
 - `start_bench_session`：量測腳本要的成員 `bench@example.test` 與一個 session，不經 Tunnel 與
   Access。先驗身分（不是 `SystemViewer` 就在碰資料庫之前拒絕），再在**同一個交易**裡重查第二道
-  保護、建（或沿用）成員、寫稽核、建 session：資料庫不是空的量測資料庫就什麼都不寫，中途任何一步
-  失敗整個退回（不留成員）。只能由 `radar bench session` 呼叫（那個指令先確認
-  `RADAR_ENVIRONMENT=bench` 與三道保護）。
+  保護、建（或沿用）成員（呼叫既有的 `allow_member`，含稽核）、建 session：資料庫不是空的量測
+  資料庫就什麼都不寫，中途任何一步失敗整個退回（不留成員）。只能由 `radar bench session` 呼叫
+  （那個指令先確認 `RADAR_ENVIRONMENT=bench` 與三道保護）。
 - 日誌只有成員 ID 與數量，不記 email、token。
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 
 import structlog
 
-from radar.domain.audit import system_audit_event
 from radar.domain.auth import NewSession
 from radar.domain.bench import (
     BENCH_MEMBER_EMAIL,
@@ -24,12 +25,11 @@ from radar.domain.bench import (
 )
 from radar.domain.permissions import Action, PermissionDeniedError
 from radar.domain.viewer import SystemViewer
-from radar.repo.audit import create_audit_event
 from radar.repo.bench import count_bench_blockers
-from radar.repo.db import Database
-from radar.repo.members import create_allowed_member, find_allowed_member_by_email
+from radar.repo.db import Database, DbConnection
+from radar.repo.members import find_allowed_member_by_email
 from radar.services.auth import start_member_session
-from radar.services.members import ALLOW_MEMBER_ACTION, MEMBER_TARGET
+from radar.services.members import allow_member
 
 log = structlog.get_logger(__name__)
 
@@ -60,10 +60,27 @@ def bench_database_problems(database: Database) -> list[str]:
     return census_problems(census)
 
 
+class _OpenTransaction(Database):
+    """已經開好的交易，交給只收 `Database` 的既有 services 函式（`allow_member`）用：`transaction()`
+    直接給同一條連線，不另開、不 commit（成敗由外層的交易決定）。只支援 `transaction()`。
+
+    `allow_member` 自己開 `database.transaction()`；照原樣呼叫會開另一個交易，成員就可能在 session
+    建失敗時留下。這樣包一層，既有函式的簽名與行為都不用改（Opus L3）。
+    """
+
+    def __init__(self, connection: DbConnection) -> None:  # 不建連線池：只轉交這一條連線
+        self._open = connection
+
+    @contextmanager
+    def transaction(self) -> Iterator[DbConnection]:
+        yield self._open
+
+
 def start_bench_session(actor: SystemViewer, database: Database, *, now: datetime) -> NewSession:
     """建（或沿用）成員 `bench@example.test`，替它開一個新的 session，回 cookie 要放的 token。
 
-    盤點、建成員（含稽核）、建 session 在同一個交易：任何一步失敗整個退回。
+    盤點、建成員（照常呼叫 `allow_member`：email 正規化、名稱檢查、稽核都照它的規則）、建 session 在
+    同一個交易：任何一步失敗整個退回。
 
     Raises:
         PermissionDeniedError: `actor` 不是 `SystemViewer`（還沒碰資料庫）。
@@ -75,19 +92,14 @@ def start_bench_session(actor: SystemViewer, database: Database, *, now: datetim
         problems = census_problems(count_bench_blockers(actor, connection))
         if problems:
             raise BenchDatabaseNotEmptyError(problems)
+        allow_member(
+            actor,
+            _OpenTransaction(connection),
+            email=BENCH_MEMBER_EMAIL,
+            display_name=BENCH_MEMBER_NAME,
+        )
         member = find_allowed_member_by_email(connection, BENCH_MEMBER_EMAIL)
-        if member is None:
-            member_id = create_allowed_member(
-                connection, email=BENCH_MEMBER_EMAIL, display_name=BENCH_MEMBER_NAME
-            )
-            create_audit_event(
-                connection,
-                system_audit_event(
-                    action=ALLOW_MEMBER_ACTION, target_type=MEMBER_TARGET, target_id=member_id
-                ),
-            )
-            member = find_allowed_member_by_email(connection, BENCH_MEMBER_EMAIL)
-            assert member is not None  # 同一個交易裡剛建的
+        assert member is not None  # 同一個交易裡剛建（或本來就有）的
         session = start_member_session(member.viewer, connection, now=now)
     log.info("量測環境：建了量測成員的 session", member_id=str(session.member_id))
     return session

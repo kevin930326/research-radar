@@ -513,6 +513,31 @@ def test_parsers_agree_on_compose_url() -> None:
     assert connection_target("not a url") is None
 
 
+# 兩種解析器真的讀得不一樣的網址（不用替身；Opus L4）：密碼裡有沒編碼的 `@`。第一道的 `urlsplit`
+# 從最後一個 `@` 切，讀到主機 `db`；建連線池的 SQLAlchemy 從第一個 `@` 切，讀到主機 `ss@db`。
+DISAGREEING_URL = "postgresql://radar_app:p@ss@db:5432/radar_bench"
+
+
+def test_real_parser_disagreement_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    from radar.services.bench import connection_target
+
+    # 先確認兩邊真的讀得不一樣、第一道自己收它（不然下面的拒絕不是因為對不上）。
+    assert bench_database_target(DISAGREEING_URL) == DatabaseTarget(
+        host="db", database="radar_bench"
+    )
+    assert connection_target(DISAGREEING_URL) != bench_database_target(DISAGREEING_URL)
+    monkeypatch.setattr(startup, "build_database", _fail_if_called)
+
+    problems = startup.bench_startup_problems(
+        _settings(database_url=SecretStr(DISAGREEING_URL)), Environment.BENCH
+    )
+
+    assert problems == ["量測環境：DATABASE_URL 的主機或資料庫名稱兩種讀法對不上，不啟動"]
+    assert startup.bench_migration_url_problems(DISAGREEING_URL, Environment.BENCH) == [
+        "量測環境：RADAR_MIGRATION_DATABASE_URL 的主機或資料庫名稱兩種讀法對不上，不啟動"
+    ]
+
+
 @pytest.mark.parametrize("variable", ["PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE"])
 def test_libpq_target_override_refused(variable: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(variable, "10.9.8.7")
@@ -599,6 +624,37 @@ def test_start_bench_session_refuses_non_system_actor_before_touching_database()
     actor = MemberViewer(member_id=uuid.uuid4(), is_admin=True)
     with pytest.raises(PermissionDeniedError):
         start_bench_session(actor, _NoDatabase(), now=datetime.now(UTC))  # type: ignore[arg-type]
+
+
+def test_census_sets_repeatable_read_before_both_counts() -> None:
+    # Opus L2：兩句盤點讀同一個快照：第一句把交易設成 REPEATABLE READ，之後才讀兩個數。
+    from radar.domain.viewer import SystemViewer
+    from radar.repo.bench import count_bench_blockers
+
+    class _Result:
+        def __init__(self, value: Any) -> None:
+            self.value = value
+
+        def scalar_one(self) -> Any:
+            return self.value
+
+    class _Connection:
+        def __init__(self) -> None:
+            self.statements: list[str] = []
+
+        def execute(self, statement: Any, _parameters: Any = None) -> _Result:
+            self.statements.append(str(statement))
+            return _Result(True if len(self.statements) == 2 else 2)
+
+    connection = _Connection()
+
+    census = count_bench_blockers(SystemViewer(), connection)  # type: ignore[arg-type]
+
+    assert census == BenchCensus(has_papers=True, non_test_members=2)
+    assert connection.statements[0] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+    assert len(connection.statements) == 3
+    assert "FROM paper" in connection.statements[1]
+    assert "FROM member" in connection.statements[2]
 
 
 # --- 所有 radar 指令共用的量測環境檢查（radar migrate 也是） --------------------------------------
@@ -695,6 +751,19 @@ def test_cli_refuses_unknown_environment_without_echoing_it(
     assert result.exit_code == 1
     assert "RADAR_ENVIRONMENT" in result.stderr
     assert "benchmark-x9" not in result.output
+
+
+def test_cli_unknown_environment_is_a_config_error_not_a_bench_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Opus L7：認不得的環境值是設定錯誤，訊息不說成「量測環境的保護沒過」。
+    monkeypatch.setenv("RADAR_ENVIRONMENT", "benchmark-x9")
+
+    result = runner.invoke(cli.app, ["version"])
+
+    assert result.exit_code == 1
+    assert "設定錯誤，沒有執行" in result.stderr
+    assert "量測環境" not in result.output
 
 
 @pytest.mark.usefixtures("bench_env")
