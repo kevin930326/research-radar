@@ -158,6 +158,9 @@ CONVERSATION_MARKERS: Final = re.compile(
     r"|(?<![A-Za-z])I(?![A-Za-z])"
     r"|(?i:(?<![A-Za-z])(?:me|my|you|your|yours)(?![A-Za-z]))"
 )
+# 判斷追問時先拿掉問句裡引號包住的字：「賣家看到『你已獲得認證』的通知時，是否……？」的「你」是
+# 引述的內容，不是對使用者說話（審查 R4-M3）。
+_QUOTED_WORDS: Final = re.compile(r"「[^「」\n]*」|『[^『』\n]*』|“[^“”\n]*”")
 # 排除二：複述使用者的問題（「你問的是……？」「你想問的是：……？」「You asked …?」）——看整句。
 RESTATEMENT_MARKERS: Final = re.compile(
     r"問的是|想問|(?:你|妳|您)問|(?i:(?<![A-Za-z])(?:you\s+asked|your\s+question)(?![A-Za-z]))"
@@ -167,19 +170,28 @@ RESTATEMENT_MARKERS: Final = re.compile(
 # is discussed」這種指著它說的話（審查 R3-M3：整句被引號包住的提案照算）。
 TITLE_QUOTES: Final = re.compile(r"〈[^〈〉\n]*〉|《[^《》\n]*》")
 _QUOTE: Final = r"(?:「[^「」\n]*」|『[^『』\n]*』|“[^“”\n]*”)"
+# 「這個問題／這個題目」後面同一句有「作為／當作／值得／適合」這種提出的說法，是在提案、不是引用
+# （「『平台治理如何影響賣家信任？』這個問題可以作為論文主軸。」照算；審查 R4-M3）。
+_POINTING: Final = (
+    r"(?:(?:這個問題|這個題目)(?![^。！!？?\n]*(?:作為|當作|當成|值得|適合))"
+    r"|這篇|這本|一文|一書|該文|此文|的說法)"
+)
 CITED_QUOTES: Final = re.compile(
     r"(?:(?:標題|篇名|題名)\s*(?:是|為|叫做?|：|:)?|題為|名為"
     r"|(?i:(?<![A-Za-z])(?:en)?titled(?![A-Za-z])))\s*"
     + _QUOTE
     + r"|"
     + _QUOTE
-    + r"(?=\s*(?:這個問題|這個題目|這篇|這本|一文|一書|該文|此文|的說法"
-    r"|(?i:(?:is|was|are|were)\s+(?:discussed|studied|examined|addressed|asked|raised|explored))))"
+    + r"(?=\s*(?:"
+    + _POINTING
+    + r"|(?i:(?:is|was|are|were)\s+"
+    r"(?:discussed|studied|examined|addressed|asked|raised|explored))))"
 )
 # 沒加引號的標題：句子裡有「標題是／篇名為／題為／titled」這種引用標題的說法。只有「標題」兩個字
-# 不算（「論文標題的情緒用詞是否影響點擊率？」是以標題為研究對象的問句，照算；審查 R3-M3）。
+# 不算（「論文標題的情緒用詞是否影響點擊率？」是以標題為研究對象的問句，照算；審查 R3-M3）。中文的
+# 說法後面要接引號、書名號或英數字才算（「匿名為何……？」「標題為何……？」照算；審查 R4-M3）。
 TITLE_MARKERS: Final = re.compile(
-    r"(?:標題|篇名|題名)\s*(?:是|為|叫做?|：|:)|題為|名為"
+    r"(?:(?:標題|篇名|題名)\s*(?:是|為|叫做?|：|:)|題為|名為)(?=\s*[「『“〈《\"'A-Za-z0-9])"
     r"|(?i:(?<![A-Za-z])(?:(?:en)?titled|the\s+title\s+(?:is|was|reads))(?![A-Za-z]))"
 )
 # 冒號（全形、半形）：問句本身是最後一個冒號後面那一段。
@@ -199,7 +211,8 @@ _UNDERSCORE_EMPHASIS: Final = re.compile(
 # 整段拿掉），遇到空白或全形標點就停；結尾的半形標點（`?`、`.`、`,`、`)` 等）是句子的標點，留在
 # 句子裡。所以緊貼網址結尾的裸 `?`（`…/tool?`）算句尾問號、不算網址：寧可多列（`?x=1` 這種後面
 # 還有字的才是網址的一部分）。網址結尾緊接的出處 `?[1]`、`?[1,2]` 也還給句子（審查 R3-M4：原本
-# 會連 `?[1` 一起吃掉）。代價：網址後面不留空白、直接接中文字時，那幾個中文字會跟著網址被拿掉。
+# 會連 `?[1` 一起吃掉），和結尾的句點、粗斜體標記交錯時也一樣（`q?[1].`、`q?[1]**`；審查 R4-M2）。
+# 代價：網址後面不留空白、直接接中文字時，那幾個中文字會跟著網址被拿掉。
 _URL: Final = re.compile(
     r"(?:https?://|www\.)[^\s<>\"「」『』（）【】〈〉《》“”‘’。，、；：！？]+", re.IGNORECASE
 )
@@ -209,14 +222,21 @@ _URL_TRAILING_CITATION: Final = re.compile(r"\[\d+(?:[,，、]\d+)*(?:\]|[,，�
 
 
 def _drop_url(match: re.Match[str]) -> str:
+    """拿掉網址本體，結尾的標點、粗斜體標記與出處還給句子。三種可能交錯（`q?[1]**`、`q?[1].`），
+    所以輪流拿到沒有為止（審查 R4-M2）。"""
     url = match.group()
-    citation = _URL_TRAILING_CITATION.search(url)
     tail = ""
-    if citation is not None:
-        tail = citation.group()
-        url = url[: citation.start()]
-    body = url.rstrip(_URL_TRAILING_PUNCTUATION)
-    return " " + url[len(body) :] + tail
+    while True:
+        citation = _URL_TRAILING_CITATION.search(url)
+        if citation is not None:
+            tail = citation.group() + tail
+            url = url[: citation.start()]
+            continue
+        body = url.rstrip(_URL_TRAILING_PUNCTUATION + "*_")
+        if body == url:
+            return " " + tail
+        tail = url[len(body) :] + tail
+        url = body
 
 
 def _without_emphasis(text: str) -> str:
@@ -244,7 +264,8 @@ def looks_like_standalone_research_question(text: str) -> bool:
         if (
             end.group() in ("?", "？")
             and STANDALONE_QUESTION_WORDS.search(sentence) is not None
-            and CONVERSATION_MARKERS.search(_question_clause(sentence)) is None
+            and CONVERSATION_MARKERS.search(_QUOTED_WORDS.sub(" ", _question_clause(sentence)))
+            is None
             and RESTATEMENT_MARKERS.search(sentence) is None
             and TITLE_MARKERS.search(sentence) is None
         ):
@@ -392,7 +413,7 @@ def _readings(
 ) -> list[dict[str, str]]:
     """欄數比欄位名稱多的一列，所有合理的讀法：多出來的逗號可能在自由文字的格子（`query`、`note`）
     裡，或是行尾多打的空欄；讀出來 `set`、`expected_route` 兩格都要是合法的代碼、`query_id` 的格式要
-    對，才算合理。"""
+    對、`query` 不是空的，才算合理（審查 R4-M1）。"""
     extra = len(row) - columns
     order = sorted(positions, key=positions.__getitem__)
     readings: list[dict[str, str]] = []
@@ -410,6 +431,7 @@ def _readings(
             if (
                 all(_is_code(name, cells[name]) for name in ("set", "expected_route"))
                 and _QUERY_ID.fullmatch(cells["query_id"]) is not None
+                and cells["query"].strip()
             ):
                 readings.append(cells)
     return readings
@@ -433,8 +455,13 @@ def _query_id_cell(row: Sequence[str], positions: Mapping[str, int], columns: in
     extra = len(row) - columns
     if extra < 0 or extra > _MAX_EXTRA_CELLS or any(cell.strip() for cell in row[columns:]):
         return None
-    if not all(_is_code(name, row[positions[name]]) for name in ("set", "expected_route")):
-        return None  # 「多的都是行尾空欄」的讀法不成立
+    if (
+        not all(_is_code(name, row[positions[name]]) for name in ("set", "expected_route"))
+        or not row[positions["query"]].strip()
+    ):
+        # 「多的都是行尾空欄」的讀法不成立；問題格是空的也不成立（`count,answer,dup,,,` 可能是漏了
+        # 題號欄、`dup` 其實是問題；審查 R4-M1）。
+        return None
     trailing = row[index]
     if any(reading["query_id"] != trailing for reading in _readings(row, positions, columns)):
         return None

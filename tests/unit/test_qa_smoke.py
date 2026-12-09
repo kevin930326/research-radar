@@ -29,6 +29,7 @@ from radar.domain.qa_smoke import (
     SmokeRun,
     SmokeSet,
     SmokeStop,
+    _without_emphasis,
     looks_like_research_question_text,
     looks_like_standalone_research_question,
     manual_review,
@@ -922,3 +923,56 @@ def test_manual_review_says_none_when_nothing_landed_on_answer() -> None:
         "要人工看（rq_request、rq_paraphrase 落到 answer 的每一題，不論規則有沒有命中）："
         "0 題（題號：無）"
     ) in lines
+
+
+# --- Codex 第四次複查（R4）----------------------------------------------------------------------
+
+
+def test_a_blank_query_makes_the_trailing_reading_unreasonable() -> None:
+    # 審查 R4-M1：欄位排成 set,expected_route,query_id,query,note、這一列是 `count,answer,dup,,,`：
+    # 可能是漏了題號欄、`dup` 其實是問題；行尾讀法的問題格是空的，不合理，不拿來比重複。
+    header = "set,expected_route,query_id,query,note\n"
+    found = problems(header + "count,answer,dup,,,\nother,answer,dup,正常的問題,\n")
+    assert found == ("第 2 列：有 6 欄，欄位名稱是 5 欄",)
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        # 審查 R4-M2：網址結尾的出處和粗斜體標記、句點交錯時，問號照樣還給句子（全形半形都測）。
+        "**平台如何治理，見 https://example.org/q?[1]**",
+        "**平台如何治理，見 https://example.org/q？[1]**",
+        "平台如何治理，見 https://example.org/q?[1].",
+        "平台如何治理，見 https://example.org/q？[1].",
+        "*平台如何治理，見 https://example.org/q?[1, 2]*",
+        "__值得研究平台如何治理，見 https://example.org/q?[2]__",
+    ],
+)
+def test_a_url_with_a_citation_inside_emphasis_or_before_a_period_keeps_the_mark(
+    sample: str,
+) -> None:
+    assert looks_like_research_question_text(sample)
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        # 審查 R4-M3：「名為」「標題為」後面不是引號或英數字，不是在引用標題。
+        "匿名為何降低平台信任？",
+        "標題為何會影響貼文的點擊率？",
+        # 引號裡的「你」是引述的內容，不是對使用者說話。
+        "賣家看到『你已獲得認證』的通知時，是否更願意持續使用平台？",
+        # 「這個問題」後面同一句是在提案（作為／值得），不是引用。
+        "『平台治理如何影響賣家信任？』這個問題可以作為論文主軸。",
+        "「哪些因素影響賣家留存？」這個問題值得深入。",
+    ],
+)
+def test_narrowed_exclusions_do_not_drop_these_questions(sample: str) -> None:
+    assert looks_like_research_question_text(sample)
+
+
+def test_emphasis_marks_go_but_identifier_underscores_stay() -> None:
+    # 審查 R4-L3：直接看清理後的字——成對的標記拿掉，識別字裡的底線不動。
+    assert _without_emphasis("欄位 qa_log_id 與 user_id") == "欄位 qa_log_id 與 user_id"
+    assert _without_emphasis("**粗體？** 與 _斜體_ 與 __底線__") == "粗體？ 與 斜體 與 底線"
+    assert _without_emphasis("2 * 3 * 4") == "2 * 3 * 4"

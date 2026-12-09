@@ -772,3 +772,62 @@ def test_manual_review_lists_every_rq_answer_even_when_the_rules_miss_it(
     assert_nothing_private_printed(result.output, also=queries)
     for query in queries:
         assert tables_containing(db, query) == [], query
+
+
+CLOSE_CANARY = "canary-smoke-close-5b21"
+
+
+class FailingClose(Closing):
+    """關閉時丟錯的 provider（錯誤訊息帶金絲雀，不准印出來）。"""
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        super().__exit__(exc_type, exc, traceback)
+        raise RuntimeError(f"close failed {CLOSE_CANARY}")
+
+
+def test_a_failure_while_closing_still_prints_the_report_and_the_manual_review_ids(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 R4-H1：題目都跑完了、關閉模型服務的連線時才出錯——報告照印（要人工看的題號不能跟著
+    # 消失），多一行說明、退出碼 1，不印例外訊息。
+    rows = [
+        f"{query_set},{query_id},{query},{expected},"
+        for query_id, (query_set, query, expected) in MANUAL_QUESTIONS.items()
+    ]
+    data = ("set,query_id,query,expected_route,note\n" + "\n".join(rows) + "\n").encode()
+    llm = FakeLlmProvider([fake_completion(text) for text in MANUAL_REPLIES.values()])
+    embedding = Closing(QueryVectors())
+    model = FailingClose(llm)
+    monkeypatch.setattr(cli_evaluation, "build_embedding_provider", lambda *_: embedding)
+    monkeypatch.setattr(cli_evaluation, "build_llm_provider", lambda *_: model)
+
+    result = smoke("--member", str(owner.member_id), input=data)
+
+    assert result.exit_code == 1, result.output
+    lines = report(result.output)
+    assert lines[1] == "問答冒煙題：題目檔 4 題，跑了 4 題"
+    assert (
+        "要人工看（rq_request、rq_paraphrase 落到 answer 的每一題，不論規則有沒有命中）："
+        "2 題（題號：r01、p01）"
+    ) in lines
+    assert lines[-1] == (
+        "題目都跑完了，但關閉模型或向量服務的連線時出錯（RuntimeError）；細節見日誌"
+    )
+    assert model.closed
+    assert embedding.closed
+    assert len(llm.requests) == 4
+    assert (count_rows(db, "qa_log"), count_rows(db, "qa_usage")) == (0, 0)
+    queries = tuple(query for _, query, _ in MANUAL_QUESTIONS.values())
+    assert_nothing_private_printed(
+        result.output, logged="冒煙題跑完、關閉連線時失敗", also=(*queries, CLOSE_CANARY)
+    )

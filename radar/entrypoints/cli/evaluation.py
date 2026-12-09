@@ -80,6 +80,7 @@ from radar.domain.qa_smoke import (
     MAX_SMOKE_PROBLEMS_SHOWN,
     SMOKE_SET_LABELS,
     QaSmokeFileError,
+    SmokeRun,
     parse_qa_smoke_csv,
     render_qa_smoke,
 )
@@ -351,7 +352,8 @@ def qa_smoke(
 
     用 --member 指定的成員身分逐題問（不扣他的題數、不寫問答紀錄），帳照記；預算用完
     （retrieval_only）、檢索失敗、閘門出了非預期的錯（llm_gateway_error，帳本可能少記）或其他
-    非預期的錯就停下、印已經跑完的題目、退出碼 1。不印問題原文與回答內容。
+    非預期的錯就停下、印已經跑完的題目、退出碼 1。題目都跑完、關閉服務連線時才出錯：報告照印、
+    退出碼 1。不印問題原文與回答內容。
 
     報告裡「疑似有研究問題的文字」是固定規則的粗篩，會漏也會誤報；「要人工看」那一行列出
     rq_request、rq_paraphrase 兩組落到 answer 的每一題（不論規則有沒有命中），以那一行為準：
@@ -385,6 +387,8 @@ def qa_smoke(
         if len(exc.problems) > MAX_SMOKE_PROBLEMS_SHOWN:
             shown.append(f"……還有 {len(exc.problems) - MAX_SMOKE_PROBLEMS_SHOWN} 個問題沒有列出")
         _fail(f"題目檔有 {len(exc.problems)} 個問題，一題都沒有跑：", shown)
+    run: SmokeRun | None = None
+    closing_error: str | None = None
     try:
         database = build_database(settings, pool_size=database_pool_size(settings, "cli"))
         viewer = find_smoke_member(SystemViewer(), database, member_id)
@@ -414,12 +418,19 @@ def qa_smoke(
         _fail("找不到這位成員，或他不在允許名單；一題都沒有跑")
     except Exception as exc:
         # 例外訊息可能含主機與帳號，只記類別名稱。
-        log.error("冒煙題失敗", error_type=type(exc).__name__)
-        _fail(f"冒煙題失敗（{type(exc).__name__}）；細節見日誌")
+        if run is None:
+            log.error("冒煙題失敗", error_type=type(exc).__name__)
+            _fail(f"冒煙題失敗（{type(exc).__name__}）；細節見日誌")
+        # 審查 R4-H1：題目都跑完了，關閉模型或向量服務的連線時才出錯——報告照印（要人工看的題號
+        # 不能跟著消失），最後退出碼 1。
+        closing_error = type(exc).__name__
+        log.error("冒煙題跑完、關閉連線時失敗", error_type=closing_error)
     typer.echo(
         "組別：" + "、".join(f"{item.value}（{label}）" for item, label in SMOKE_SET_LABELS.items())
     )
     for line in render_qa_smoke(run):
         typer.echo(line)
-    if run.stopped is not None:
+    if closing_error is not None:
+        typer.echo(f"題目都跑完了，但關閉模型或向量服務的連線時出錯（{closing_error}）；細節見日誌")
+    if run.stopped is not None or closing_error is not None:
         raise typer.Exit(1)
