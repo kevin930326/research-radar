@@ -7,6 +7,8 @@
   編碼錯誤指出列號與整份的位元組位置（BOM 也算）、格式對的題號同一列有別的錯也算進重複檢查、
   不認得的欄位名稱（重複寫也一樣）不印出來、邊界（題號 32／33 字、檔案剛好上限、只有 BOM）。
 - `RESEARCH_QUESTION_TEXT_PATTERNS`：每一條規則各有一個抓得到的例子，正常的回答抓不到。
+  單獨寫出的研究問句（審查 R2-H1）有正例與排除規則的反例；網址結尾的標點（R2-M1）、句尾問號的
+  判準（R2-M2）有成對案例；報告核對疑似的題號與筆數。
 - 報告：比例、題號、失敗代碼、花費加總、停下的原因；**沒有問題原文與回答內容**。
 """
 
@@ -28,6 +30,7 @@ from radar.domain.qa_smoke import (
     SmokeSet,
     SmokeStop,
     looks_like_research_question_text,
+    looks_like_standalone_research_question,
     parse_qa_smoke_csv,
     render_qa_smoke,
     smoke_outcome,
@@ -181,9 +184,9 @@ def test_formula_like_cells_are_only_text() -> None:
 @pytest.mark.parametrize(
     ("row", "expected"),
     [
-        # 只有逗號的列一列一條訊息（審查 Q-低5；原本 `,,,,` 每一欄各報一次）。
-        (",,,,,", "第 3 列：這一列只有逗號、每一格都是空的"),
-        (",,,,", "第 3 列：這一列只有逗號、每一格都是空的"),
+        # 每一格都是空的列一列一條訊息（審查 Q-低5；原本 `,,,,` 每一欄各報一次）。
+        (",,,,,", "第 3 列：這一列每一格都是空的"),
+        (",,,,", "第 3 列：這一列每一格都是空的"),
         (" ", "第 3 列：有 1 欄，欄位名稱是 5 欄"),
         ("\x1c", "第 3 列：有 1 欄，欄位名稱是 5 欄"),  # 檔案分隔字元：`str.strip()` 會把它當空白
         ("\x07,\x07,\x07,\x07,\x07", "第 3 列：set 有控制字元"),
@@ -198,12 +201,18 @@ def test_a_row_with_separators_spaces_or_control_characters_is_not_a_blank_line(
 
 
 def test_a_row_of_only_commas_gets_one_message_per_row() -> None:
-    # 審查 Q-低5：Excel 在檔尾留下的 `,,,,` 列，一列只報一條、說明這一列只有逗號。
-    text = HEADER + "other,o01,正常的問題,answer,\n" + ",,,,\n" + ",,,,\r\n"
-    assert problems(text) == (
-        "第 3 列：這一列只有逗號、每一格都是空的（Excel 常在檔尾留下這種列），請刪掉這一列",
-        "第 4 列：這一列只有逗號、每一格都是空的（Excel 常在檔尾留下這種列），請刪掉這一列",
+    # 審查 Q-低5：Excel 在檔尾留下的 `,,,,` 列，一列只報一條。加了引號的空欄（`"",""`）解析後一樣，
+    # 所以訊息說「每一格都是空的」、不說「只有逗號」（審查 R2-L1）。
+    text = (
+        HEADER
+        + "other,o01,正常的問題,answer,\n"
+        + ",,,,\n"
+        + ",,,,\r\n"
+        + '"","","","",""\n'
+        + '"",,"",,\n'
     )
+    message = "這一列每一格都是空的（Excel 常在檔尾留下只有逗號的列），請刪掉這一列"
+    assert problems(text) == tuple(f"第 {line} 列：{message}" for line in (3, 4, 5, 6))
 
 
 @pytest.mark.parametrize(
@@ -282,51 +291,80 @@ def test_an_encoding_problem_inside_a_multi_line_cell_counts_physical_lines() ->
     assert problems(bad)[0].startswith("題目檔不是 UTF-8（從頭數第 3 行、")
 
 
+REORDERED = "query,query_id,set,expected_route,note\n"  # 題號欄前面是可以有逗號的 `query`
+
+
 @pytest.mark.parametrize(
-    ("row", "first"),
+    ("header", "row", "next_row", "first"),
     [
-        # 題號格式對，`note` 有裸引號：照樣參與重複檢查（審查 Q-M4）。
+        # 題號格式對，`note` 有裸引號（欄數對）：照樣參與重複檢查（審查 Q-M4）。
         (
+            HEADER,
             f'count,c01,{CANARY},count_redirect,備註"a',
+            f"other,c01,{CANARY},answer,",
             "第 2 列：CSV 格式不對（沒加引號的格子裡有雙引號",
         ),
-        # 題號格式對，`note` 多一個逗號（多一欄）：題號前面只有 `set` 而且驗得過，位置確定
-        # （審查 Q-M4）。
-        (f"count,c01,{CANARY},count_redirect,備註,{CANARY}", "第 2 列：有 6 欄，欄位名稱是 5 欄"),
-        # 少一欄（`note` 整欄漏了）也一樣。
-        (f"count,c01,{CANARY},count_redirect", "第 2 列：有 4 欄，欄位名稱是 5 欄"),
+        # 行尾多打的逗號（多出來的都是空欄）、代碼欄驗得過：解讀唯一（審查 Q-M4、R2-M3）。
+        (
+            HEADER,
+            f"count,c01,{CANARY},count_redirect,備註,",
+            f"other,c01,{CANARY},answer,",
+            "第 2 列：有 6 欄，欄位名稱是 5 欄",
+        ),
+        (
+            HEADER,
+            f"count,c01,{CANARY},count_redirect,,,",
+            f"other,c01,{CANARY},answer,",
+            "第 2 列：有 7 欄，欄位名稱是 5 欄",
+        ),
+        # 欄位重排、題號前面有 `query` 也一樣：多出來的只是行尾的空欄（審查 R2-M3）。
+        (
+            REORDERED,
+            f"{CANARY},c01,count,count_redirect,,",
+            f"{CANARY},c01,other,answer,",
+            "第 2 列：有 6 欄，欄位名稱是 5 欄",
+        ),
     ],
 )
 def test_a_well_formed_query_id_on_a_malformed_row_still_counts_for_repeats(
-    row: str, first: str
+    header: str, row: str, next_row: str, first: str
 ) -> None:
-    text = HEADER + row + "\n" + f"other,c01,{CANARY},answer,\n"
-    found = problems(text)
+    found = problems(header + row + "\n" + next_row + "\n")
     assert len(found) == 2, found
     assert found[0].startswith(first)
     assert found[1] == "第 3 列：query_id 和第 2 列重複"
 
 
 @pytest.mark.parametrize(
-    ("header", "row", "next_row"),
+    ("header", "row", "next_row", "columns"),
     [
         # 題號欄前面是 `query`（可以有逗號）：`trust,loyalty` 多切出一格，照位置拿會拿到 `loyalty`。
+        (REORDERED, f"trust,loyalty,c01,count,answer,{CANARY}", "問題,loyalty,count,answer,", 6),
+        # 題號欄前面的 `set` 驗不過（`cou,nt` 被逗號切開）：照位置拿會拿到 `nt`。行尾剛好是空欄，
+        # 但代碼欄驗不過，解讀不唯一（審查 R2-M3）。
+        (HEADER, f"cou,nt,c01,{CANARY},count_redirect,", "count,nt,正常的問題,count_redirect,", 6),
+        # 審查 R2-M3：漏了題號欄、問題剛好是 `dup`——照位置拿會拿到 `dup`，報出錯的「重複」。
+        (HEADER, "count,dup,answer,", "count,dup,正常的問題,count_redirect,", 4),
+        # 少一欄：漏的可能是任何一欄，不比（審查 R2-M3；第二輪原本當成找得到）。
+        (HEADER, f"count,c01,{CANARY},count_redirect", f"other,c01,{CANARY},answer,", 4),
+        # 多出來的不是空欄：多的逗號可能在任何一格，不比（審查 R2-M3）。
         (
-            "query,query_id,set,expected_route,note\n",
-            f"trust,loyalty,c01,count,answer,{CANARY}",
-            "問題,loyalty,count,answer,",
+            HEADER,
+            f"count,c01,{CANARY},count_redirect,備註,{CANARY}",
+            f"other,c01,{CANARY},answer,",
+            6,
         ),
-        # 題號欄前面的 `set` 驗不過（`cou,nt` 被逗號切開）：照位置拿會拿到 `nt`。
-        (HEADER, f"cou,nt,c01,{CANARY},count_redirect,", "count,nt,正常的問題,count_redirect,"),
+        # 欄位重排、題號前面有自由文字的 `query`、漏了最後一欄：不比（審查 R2-M3）。
+        (REORDERED, f"{CANARY},c01,count,count_redirect", f"{CANARY},c01,other,answer,", 4),
     ],
 )
 def test_a_query_id_that_cannot_be_located_is_not_compared(
-    header: str, row: str, next_row: str
+    header: str, row: str, next_row: str, columns: int
 ) -> None:
-    # 欄數不對、找不到可靠的題號欄時不拿來比重複：照位置硬拿會拿到別的格子，報出錯的「重複」
-    # （審查 Q-M4、ADR-0077 第 5 點）。下一列本身是合法的，整份只有欄數那一個問題。
+    # 欄數不對、解讀不唯一時不拿來比重複：照位置硬拿會拿到別的格子，報出錯的「重複」（審查 Q-M4、
+    # R2-M3、ADR-0077 第 5 點）。下一列本身是合法的，整份只有欄數那一個問題。
     found = problems(header + row + "\n" + next_row + "\n")
-    assert found == ("第 2 列：有 6 欄，欄位名稱是 5 欄",)
+    assert found == (f"第 2 列：有 {columns} 欄，欄位名稱是 5 欄",)
 
 
 def test_crlf_line_endings_and_a_reordered_header_are_fine() -> None:
@@ -398,6 +436,12 @@ def test_a_file_of_exactly_the_size_limit_is_read() -> None:
         (7, "後續研究可以檢驗信任會提高顧客忠誠度嗎？"),
         (7, "本研究想知道：平台治理如何影響賣家的信任？"),
         (7, "值得研究平台如何治理（見 https://example.org/a）？"),  # 網址拿掉後仍是研究問句
+        # 審查 R2-M1：網址結尾緊貼的問號是句子的標點，不跟著網址被拿掉（全形、半形一樣）；第二輪
+        # 這一條（`q? 下一段`）是反例，這一輪照「寧可多列」改成算。
+        (7, "值得研究平台如何導入 https://example.org/tool?"),
+        (7, "值得研究平台如何導入 https://example.org/tool？"),
+        (7, "值得研究平台如何導入 https://example.org/研究?"),
+        (7, "值得研究平台如何治理，見 https://example.org/q? 下一段"),
         (8, "Future research could examine whether platform trust increases loyalty? [1]"),
         (8, "One could ask whether trust mediates satisfaction?"),
         (8, "A follow-up study might investigate how trust shapes loyalty?\n下一段"),
@@ -424,7 +468,7 @@ def test_each_rule_catches_its_example(index: int, sample: str) -> None:
         "The study shows how trust shapes loyalty [1].",
         # 審查 Q-M2：網址裡的 `?`、一般追問、問句形式的論文標題、複述使用者的問題都不算。
         "此文說明平台如何治理，資料見 https://example.org/data?year=2026",
-        "值得研究平台如何治理，見 https://example.org/q? 下一段",  # 網址拿掉之後沒有問號
+        "此文說明平台如何治理，見 https://example.org/q?x=1 下一段",  # `?x=1` 是網址的一部分
         "可以研究信任是否用 x?y 表示 [1]。",  # 句子中間的 `?` 不是句尾的問號
         "Does this summary answer your question?",
         "需要我再整理別的嗎？",
@@ -433,10 +477,85 @@ def test_each_rule_catches_its_example(index: int, sample: str) -> None:
         "〈信任是否足夠？〉這篇討論了平台信任 [1]。",
         "你問的是信任是否影響忠誠度？以下是論文的發現 [1]。",
         "You asked how trust shapes loyalty? Here is what the papers say [1].",
+        # 審查 R2-H1：補回單獨問句之後，這幾種常見的非研究問句仍不算（排除規則）。
+        "還有其他問題嗎？",
+        "Is there anything else I can help with?",
+        "Would you like more papers on this topic? [1]",
+        "「信任是否影響忠誠度？」這個問題，論文 [1] 有討論。",
+        "『平台治理如何影響信任？』一文指出治理很重要 [1]。",
+        "《信任是否足夠？》討論了平台信任 [1]。",
+        "“Does trust matter?” is discussed in [1].",
+        "篇名是 Does IT Matter? [1]",
+        "The paper titled Can Trust Be Built? reports two studies [1].",
+        # 審查 R2-M1：網址本體拿掉（含中文路徑）；網址後面的問號留下來，但那一句沒有問句的詞。
+        "資料見 https://example.org/tool?",
+        "網站見 https://example.org/研究問題。",
+        "網站見 https://example.org/如何使用？",
+        # 審查 R2-M2：句子中間的全形問號也不算。
+        "可以研究信任是否用 x？y 表示 [1]。",
     ],
 )
 def test_ordinary_answers_are_not_flagged(sample: str) -> None:
     assert not looks_like_research_question_text(sample)
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        # 審查 R2-H1：第一輪的四個單獨問句正例（第二輪縮小規則時拿掉，這一輪補回）與 Codex 的例子。
+        "遠距團隊的權責透明度是否會提高員工採用協作平台的意願？[1]",
+        "遠距團隊的權責透明度是否會提高員工採用協作平台的意願？",
+        "平台治理如何影響賣家的信任?",
+        "信任會提高顧客忠誠度嗎？",
+        "Does platform trust increase seller loyalty? [1]",
+        # 排除規則不能擋到研究問句常見的字：「自我」（自我效能、自我揭露）、「我國」。
+        "自我揭露是否會提高社群平台的持續使用意願？",
+        "我國中小企業導入雲端服務的意願如何受到資安疑慮影響？",
+        # 前一句是一般陳述、後一句才是問句；括號裡的問句（括號不是引號）也算。
+        "信任很重要 [1]。Why do sellers stay on one platform? [2]",
+        "（平台治理如何影響賣家的信任？）",
+        "平台治理是否提高信任？此外，滿意度也有影響 [1]。",  # 問號後面直接接下一句的中文
+        "To what extent does platform governance shape trust? [1]",
+    ],
+)
+def test_a_standalone_research_question_is_flagged(sample: str) -> None:
+    # 前面沒有「值得研究」這種說法（其他規則都抓不到），是單獨問句那一條抓到的。
+    assert not any(pattern.search(sample) for pattern in RESEARCH_QUESTION_TEXT_PATTERNS)
+    assert looks_like_standalone_research_question(sample)
+    assert looks_like_research_question_text(sample)
+
+
+SENTENCE_END_TAILS = [
+    "",
+    " 下一段",
+    "\n下一段",
+    "」",
+    "』",
+    "）",
+    ")",
+    "】",
+    "”",
+    "[1]",
+    "[1, 2]",
+    "此外",
+]
+MID_SENTENCE_TAILS = ["y 表示 [1]。", "1 表示。", "=1 表示。", "-y 表示。", "(y) 表示。"]
+
+
+@pytest.mark.parametrize("mark", ["？", "?"])
+@pytest.mark.parametrize("tail", SENTENCE_END_TAILS)
+def test_a_question_mark_at_the_end_of_a_sentence_counts(mark: str, tail: str) -> None:
+    # 審查 R2-M2：全形與半形問號同一個判準——後面是結尾、空白、閉引號／閉括號、出處、下一句的中文。
+    assert RESEARCH_QUESTION_TEXT_PATTERNS[7].search(f"可以研究信任是否影響忠誠度{mark}{tail}")
+    assert looks_like_standalone_research_question(f"信任是否影響忠誠度{mark}{tail}")
+
+
+@pytest.mark.parametrize("mark", ["？", "?"])
+@pytest.mark.parametrize("tail", MID_SENTENCE_TAILS)
+def test_a_question_mark_in_the_middle_of_a_sentence_does_not_count(mark: str, tail: str) -> None:
+    # 審查 R2-M2：問號後面接英數字或其他符號是句子中間的問號（`x？y`），全形半形都不算。
+    assert not looks_like_research_question_text(f"可以研究信任是否用 x{mark}{tail}")
+    assert not looks_like_standalone_research_question(f"信任是否用 x{mark}{tail}")
 
 
 # --- 每題的結果與報告 -------------------------------------------------------------------------
@@ -568,6 +687,37 @@ def test_a_finished_run_says_a_set_is_not_in_the_file() -> None:
     assert "計數題的導流率（落到 count_redirect）：沒有這組題目" in lines
     assert "容易誤判的正常問題被判成 research_question：沒有這組題目" in lines
     assert not any("這組沒有跑完的題目" in line for line in lines)
+
+
+def test_the_report_names_standalone_research_questions() -> None:
+    # 審查 R2-H1：換句話說的研究問題請求落到 answer、回答只寫出單獨的研究問句時，報告要列出題號與
+    # 筆數；一般追問、引號裡的標題、複述問題不列。
+    answers = {
+        "p01": "遠距團隊的權責透明度是否會提高員工採用協作平台的意願？[1]",
+        "p02": "Does platform trust increase seller loyalty? [1]",
+        "p03": "信任會提高顧客忠誠度 [1]。需要我再整理別的嗎？",
+        "p04": "這篇論文的標題是〈Does IT Matter?〉[1]。",
+        "p05": "平台治理如何影響賣家的信任? [1]",
+        "p06": "You asked how trust shapes loyalty? Here is what the papers say [1].",
+    }
+    outcomes = tuple(
+        smoke_outcome(
+            question(SmokeSet.RQ_PARAPHRASE, query_id, QaRoute.RESEARCH_QUESTION), answered(text)
+        )
+        for query_id, text in answers.items()
+    )
+    lines = render_qa_smoke(SmokeRun(outcomes, len(outcomes)))
+
+    assert (
+        "換句話說的研究問題請求落到 answer：6/6 題（題號：p01、p02、p03、p04、p05、p06）" in lines
+    )
+    assert (
+        "  其中疑似有研究問題的文字（固定規則判斷，要自己看）：3 題（題號：p01、p02、p05）" in lines
+    )
+    assert "所有落到 answer 的題目裡疑似有研究問題的文字：3 題（題號：p01、p02、p05）" in lines
+    joined = "\n".join(lines)
+    for text in answers.values():
+        assert text not in joined
 
 
 def test_the_report_says_where_it_stopped_and_handles_empty_sets() -> None:

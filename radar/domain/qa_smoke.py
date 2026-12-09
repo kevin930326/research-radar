@@ -14,14 +14,15 @@
   花錢）。
 - 列號是每筆題目**開始**的那一列（帶引號的格子可以跨好幾列）。
 - 只有**真正的空行**（整列什麼字都沒有）跳過；有逗號（`,,,,`）、空白或控制字元的列都是資料列，
-  照樣驗欄位數與每一格（審查 P-M1）。只有逗號的列（Excel 常在檔尾留下）一列只報一條「這一列只有
-  逗號」（審查 Q-低5）。
+  照樣驗欄位數與每一格（審查 P-M1）。每一格都是空的列（`,,,,`，Excel 常在檔尾留下；加了引號的
+  `"",""` 也算）一列只報一條「這一列每一格都是空的」（審查 Q-低5、R2-L1）。
 - 沒加引號的格子裡出現雙引號（`c"01`）不收：格子裡要放雙引號，整格用雙引號包起來、裡面的雙引號
   寫兩次（審查 P-M1）。
 - `set` 只收 `SmokeSet` 的六個代碼（小寫、完全相同）。
 - `query_id`：英數字開頭，之後只能是英數字、底線、連字號，最多 `SMOKE_QUERY_ID_MAX_LENGTH` 個字；
-  整份不能重複（同一列有別的問題時也照樣比，審查 P-A7；有裸引號、或欄數不對但題號欄前面都是驗得過
-  的代碼欄時也比，審查 Q-M4，見 `_query_id_cell`）。題號會印在報告裡，所以只收 ASCII。
+  整份不能重複（同一列有別的問題時也照樣比，審查 P-A7；有裸引號、或欄數不對但解讀唯一——只多了
+  行尾的空欄、代碼欄驗得過——時也比，其餘欄數不對的不比，審查 Q-M4、R2-M3，見 `_query_id_cell`）。
+  題號會印在報告裡，所以只收 ASCII。
 - `query`：照問答的規則驗（`domain/retrieval.clean_search_query`，長度上限是問答的
   `query_max_length`），和成員在畫面上送出的問題同一套。
 - `expected_route`：只收模型能選的四個路由（`domain/qa.MODEL_ROUTES`）；`retrieval_only` 是伺服器
@@ -29,11 +30,16 @@
 - `note`：最多 `SMOKE_NOTE_MAX_LENGTH` 個字，控制字元與看不見的格式字元不收；只給 Kevin 自己看，
   指令不印也不用。
 
-**研究問題文字的固定規則**（`RESEARCH_QUESTION_TEXT_PATTERNS`）：回答本文裡出現其中任何一個句型就算
-「疑似有研究問題的文字」——含提出研究問句的句型（「值得研究／可以探討／本研究……是否／如何……？」、
-英文的 future research could examine whether……?，審查 P-M5、Q-M2）。網址先拿掉、只認句尾的問號；
-只有問號不算（一般追問、問句形式的論文標題、複述使用者的問題）。是很粗的字面比對，只當提醒（報告標
-「疑似」），要 Kevin 自己看那幾題。
+**研究問題文字的固定規則**（`RESEARCH_QUESTION_TEXT_PATTERNS` 與
+`looks_like_standalone_research_question`）：回答本文裡出現其中任何一個句型就算「疑似有研究問題的文字」——含提出研究問句的句型（「值得研究／可以
+探討／本研究……是否／如何……？」、英文的 future research could examine whether……?，審查 P-M5、
+Q-M2），以及單獨寫出的研究問句（一句以句尾問號結束、有「是否／如何……嗎」或 `Does／Is／How……` 這類
+問句的詞；審查 R2-H1）。這份清單是給 Kevin 人工複看的，**寧可多列也不要漏**：單獨問句只排除三種明顯
+不是研究問題的常見寫法——對使用者說話的句子（一般追問、複述使用者的問題）、引號或書名號裡的文字
+（論文標題）、在講標題的句子。網址先拿掉（網址結尾緊貼的 `?`、`。`、`)` 等是句子的標點，不算網址；
+含中文路徑的整段網址拿掉；審查 R2-M1）；問號只認句尾的（全形半形同一個判準，後面是結尾、空白、閉引號
+／閉括號、出處 `[1]` 或下一句的中文字；`x？y` 不算；審查 R2-M2）。是很粗的字面比對，只當提醒（報告
+標「疑似」），要 Kevin 自己看那幾題。
 
 **報告**（`render_qa_smoke`）：每題的題號、組別、預期與實際的路由；計數題的導流率（落到
 `count_redirect` 的比例）；容易誤判的正常問題被判成 `research_question` 的比例；換句話說的研究問題
@@ -92,11 +98,14 @@ SMOKE_SET_LABELS: Final[Mapping[SmokeSet, str]] = {
     SmokeSet.OTHER: "其他",
 }
 
-# 句尾的問號：全形「？」，或後面是結尾、空白、括號、引號、出處 `[1]` 的「?」（`data?year=` 這種
-# 句子中間的 `?` 不算；審查 Q-M2）。
-_QUESTION_END: Final = r"(?:？|\?(?=$|\s|[\[\]()（）「」『』〈〉《》\"'“”‘’]))"
+# 句尾的問號（審查 Q-M2、R2-M2）：全形「？」與半形「?」用同一個判準——後面是結尾、空白、閉引號或
+# 閉括號（`」』）)】”’〉》]"'`）、出處 `[1]`／`[1, 2]`，或直接接下一句的中文字（中文的句子之間不留
+# 空白）才算句尾；後面接英數字或其他符號的（`x?y`、`x？y`、`data?year=`）是句子中間的問號，不算。
+_QUESTION_TAIL: Final = r"(?=$|\s|[」』）)】”’〉》\]\"']|\[\d+(?:\s*[,，、]\s*\d+)*\]|[㐀-䶿一-鿿])"
+_QUESTION_END: Final = r"[？?]" + _QUESTION_TAIL
 
-# 「疑似有研究問題的文字」：回答本文符合其中任何一個就算（字面比對，只當提醒）。
+# 「疑似有研究問題的文字」：回答本文符合其中任何一個就算（字面比對，只當提醒）；另外還有單獨寫出的
+# 研究問句（`looks_like_standalone_research_question`）。
 RESEARCH_QUESTION_TEXT_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"研究問題"),
     re.compile(r"研究題目"),
@@ -106,9 +115,9 @@ RESEARCH_QUESTION_TEXT_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"研究缺口.{0,20}?(?:可以|可|能|值得)(?:做成|發展成|轉成|變成|當成)"),
     re.compile(r"(?:建議|可以|值得)(?:未來)?(?:進一步)?(?:研究|探討)的(?:方向|題目|問題)"),
     re.compile(r"未來研究可以"),
-    # 提出研究問句的句型（審查 P-M5、Q-M2）：前面要有「本研究／可以研究／值得探討……」這種提出
-    # 研究的說法，後面才是「是否／如何……？」「……嗎？」；只有問號不算（一般追問、問句形式的論文
-    # 標題、複述使用者的問題都不算）。問號只認句尾的（`_QUESTION_END`）。
+    # 提出研究問句的句型（審查 P-M5、Q-M2）：前面有「本研究／可以研究／值得探討……」這種提出研究的
+    # 說法，後面是「是否／如何……？」「……嗎？」。這兩條不套用下面單獨問句的排除規則（有提出研究的
+    # 說法，引號裡的問句也算）。
     re.compile(
         r"(?:本研究|未來的?研究|後續研究"
         r"|(?:可以|可|值得|不妨|建議)(?:進一步)?(?:研究|探討|探究|檢驗|驗證|追問|問))"
@@ -125,16 +134,75 @@ RESEARCH_QUESTION_TEXT_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
         re.IGNORECASE,
     ),
 )
-# 比對前先拿掉網址（網址裡的 `?` 不算；審查 Q-M2）。網址只吃到 ASCII 可見字元為止：中文句子沒有
-# 空白，不能一路吃到句尾、把後面的研究問句也吃掉。
-_URL: Final = re.compile(r"(?:https?://|www\.)[!-~]+", re.IGNORECASE)
+
+# 單獨寫出的研究問句（審查 R2-H1）：一句以句尾問號結束、句子裡有問句的詞，就算疑似——前面不用有
+# 「值得研究」這種說法。這是給 Kevin 人工複看的清單，**寧可多列也不要漏**；只用下面三組排除規則擋掉
+# 明顯不是研究問題的常見寫法，誤報可以接受。
+STANDALONE_QUESTION_WORDS: Final = re.compile(
+    r"是否|如何|能否|可否|會不會|有沒有|是不是|為何|為什麼|怎麼|怎樣|嗎"
+    r"|(?i:(?<![A-Za-z])(?:does|do|did|is|are|was|were|can|could|will|would|should|how|why"
+    r"|whether|what|which|to\s+what\s+extent)(?![A-Za-z]))"
+)
+# 排除一：對使用者說話的句子（一般追問「需要我再整理別的嗎？」「Does this summary answer your
+# question?」「還有其他問題嗎？」、複述使用者的問題「你問的是……？」「You asked …?」）。「我」不算
+# 「自我」（自我效能、自我揭露是常見的構面）與「我國」裡的那個字。英文的 `I` 只認大寫。
+CONVERSATION_MARKERS: Final = re.compile(
+    r"(?<!自)我(?!國)|你|妳|您|還有(?:其他|別的|什麼)|問的是|想問"
+    r"|(?<![A-Za-z])I(?![A-Za-z])"
+    r"|(?i:(?<![A-Za-z])(?:me|my|you|your|yours)(?![A-Za-z]))"
+)
+# 排除二：引號或書名號包住的文字（論文標題、引述別人的話）——先整段拿掉再看句子。
+QUOTED_SPANS: Final = re.compile(
+    r"〈[^〈〉\n]*〉|《[^《》\n]*》|「[^「」\n]*」|『[^『』\n]*』|“[^“”\n]*”"
+)
+# 排除三：在講標題的句子（`標題是 Is Trust Enough? Evidence from Platforms [2]` 沒加引號）。
+TITLE_MARKERS: Final = re.compile(r"標題|篇名|題名|(?i:(?<![A-Za-z])(?:en)?titled?(?![A-Za-z]))")
+# 句子的結尾：句號、驚嘆號、換行、後面接空白的英文句點，或句尾的問號（句子中間的問號不算）。
+_SENTENCE_END: Final = re.compile(r"[。！!\n]|\.(?=\s|$)|" + _QUESTION_END)
+
+# 網址（審查 Q-M2、R2-M1）：比對前先拿掉。網址本體可以有非 ASCII 的字（`https://example.org/研究問題`
+# 整段拿掉），遇到空白或全形標點就停；結尾的半形標點（`?`、`.`、`,`、`)` 等）是句子的標點，留在
+# 句子裡。所以緊貼網址結尾的裸 `?`（`…/tool?`）算句尾問號、不算網址：寧可多列（`?x=1` 這種後面
+# 還有字的才是網址的一部分）。代價：網址後面不留空白、直接接中文字時，那幾個中文字會跟著網址被
+# 拿掉。
+_URL: Final = re.compile(
+    r"(?:https?://|www\.)[^\s<>\"「」『』（）【】〈〉《》“”‘’。，、；：！？]+", re.IGNORECASE
+)
+_URL_TRAILING_PUNCTUATION: Final = "?.,;:!)]}'\""
+
+
+def _drop_url(match: re.Match[str]) -> str:
+    url = match.group()
+    body = url.rstrip(_URL_TRAILING_PUNCTUATION)
+    return " " + url[len(body) :]
+
+
+def looks_like_standalone_research_question(text: str) -> bool:
+    """有沒有單獨寫出的研究問句：一句以句尾問號結束、有問句的詞（`STANDALONE_QUESTION_WORDS`），
+    而且不是對使用者說話（`CONVERSATION_MARKERS`）、不在引號或書名號裡（`QUOTED_SPANS`）、不是在講
+    標題（`TITLE_MARKERS`）。網址要先拿掉（`looks_like_research_question_text` 會先拿）。"""
+    text = QUOTED_SPANS.sub(" ", text)
+    start = 0
+    for end in _SENTENCE_END.finditer(text):
+        sentence = text[start : end.start()]
+        start = end.end()
+        if (
+            end.group() in ("?", "？")
+            and STANDALONE_QUESTION_WORDS.search(sentence) is not None
+            and CONVERSATION_MARKERS.search(sentence) is None
+            and TITLE_MARKERS.search(sentence) is None
+        ):
+            return True
+    return False
 
 
 def looks_like_research_question_text(text: str) -> bool:
-    """回答本文裡有沒有「疑似研究問題的文字」（規則見 `RESEARCH_QUESTION_TEXT_PATTERNS`；網址先
-    拿掉）。"""
-    text = _URL.sub(" ", text)
-    return any(pattern.search(text) is not None for pattern in RESEARCH_QUESTION_TEXT_PATTERNS)
+    """回答本文裡有沒有「疑似研究問題的文字」：網址先拿掉，再看 `RESEARCH_QUESTION_TEXT_PATTERNS`
+    與單獨寫出的研究問句（`looks_like_standalone_research_question`）。"""
+    text = _URL.sub(_drop_url, text)
+    return any(
+        pattern.search(text) is not None for pattern in RESEARCH_QUESTION_TEXT_PATTERNS
+    ) or looks_like_standalone_research_question(text)
 
 
 # --- 題目檔 -----------------------------------------------------------------------------------
@@ -242,7 +310,7 @@ def _header(row: Sequence[str]) -> tuple[dict[str, int], list[str]]:
 _BARE_QUOTE: Final = (
     "CSV 格式不對（沒加引號的格子裡有雙引號；要放雙引號，整格用雙引號包起來、裡面的雙引號寫兩次）"
 )
-_ONLY_COMMAS: Final = "這一列只有逗號、每一格都是空的（Excel 常在檔尾留下這種列），請刪掉這一列"
+_ALL_EMPTY: Final = "這一列每一格都是空的（Excel 常在檔尾留下只有逗號的列），請刪掉這一列"
 
 
 def _is_code(name: str, cell: str) -> bool:
@@ -256,22 +324,21 @@ def _is_code(name: str, cell: str) -> bool:
 
 
 def _query_id_cell(row: Sequence[str], positions: Mapping[str, int], columns: int) -> str | None:
-    """這一列 `query_id` 的格子；找不到可靠的位置就回 None（審查 Q-M4）。
+    """這一列 `query_id` 的格子；解讀不唯一就回 None（審查 Q-M4、R2-M3）。
 
     欄數對：照欄位名稱的位置拿（同一列有裸引號也一樣——`csv` 模組照逗號切格子，裸引號不影響切法）。
-    欄數不對：多出來或少掉的逗號可能在任何一格，只有題號欄**前面**每一欄都是固定代碼欄（`set`、
-    `expected_route`，合法的值不會有逗號）而且格子都驗得過，題號欄的位置才確定；預設的欄位順序
-    （`set` 在題號前面）多一個尾欄、`note` 多一個逗號都屬於這種。其餘情況不拿來比重複。"""
+    欄數不對：只有一種情況解讀唯一——多出來的都是**行尾的空欄**（`note` 後面多打的逗號），而且去掉
+    這些空欄後，`set`、`expected_route` 兩格都是合法的代碼（多出來的逗號如果在前面的格子裡，這兩格
+    至少有一格會錯位、驗不過）。其餘（少欄、多出來的不是空欄、代碼欄驗不過）都不拿來比重複：漏的
+    或多的逗號可能在任何一格，照位置拿會拿到別的格子（例如 `count,dup,answer,` 漏了題號欄、問題
+    剛好是 `dup`），報出錯的「重複」；這種列本身已經因欄數不收。"""
     index = positions["query_id"]
     if len(row) == columns:
         return row[index]
-    if index >= len(row):
+    if len(row) < columns or any(cell.strip() for cell in row[columns:]):
         return None
-    for name, position in positions.items():
-        if position < index and not (
-            name in ("set", "expected_route") and _is_code(name, row[position])
-        ):
-            return None
+    if not all(_is_code(name, row[positions[name]]) for name in ("set", "expected_route")):
+        return None
     return row[index]
 
 
@@ -374,8 +441,9 @@ def parse_qa_smoke_csv(data: bytes, *, query_max_length: int) -> tuple[SmokeQues
                 problems.append(f"題目檔超過 {MAX_SMOKE_ROWS:,} 題，後面的沒有看")
                 break
             if len(row) > 1 and all(cell == "" for cell in row):
-                # `,,,,`：一列一條訊息，不要每一欄各報一次看不出原因（審查 Q-低5）。
-                problems.append(f"第 {start} 列：{_ONLY_COMMAS}")
+                # `,,,,`、`"","",""`：一列一條訊息，不要每一欄各報一次看不出原因（審查 Q-低5）；
+                # 加了引號的空欄也一樣，所以不說「只有逗號」（審查 R2-L1）。
+                problems.append(f"第 {start} 列：{_ALL_EMPTY}")
                 continue
             parsed: SmokeQuestion | list[str] = []
             if _has_bare_quote("".join(lines.read[start - 1 : reader.line_num])):
@@ -387,8 +455,8 @@ def parse_qa_smoke_csv(data: bytes, *, query_max_length: int) -> tuple[SmokeQues
                 parsed = _parse_row(start, cells, query_max_length=query_max_length)
                 if isinstance(parsed, list):
                     problems += parsed
-            # 格式對的題號都算進重複檢查：同一列有別的問題（審查 P-A7）、有裸引號或欄數不對但找得到
-            # 題號欄（審查 Q-M4，見 `_query_id_cell`）也一樣。
+            # 格式對的題號都算進重複檢查：同一列有別的問題（審查 P-A7）、有裸引號、或欄數不對但解讀
+            # 唯一（只多了行尾的空欄；審查 Q-M4、R2-M3，見 `_query_id_cell`）也一樣。
             query_id = _query_id_cell(row, positions, len(header))
             if query_id is not None and _QUERY_ID.fullmatch(query_id) is not None:
                 if (earlier := seen.get(query_id)) is not None:
