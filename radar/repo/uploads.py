@@ -340,8 +340,8 @@ def update_upload_item_status(
 
     先經 `plan_transition` 檢查（不在轉換表裡、已經放掉、聲明與保存的條件不符都丟例外，
     什麼都不寫）；再一句 UPDATE 寫入：`status`、`prior_status`（改之前的值）、`status_changed_at`
-    （現在）、要放掉時
-    `released_at`、進 `failed`／`replace_confirm` 時 `retention_started_at`。
+    （現在）、要放掉時 `released_at`、進 `failed`／`replace_confirm` 時 `retention_started_at`。
+    「現在」只取一次（`clock_timestamp()`，拿到列鎖之後的這一刻），同一步寫下的幾個時間完全相同。
 
     `state` 要是呼叫端在同一個交易裡鎖住重讀的值（`find_upload_item_state(..., lock=True)`）。UPDATE
     另外比對狀態與 `released_at` 沒變；對不上（不該發生，鎖住時不會）回 None、什麼都沒寫。
@@ -355,10 +355,11 @@ def update_upload_item_status(
         connection.execute(
             text(
                 "UPDATE upload_item SET status = :target, prior_status = :current,"
-                " status_changed_at = clock_timestamp(),"
-                " released_at = CASE WHEN :release THEN clock_timestamp() ELSE released_at END,"
-                " retention_started_at = CASE WHEN :retention THEN clock_timestamp()"
+                " status_changed_at = moment.changed_at,"
+                " released_at = CASE WHEN :release THEN moment.changed_at ELSE released_at END,"
+                " retention_started_at = CASE WHEN :retention THEN moment.changed_at"
                 " ELSE retention_started_at END"
+                " FROM (SELECT clock_timestamp() AS changed_at) AS moment"
                 " WHERE id = :id AND status = :current AND released_at IS NULL"
                 f" RETURNING {_STATE_COLUMNS}"
             ),
