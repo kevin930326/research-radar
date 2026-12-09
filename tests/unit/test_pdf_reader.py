@@ -274,6 +274,38 @@ def test_linux_refuses_to_read_without_a_hard_limit(tmp_path: Path) -> None:
     assert done.stdout.strip() == expected
 
 
+def test_parent_that_once_used_more_than_the_limit_still_reads_normally(tmp_path: Path) -> None:
+    # Linux 的 ru_maxrss 會跨過 exec 留下父行程用過的最大值：worker 以前用過很多記憶體，不能讓
+    # 子行程一開始就以為自己超過上限。在另一個行程裡先真的寫滿比上限多 64 MiB 的記憶體，再叫子行程讀
+    # 一份正常的 PDF；兩個平台都要讀得到。
+    path = _write(tmp_path, GOOD)
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"used = b'\\x01' * ({LIMIT} + (64 << 20))\n"
+        "del used\n"
+        "from radar.adapters.pdf import read_pdf_file\n"
+        "from radar.domain.uploads import PdfReadError\n"
+        "try:\n"
+        f"    head = read_pdf_file(Path(sys.argv[1]), max_pages=3, memory_limit_bytes={LIMIT},"
+        f" timeout_seconds={ENOUGH_SECONDS})\n"
+        "except PdfReadError as exc:\n"
+        "    print(exc.reason.value, exc.detail)\n"
+        "else:\n"
+        "    print('read', head.page_count)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script, str(path)],
+        capture_output=True,
+        text=True,
+        timeout=ENOUGH_SECONDS * 2,
+        cwd=ROOT,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "read 2"
+
+
 def test_slow_pdf_is_stopped_by_the_time_limit_and_reaped(tmp_path: Path) -> None:
     path = _write(tmp_path, slow_pdf())
     with pytest.raises(PdfReadError) as caught:

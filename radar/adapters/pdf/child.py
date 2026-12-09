@@ -5,14 +5,14 @@
 只由同一個套件的 `read_pdf_file` 開；不給別的地方 import（父行程不載入 pypdf）。
 
 1. 先載入 pypdf，再設記憶體上限（兩道，同一組程式在 macOS 與 Linux 都跑）：
-   - 兩個平台：一條看門的執行緒每 20 毫秒看一次實際用到的記憶體的峰值（`ru_maxrss`），超過上限就
+   - 兩個平台：一條看門的執行緒每 20 毫秒看一次實際用到的記憶體（`_rss_bytes`），超過上限就
      立刻以 `EXIT_MEMORY_SAMPLED` 結束整個行程。迴圈裡不每輪建 `Event` 之類的物件；連取樣的小物件都
      配置不了（頂到位址空間上限）就以 `EXIT_MEMORY` 結束。
    - Linux：`RLIMIT_AS`（位址空間）照 `limits.plan_address_space_limit` 設（軟、硬上限一樣）。一次
      很大的配置在要的那一刻就失敗（`MemoryError` → `EXIT_MEMORY`），不會先把記憶體吃掉。**設不了
      就不讀**（`EXIT_LIMIT_UNAVAILABLE`）：讀不到目前的位址空間、比既有的硬上限高、`setrlimit`
      失敗。macOS 不強制這個上限，只靠看門的那一道。
-   - 設好之後、開始讀之前先同步看一次峰值（載入 pypdf 就已經超過的，不等第一次取樣）。
+   - 設好之後、開始讀之前先同步看一次（載入 pypdf 就已經超過的，不等第一次取樣）。
 2. 讀頁數、文件資訊的標題、前 N 頁的文字；用規則式比對找 DOI 候選（Crossref 建議的寫法）：尾端的
    `.,;:` 與多出來（沒有配對的）`)` 去掉，`normalize_doi` 看不懂的跳過、找下一個。標題沒有時取第一頁
    第一行像標題的字。要密碼才能開的 PDF 讀不了（空白密碼開得了的照讀）。
@@ -70,21 +70,37 @@ _TRAILING = ".,;:"
 _SPACES = re.compile(r"\s+")
 
 
-def _peak_rss_bytes() -> int:
-    """這個行程到目前為止實際用到的記憶體的峰值（位元組）。macOS 的 `ru_maxrss` 單位是位元組，
-    Linux 是 KiB。"""
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return peak if sys.platform == "darwin" else peak * 1024
+def _statm_bytes(field: int) -> int | None:
+    """Linux：`/proc/self/statm` 第 `field` 欄（0＝位址空間、1＝實際用到的記憶體）× 頁大小；
+    讀不到是 None。"""
+    try:
+        with open("/proc/self/statm", encoding="ascii") as statm:
+            pages = int(statm.read().split()[field])
+    except OSError, ValueError, IndexError:
+        return None
+    return pages * os.sysconf("SC_PAGE_SIZE")
+
+
+def _rss_bytes() -> int:
+    """這個行程實際用到的記憶體（位元組），看門的執行緒與位址空間的算式都用它。
+
+    - Linux：**現在**的值（`/proc/self/statm` 第二欄）。不能用 `ru_maxrss`：Linux 在 exec 時把
+      exec 之前的峰值留給新的程式，子行程一開始就帶著父行程（worker、pytest）的峰值（CI 上
+      第一個 PR 第一次推時，每一份正常的 PDF 都被當成超過上限）。讀不到時退回 `ru_maxrss`
+      （只會更早擋下，不會放過）。
+    - macOS：`ru_maxrss`（單位是位元組；exec 之後從新的程式開始算）。
+    """
+    if sys.platform != "darwin":
+        current = _statm_bytes(1)
+        if current is not None:
+            return current
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 
 
 def _address_space_bytes() -> int | None:
     """Linux：現在的位址空間大小（`/proc/self/statm` 第一欄 × 頁大小）；讀不到是 None。"""
-    try:
-        with open("/proc/self/statm", encoding="ascii") as statm:
-            pages = int(statm.read().split()[0])
-    except OSError, ValueError, IndexError:
-        return None
-    return pages * os.sysconf("SC_PAGE_SIZE")
+    return _statm_bytes(0)
 
 
 class MemoryLimitUnavailableError(Exception):
@@ -103,7 +119,7 @@ def limit_memory(limit_bytes: int) -> None:
         # 空間的上限，當成配置被擋下結束（不讓看門的執行緒自己默默死掉）。
         try:
             while True:
-                if _peak_rss_bytes() > limit_bytes:
+                if _rss_bytes() > limit_bytes:
                     os._exit(EXIT_MEMORY_SAMPLED)
                 time.sleep(_WATCH_SECONDS)
         except MemoryError:
@@ -115,7 +131,7 @@ def limit_memory(limit_bytes: int) -> None:
         _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
         ceiling = plan_address_space_limit(
             current=_address_space_bytes(),
-            peak_rss=_peak_rss_bytes(),
+            peak_rss=_rss_bytes(),
             limit=limit_bytes,
             hard=hard,
             unlimited=resource.RLIM_INFINITY,
@@ -126,7 +142,7 @@ def limit_memory(limit_bytes: int) -> None:
             resource.setrlimit(resource.RLIMIT_AS, (ceiling, ceiling))
         except ValueError, OSError:
             raise MemoryLimitUnavailableError from None
-    if _peak_rss_bytes() > limit_bytes:
+    if _rss_bytes() > limit_bytes:
         os._exit(EXIT_MEMORY_SAMPLED)
 
 
