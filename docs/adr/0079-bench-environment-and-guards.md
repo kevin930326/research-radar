@@ -123,7 +123,8 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
 - 項目：api 閒置、api 收 50 MiB、worker 閒置、worker 讀 50 MiB、同時兩個 `radar enqueue sweep`、**worker 讀 50 MiB 的
   同時跑兩個 `radar enqueue sweep`**（Codex H7：ADR-0003「取捨」的重疊情境；先在 worker 容器裡看 `/proc` 等到
   `radar.adapters.pdf.child` 的行程出現，同一個 `sh -c` 再同時起兩個 enqueue、各自 `wait`、收兩個結束碼；要兩個都 0、
-  一個排入一個「已經在排隊」、`id` 比開始時大的 sweep 都離開 todo／doing 而且全部 `succeeded`、PDF 讀成功、worker 還活著
+  一個排入一個「已經在排隊」（或兩個都排入、而且第二筆是第一筆離開 `todo` 之後才排入，見下面「逐行程判斷」）、`id` 比
+  開始時大的 sweep 都離開 todo／doing 而且全部 `succeeded`、PDF 讀成功、worker 還活著
   且沒換容器）、worker 讀兩份圖多的 PDF、worker 讀 `text-heavy`。每項 `--runs` 次（預設 3），結果寫成 JSON 與
   Markdown 表。
 - 2026-12-10 第二輪（Codex 複查 N1～N7、Opus L6）：
@@ -138,8 +139,15 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
     三者沒有共同區間（或長度不是正的），那一次算失敗；結果 JSON 記三個區間與共同區間長度，表格多一欄。子行程綁到這次
     上傳的方法是「這段時間只有這一份在讀」：`id` 比開始時大的 `identify_upload` 工作恰好一筆、而且是這次上傳的項目
     （`pdf` 佇列同時只跑一個；子行程的指令列只有隨機的本機暫存路徑，沒有項目 ID）。
-  - **兩個 enqueue 逐行程判斷**：各自的結束碼與輸出分開收；一個印「已排入」、另一個印「已經在排隊」；排入的那個的
-    日誌帶工作 ID，`id` 比開始時大的 sweep 要恰好是那一筆、而且 `succeeded`。外層 `sh` 的結束碼也要是 0。
+  - **兩個 enqueue 逐行程判斷**：各自的結束碼與輸出分開收，兩個結束碼都要 0、外層 `sh` 的結束碼也要 0。算正常的只有
+    兩種（主對話選第二輪岔路 1 的 (b)）：
+    - 一個印「已排入」（日誌帶工作 ID）、另一個印「已經在排隊」（沒有工作 ID）；`id` 比開始時大的 sweep 恰好是那一筆。
+    - 兩個都印「已排入」、工作 ID 不同；`id` 比開始時大的 sweep 恰好是這兩筆，而且資料庫證明第二筆是第一筆**已經離開
+      `todo`** 之後才排入：`procrastinate_events` 裡第二筆的 `deferred` 時間嚴格晚於第一筆第一次 `started`（或
+      `cancelled`）的時間。兩個時間是同一個資料庫時鐘；缺任何一個、同一刻、或第二筆在第一筆還是 `todo` 時就排入
+      （去重沒擋住），都算失敗。
+    其他情形（兩個都已經在排隊、兩種訊息混在一起、ID 一樣或沒有……）都失敗；新排入的每一筆 sweep 都要 `succeeded`。
+    結果 JSON 的 `enqueue_outcome` 記是哪一種與每一筆的排入、離開 `todo` 時間（微秒），表格多一欄。
   - **讀檔結果從同一個項目讀**：成功、失敗都讀 worker 日誌裡這個項目的「讀好了／讀不了」紀錄（等到出現，有期限），
     再看 worker 本機的暫存資料夾清空了沒；有讀不了的紀錄就不算成功。`text-heavy` 的 `memory_limit` 只在工作
     `succeeded`、項目與紀錄都是 `failed`、沒有頁數、暫存照規則留著給重試、本機暫存清空時才算「照實記錄」。
@@ -183,8 +191,9 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
 - 盤點的兩句（有沒有論文、非測試成員數）在同一個快照：`count_bench_blockers` 第一句把交易設成 REPEATABLE READ（不合成
   一句查詢：讀 `paper` 又帶 `count` 的字串只准在統計模組，`tests/arch/test_stats_queries.py`）。
 - 排隊鎖只在第一筆 sweep 還是 `todo` 時擋第二筆：worker 一拿走第一筆，晚幾毫秒的第二個 enqueue 就會再排一筆。
-  2026-12-10 第二輪兩次試跑六組裡四組是「兩個都排入」（照現在的判定算失敗、不進表）；要不要放寬交給主對話決定
-  （`docs/runs/epic-6b/reviews/fix-notes-pr2.md` 第二輪岔路 1）。
+  2026-12-10 第二輪兩次試跑六組裡四組是「兩個都排入」。主對話選 (b)（`docs/runs/epic-6b/reviews/fix-notes-pr2.md`
+  第二輪岔路 1）：用 `procrastinate_events` 的時間證明第二筆是第一筆離開 `todo` 之後才排入，就算正常；量的是「兩個
+  enqueue 行程同時在 worker 裡」的記憶體，去重是附帶檢查。代價：多讀一張事件表，判定比「一個排入一個已經在排隊」複雜。
 - 2026-12-10 用 `--runs 1 --scale 0.02` 試跑（數字不是正式量測）：九項都成功，重疊項目看到子行程、一個排入一個
   「已經在排隊」、sweep 都 `succeeded`；試跑的兩個 enqueue 讓 worker 到約 280～290 MiB、和讀檔重疊時約 335 MiB
   （每個 enqueue 都是完整的 Python 行程；試跑的 PDF 只有 1 MiB 左右）。正式數字由主對話量。

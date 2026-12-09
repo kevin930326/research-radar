@@ -394,30 +394,88 @@ def test_report_parses_intervals_codes_and_outputs() -> None:
     assert report.notes == ["child-still-running"]
 
 
-def test_one_queued_one_already_gives_the_queued_job_id() -> None:
-    report = bench.parse_enqueue_report(_report_text())
+# 開始之後的 sweep 工作：（id、狀態、排入的時間 µs、離開 todo 的時間 µs）。
+ONE_SWEEP = [(41, "succeeded", 1_000, 1_500)]
+# 兩個都排入：42 在 41 離開 todo（1_500）之後才排入（1_600）。
+TWO_SWEEPS_AFTER = [(41, "succeeded", 1_000, 1_500), (42, "succeeded", 1_600, 1_700)]
+BOTH_QUEUED = _report_text(out2=_enqueue_output("queued", 42))
 
-    assert bench.judge_enqueues(report) == ([], 41)
+
+def test_one_queued_one_already_is_ok() -> None:
+    problems, outcome = bench.judge_enqueues(bench.parse_enqueue_report(_report_text()), ONE_SWEEP)
+
+    assert problems == []
+    assert outcome["kind"] == bench.ONE_QUEUED_ONE_ALREADY
+    assert outcome["jobs"] == [
+        {"id": 41, "status": "succeeded", "deferred_us": 1_000, "left_todo_us": 1_500}
+    ]
+
+
+def test_both_queued_after_the_first_left_todo_is_ok() -> None:
+    # 主對話選岔路 1 的 (b)：第二筆是在第一筆離開 todo 之後才排入的（排隊鎖本來就不擋）。
+    problems, outcome = bench.judge_enqueues(
+        bench.parse_enqueue_report(BOTH_QUEUED), TWO_SWEEPS_AFTER
+    )
+
+    assert problems == []
+    assert outcome["kind"] == bench.BOTH_QUEUED_AFTER_FIRST_LEFT_TODO
+    assert [job["deferred_us"] for job in outcome["jobs"]] == [1_000, 1_600]
+    assert [job["left_todo_us"] for job in outcome["jobs"]] == [1_500, 1_700]
 
 
 @pytest.mark.parametrize(
-    "text",
+    "sweeps",
     [
-        # Codex N3：兩個都說排入。
-        _report_text(out2=_enqueue_output("queued", 42)),
-        _report_text(out1=_enqueue_output("already")),
-        # 兩種訊息都在第一個、第二個沒有輸出。
-        _report_text(out1=_enqueue_output("queued") + "\n" + _enqueue_output("already"), out2=""),
-        _report_text(run2=(2_100, 7_000, 1)),
-        # 排入了，但輸出裡沒有工作 ID。
-        _report_text(out1="已排入 sweep"),
-        "",
+        # 第二筆在第一筆還是 todo 時就排入（去重沒擋住）。
+        [(41, "succeeded", 1_000, 1_500), (42, "succeeded", 1_200, 1_700)],
+        # 同一刻：證明不了是之後。
+        [(41, "succeeded", 1_000, 1_500), (42, "succeeded", 1_500, 1_700)],
+        # 第一筆沒有離開 todo 的紀錄、第二筆沒有排入時間。
+        [(41, "succeeded", 1_000, None), (42, "succeeded", 1_600, 1_700)],
+        [(41, "succeeded", 1_000, 1_500), (42, "succeeded", None, 1_700)],
+        # 時間對，但有一筆沒成功。
+        [(41, "succeeded", 1_000, 1_500), (42, "failed", 1_600, 1_700)],
+        # 資料庫只有一筆、或多一筆。
+        [(41, "succeeded", 1_000, 1_500)],
+        [*TWO_SWEEPS_AFTER, (43, "succeeded", 1_800, 1_900)],
     ],
 )
-def test_two_enqueues_problems(text: str) -> None:
-    problems, _ = bench.judge_enqueues(bench.parse_enqueue_report(text))
+def test_both_queued_without_proof_fails(sweeps: list[Any]) -> None:
+    problems, outcome = bench.judge_enqueues(bench.parse_enqueue_report(BOTH_QUEUED), sweeps)
 
     assert problems
+    assert outcome["kind"] is None
+
+
+@pytest.mark.parametrize(
+    ("text", "sweeps"),
+    [
+        # 兩個都說排入，但輸出的工作 ID 一樣（或其中一個沒有）。
+        (_report_text(out2=_enqueue_output("queued", 41)), TWO_SWEEPS_AFTER),
+        (_report_text(out2="已排入 sweep"), TWO_SWEEPS_AFTER),
+        (_report_text(out1=_enqueue_output("already")), ONE_SWEEP),
+        # 兩種訊息都在第一個、第二個沒有輸出。
+        (
+            _report_text(
+                out1=_enqueue_output("queued") + "\n" + _enqueue_output("already"), out2=""
+            ),
+            ONE_SWEEP,
+        ),
+        (_report_text(run2=(2_100, 7_000, 1)), ONE_SWEEP),
+        (BOTH_QUEUED.replace("enqueue 2 2100 7000 0", "enqueue 2 2100 7000 1"), TWO_SWEEPS_AFTER),
+        # 排入了，但輸出裡沒有工作 ID。
+        (_report_text(out1="已排入 sweep"), ONE_SWEEP),
+        # 一個排入一個已經在排隊，但資料庫多一筆、或那一筆沒成功。
+        (_report_text(), TWO_SWEEPS_AFTER),
+        (_report_text(), [(41, "failed", 1_000, 1_500)]),
+        ("", []),
+    ],
+)
+def test_two_enqueues_problems(text: str, sweeps: list[Any]) -> None:
+    problems, outcome = bench.judge_enqueues(bench.parse_enqueue_report(text), sweeps)
+
+    assert problems
+    assert outcome["kind"] is None
 
 
 def test_overlap_needs_a_common_interval() -> None:
@@ -452,15 +510,6 @@ def test_no_common_interval_fails(text: str) -> None:
     assert problems
 
 
-def test_sweeps_must_be_exactly_the_queued_job_and_succeed() -> None:
-    assert bench.judge_sweeps([(41, "succeeded", "")], 41) == []
-    assert bench.judge_sweeps([(41, "failed", "")], 41)
-    assert bench.judge_sweeps([(41, "succeeded", ""), (42, "succeeded", "")], 41)
-    assert bench.judge_sweeps([(42, "succeeded", "")], 41)
-    assert bench.judge_sweeps([], 41)
-    assert bench.judge_sweeps([(41, "succeeded", "")], None)
-
-
 def test_only_this_item_was_read_during_the_window() -> None:
     assert bench.judge_binding([(7, "succeeded", ITEM)], ITEM) == []
     assert bench.judge_binding([], ITEM)
@@ -479,6 +528,7 @@ def _run(
     problem: str | None = None,
     oom: int = 0,
     common_ms: float | None = None,
+    enqueue_kind: str | None = None,
 ) -> Any:
     run: dict[str, Any] = {
         "status": status,
@@ -492,6 +542,8 @@ def _run(
     }
     if common_ms is not None:
         run["overlap"] = {"common_ms": common_ms}
+    if enqueue_kind is not None:
+        run["enqueue_outcome"] = {"kind": enqueue_kind}
     return run
 
 
@@ -508,9 +560,21 @@ def test_failed_run_stays_out_of_the_table_and_is_listed() -> None:
     # 失敗的那一次剩餘最少（1.0），而且有 OOM：它若進了彙總，剩餘欄會變 1.0、OOM 欄不是 0。
     results = {
         "worker-read-50mib": [
-            _run("ok", max_current=250.0, peak=300.0, common_ms=12.5),
+            _run(
+                "ok",
+                max_current=250.0,
+                peak=300.0,
+                common_ms=12.5,
+                enqueue_kind=bench.ONE_QUEUED_ONE_ALREADY,
+            ),
             _run("failed", max_current=395.0, peak=399.0, problem="工作是 failed", oom=1),
-            _run("ok", max_current=260.0, peak=310.0, common_ms=8.0),
+            _run(
+                "ok",
+                max_current=260.0,
+                peak=310.0,
+                common_ms=8.0,
+                enqueue_kind=bench.BOTH_QUEUED_AFTER_FIRST_LEFT_TODO,
+            ),
         ]
     }
 
@@ -525,6 +589,7 @@ def test_failed_run_stays_out_of_the_table_and_is_listed() -> None:
         "90.0",
         "0／0",
         "12.5、8.0",
+        f"{bench.ONE_QUEUED_ONE_ALREADY}、{bench.BOTH_QUEUED_AFTER_FIRST_LEFT_TODO}",
     ]
     assert "- worker-read-50mib 第 2 次：工作是 failed" in table.splitlines()
     assert bench.has_failures(results)
@@ -543,7 +608,7 @@ def test_expected_memory_limit_is_listed_separately_and_is_not_a_failure() -> No
     assert _row(table, "worker-read-text-heavy") == [
         "worker-read-text-heavy",
         "0／1",
-        *["—"] * 6,
+        *["—"] * 7,
     ]
     assert (
         "- worker-read-text-heavy 第 1 次：讀不了：memory_limit（peak 390.0 MiB、剩餘 10.0 MiB）"

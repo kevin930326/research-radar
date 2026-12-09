@@ -711,6 +711,30 @@ def max_job_id() -> int:
     return int(psql("SELECT coalesce(max(id), 0) FROM procrastinate_jobs;")[0][0])
 
 
+# 一筆 sweep：（id、狀態、排入的時間、離開 todo 的時間）；時間是 procrastinate_events 的 `at`
+# （資料庫的時鐘，微秒），沒有那個事件是 None。
+SweepJob = tuple[int, str, int | None, int | None]
+
+
+def sweep_jobs_after(before: int) -> list[SweepJob]:
+    """`id > before` 的 sweep 工作與它們的事件時間：`deferred`（排入）與第一個
+    `started`／`cancelled`（離開 todo）。"""
+    rows = psql(
+        "SELECT j.id, j.status,"
+        " coalesce((extract(epoch FROM min(e.at) FILTER (WHERE e.type = 'deferred'))"
+        " * 1000000)::bigint::text, ''),"
+        " coalesce((extract(epoch FROM min(e.at) FILTER (WHERE e.type IN ('started', 'cancelled')))"
+        " * 1000000)::bigint::text, '')"
+        " FROM procrastinate_jobs AS j LEFT JOIN procrastinate_events AS e ON e.job_id = j.id"
+        " WHERE j.task_name = 'sweep' AND j.id > :before GROUP BY j.id, j.status ORDER BY j.id;",
+        before=int(before),
+    )
+    return [
+        (int(row[0]), row[1], int(row[2]) if row[2] else None, int(row[3]) if row[3] else None)
+        for row in rows
+    ]
+
+
 # --- 產生 PDF -------------------------------------------------------------------------------
 
 
@@ -1019,9 +1043,25 @@ def _enqueue_kind(output: str) -> str:
     return f"不明（排入 {queued}、已經在排隊 {already}）"
 
 
-def judge_enqueues(report: EnqueueReport) -> tuple[list[str], int | None]:
-    """兩個同時的 `radar enqueue sweep`，逐行程看：兩個結束碼都是 0、一個排入一個「已經在排隊」，
-    排入的那一個輸出恰好一個排入的工作 ID、另一個沒有。回（問題, 排入的工作 ID）。"""
+# 兩個同時的 `radar enqueue sweep` 正常的兩種結果（2026-12-10 主對話選岔路 1 的 (b)）。
+ONE_QUEUED_ONE_ALREADY = "一個排入、一個已經在排隊"
+BOTH_QUEUED_AFTER_FIRST_LEFT_TODO = "兩個都排入（第二筆在第一筆離開 todo 之後才排入）"
+
+
+def judge_enqueues(
+    report: EnqueueReport, sweeps: Sequence[SweepJob]
+) -> tuple[list[str], dict[str, Any]]:
+    """兩個同時的 `radar enqueue sweep`，逐行程看，再對資料庫裡開始之後的 sweep 工作。
+
+    兩種結果算正常，其他都是失敗：
+    - 一個排入、一個「已經在排隊」：排入的那個的輸出恰好一個工作 ID、另一個沒有；開始之後的 sweep
+      恰好是那一筆。
+    - 兩個都排入：各自的輸出恰好一個工作 ID、兩個不同；開始之後的 sweep 恰好是這兩筆；資料庫的
+      事件證明後排入的那一筆是在先排入的那一筆**離開 todo 之後**才排入（排隊鎖只在 todo 時擋，
+      這時排第二筆是對的）。第二筆在第一筆還是 todo 時就排入：去重沒擋住，失敗。
+    兩種都要兩個結束碼是 0、開始之後的每一筆 sweep 都 `succeeded`。回（問題, 結果的種類與兩筆的
+    時間）。
+    """
     problems: list[str] = []
     for n in ("1", "2"):
         run = report.runs.get(n)
@@ -1030,19 +1070,64 @@ def judge_enqueues(report: EnqueueReport) -> tuple[list[str], int | None]:
         elif run[2] != 0:
             problems.append(f"第 {n} 個 enqueue 結束碼 {run[2]}")
     kinds = {n: _enqueue_kind(report.outputs.get(n, "")) for n in ("1", "2")}
-    if sorted(kinds.values()) != ["已經在排隊", "排入"]:
-        problems.append(
-            f"兩個 enqueue 是「{kinds['1']}」「{kinds['2']}」（應該一個排入、一個已經在排隊）"
-        )
     ids = {n: queued_job_ids(report.outputs.get(n, "")) for n in ("1", "2")}
-    queued = next((n for n, kind in kinds.items() if kind == "排入"), None)
-    all_ids = ids["1"] + ids["2"]
-    if queued is None or len(all_ids) != 1 or ids[queued] != all_ids:
+    detail: dict[str, Any] = {
+        "kind": None,
+        "jobs": [
+            {"id": job[0], "status": job[1], "deferred_us": job[2], "left_todo_us": job[3]}
+            for job in sweeps
+        ],
+    }
+    for job in sweeps:
+        if job[1] != "succeeded":
+            problems.append(f"sweep 工作 {job[0]} 是 {job[1]}")
+    sweep_ids = [job[0] for job in sweeps]
+    if sorted(kinds.values()) == ["已經在排隊", "排入"]:
+        queued = next(n for n, kind in kinds.items() if kind == "排入")
+        other = "2" if queued == "1" else "1"
+        if len(ids[queued]) != 1 or ids[other]:
+            problems.append(
+                f"排入的工作 ID：第 1 個 {ids['1']}、第 2 個 {ids['2']}（應該只有排入的那個有一個）"
+            )
+        elif sweep_ids != ids[queued]:
+            problems.append(f"開始之後的 sweep 工作是 {sweep_ids}，應該只有排入的 {ids[queued]}")
+        else:
+            detail["kind"] = ONE_QUEUED_ONE_ALREADY
+    elif list(kinds.values()) == ["排入", "排入"]:
+        if len(ids["1"]) != 1 or len(ids["2"]) != 1 or ids["1"] == ids["2"]:
+            problems.append(
+                f"排入的工作 ID：第 1 個 {ids['1']}、第 2 個 {ids['2']}"
+                "（兩個都排入時應該各一個、不同）"
+            )
+        elif sorted(sweep_ids) != sorted(ids["1"] + ids["2"]):
+            problems.append(
+                f"開始之後的 sweep 工作是 {sweep_ids}，應該恰好是排入的 {ids['1'] + ids['2']}"
+            )
+        else:
+            problems += _second_after_first_left_todo(sweeps)
+            if not problems:
+                detail["kind"] = BOTH_QUEUED_AFTER_FIRST_LEFT_TODO
+    else:
         problems.append(
-            f"排入的工作 ID：第 1 個 {ids['1']}、第 2 個 {ids['2']}（應該只有排入的那個有一個）"
+            f"兩個 enqueue 是「{kinds['1']}」「{kinds['2']}」"
+            "（應該一個排入一個已經在排隊，或兩個都排入）"
         )
-        return problems, None
-    return problems, all_ids[0]
+    if problems:
+        detail["kind"] = None
+    return problems, detail
+
+
+def _second_after_first_left_todo(sweeps: Sequence[SweepJob]) -> list[str]:
+    """兩筆 sweep：後排入的那一筆的 `deferred` 時間晚於先排入那一筆離開 todo 的時間。"""
+    if any(job[2] is None for job in sweeps):
+        return ["資料庫沒有兩筆 sweep 的排入時間，證明不了第二筆是第一筆離開 todo 之後才排入"]
+    first, second = sorted(sweeps, key=lambda job: (job[2], job[0]))
+    if first[3] is None or second[2] is None or not second[2] > first[3]:
+        return [
+            f"兩個都排入，但第二筆 {second[0]}（排入 {second[2]}）在第一筆 {first[0]} 還是 todo 時"
+            f"（離開 todo {first[3]}）就排入了：去重沒擋住"
+        ]
+    return []
 
 
 def judge_overlap(report: EnqueueReport) -> tuple[list[str], dict[str, Any]]:
@@ -1076,17 +1161,6 @@ def judge_overlap(report: EnqueueReport) -> tuple[list[str], dict[str, Any]]:
         "common_ms": None if common_ns is None else round(common_ns / 1e6, 1),
     }
     return problems, detail
-
-
-def judge_sweeps(jobs: Sequence[tuple[int, str, str]], queued_id: int | None) -> list[str]:
-    """開始之後的 sweep 工作恰好是排入的那一筆，而且 `succeeded`。"""
-    if queued_id is None:
-        return ["不知道排入的 sweep 工作 ID，對不了工作"]
-    if [job[0] for job in jobs] != [queued_id]:
-        return [f"開始之後的 sweep 工作是 {[job[0] for job in jobs]}，應該只有排入的 {queued_id}"]
-    if jobs[0][1] != "succeeded":
-        return [f"sweep 工作 {queued_id} 是 {jobs[0][1]}"]
-    return []
 
 
 def judge_binding(identify_jobs: Sequence[tuple[int, str, str]], item_id: str) -> list[str]:
@@ -1129,8 +1203,8 @@ def summarize(report: Mapping[str, Any]) -> str:
         "剩餘＝memory.max − max(peak, 取樣最大值)；OOM 是重啟之後的次數。",
         "",
         "| 項目 | 成功次數 | 取樣最大值 MiB（每次） | memory.peak MiB（每次） | 上限 MiB"
-        " | 剩餘 MiB（最少） | OOM（oom／oom_kill） | 共同區間 ms（每次） |",
-        "|---|---|---|---|---|---|---|---|",
+        " | 剩餘 MiB（最少） | OOM（oom／oom_kill） | 共同區間 ms（每次） | 兩個 enqueue（每次） |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     failures: list[str] = []
     expected: list[str] = []
@@ -1145,9 +1219,10 @@ def summarize(report: Mapping[str, Any]) -> str:
                     f"（peak {run['peak_since_restart_mib']} MiB、剩餘 {run['remaining_mib']} MiB）"
                 )
         if not good:
-            lines.append(f"| {item} | 0／{len(runs)} | — | — | — | — | — | — |")
+            lines.append(f"| {item} | 0／{len(runs)} | — | — | — | — | — | — | — |")
             continue
         overlaps = [run.get("overlap", {}).get("common_ms") for run in good]
+        outcomes = [run.get("enqueue_outcome", {}).get("kind") for run in good]
         lines.append(
             f"| {item} | {len(good)}／{len(runs)}"
             f" | {'、'.join(str(run['max_current_mib']) for run in good)}"
@@ -1155,7 +1230,8 @@ def summarize(report: Mapping[str, Any]) -> str:
             f" | {good[0]['limit_mib']}"
             f" | {min(run['remaining_mib'] for run in good)}"
             f" | {sum(run['oom'] for run in good)}／{sum(run['oom_kill'] for run in good)}"
-            f" | {'、'.join('—' if ms is None else str(ms) for ms in overlaps)} |"
+            f" | {'、'.join('—' if ms is None else str(ms) for ms in overlaps)}"
+            f" | {'、'.join(kind or '—' for kind in outcomes)} |"
         )
     lines += ["", "## 失敗（不進上表）", ""] + (failures or ["（沒有）"])
     lines += ["", "## 讀不了、照實記錄（不算失敗、不進上表）", ""] + (expected or ["（沒有）"])
@@ -1237,15 +1313,15 @@ def measure_worker_read(
     return {**run, "upload_and_read_seconds": seconds, **outcome}
 
 
-def _wait_sweeps(before: int, abort: Abort) -> list[tuple[int, str, str]]:
-    """等 `id > before` 的 sweep 工作全部離開 todo／doing，回它們（id、狀態）。"""
+def _wait_sweeps(before: int, abort: Abort) -> list[SweepJob]:
+    """等 `id > before` 的 sweep 工作全部離開 todo／doing，回它們（含事件時間）。"""
     wait_until(
         "sweep 做完",
-        lambda: not any(job[1] in {"todo", "doing"} for job in jobs_after("sweep", before)),
+        lambda: not any(job[1] in {"todo", "doing"} for job in sweep_jobs_after(before)),
         JOB_TIMEOUT_SECONDS,
         abort,
     )
-    return jobs_after("sweep", before)
+    return sweep_jobs_after(before)
 
 
 def _enqueue_detail(report: EnqueueReport) -> dict[str, Any]:
@@ -1268,17 +1344,17 @@ def measure_two_enqueues() -> dict[str, Any]:
             check=False,
         )
         report = parse_enqueue_report(completed.stdout)
-        enqueue_problems, queued_id = judge_enqueues(report)
         sweeps = _wait_sweeps(before, abort=lambda: check_instance(instance))
     problems: list[str] = []
     if completed.returncode != 0:
         problems.append(f"跑兩個 enqueue 的 sh 結束碼 {completed.returncode}")
-    problems += enqueue_problems + judge_sweeps(sweeps, queued_id) + check_instance(instance)
+    enqueue_problems, enqueue_outcome = judge_enqueues(report, sweeps)
+    problems += enqueue_problems + check_instance(instance)
     memory = container_result(result[0], instance.cid, "worker")
     return {
         **finish_run(memory, problems),
         "enqueue": _enqueue_detail(report),
-        "sweep_jobs": [list(job[:2]) for job in sweeps],
+        "enqueue_outcome": enqueue_outcome,
     }
 
 
@@ -1311,7 +1387,6 @@ def measure_read_with_two_enqueues(
             raise
         database = wait_identify(item_id, abort=alive)
         report = parse_enqueue_report(output)
-        enqueue_problems, queued_id = judge_enqueues(report)
         sweeps = _wait_sweeps(before, abort=alive)
     problems: list[str] = []
     if watcher.returncode != 0:
@@ -1320,7 +1395,8 @@ def measure_read_with_two_enqueues(
             f"（{(output + err).strip()[-200:]}）"
         )
     overlap_problems, overlap = judge_overlap(report)
-    problems += overlap_problems + enqueue_problems + judge_sweeps(sweeps, queued_id)
+    enqueue_problems, enqueue_outcome = judge_enqueues(report, sweeps)
+    problems += overlap_problems + enqueue_problems
     problems += judge_binding(jobs_after("identify_upload", before), item_id)
     problems += check_instance(instance)
     outcome = collect_read_outcome(item_id, instance.started_at, database)
@@ -1332,7 +1408,7 @@ def measure_read_with_two_enqueues(
         **outcome,
         "overlap": overlap,
         "enqueue": _enqueue_detail(report),
-        "sweep_jobs": [list(job[:2]) for job in sweeps],
+        "enqueue_outcome": enqueue_outcome,
     }
 
 
