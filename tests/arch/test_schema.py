@@ -236,6 +236,9 @@ def test_exception_for_missing_table_is_reported(migrated_database: TestDatabase
 # 時加在這裡。`deleted_record` 不在這裡：系統的封存可以沒有擁有者（`owner_id` 可空）。
 PRIVATE_TABLES: dict[str, str] = {
     "library_item": "成員的個人文獻庫（Story 3.16）",
+    "upload_batch": "成員上傳的批次（Story 6.1、AD-4）",
+    "upload_item": "成員上傳的每一份 PDF 的紀錄（Story 6.1、AD-4）",
+    "pdf_file": "成員保存的 PDF 的紀錄（Story 6.1、AD-4）",
 }
 
 OWNER_COLUMN_SQL = """

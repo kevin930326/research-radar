@@ -30,6 +30,7 @@ import radar.repo.raw_fetches  # raw_fetch
 import radar.repo.retrieval  # paper_search_document
 import radar.repo.sessions  # session
 import radar.repo.snapshots  # snapshot
+import radar.repo.uploads  # upload_batch、upload_item、pdf_file
 import radar.repo.weekly_runs  # noqa: F401  # weekly_run、weekly_run_journal
 from radar.domain.database_requirements import OWNER_ROLE, DatabaseRequirementsError
 from radar.domain.settings import DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS

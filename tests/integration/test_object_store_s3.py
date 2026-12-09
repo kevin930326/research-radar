@@ -495,3 +495,54 @@ def test_put_stream_failing_at_the_end_of_a_small_stream_leaves_no_key(client: A
 
     assert client.list_objects_v2(Bucket=BUCKET, Prefix="backup/").get("KeyCount") == 0
     assert client.list_multipart_uploads(Bucket=BUCKET).get("Uploads", []) == []
+
+
+# --- delete（Story 6.1：只給 release_stored_pdf 用）---------------------------------------------
+
+
+def test_delete_removes_the_key(client: Any) -> None:
+    store = S3ObjectStore(client, BUCKET, attempts=3)
+    store.put(KEY, b"%PDF-1.7 test", content_type=RAW_CONTENT_TYPE)
+
+    store.delete(KEY)
+
+    with pytest.raises(ObjectNotFoundError):
+        store.get(KEY)
+
+
+def test_delete_of_a_missing_key_is_not_an_error(client: Any) -> None:
+    store = S3ObjectStore(client, BUCKET, attempts=3)
+
+    store.delete(KEY)
+    store.delete(KEY)
+
+
+def test_delete_treats_a_not_found_answer_as_done(client: Any) -> None:
+    # 有的 S3 相容服務刪不存在的鍵回 404／NoSuchKey：一樣當作刪好了、不重試。
+    seen = _fail_first(client, "DeleteObject", [(404, "NoSuchKey")])
+    store = S3ObjectStore(client, BUCKET, attempts=3)
+
+    store.delete(KEY)
+
+    assert seen == ["DELETE"]
+
+
+def test_delete_is_retried_on_retryable_errors(client: Any) -> None:
+    store = S3ObjectStore(client, BUCKET, attempts=3)
+    store.put(KEY, b"%PDF-1.7 test", content_type=RAW_CONTENT_TYPE)
+    seen = _fail_first(client, "DeleteObject", [(503, "SlowDown")])
+
+    store.delete(KEY)
+
+    assert seen == ["DELETE", "DELETE"]
+    with pytest.raises(ObjectNotFoundError):
+        store.get(KEY)
+
+
+def test_delete_other_errors_are_raised(client: Any) -> None:
+    seen = _fail_first(client, "DeleteObject", [(403, "AccessDenied")])
+    store = S3ObjectStore(client, BUCKET, attempts=3)
+
+    with pytest.raises(ClientError):
+        store.delete(KEY)
+    assert seen == ["DELETE"]
