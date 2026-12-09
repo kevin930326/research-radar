@@ -51,6 +51,13 @@ PROBLEM_STATUS: Final[Mapping[ErrorCode, HTTPStatus]] = MappingProxyType(
         # 問答（`POST /api/v1/qa`，Story 5.2、ADR-0072）：api 沒有 Anthropic 金鑰，問答做不到。和
         # 搜尋的兩種一樣是「伺服器這邊做不到」，503。
         ErrorCode.QA_NOT_CONFIGURED: HTTPStatus.SERVICE_UNAVAILABLE,
+        # 上傳 PDF（Story 6.2、ADR-0078）：不接受的檔案不建紀錄、回固定的代碼。沒有組上傳路由
+        # （`openapi.json`、沒組上傳的測試）和問答一樣是 503。
+        ErrorCode.UPLOAD_NOT_CONFIGURED: HTTPStatus.SERVICE_UNAVAILABLE,
+        ErrorCode.UPLOAD_NOT_PDF: HTTPStatus.UNPROCESSABLE_CONTENT,
+        ErrorCode.UPLOAD_QUOTA_EXCEEDED: HTTPStatus.CONFLICT,
+        ErrorCode.UPLOAD_TOO_LARGE: HTTPStatus.CONTENT_TOO_LARGE,
+        ErrorCode.UPLOAD_TOO_MANY_FILES: HTTPStatus.UNPROCESSABLE_CONTENT,
     }
 )
 
@@ -84,6 +91,11 @@ ProblemCode = Literal[
     "search_embedding_unavailable",
     "search_quota_exhausted",
     "summary_changed",
+    "upload_not_configured",
+    "upload_not_pdf",
+    "upload_quota_exceeded",
+    "upload_too_large",
+    "upload_too_many_files",
 ]
 
 log = structlog.get_logger(__name__)

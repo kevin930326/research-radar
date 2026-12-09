@@ -1,9 +1,9 @@
-"""`ObjectStore` 的替身：放在記憶體的 dict，記下每次 put 與 delete。"""
+"""`ObjectStore` 的替身：放在記憶體的 dict，記下每次 put、delete、copy 與 discard_tmp。"""
 
 from dataclasses import dataclass, field
-from io import Reader
+from io import Reader, Writer
 
-from radar.domain.storage_keys import ObjectNotFoundError
+from radar.domain.storage_keys import ObjectNotFoundError, is_upload_tmp_key
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,8 @@ class FakeObjectStore:
     content_types: dict[str, str] = field(default_factory=dict)
     puts: list[FakePut] = field(default_factory=list)
     deletes: list[str] = field(default_factory=list)
+    copies: list[tuple[str, str]] = field(default_factory=list)
+    discards: list[str] = field(default_factory=list)
 
     def put(self, key: str, data: bytes, *, content_type: str) -> None:
         self.puts.append(FakePut(key, data, content_type))
@@ -41,5 +43,29 @@ class FakeObjectStore:
     def delete(self, key: str) -> None:
         """刪掉這個鍵；沒有這個鍵不算錯（和真的物件儲存一樣）。"""
         self.deletes.append(key)
+        self.objects.pop(key, None)
+        self.content_types.pop(key, None)
+
+    def copy(self, source: str, target: str) -> None:
+        """複製一份（同一份 bytes）；來源不在丟 `ObjectNotFoundError`、什麼都不寫。"""
+        try:
+            data = self.objects[source]
+        except KeyError:
+            raise ObjectNotFoundError(source) from None
+        self.copies.append((source, target))
+        self.objects[target] = data
+        self.content_types[target] = self.content_types.get(source, "application/octet-stream")
+
+    def get_into(self, key: str, target: Writer[bytes]) -> None:
+        """一段一段（64 KiB）寫進 `target`。"""
+        data = self.get(key)
+        for start in range(0, len(data), 64 * 1024):
+            target.write(data[start : start + 64 * 1024])
+
+    def discard_tmp(self, key: str) -> None:
+        """只收暫存區的鍵（和真的物件儲存一樣丟 `ValueError`）；沒有這個鍵不算錯。"""
+        if not is_upload_tmp_key(key):
+            raise ValueError("只能刪暫存區的物件")
+        self.discards.append(key)
         self.objects.pop(key, None)
         self.content_types.pop(key, None)

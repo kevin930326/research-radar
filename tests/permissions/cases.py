@@ -19,6 +19,7 @@
 import uuid
 from collections.abc import Mapping
 from typing import Final
+from urllib.parse import quote
 
 from radar.adapters.fake import FakeEmbeddingProvider
 from radar.domain.judgments import ActorRole, classification_fix
@@ -32,6 +33,7 @@ from radar.services.library import remove_library_item
 from tests.integration.test_effective_views import insert_classification, insert_header
 from tests.integration.test_retrieval import put_vector
 from tests.llm_support import create_hidden_paper, create_paper, execute
+from tests.pdf_samples import make_pdf
 from tests.permissions.framework import (
     CANARY,
     Endpoint,
@@ -387,3 +389,40 @@ def _qa(ctx: PermissionContext) -> EndpointRequest:
     owner_paper = _private_paper_in_owner_library(ctx)
     put_vector(ctx.extras["test_database"], owner_paper, _search_query_vector(), model=_MODEL)
     return EndpointRequest(body={"question": QA_QUESTION, "scope": "personal"})
+
+
+# --- 上傳（Story 6.2、ADR-0078）------------------------------------------------------------------
+
+# 收檔的原始檔名放金絲雀：B 送的是同一份請求，B 的回應與日誌都不能出現它（檔名不寫日誌）。
+UPLOAD_FILENAME = quote(f"{CANARY} 論文", safe="")
+UPLOAD_CONTENT = make_pdf(["A small test paper"])
+
+
+@REGISTRY.case(
+    "POST",
+    "/api/v1/uploads",
+    exempt=(
+        "只建一批擁有者是呼叫者自己的上傳，請求裡不能指定擁有者，也不讀別人的資料；回的只有這一批"
+        "自己的欄位"
+    ),
+    status=201,
+)
+def _start_upload_batch(_ctx: PermissionContext) -> EndpointRequest:
+    return EndpointRequest(body={"declared": False, "share_out_of_scope": False, "file_count": 1})
+
+
+@REGISTRY.case("PUT", "/api/v1/uploads/{batch_id}/items")
+def _upload_item(ctx: PermissionContext) -> EndpointRequest:
+    # 不豁免：A 建一批（經 API），B 把檔案送進 A 的批次要得到和不存在一樣的 404、什麼都不寫；A 自己
+    # 送同一份請求收得下（200）。本文是執行時組出來的 PDF，檔名有金絲雀。
+    created = ctx.as_owner(
+        "POST",
+        "/api/v1/uploads",
+        json={"declared": False, "share_out_of_scope": False, "file_count": 2},
+    )
+    assert created.status_code == 201, created.text
+    return EndpointRequest(
+        path_params={"batch_id": created.json()["id"]},
+        content=UPLOAD_CONTENT,
+        headers={"X-Radar-Filename": UPLOAD_FILENAME},
+    )

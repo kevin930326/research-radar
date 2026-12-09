@@ -1,0 +1,24 @@
+# 上傳 PDF 的上限（Story 6.2、6.3、ADR-0013、ADR-0078）。radar/config.py 的 load_uploads_config
+# 驗證；api 與 worker 啟動時各讀一次，寫錯就不啟動（AD-18）。大小的單位都是 MiB（1 MiB = 1,048,576 位元組）。
+# 這些數字不給前端（client-config 是 Story 6.8 的事）。
+
+# 一批最多幾份（建批次時的份數、每收一份時這一批已經有的份數都看它）。
+max_files_per_batch: 100
+
+# 一份最大多少 MiB：收檔時邊收邊累計，超過就立刻中斷、刪掉暫存、不建列。
+max_file_mib: 50
+
+# 每位成員的配額（只算勾了下載聲明的 PDF；ADR-0013「保存的 PDF」第 7 點）。
+quota_mib: 1500
+
+# 收檔時的寬限：已經算進配額的＋收進來還沒算的＋這一份，不可以超過「配額＋寬限」
+# （「保存的 PDF」第 8 點；寬限是每位成員總共的額度，等於單檔上限）。
+grace_mib: 50
+
+# 辨認工作讀 PDF 的前幾頁（找 DOI 與推測標題）。
+read_pages: 3
+
+# 讀 PDF 的子行程：記憶體上限（實際用到的記憶體，MiB）與時間上限（秒）。超過一律變 failed，
+# worker 照常處理下一份。機制與數字的對應寫在 ADR-0078；第二個 PR 量過再定案。
+reader_memory_mib: 200
+reader_timeout_seconds: 30

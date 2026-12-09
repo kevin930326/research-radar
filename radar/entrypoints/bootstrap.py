@@ -1,8 +1,10 @@
 """組裝：唯一建立 adapter 與資料庫連線的地方（AD-1）。"""
 
 import importlib.metadata
+import threading
+import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -22,10 +24,12 @@ from radar.domain.auth_settings import AuthSettings, FakeLoginMode, fake_login_m
 from radar.domain.backup import DumpRequest, RestoreRequest, libpq_environment
 from radar.domain.domain_config import OpenAlexConfig
 from radar.domain.embeddings import EmbeddingConfig
-from radar.domain.jobs import Enqueue
+from radar.domain.jobs import Enqueue, JobSpec
 from radar.domain.pricing import ModelsConfig
 from radar.domain.schema import SchemaState
 from radar.domain.settings import MigrationSettings, Settings
+from radar.domain.uploads import PdfHead, UploadsConfig
+from radar.ports import ObjectStore
 from radar.repo.db import Database as Database  # 明確轉出：api 的登入路由要寫這個型別
 from radar.repo.migrations import MigrationScripts, read_schema_state, upgrade_to_head
 
@@ -288,6 +292,99 @@ def build_object_store(settings: Settings) -> S3ObjectStore:
         wait_jitter=settings.object_store_retry_wait_jitter,
         retry_after_max=settings.object_store_retry_after_max,
     )
+
+
+_OBJECT_STORE_REQUIRED = (
+    "object_store_endpoint_url",
+    "object_store_region",
+    "object_store_bucket",
+    "object_store_access_key_id",
+    "object_store_secret_access_key",
+)
+
+
+def object_store_configured(settings: Settings) -> bool:
+    """物件儲存的必要設定是不是都有（不連線、不載入 boto3）。一個都沒有回 False（本機開發、CI）。
+
+    Raises:
+        ConfigError: 只設了一部分；訊息只列缺的環境變數名稱。
+    """
+    missing = [field for field in _OBJECT_STORE_REQUIRED if getattr(settings, field) is None]
+    if len(missing) == len(_OBJECT_STORE_REQUIRED):
+        return False
+    if missing:
+        raise ConfigError([f"缺少環境變數 {env_name(field)}" for field in missing])
+    return True
+
+
+class LazyObjectStore:
+    """第一次用到才建物件儲存（`build_object_store`，含載入 boto3）；之後都用同一個。執行緒安全。
+
+    api 收檔用（Story 6.2、ADR-0078）：api 啟動時不建物件儲存的連線，也不載入 boto3（mem_limit
+    很緊）。建失敗時下一次再試。
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._lock = threading.Lock()
+        self._store: ObjectStore | None = None
+
+    def __call__(self) -> ObjectStore:
+        with self._lock:
+            if self._store is None:
+                self._store = build_object_store(self._settings)
+            return self._store
+
+
+class LazyJobEnqueuer:
+    """第一次排入時才開佇列的連線池（最多 `max_connections` 條）；`close` 關掉。執行緒安全。
+
+    api 排入辨認工作用（Story 6.2、ADR-0078）：api 啟動時不連佇列。開失敗時下一次再試。
+    """
+
+    def __init__(self, settings: Settings, *, max_connections: int) -> None:
+        self._settings = settings
+        self._max_connections = max_connections
+        self._lock = threading.Lock()
+        self._stack: ExitStack | None = None
+        self._enqueue: Enqueue | None = None
+
+    def __call__(self, job: JobSpec, ids: Mapping[str, uuid.UUID]) -> bool:
+        with self._lock:
+            if self._enqueue is None:
+                stack = ExitStack()
+                try:
+                    self._enqueue = stack.enter_context(
+                        build_job_enqueuer(self._settings, max_connections=self._max_connections)
+                    )
+                except BaseException:
+                    stack.close()
+                    raise
+                self._stack = stack
+            enqueue = self._enqueue
+        return enqueue(job, ids)
+
+    def close(self) -> None:
+        """關掉佇列的連線池（沒開過是空動作）。"""
+        with self._lock:
+            stack, self._stack, self._enqueue = self._stack, None, None
+        if stack is not None:
+            stack.close()
+
+
+def build_pdf_head_reader(config: UploadsConfig) -> Callable[[ObjectStore, str], PdfHead]:
+    """worker 讀上傳的 PDF 前幾頁的函式（子行程＋pypdf，上限來自 `config/uploads.yaml`）。
+
+    pypdf 只在子行程裡載入；這裡只載入開子行程的 adapter。
+    """
+    from radar.adapters import pdf as pdf_reader
+
+    reader = pdf_reader.SubprocessPdfHeadReader(
+        max_pages=config.read_pages,
+        memory_limit_bytes=config.reader_memory_bytes,
+        timeout_seconds=float(config.reader_timeout_seconds),
+    )
+    return reader.read_head
 
 
 def build_llm_provider(settings: Settings) -> AnthropicLlmProvider:

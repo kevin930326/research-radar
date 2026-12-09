@@ -16,25 +16,30 @@
 """
 
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
 
-from radar.adapters.fake import FakeLlmProvider
+from radar.adapters.fake import FakeLlmProvider, FakeObjectStore
 from radar.adapters.fake.llm import fake_completion
 from radar.adapters.fake.login import pick_member_identity
+from radar.config import load_uploads_config
 from radar.domain.auth_settings import AuthSettings, Environment
+from radar.domain.jobs import JobSpec
 from radar.domain.viewer import SystemViewer
 from radar.entrypoints.api.app import create_app
 from radar.entrypoints.api.auth import SESSION_COOKIE, build_auth_routes
 from radar.entrypoints.api.main import install_api_routes
 from radar.entrypoints.api.qa import QaRoutes, build_qa_routes
+from radar.entrypoints.api.uploads import UploadRoutes, build_upload_routes
 from radar.entrypoints.logging_config import configure_logging
 from radar.repo.db import Database
 from radar.services.members import allow_member
 from radar.services.qa import QaSetup
 from radar.services.retrieval import RetrievalSetup
+from radar.services.uploads import UploadReceiveSetup
 from tests import llm_support
 from tests.database import TestDatabase, migrate
 from tests.integration.test_qa import PROMPTS, TOPIC_KEYS
@@ -92,6 +97,19 @@ def _qa_routes(database: Database) -> QaRoutes:
     return build_qa_routes(database, setup, max_streams=4)
 
 
+def _upload_routes(database: Database) -> UploadRoutes:
+    """上傳路由（Story 6.2）：真的 `config/uploads.yaml`、假的物件儲存，排入工作只記下來。"""
+    store = FakeObjectStore()
+
+    def enqueue(_job: JobSpec, _ids: Mapping[str, uuid.UUID]) -> bool:
+        return True
+
+    setup = UploadReceiveSetup(
+        config=load_uploads_config(), object_store=lambda: store, enqueue=enqueue, prefix=""
+    )
+    return build_upload_routes(database, setup)
+
+
 def _log_in(client: TestClient, database: Database, email: str, name: str) -> Member:
     member_id = allow_member(SystemViewer(), database, email=email, display_name=name).member_id
     response = client.post(
@@ -121,6 +139,7 @@ def context(db: TestDatabase, capsys: pytest.CaptureFixture[str]) -> PermissionC
         library_routes=library_routes(database),
         paper_list_routes=paper_list_routes(database),
         qa_routes=_qa_routes(database),
+        upload_routes=_upload_routes(database),
     )
     login_client = TestClient(app, base_url="https://testserver")
     owner = _log_in(login_client, database, CANARY_EMAIL, "測試甲")

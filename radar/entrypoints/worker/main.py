@@ -25,6 +25,7 @@ from radar.config import (
     heartbeat_urls,
     load_domain_config,
     load_settings,
+    load_uploads_config,
     worker_connection_split,
 )
 from radar.domain.jobs import WORKER_HEARTBEAT_SECONDS, Queue
@@ -154,6 +155,8 @@ def main() -> int:
         # AI 設定（prompt 登記、models、budget、zh_summary、分類表、情境值清單、llm_batches）錯了
         # 也不啟動（Story 2.9）。
         check_ai_config()
+        # 上傳的上限（config/uploads.yaml，Story 6.2、6.3）錯了也不啟動。
+        load_uploads_config()
         settings = load_settings()
         connections = worker_connection_split(settings)
     except ConfigError as exc:

@@ -140,6 +140,8 @@ def test_openapi_lists_the_current_endpoints() -> None:
         Endpoint("POST", "/api/v1/papers/{paper_id}/classification-fixes"),
         Endpoint("POST", "/api/v1/papers/{paper_id}/summary-reports"),
         Endpoint("POST", "/api/v1/qa"),
+        Endpoint("POST", "/api/v1/uploads"),
+        Endpoint("PUT", "/api/v1/uploads/{batch_id}/items"),
     }
 
 

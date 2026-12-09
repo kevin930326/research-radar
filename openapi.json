@@ -874,6 +874,173 @@
           }
         }
       }
+    },
+    "/api/v1/uploads": {
+      "post": {
+        "summary": "Create Upload Batch",
+        "description": "建一批上傳（擁有者是登入的成員自己），回 201。勾了聲明又要分享、份數小於 1 →\n422 `request_invalid`；份數超過上限 → 422 `upload_too_many_files`；沒登入 401；`Origin`\n缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409\n`member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。",
+        "operationId": "create_upload_batch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadBatchBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadBatchResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "參數不合規則（`request_invalid`）或份數超過上限（`upload_too_many_files`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "api 沒有組上傳（`upload_not_configured`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/uploads/{batch_id}/items": {
+      "put": {
+        "summary": "Upload Item",
+        "description": "收一份 PDF（本文是 PDF 的原始內容，原始檔名放 `X-Radar-Filename`，百分比編碼的 UTF-8）\n進自己的批次，回 200 與收下的項目。批次不存在、是別人的 404；檔名沒有或不收 422\n`request_invalid`；超過單檔上限 413 `upload_too_large`；開頭不是 `%PDF-` 422\n`upload_not_pdf`；這一批已經滿了 422 `upload_too_many_files`；勾了聲明、超過配額加寬限\n409 `upload_quota_exceeded`；沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；\n`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對 400\n`expected_member_invalid`；api 沒有組上傳 503。",
+        "operationId": "upload_item",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "x-radar-filename",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 3060
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Radar-Filename"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadItemResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "勾了聲明、超過配額加寬限（`upload_quota_exceeded`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "超過單檔上限（`upload_too_large`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "檔名不收（`request_invalid`）、開頭不是 `%PDF-`（`upload_not_pdf`）或這一批已經滿了（`upload_too_many_files`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "api 沒有組上傳（`upload_not_configured`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/pdf": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2268,7 +2435,12 @@
               "request_rejected",
               "search_embedding_unavailable",
               "search_quota_exhausted",
-              "summary_changed"
+              "summary_changed",
+              "upload_not_configured",
+              "upload_not_pdf",
+              "upload_quota_exceeded",
+              "upload_too_large",
+              "upload_too_many_files"
             ],
             "title": "Code"
           }
@@ -2652,6 +2824,116 @@
         ],
         "title": "TrendParams",
         "description": "趨勢與覆蓋率的規則用到的設定值（ADR-0011 的 `params`）：成員版的計數方塊回應、示範站的\n`cube.json`、`tests/golden/stats/` 的資料檔都用這一個形狀。前端的 `web/src/stats/` 只用傳進來\n的值，不寫死。\n\n- `timezone`：資料截止日用的時區（IANA 名稱）。\n- `tracking_start_year`：追蹤起始年（`journals.yaml` 的 `start_year`）。\n- `current_year_cutoff`：當年度納入「成長最快」的分界日（`MM-DD`，含當天）。\n- `growth_window_years`：成長最快每組幾年。\n- `baseline_years`：原始篇數的對照值取最早幾個完整年度。\n- `low_coverage_threshold`：摘要覆蓋率低於這個比例就標成偏低（0 到 1）。"
+      },
+      "UploadBatchBody": {
+        "properties": {
+          "declared": {
+            "type": "boolean",
+            "title": "Declared"
+          },
+          "share_out_of_scope": {
+            "type": "boolean",
+            "title": "Share Out Of Scope"
+          },
+          "file_count": {
+            "type": "integer",
+            "maximum": 1000000.0,
+            "minimum": 1.0,
+            "title": "File Count"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "declared",
+          "share_out_of_scope",
+          "file_count"
+        ],
+        "title": "UploadBatchBody",
+        "description": "建一批的請求內容。擁有者一律是登入的成員自己（不能在這裡指定）。"
+      },
+      "UploadBatchResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "declared": {
+            "type": "boolean",
+            "title": "Declared"
+          },
+          "share_out_of_scope": {
+            "type": "boolean",
+            "title": "Share Out Of Scope"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "declared",
+          "share_out_of_scope",
+          "created_at"
+        ],
+        "title": "UploadBatchResponse",
+        "description": "一批：ID、有沒有勾下載聲明、要不要分享追蹤範圍外的書目、建立的時間（UTC）。"
+      },
+      "UploadItemResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "batch_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Batch Id"
+          },
+          "status": {
+            "$ref": "#/components/schemas/UploadStatus"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "title": "Size Bytes"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "batch_id",
+          "status",
+          "size_bytes"
+        ],
+        "title": "UploadItemResponse",
+        "description": "收下的一份：ID、所在的批次、狀態（剛收下一律是 `received`）、大小（位元組）。"
+      },
+      "UploadStatus": {
+        "type": "string",
+        "enum": [
+          "received",
+          "identifying",
+          "matched",
+          "duplicate",
+          "needs_confirm",
+          "needs_manual",
+          "declined",
+          "mismatch_confirm",
+          "replace_confirm",
+          "over_quota",
+          "lookup_deferred",
+          "failed",
+          "expired"
+        ],
+        "title": "UploadStatus",
+        "description": "`upload_item.status`／`prior_status` 的值（AD-14 的清單，ADR-0013「每個檔案的狀態」）。"
       },
       "ZhSummaryBlock": {
         "properties": {

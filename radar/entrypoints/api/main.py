@@ -25,6 +25,7 @@ from radar.config import (
     load_settings,
     load_taxonomy,
     load_trend_config,
+    load_uploads_config,
 )
 from radar.domain.auth_settings import AuthSettings
 from radar.domain.contracts import build_client_config, build_display_names, build_trend_params
@@ -52,8 +53,16 @@ from radar.entrypoints.api.qa import (
     install_qa_routes,
     qa_routes_unavailable,
 )
+from radar.entrypoints.api.uploads import (
+    UploadRoutes,
+    build_upload_routes,
+    install_upload_routes,
+    upload_routes_unavailable,
+)
 from radar.entrypoints.api.web import mount_web
 from radar.entrypoints.bootstrap import (
+    LazyJobEnqueuer,
+    LazyObjectStore,
     MigrationsNotFoundError,
     build_embedding_provider,
     build_fake_login_confirm,
@@ -61,6 +70,7 @@ from radar.entrypoints.bootstrap import (
     build_llm_provider,
     build_query_translation_provider,
     build_readiness_probes,
+    object_store_configured,
 )
 from radar.entrypoints.logging_config import configure_logging
 from radar.services.health import check_readiness
@@ -68,8 +78,12 @@ from radar.services.paper_page import PaperPageSetup
 from radar.services.qa import QaSetup
 from radar.services.query_translation import QueryTranslationSetup, shutdown_translation_pool
 from radar.services.retrieval import RetrievalSetup
+from radar.services.uploads import UploadReceiveSetup
 
 log = structlog.get_logger(__name__)
+
+# 排入辨認工作的佇列連線池最多幾條（Story 6.2、ADR-0078）。
+API_QUEUE_CONNECTIONS = 1
 
 # 成員版前端的建置結果：和 migrations/、config/ 一樣固定在工作目錄下（映像的 WORKDIR 是 /app），
 # 不另設設定欄位。不存在時 mount_web 記一筆警告，api 照常只提供 API。
@@ -84,12 +98,15 @@ def install_api_routes(
     library_routes: LibraryRoutes,
     paper_list_routes: PaperListRoutes,
     qa_routes: QaRoutes | None = None,
+    upload_routes: UploadRoutes | None = None,
 ) -> None:
     """把全部 API 路由裝到 `app` 上：登入路由、論文頁路由（Story 3.6）、文獻庫路由（Story 3.16）、
-    找論文清單路由（Story 3.13）、問答路由（Story 5.2）。一定要在 `mount_web` 之前呼叫。
+    找論文清單路由（Story 3.13）、問答路由（Story 5.2）、上傳路由（Story 6.2）。一定要在
+    `mount_web` 之前呼叫。
 
     `qa_routes` 沒給（`openapi.json`、沒組問答的測試）：問答端點照樣在，一律回 `qa_not_configured`
-    （端點清單不因為有沒有組問答而不同）。
+    （端點清單不因為有沒有組問答而不同）。`upload_routes` 沒給：上傳端點照樣在，一律回
+    `upload_not_configured`。
 
     正式組裝（下面的 `main`）與輸出 `openapi.json`（`openapi.py`）都只經這個函式裝路由，所以兩邊的
     端點清單一定相同；換人測試的登記表又和 `openapi.json` 比對，新的端點沒登記就失敗（ADR-0047）。
@@ -101,6 +118,7 @@ def install_api_routes(
     install_library_routes(app, library_routes, auth_routes)
     install_paper_list_routes(app, paper_list_routes, auth_routes)
     install_qa_routes(app, qa_routes or qa_routes_unavailable(), auth_routes)
+    install_upload_routes(app, upload_routes or upload_routes_unavailable(), auth_routes)
 
 
 def _utc_now() -> datetime:
@@ -260,14 +278,36 @@ def _serve(
     search_setup: PaperSearchSetup,
     qa: _QaAssembly,
 ) -> int:
-    """組好路由、起 uvicorn，回退出碼（`main` 收工時關翻譯的執行緒池與 provider）。"""
+    """組好路由、起 uvicorn，回退出碼（`main` 收工時關翻譯的執行緒池與 provider；這裡收工時關
+    上傳排入工作用的佇列連線池）。"""
+    try:
+        # 上傳（Story 6.2、ADR-0078）：上限（config/uploads.yaml）錯了不啟動。物件儲存的設定一個都
+        # 沒有 → 照常啟動、寫一筆警告，上傳端點回 upload_not_configured；只設了一部分 → 不啟動。
+        # 物件儲存與佇列的連線都等第一次收檔才建（LazyObjectStore、LazyJobEnqueuer）。
+        uploads_config = load_uploads_config()
+        uploads_ready = object_store_configured(settings)
+    except ConfigError as exc:
+        log.error("設定錯誤，無法啟動", service="api", problems=exc.problems)
+        return 1
+    if not uploads_ready:
+        log.warning("沒有物件儲存的設定，上傳會回 upload_not_configured", service="api")
     try:
         probes = build_readiness_probes(settings, pool_size=database_pool_size(settings, "api"))
     except MigrationsNotFoundError:
         # /readyz 要拿資料庫的版本和程式帶的遷移檔比對；找不到就無法判斷，不啟動。
         log.error("找不到遷移檔（工作目錄下的 migrations/），無法啟動", service="api")
         return 1
-
+    # 排入辨認工作的佇列連線池：最多 1 條，第一次收檔才開（ADR-0078：在 api 的連線數預算 8 條之外
+    # 多 1 條，總數仍在託管 PostgreSQL 的 35 條裡）。
+    enqueuer = LazyJobEnqueuer(settings, max_connections=API_QUEUE_CONNECTIONS)
+    upload_setup = None
+    if uploads_ready:
+        upload_setup = UploadReceiveSetup(
+            config=uploads_config,
+            object_store=LazyObjectStore(settings),
+            enqueue=enqueuer,
+            prefix=settings.object_store_prefix,
+        )
     app = create_app(readiness_check=partial(check_readiness, probes.ping, probes.schema_state))
     # 全部 API 路由只經 install_api_routes 裝（openapi.json 也用它，端點清單一致）；登入、論文頁、
     # 文獻庫與找論文清單路由用就緒檢查的同一個連線池。一定要在 mount_web 之前裝（install_*_routes
@@ -298,6 +338,7 @@ def _serve(
             max_streams=qa.max_streams,
             unavailable=qa.unavailable,
         ),
+        upload_routes=build_upload_routes(probes.database, upload_setup),
     )
     # 頁面殼另外掛、不經 create_app 的 web_dist 參數：關機的整合測試會把 create_app 換成只收
     # readiness_check 的版本、再加自己的路由；分開掛，那些路由才排在「其餘路徑」之前。
@@ -334,5 +375,8 @@ def _serve(
         # uvicorn 啟動失敗（例如連接埠被占用）時會呼叫 sys.exit。
         log.error("api 沒有成功啟動", service="api")
         return 1
+    finally:
+        # 收檔排入工作用的佇列連線池（第一次收檔才開）；沒開過是空動作。
+        enqueuer.close()
     log.info("正常關機", service="api")
     return 0

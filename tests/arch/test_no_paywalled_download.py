@@ -52,6 +52,10 @@ NETWORK_ALLOWED: dict[str, str] = {
         "radar backup／restore（Story 3.18、ADR-0051）：用 subprocess 執行本機的 pg_dump、age、"
         "pg_restore、psql（參數用清單、不經 shell），只連自己的資料庫"
     ),
+    "radar.adapters.pdf": (
+        "讀上傳的 PDF（Story 6.3、ADR-0078）：用 subprocess 開子行程讀本機暫存的 PDF"
+        "（python -I -m 本套件的子模組，參數用清單、不經 shell），不連網路"
+    ),
     "radar.entrypoints.cli.export_schema": (
         "radar export-schema：用 subprocess 執行本機的 python -m radar.entrypoints.api.openapi"
         "（三個入口互相不 import，ADR-0001），不連網路"
@@ -75,7 +79,7 @@ FORBIDDEN_WORDS = (
     "text-mining",
     ".pdf",
 )
-# 現有程式裡合理的命中（相對路徑 → 允許的字）；目前沒有。
+# 現有程式裡合理的命中（相對路徑 → 允許的字）：上傳 PDF 的物件鍵（Story 6.1）。
 FORBIDDEN_WORDS_ALLOWED: dict[str, frozenset[str]] = {
     "radar/domain/storage_keys.py": frozenset({".pdf"}),
 }

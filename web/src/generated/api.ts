@@ -24,7 +24,10 @@ import type {
   ProblemDetails,
   QaQuestionBody,
   SummaryReportBody,
-  SummaryReportResponse
+  SummaryReportResponse,
+  UploadBatchBody,
+  UploadBatchResponse,
+  UploadItemResponse
 } from './model';
 
 export type HTTPStatusCode1xx = 100 | 101 | 102 | 103;
@@ -1145,4 +1148,174 @@ const res = await fetch(getAskQuestionUrl(),
 
   const data: askQuestionResponse['data'] = body ? JSON.parse(body) : undefined
   return { data, status: res.status, headers: res.headers } as askQuestionResponse
+}
+
+
+
+export type createUploadBatchResponse201 = {
+  data: UploadBatchResponse
+  status: 201
+}
+
+export type createUploadBatchResponse422 = {
+  data: ProblemDetails
+  status: 422
+}
+
+export type createUploadBatchResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type createUploadBatchResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 201 | 422 | 503>
+}
+
+export type createUploadBatchResponseSuccess = (createUploadBatchResponse201) & {
+  headers: Headers;
+};
+export type createUploadBatchResponseError = (createUploadBatchResponse422 | createUploadBatchResponse503 | createUploadBatchResponseDefault) & {
+  headers: Headers;
+};
+
+export type createUploadBatchResponse = (createUploadBatchResponseSuccess | createUploadBatchResponseError)
+
+export const getCreateUploadBatchUrl = () => {
+
+
+
+
+  return `/api/v1/uploads`
+}
+
+/**
+ * 建一批上傳（擁有者是登入的成員自己），回 201。勾了聲明又要分享、份數小於 1 →
+ * 422 `request_invalid`；份數超過上限 → 422 `upload_too_many_files`；沒登入 401；`Origin`
+ * 缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409
+ * `member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。
+ * @summary Create Upload Batch
+ */
+export const createUploadBatch = async (uploadBatchBody: UploadBatchBody, options?: RequestInit): Promise<createUploadBatchResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getCreateUploadBatchUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(uploadBatchBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: createUploadBatchResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as createUploadBatchResponse
+}
+
+
+
+export type uploadItemResponse200 = {
+  data: UploadItemResponse
+  status: 200
+}
+
+export type uploadItemResponse409 = {
+  data: ProblemDetails
+  status: 409
+}
+
+export type uploadItemResponse413 = {
+  data: ProblemDetails
+  status: 413
+}
+
+export type uploadItemResponse422 = {
+  data: ProblemDetails
+  status: 422
+}
+
+export type uploadItemResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type uploadItemResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 409 | 413 | 422 | 503>
+}
+
+export type uploadItemResponseSuccess = (uploadItemResponse200) & {
+  headers: Headers;
+};
+export type uploadItemResponseError = (uploadItemResponse409 | uploadItemResponse413 | uploadItemResponse422 | uploadItemResponse503 | uploadItemResponseDefault) & {
+  headers: Headers;
+};
+
+export type uploadItemResponse = (uploadItemResponseSuccess | uploadItemResponseError)
+
+export const getUploadItemUrl = (batchId: string,) => {
+
+
+
+
+  return `/api/v1/uploads/${batchId}/items`
+}
+
+/**
+ * 收一份 PDF（本文是 PDF 的原始內容，原始檔名放 `X-Radar-Filename`，百分比編碼的 UTF-8）
+ * 進自己的批次，回 200 與收下的項目。批次不存在、是別人的 404；檔名沒有或不收 422
+ * `request_invalid`；超過單檔上限 413 `upload_too_large`；開頭不是 `%PDF-` 422
+ * `upload_not_pdf`；這一批已經滿了 422 `upload_too_many_files`；勾了聲明、超過配額加寬限
+ * 409 `upload_quota_exceeded`；沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；
+ * `X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對 400
+ * `expected_member_invalid`；api 沒有組上傳 503。
+ * @summary Upload Item
+ */
+export const uploadItem = async (batchId: string,
+    uploadItemBody: Blob, options?: RequestInit): Promise<uploadItemResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getUploadItemUrl(batchId),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/pdf', ...getHeaders(options?.headers) },
+    body: uploadItemBody
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: uploadItemResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as uploadItemResponse
 }

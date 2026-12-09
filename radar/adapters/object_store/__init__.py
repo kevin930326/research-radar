@@ -18,10 +18,14 @@
 - `delete`（Story 6.1）：刪一個不存在的鍵不算錯。
 - `put_stream`（備份檔，Story 3.18）邊讀邊分段上傳、不重試；讀串流時丟出的例外原樣往上丟，
   boto3 會放棄這次分段上傳，bucket 裡不留這個鍵。
+- `copy`（Story 6.2）：一個請求的 `copy_object`（不用會自動分段的 `copy`）；來源不在丟
+  `ObjectNotFoundError`。`get_into`（Story 6.3）：一段一段寫進呼叫端給的檔案，讀到一半不重試。
+  `discard_tmp`（Story 6.2）：只刪暫存區的鍵（`storage_keys.is_upload_tmp_key`），其他鍵丟
+  `ValueError`、不送請求。
 """
 
 from collections.abc import Callable
-from io import Reader
+from io import Reader, Writer
 from typing import Any
 
 import boto3
@@ -41,7 +45,7 @@ from botocore.exceptions import (
 )
 
 from radar.adapters.heartbeat import parse_retry_after
-from radar.domain.storage_keys import ObjectNotFoundError
+from radar.domain.storage_keys import ObjectNotFoundError, is_upload_tmp_key
 
 # `put_stream` 的分段大小與並行數：一次只在記憶體放一段（容器有 mem_limit，AD-17）。
 STREAM_PART_BYTES = 8 * 1024 * 1024
@@ -51,6 +55,9 @@ _STREAM_TRANSFER = TransferConfig(
     max_concurrency=1,
     use_threads=False,
 )
+
+# `get_into` 一次從回應讀多少位元組寫進檔案（記憶體裡同時只有這麼一段）。
+GET_CHUNK_BYTES = 1024 * 1024
 
 # 這些錯誤碼不論狀態碼都值得再試一次（S3／R2 的節流與暫時性錯誤）。
 RETRYABLE_ERROR_CODES = frozenset(
@@ -148,7 +155,7 @@ def is_retryable(error: Exception) -> bool:
 
 
 class S3ObjectStore:
-    """`put`／`get`／`delete` 一個 bucket 裡的物件。"""
+    """`put`／`get`／`delete`／`copy`／`get_into`／`discard_tmp` 一個 bucket 裡的物件。"""
 
     def __init__(
         self,
@@ -231,6 +238,81 @@ class S3ObjectStore:
             ClientError: 不重試的錯誤回應（例如沒有權限），或可重試的錯誤回應次數用完。
             ObjectStoreUnavailableError: 連線類的錯誤次數用完，或其他不重試的 botocore 錯誤。
         """
+        try:
+            self._with_retry(lambda: self._client.delete_object(Bucket=self._bucket, Key=key))
+        except ClientError as exc:
+            if str(exc.response.get("Error", {}).get("Code", "")) not in NOT_FOUND_ERROR_CODES:
+                raise
+
+    def copy(self, source: str, target: str) -> None:
+        """在 bucket 裡把 `source` 複製到 `target`：一個 `copy_object` 請求
+        （5 GB 以下的物件都做得到；上傳有 50 MB 的上限）。可重試的錯誤照 `_with_retry` 重試
+        （重做只是同樣的內容再蓋一次）。
+
+        Raises:
+            ObjectNotFoundError: `source` 不在。
+            ClientError: 其他不重試的錯誤回應，或可重試的錯誤回應次數用完。
+            ObjectStoreUnavailableError: 連線類的錯誤次數用完，或其他不重試的 botocore 錯誤。
+        """
+        missing = False
+        try:
+            self._with_retry(
+                lambda: self._client.copy_object(
+                    Bucket=self._bucket,
+                    Key=target,
+                    CopySource={"Bucket": self._bucket, "Key": source},
+                )
+            )
+        except ClientError as exc:
+            if str(exc.response.get("Error", {}).get("Code", "")) not in NOT_FOUND_ERROR_CODES:
+                raise
+            missing = True
+        if missing:
+            raise ObjectNotFoundError(source) from None
+
+    def get_into(self, key: str, target: Writer[bytes]) -> None:
+        """把物件一段一段（每段最多 `GET_CHUNK_BYTES`）寫進 `target`。開始讀之前的請求照
+        `_with_retry` 重試；讀到一半斷掉不重試（`target` 已經寫了一部分），呼叫端丟掉 `target`。
+
+        Raises:
+            ObjectNotFoundError: 沒有這個鍵。
+            ObjectStoreUnavailableError: 讀到一半失敗（不帶原本的例外）。
+        """
+        missing = False
+        response: Any = None
+        try:
+            response = self._with_retry(
+                lambda: self._client.get_object(Bucket=self._bucket, Key=key)
+            )
+        except ClientError as exc:
+            if str(exc.response.get("Error", {}).get("Code", "")) not in NOT_FOUND_ERROR_CODES:
+                raise
+            missing = True
+        if missing:
+            raise ObjectNotFoundError(key) from None
+        error: Exception | None = None
+        body = response["Body"]
+        try:
+            for chunk in body.iter_chunks(GET_CHUNK_BYTES):
+                target.write(chunk)
+        except (ClientError, BotoCoreError) as exc:
+            error = ObjectStoreUnavailableError(type(exc).__name__, retried=False)
+        finally:
+            body.close()
+        if error is not None:
+            raise error from None
+
+    def discard_tmp(self, key: str) -> None:
+        """刪掉暫存區的一個物件（`delete_object`；沒有這個鍵不算錯，可重試的錯誤照
+        `_with_retry` 重試）。
+
+        Raises:
+            ValueError: `key` 不是暫存區的鍵（不送任何請求）。
+            ClientError: 不重試的錯誤回應，或可重試的錯誤回應次數用完。
+            ObjectStoreUnavailableError: 連線類的錯誤次數用完，或其他不重試的 botocore 錯誤。
+        """
+        if not is_upload_tmp_key(key):
+            raise ValueError("只能刪暫存區的物件")
         try:
             self._with_retry(lambda: self._client.delete_object(Bucket=self._bucket, Key=key))
         except ClientError as exc:

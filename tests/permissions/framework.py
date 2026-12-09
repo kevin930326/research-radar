@@ -124,6 +124,10 @@ class EndpointRequest:
     path_params: Mapping[str, str] = field(default_factory=dict)
     query: Mapping[str, str] = field(default_factory=dict)
     body: Any = None
+    # 原始內容的請求（Story 6.2 收檔的 PUT，本文是 PDF 本身）：`content` 有值時送它、不送 `body`；
+    # `headers` 是這個端點要的標頭（例如原始檔名），兩位成員送的一樣。
+    content: bytes | None = None
+    headers: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -233,14 +237,18 @@ class PermissionContext:
     ) -> SentRequest:
         """以 `member` 的身分送登記的端點：方法與路徑樣板來自 `endpoint`，其餘來自 `request`。"""
         headers = {} if request_id is None else {REQUEST_ID_HEADER: request_id}
+        headers = {**request.headers, **headers}
+        body: dict[str, Any] = (
+            {"json": request.body} if request.content is None else {"content": request.content}
+        )
         self._recorder.route = None
         response = self._send(
             member,
             endpoint.method,
             endpoint_url(endpoint, request.path_params),
             params=dict(request.query),
-            json=request.body,
             headers=headers,
+            **body,
         )
         return SentRequest(response, _reached(self.app, self._recorder.route))
 

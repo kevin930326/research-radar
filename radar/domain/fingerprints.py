@@ -467,3 +467,17 @@ def query_translation_seal(
     _mac_text(mac, translated)
     _mac_text(mac, reason)
     return mac.digest()
+
+
+class StreamingSha256:
+    """邊收邊算的內容 SHA-256（Story 6.2：上傳的 PDF 一塊一塊收，不整份放進記憶體）。
+    `hexdigest` 是 64 位小寫十六進位，和 `upload_item.sha256` 的格式一樣。"""
+
+    def __init__(self) -> None:
+        self._digest = hashlib.sha256()
+
+    def update(self, data: bytes) -> None:
+        self._digest.update(data)
+
+    def hexdigest(self) -> str:
+        return self._digest.hexdigest()
