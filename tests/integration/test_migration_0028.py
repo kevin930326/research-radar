@@ -664,7 +664,8 @@ def test_handover_in_one_transaction_is_accepted(db: TestDatabase, owner: uuid.U
     assert _app(db, "SELECT status FROM upload_item WHERE id = %s", item) == [("matched",)]
 
 
-# matched 不在這裡：勾了聲明的 matched 一定已經有一筆 `pdf_file`（物件編號唯一，再建一筆先撞唯一）。
+# matched 不在這裡：勾了聲明的 matched 一定已經有一筆 `pdf_file`，另外在
+# `test_matched_item_cannot_get_a_second_pdf_file` 測（新增的觸發器先擋，因為來源已經放掉）。
 @pytest.mark.parametrize("terminal", ["duplicate", "declined", "over_quota"])
 def test_released_item_cannot_get_a_pdf_file(
     db: TestDatabase, owner: uuid.UUID, terminal: str
@@ -673,6 +674,47 @@ def test_released_item_cannot_get_a_pdf_file(
 
     with _refused_by(PDF_INSERT_GUARD, "只能交接還沒放掉的項目"):
         _pdf(db, owner, _paper(db), item)
+
+
+def test_matched_item_cannot_get_a_second_pdf_file(db: TestDatabase, owner: uuid.UUID) -> None:
+    item = _released(db, owner, "matched")
+
+    with _refused_by(PDF_INSERT_GUARD, "只能交接還沒放掉的項目"):
+        _pdf(db, owner, _paper(db, 2), item)
+
+
+def test_matched_waits_for_a_concurrent_pdf_file_delete_and_is_refused(
+    db: TestDatabase, owner: uuid.UUID
+) -> None:
+    """交接與刪除 PDF 同時發生：刪除的交易先把 `pdf_file` 標成已刪除、還沒提交；改成 matched 要等它
+    提交，看到已刪除就被擋（沒有鎖的話會看到舊值放行，項目放掉了、PDF 也刪了，物件沒人要）。"""
+    item = _item(db, _batch(db, owner), owner)
+    _ready(db, item)
+    pdf = _pdf(db, owner, _paper(db), item)
+    outcome: list[BaseException | None] = []
+
+    def match() -> None:
+        try:
+            _release_as_matched(db, item)
+            outcome.append(None)
+        except BaseException as error:
+            outcome.append(error)
+
+    with db.connect(APP_ROLE, autocommit=False) as deleting:
+        deleting.execute("UPDATE pdf_file SET deleted_at = now() WHERE id = %s", (pdf,))
+        worker = threading.Thread(target=match)
+        worker.start()
+        _wait_until_someone_waits_on_a_lock(db)
+        deleting.commit()
+    worker.join(timeout=10)
+
+    assert not worker.is_alive()
+    (error,) = outcome
+    assert isinstance(error, psycopg.errors.CheckViolation)
+    assert error.diag.constraint_name == ITEM_GUARD
+    assert _app(db, "SELECT status, released_at FROM upload_item WHERE id = %s", item) == [
+        ("identifying", None)
+    ]
 
 
 def test_undeclared_item_cannot_get_a_pdf_file(db: TestDatabase, owner: uuid.UUID) -> None:

@@ -106,13 +106,17 @@ BEGIN
     RAISE EXCEPTION '狀態沒變時 prior_status 不能改'
       USING ERRCODE = 'check_violation', CONSTRAINT = '{_ITEM_TRIGGER}', TABLE = 'upload_item';
   END IF;
+  -- 交接的 pdf_file 用 FOR SHARE 讀：同時有交易正在把它標成已刪除時，等那個交易結束、看提交後的值。
   IF NEW.status = 'matched' AND OLD.status IS DISTINCT FROM 'matched'
       AND EXISTS (SELECT 1 FROM public.upload_batch AS batch
-                  WHERE batch.id = NEW.batch_id AND batch.declared)
-      AND NOT EXISTS (SELECT 1 FROM public.pdf_file AS handed
-                      WHERE handed.object_id = NEW.id AND handed.deleted_at IS NULL) THEN
-    RAISE EXCEPTION 'upload_item 勾了聲明的要先有 pdf_file 才能變成 matched'
-      USING ERRCODE = 'check_violation', CONSTRAINT = '{_ITEM_TRIGGER}', TABLE = 'upload_item';
+                  WHERE batch.id = NEW.batch_id AND batch.declared) THEN
+    PERFORM 1 FROM public.pdf_file AS handed
+      WHERE handed.object_id = NEW.id AND handed.deleted_at IS NULL
+      FOR SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'upload_item 勾了聲明的要先有 pdf_file 才能變成 matched'
+        USING ERRCODE = 'check_violation', CONSTRAINT = '{_ITEM_TRIGGER}', TABLE = 'upload_item';
+    END IF;
   END IF;
   RETURN NEW;
 END;
