@@ -169,6 +169,56 @@ def test_malformed_events_fail(body: bytes) -> None:
         stream_events(stream(body))
 
 
+# --- 第四次複查補的：路由與狀態的值、註解、換行、結尾、重複鍵 ---------------------------------
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [("status", {"code": "searching"}), ("route", {"route": "answer"}), HIDDEN[2]],
+        [HIDDEN[0], ("status", {"code": "composing"}), HIDDEN[1], HIDDEN[2]],
+        [HIDDEN[0], HIDDEN[0], HIDDEN[1], HIDDEN[2]],
+        [HIDDEN[1], HIDDEN[0], HIDDEN[2]],
+        [HIDDEN[1], HIDDEN[2]],
+    ],
+    ids=["route-answer", "composing", "status-twice", "swapped", "no-status"],
+)
+def test_the_other_members_stream_must_be_exactly_searching_not_found_done(
+    events: list[tuple[str, dict[str, Any]]],
+) -> None:
+    with pytest.raises(AssertionError, match="status（searching）、route（not_found）"):
+        assert_stream_hidden_from_other_member(stream(sse(*events)))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b": a private abstract sentence\n\n" + sse(*HIDDEN),  # 別的註解
+        b": keep-alive extra\n\n" + sse(*HIDDEN),
+        sse(*HIDDEN).replace(b"}\n\n", b"}\r\n\n", 1),  # \r（JSON 本身容得下結尾的 \r）
+        sse(*HIDDEN)[:-2],  # 最後一段沒有空行
+        sse(*HIDDEN)[:-1],
+    ],
+    ids=["other-comment", "keep-alive-with-extra", "carriage-return", "no-final-blank", "half"],
+)
+def test_comments_line_breaks_and_the_final_blank_line_are_strict(body: bytes) -> None:
+    with pytest.raises(AssertionError):
+        assert_stream_hidden_from_other_member(stream(body))
+
+
+def test_duplicate_json_keys_are_rejected() -> None:
+    # 前面帶論文、後面同名的空清單會蓋掉它：解析時就要擋（第四次複查 H3）。
+    item = {"paper_id": str(PAPER_ID), "cited_by_count": 3, "publication_year": 2}
+    data = (
+        '{"dropped_citations":0,"grounded":false,"provenance":null,'
+        f'"no_abstract":[{json.dumps(item)}],"no_abstract":[]}}'
+    )
+    body = sse(HIDDEN[0], HIDDEN[1]) + f"event: done\ndata: {data}\n\n".encode()
+
+    with pytest.raises(AssertionError, match="重複的鍵"):
+        assert_stream_hidden_from_other_member(stream(body))
+
+
 # --- 成員 A：對照 -------------------------------------------------------------------------------
 
 
@@ -189,12 +239,25 @@ def test_the_owner_without_a_citation_is_not_a_valid_control() -> None:
         assert_stream_visible_to_owner(stream(sse(*HIDDEN)))
 
 
-def test_the_owner_stream_that_ends_in_an_error_is_not_a_valid_control() -> None:
-    body = sse(
-        HIDDEN[0],
-        ("citation", {"kind": "citation", "number": 1, "paper_id": str(PAPER_ID)}),
-        ("error", {"code": "internal_error"}),
-    )
+OWNER_CITATION = ("citation", {"kind": "citation", "number": 1, "paper_id": str(PAPER_ID)})
+OWNER_DONE = ("done", {**EMPTY_DONE, "grounded": True, "provenance": PROVENANCE})
 
+
+def test_an_error_in_the_owner_stream_is_not_a_valid_control_even_with_a_done() -> None:
+    # 有出處、最後也有 done，只差中間一個 error：失敗原因一定是 error（審查第四次複查 M3）。
+    body = sse(HIDDEN[0], OWNER_CITATION, ("error", {"code": "internal_error"}), OWNER_DONE)
+
+    with pytest.raises(AssertionError, match="對照失敗：成員 A 的串流有 error"):
+        assert_stream_visible_to_owner(stream(body))
+
+
+def test_the_owner_stream_without_a_done_is_not_a_valid_control() -> None:
     with pytest.raises(AssertionError, match="對照失敗"):
+        assert_stream_visible_to_owner(stream(sse(HIDDEN[0], OWNER_CITATION)))
+
+
+def test_the_owner_stream_with_two_done_is_not_a_valid_control() -> None:
+    body = sse(HIDDEN[0], OWNER_CITATION, OWNER_DONE, OWNER_DONE)
+
+    with pytest.raises(AssertionError, match="剛好一個 done"):
         assert_stream_visible_to_owner(stream(body))

@@ -35,17 +35,10 @@ from radar.repo.db import Database
 from radar.services.members import allow_member
 from radar.services.qa import QaSetup
 from radar.services.retrieval import RetrievalSetup
+from tests import llm_support
 from tests.database import TestDatabase, migrate
 from tests.integration.test_qa import PROMPTS, TOPIC_KEYS
-from tests.llm_support import (
-    budget_config,
-    execute,
-    gateway_config,
-    library_routes,
-    paper_list_routes,
-    paper_routes,
-    paper_search_setup,
-)
+from tests.llm_support import execute, library_routes, paper_list_routes, paper_routes
 from tests.permissions.cases import PARAMETER_CASES, REGISTRY
 from tests.permissions.framework import (
     CANARY_EMAIL,
@@ -80,7 +73,7 @@ def db(fresh_database: TestDatabase) -> TestDatabase:
 def _qa_routes(database: Database) -> QaRoutes:
     """問答路由：檢索用真的 `config/` 與假的向量 provider（和登記表替 A 的私人論文放的向量一致），
     模型是假的，只回一個引用 `[1]` 的回答（只有 A 的對照會呼叫到，B 的文獻庫是空的）。"""
-    search = paper_search_setup(now=NOW)
+    search = llm_support.paper_search_setup(now=NOW)
     assert search.provider is not None
     setup = QaSetup(
         retrieval=RetrievalSetup(
@@ -91,8 +84,8 @@ def _qa_routes(database: Database) -> QaRoutes:
             clock=search.clock,
         ),
         provider=FakeLlmProvider([fake_completion("answer\n只有一篇 [1]。")]),
-        gateway=gateway_config(PROMPTS),
-        budget=budget_config(),
+        gateway=llm_support.gateway_config(PROMPTS),
+        budget=llm_support.budget_config(),
         clock=lambda: NOW,
         topic_keys=TOPIC_KEYS,
     )

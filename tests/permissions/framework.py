@@ -48,7 +48,13 @@ from httpx2 import Response
 from pydantic import BaseModel
 from starlette.types import Receive, Scope, Send
 
-from radar.domain.contracts import QaCitationSegment, QaDoneEvent
+from radar.domain.contracts import (
+    QaCitationSegment,
+    QaDoneEvent,
+    QaRouteEvent,
+    QaStatusEvent,
+)
+from radar.domain.qa import QaRoute
 from radar.entrypoints.api.app import REQUEST_ID_HEADER
 from radar.entrypoints.api.auth import SESSION_COOKIE
 from radar.entrypoints.api.problems import PROBLEM_MEDIA_TYPE, PROBLEM_TYPE
@@ -663,18 +669,27 @@ def secrets_found(texts: Iterable[str], secrets: Iterable[str]) -> list[str]:
 # 都沒變；宣告成串流的端點回的不是串流，在這裡失敗。
 #
 # 「看不到」的串流判定（`assert_stream_hidden_from_other_member`），比照空清單的嚴格程度：
-# - 200、`text/event-stream`；每個事件剛好一行 `event`、一行 `data`，名稱在問答的六種之內，內容
-#   通過那種事件的 Pydantic 模型（`stream_events`）。
-# - 只能有 `status`、`route`、`done`：沒有 `citation`（出處＝A 的論文）、沒有 `text`（模型寫的字，
-#   模型看到的就是檢索到的論文）、沒有 `error`（中途壞掉的串流不能當「看不到」的證據）。
-# - `done` 剛好一個、而且是最後一個；`done` 裡的「可能相關、但沒有摘要」清單是空的（清單裡是論文
-#   ID 與標題）、`grounded` 為假、`dropped_citations` 是 0、`provenance` 是 null（沒有呼叫模型）。
+# - 200、`text/event-stream`；本文沒有 `\r`、以空行結尾；每一段要嘛剛好是端點的保持連線註解
+#   （`: keep-alive`），要嘛剛好一行 `event`、一行 `data`；名稱在問答的六種之內，`data` 是沒有重複
+#   鍵的 JSON、通過那種事件的 Pydantic 模型（`stream_events`）。
+# - 事件剛好依序是 `status`（`searching`）、`route`（`not_found`、沒有主題）、`done`：沒有
+#   `citation`（出處＝A 的論文）、沒有 `text`（模型寫的字，模型看到的就是檢索到的論文）、沒有
+#   `error`（中途壞掉的串流不能當「看不到」的證據），路由也不能透露「找到了」。
+# - `done` 裡的「可能相關、但沒有摘要」清單是空的（清單裡是論文 ID）、`grounded` 為假、
+#   `dropped_citations` 是 0、`provenance` 是 null（沒有呼叫模型）。
 # 換人測試（`run_stream_cross_member_case`）另外要求：A 自己問（對照）要有出處；B 的串流（本文與
 # 標頭）不能有 A 的串流裡出處的論文 ID，也不能有金絲雀與 A 的 session token。
 
 EVENT_STREAM_MEDIA_TYPE = "text/event-stream"
 # B 的「看不到」串流只准這三種事件（`citation`、`text`、`error` 都不行）。
 STREAM_HIDDEN_EVENTS = frozenset({"status", "route", "done"})
+# B 的「看不到」串流前兩個事件要剛好是這兩個（`done` 另外核對）。
+STREAM_HIDDEN_PREFIX: tuple[tuple[str, BaseModel], ...] = (
+    ("status", QaStatusEvent(code="searching")),
+    ("route", QaRouteEvent(route=QaRoute.NOT_FOUND)),
+)
+# 端點唯一會送的註解行（`radar/entrypoints/api/qa.py` 的 `KEEP_ALIVE`）。
+STREAM_KEEP_ALIVE = ": keep-alive"
 _STREAM_EVENT_MODELS: Mapping[str, type[BaseModel]] = {
     name: model for model, name in QA_EVENT_NAMES.items()
 }
@@ -707,12 +722,17 @@ def stream_events(response: Response) -> list[tuple[str, BaseModel]]:
     assert _media_type(response) == EVENT_STREAM_MEDIA_TYPE, (
         f"串流端點的回應要是 {EVENT_STREAM_MEDIA_TYPE}：{response.headers.get('content-type')}"
     )
+    text = response.text
+    # 瀏覽器把單獨的 `\r` 也當換行；端點只送 `\n`，有 `\r` 就是格式不對。
+    assert "\r" not in text, f"串流裡有 \\r：{text!r}"
+    # 每一段都要以空行結束；最後一段沒有空行，瀏覽器還不會把它當成事件。
+    assert text == "" or text.endswith("\n\n"), f"串流的最後一段沒有以空行結束：{text!r}"
     events: list[tuple[str, BaseModel]] = []
-    for block in response.text.split("\n\n"):
-        # `:` 開頭是 SSE 的註解行（保持連線）。
-        lines = [line for line in block.split("\n") if line and not line.startswith(":")]
-        if not lines:
+    for block in text.split("\n\n")[:-1]:
+        # 註解行只准端點的保持連線那一行（別的註解可能夾帶內容，而且瀏覽器會略過、測不到）。
+        if block == STREAM_KEEP_ALIVE:
             continue
+        lines = block.split("\n")
         assert len(lines) == 2, f"每個事件要剛好一行 event、一行 data：{block!r}"
         name_line, data_line = lines
         assert name_line.startswith("event: "), f"事件少了 event 行：{block!r}"
@@ -720,8 +740,18 @@ def stream_events(response: Response) -> list[tuple[str, BaseModel]]:
         name = name_line.removeprefix("event: ")
         model = _STREAM_EVENT_MODELS.get(name)
         assert model is not None, f"不認得的事件 {name!r}：{block!r}"
-        events.append((name, model.model_validate(json.loads(data_line.removeprefix("data: ")))))
+        data = json.loads(data_line.removeprefix("data: "), object_pairs_hook=_no_duplicate_keys)
+        events.append((name, model.model_validate(data)))
     return events
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """`json.loads` 的 `object_pairs_hook`：同一個物件裡重複的鍵（後面的會蓋掉前面的、藏住內容）
+    算格式不對。"""
+    keys = [key for key, _ in pairs]
+    duplicated = sorted({key for key in keys if keys.count(key) > 1})
+    assert not duplicated, f"JSON 物件有重複的鍵 {duplicated}"
+    return dict(pairs)
 
 
 def assert_stream_hidden_from_other_member(response: Response) -> None:
@@ -741,6 +771,9 @@ def assert_stream_hidden_from_other_member(response: Response) -> None:
     assert not extra, f"成員 B 的串流多了 {extra} 事件（可能帶出成員 A 的資料）：{response.text}"
     assert names.count("done") == 1, f"成員 B 的串流要剛好一個 done：{names}"
     assert names[-1] == "done", f"成員 B 的串流的 done 要在最後：{names}"
+    assert tuple(events[:-1]) == STREAM_HIDDEN_PREFIX, (
+        f"成員 B 的串流要剛好是 status（searching）、route（not_found）、done：{response.text}"
+    )
     done = events[-1][1]
     assert isinstance(done, QaDoneEvent)
     assert done.no_abstract == (), f"成員 B 的 done 帶了論文清單：{response.text}"
@@ -763,6 +796,7 @@ def assert_stream_visible_to_owner(response: Response) -> frozenset[str]:
     events = stream_events(response)
     names = [name for name, _ in events]
     assert "error" not in names, f"對照失敗：成員 A 的串流有 error：{names}"
+    assert names.count("done") == 1, f"對照失敗：成員 A 的串流要剛好一個 done：{names}"
     assert names[-1:] == ["done"], f"對照失敗：成員 A 的串流沒有以 done 結束：{names}"
     cited = frozenset(
         str(payload.paper_id) for _, payload in events if isinstance(payload, QaCitationSegment)
