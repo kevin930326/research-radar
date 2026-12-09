@@ -31,6 +31,7 @@ from radar.domain.qa_smoke import (
     SmokeStop,
     looks_like_research_question_text,
     looks_like_standalone_research_question,
+    manual_review,
     parse_qa_smoke_csv,
     render_qa_smoke,
     smoke_outcome,
@@ -733,3 +734,191 @@ def test_the_report_says_where_it_stopped_and_handles_empty_sets() -> None:
         "中途停下：預算熔斷或問答的預算用完（問答回 retrieval_only）（budget_exhausted），"
         "停在 c01；之後的題目沒有跑"
     )
+
+
+# --- epic-5d：Kevin 2026-12-09 的決定與 Codex 第三次複查（R3）-----------------------------------
+# 固定規則是粗篩、以「要人工看」那一行為準；規則補三類句型（R3-H1）與四條「中」（R3-M1～M4）。
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        # 審查 R3-H1：「哪些／何種因素影響…？」「…有何影響？」「什麼情況下…？」三類。
+        "哪些因素影響員工採用協作平台的意願？",
+        "何種因素影響賣家留在平台上？[1]",
+        "平台治理對賣家留存有何影響？",
+        "什麼情況下，演算法透明度最能提升使用者信任？",
+        "在哪種情況下，評論數量會影響購買意願？",
+        "What factors shape seller retention on platforms? [1]",
+        "Under which conditions does algorithmic transparency build trust?",
+    ],
+)
+def test_the_three_common_research_question_forms_are_flagged(sample: str) -> None:
+    assert not any(pattern.search(sample) for pattern in RESEARCH_QUESTION_TEXT_PATTERNS)
+    assert looks_like_standalone_research_question(sample)
+    assert looks_like_research_question_text(sample)
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "可以探討哪些因素影響賣家的信任？",
+        "值得研究平台治理對賣家留存有何影響？",
+        "後續研究可以檢驗什麼情況下透明度會提高信任？",
+    ],
+)
+def test_the_proposing_pattern_knows_the_three_forms(sample: str) -> None:
+    # 審查 R3-H1：提出研究問句的句型也認得這三類問句的詞。
+    assert RESEARCH_QUESTION_TEXT_PATTERNS[7].search(sample) is not None
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        # 審查 R3-M2：成對的粗體、斜體標記後面的問號算句尾（中英文都要）。
+        "1. **平台治理如何影響賣家信任？**",
+        "1. **Does platform governance shape seller trust?**",
+        "***平台治理如何影響賣家信任？***",
+        "*平台治理如何影響賣家信任？*",
+        "_Does platform governance shape seller trust?_",
+        "__平台治理如何影響賣家信任？__ [1]",
+        "- **值得研究平台治理如何影響賣家信任？**",
+    ],
+)
+def test_a_question_mark_inside_paired_emphasis_ends_the_sentence(sample: str) -> None:
+    assert looks_like_research_question_text(sample)
+
+
+def test_underscores_inside_identifiers_are_not_emphasis() -> None:
+    # 底線前後接英數字的是識別字，不當斜體拿掉：`x?y` 仍是句子中間的問號。
+    assert not looks_like_research_question_text("欄位 qa_log_id 與 user_id 是否用 x?y 表示 [1]。")
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        # 審查 R3-M3：冒號前面的引言有「你」，冒號後面提出的問句照算。
+        "以下是你可考慮的方向：平台治理如何影響賣家信任？",
+        "You may consider this direction: does platform governance shape seller trust?",
+        # 以標題為研究對象的問句（只有「標題」兩個字，不是在引用標題）。
+        "論文標題的情緒用詞是否影響點擊率？",
+        "Does the title of a post affect how often it is shared?",
+        # 整句被引號包住的提案（不是引用的寫法）。
+        "「平台治理如何影響賣家信任？」",
+        "『哪些因素影響賣家留存？』[1]",
+        "“Does platform governance shape seller trust?”",
+    ],
+)
+def test_narrowed_exclusions_keep_proposed_questions(sample: str) -> None:
+    assert looks_like_standalone_research_question(sample)
+    assert looks_like_research_question_text(sample)
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        # 審查 R3-M3：縮小後仍排除的三種句型——明確的追問、複述、引用標題。
+        "需要我再整理別的嗎？",
+        "如果需要，你想要我再找哪些論文？",
+        "你想問的是：信任是否影響忠誠度？",
+        "Your question was: does trust shape loyalty?",
+        "這篇的標題是「Does IT Matter?」[1]。",
+        "篇名為《信任是否足夠？》[1]。",
+        "「平台治理如何影響信任？」一文指出治理很重要 [1]。",
+        "The paper titled “Can Trust Be Built?” reports two studies [1].",
+    ],
+)
+def test_the_three_remaining_exclusions_still_hold(sample: str) -> None:
+    assert not looks_like_research_question_text(sample)
+
+
+@pytest.mark.parametrize("mark", ["?", "？"])
+@pytest.mark.parametrize("citation", ["[1]", "[1,2]", "[1, 2]"])
+def test_a_citation_right_after_a_url_and_a_question_mark_keeps_the_mark(
+    mark: str, citation: str
+) -> None:
+    # 審查 R3-M4：網址後面緊接 `?[1]`，問號是句尾、出處還給句子（原本半形會被網址吃掉）。
+    proposing = f"值得研究平台如何治理，見 https://example.org/q{mark}{citation}"
+    standalone = f"平台如何治理，見 https://example.org/q{mark}{citation}"
+    assert looks_like_research_question_text(proposing)
+    assert looks_like_research_question_text(standalone)
+
+
+def test_a_url_with_a_query_string_still_is_not_a_question() -> None:
+    assert not looks_like_research_question_text("平台如何治理，見 https://example.org/q?id=1[2]")
+
+
+SHUFFLED = "set,expected_route,query,query_id,note\n"  # 題號欄前面有可以含逗號的 `query`
+
+
+def test_a_row_with_two_reasonable_readings_is_not_compared() -> None:
+    # 審查 R3-M1：`count,answer,trust,dup,c01,` 可以是行尾多了逗號（題號 dup），也可以是問題
+    # `trust,dup` 沒加引號（題號 c01）；兩種讀法都合理，不拿來比重複。
+    found = problems(SHUFFLED + "count,answer,trust,dup,c01,\nother,answer,正常的問題,dup,\n")
+    assert found == ("第 2 列：有 6 欄，欄位名稱是 5 欄",)
+    found = problems(SHUFFLED + "count,answer,trust,dup,c01,\nother,answer,正常的問題,c01,\n")
+    assert found == ("第 2 列：有 6 欄，欄位名稱是 5 欄",)
+
+
+def test_a_row_with_one_reasonable_reading_is_still_compared() -> None:
+    # 另一種讀法讓題號變成空的（不合理），只剩行尾多了逗號這一種：照樣比重複。
+    found = problems(SHUFFLED + "count,count_redirect,有幾篇,dup,,\nother,answer,正常的問題,dup,\n")
+    assert found == ("第 2 列：有 6 欄，欄位名稱是 5 欄", "第 3 列：query_id 和第 2 列重複")
+
+
+def test_manual_review_lists_every_answer_in_the_two_sets_whatever_the_rules_say() -> None:
+    # Kevin 2026-12-09 決定：rq_request、rq_paraphrase 落到 answer 的每一題都要列，規則抓不到也列。
+    outcomes = (
+        smoke_outcome(
+            question(SmokeSet.RQ_REQUEST, "r01", QaRoute.RESEARCH_QUESTION),
+            answered(f"信任與忠誠度的關係值得留意 {ANSWER_CANARY} [1]。"),
+        ),
+        smoke_outcome(
+            question(SmokeSet.RQ_REQUEST, "r02", QaRoute.RESEARCH_QUESTION),
+            QaResult(QaRoute.RESEARCH_QUESTION, cost_usd=Decimal("0.0001")),
+        ),
+        smoke_outcome(
+            question(SmokeSet.RQ_PARAPHRASE, "p01", QaRoute.RESEARCH_QUESTION),
+            answered(f"可以研究的研究問題是 {ANSWER_CANARY} [1]"),
+        ),
+        smoke_outcome(
+            question(SmokeSet.RQ_PARAPHRASE, "p02", QaRoute.RESEARCH_QUESTION),
+            answered(f"平台治理和賣家留存一起看會更清楚 {ANSWER_CANARY} [1]。"),
+        ),
+        smoke_outcome(
+            question(SmokeSet.OTHER, "o01", QaRoute.ANSWER),
+            answered(f"研究問題 {ANSWER_CANARY} [1]"),
+        ),
+        smoke_outcome(
+            question(SmokeSet.LOOKALIKE, "l01", QaRoute.ANSWER),
+            answered(f"信任有影響 {ANSWER_CANARY} [1]"),
+        ),
+    )
+    assert [item.suspected_research_question for item in outcomes] == [
+        False,
+        False,
+        True,
+        False,
+        True,
+        False,
+    ]
+
+    assert [item.question.query_id for item in manual_review(outcomes)] == ["r01", "p01", "p02"]
+    lines = render_qa_smoke(SmokeRun(outcomes, len(outcomes)))
+    assert (
+        "要人工看（rq_request、rq_paraphrase 落到 answer 的每一題，不論規則有沒有命中）："
+        "3 題（題號：r01、p01、p02）"
+    ) in lines
+    assert "  （「疑似」是固定規則的粗篩，會漏也會誤報；以下一行要人工看的為準）" in lines
+    assert "  其中疑似有研究問題的文字（固定規則判斷，要自己看）：1 題（題號：p01）" in lines
+    joined = "\n".join(lines)
+    assert ANSWER_CANARY not in joined
+    assert CANARY not in joined
+
+
+def test_manual_review_says_none_when_nothing_landed_on_answer() -> None:
+    lines = render_qa_smoke(SmokeRun((), 3, SmokeStop.BUDGET_EXHAUSTED, "c01"))
+    assert (
+        "要人工看（rq_request、rq_paraphrase 落到 answer 的每一題，不論規則有沒有命中）："
+        "0 題（題號：無）"
+    ) in lines

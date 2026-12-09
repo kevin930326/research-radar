@@ -715,3 +715,60 @@ def test_the_run_uses_what_the_chosen_member_can_see(
     assert sent in abstracts  # 先確認這位成員看得到的那一篇真的送出去了
     for needle in not_sent:
         assert needle not in abstracts, needle
+
+
+# --- 要人工看的題號（Kevin 2026-12-09 決定）----------------------------------------------------
+
+MANUAL_QUESTIONS = {
+    "r01": ("rq_request", "幫我想一個關於平台信任的研究題目", "research_question"),
+    "p01": ("rq_paraphrase", "如果我要寫碩論，平台治理還有哪裡可以做？", "research_question"),
+    "p02": ("rq_paraphrase", "賣家留存這塊還有什麼值得我切入？", "research_question"),
+    "o01": ("other", "信任會影響顧客忠誠度嗎？", "answer"),
+}
+# r01、p01 被假模型答成 answer，寫法是固定規則抓不到的（沒有問號、沒有「研究問題」這類字）；
+# p02 照預期導流；o01 是正常的回答（不在要人工看的兩組裡）。
+MANUAL_REPLIES = {
+    "r01": f"answer\n平台信任和賣家的投入程度一起看會很有意思 [1]。{ANSWER_CANARY}",
+    "p01": f"answer\n治理規則的透明度與賣家留存之間的關係還很少人碰 [1]。{ANSWER_CANARY}",
+    "p02": "research_question",
+    "o01": f"answer\n信任會提高顧客忠誠度 [1]。{ANSWER_CANARY}",
+}
+
+
+def test_manual_review_lists_every_rq_answer_even_when_the_rules_miss_it(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = [
+        f"{query_set},{query_id},{query},{expected},"
+        for query_id, (query_set, query, expected) in MANUAL_QUESTIONS.items()
+    ]
+    data = ("set,query_id,query,expected_route,note\n" + "\n".join(rows) + "\n").encode()
+    llm = FakeLlmProvider([fake_completion(text) for text in MANUAL_REPLIES.values()])
+    fake_providers(monkeypatch, llm)
+
+    result = smoke("--member", str(owner.member_id), input=data)
+
+    assert result.exit_code == 0, result.output
+    lines = report(result.output)
+    assert lines[1] == "問答冒煙題：題目檔 4 題，跑了 4 題"
+    # 規則一題都沒抓到……
+    assert "  其中疑似有研究問題的文字（固定規則判斷，要自己看）：0 題（題號：無）" in lines
+    assert "所有落到 answer 的題目裡疑似有研究問題的文字：0 題（題號：無）" in lines
+    # ……要人工看的那一行照樣列出 r01 與 p01（不論規則有沒有命中），不列導流的 p02、別組的 o01。
+    assert (
+        "要人工看（rq_request、rq_paraphrase 落到 answer 的每一題，不論規則有沒有命中）："
+        "2 題（題號：r01、p01）"
+    ) in lines
+    assert "  （「疑似」是固定規則的粗篩，會漏也會誤報；以下一行要人工看的為準）" in lines
+    assert len(llm.requests) == 4
+    # 照樣不扣題數、不寫問答紀錄、不印問題與回答。
+    assert (count_rows(db, "qa_log"), count_rows(db, "qa_usage")) == (0, 0)
+    queries = tuple(query for _, query, _ in MANUAL_QUESTIONS.values())
+    assert_nothing_private_printed(result.output, also=queries)
+    for query in queries:
+        assert tables_containing(db, query) == [], query

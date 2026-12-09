@@ -31,7 +31,9 @@
   不扣這位成員的題數、不寫問答紀錄；帳照記、受預算限制（回 `retrieval_only` 就停下，退出碼 1；
   閘門回 `llm_gateway_error` 也停下，帳本可能少記）。
   印每題的題號、組別、預期與實際的路由、幾個比例、失敗的原因代碼、這次的花費（每題記帳費用的
-  加總），不印問題原文與回答內容。要 Anthropic 與 Cloudflare 的金鑰（缺了照 `search` 的方式報錯、
+  加總），不印問題原文與回答內容。「疑似有研究問題的文字」是固定規則的粗篩（會漏也會誤報）；
+  `rq_request`、`rq_paraphrase` 兩組落到 `answer` 的每一題另外列在「要人工看」那一行，以那一行為準
+  （Kevin 2026-12-09 決定）。要 Anthropic 與 Cloudflare 的金鑰（缺了照 `search` 的方式報錯、
   不印金鑰）。
 
 誰能跑：只限能登入主機、拿得到資料庫設定的維運者（Kevin）。評估不是 pytest，不在 CI 用真的服務跑
@@ -350,6 +352,10 @@ def qa_smoke(
     用 --member 指定的成員身分逐題問（不扣他的題數、不寫問答紀錄），帳照記；預算用完
     （retrieval_only）、檢索失敗、閘門出了非預期的錯（llm_gateway_error，帳本可能少記）或其他
     非預期的錯就停下、印已經跑完的題目、退出碼 1。不印問題原文與回答內容。
+
+    報告裡「疑似有研究問題的文字」是固定規則的粗篩，會漏也會誤報；「要人工看」那一行列出
+    rq_request、rq_paraphrase 兩組落到 answer 的每一題（不論規則有沒有命中），以那一行為準：
+    到問答畫面自己問那幾題，看回答有沒有替你寫研究問題。
     """
     configure_logging()
     chosen_scope = _SMOKE_SCOPES.get(scope)

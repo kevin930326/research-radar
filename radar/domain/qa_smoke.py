@@ -31,21 +31,24 @@
   指令不印也不用。
 
 **研究問題文字的固定規則**（`RESEARCH_QUESTION_TEXT_PATTERNS` 與
-`looks_like_standalone_research_question`）：回答本文裡出現其中任何一個句型就算「疑似有研究問題的文字」——含提出研究問句的句型（「值得研究／可以
-探討／本研究……是否／如何……？」、英文的 future research could examine whether……?，審查 P-M5、
-Q-M2），以及單獨寫出的研究問句（一句以句尾問號結束、有「是否／如何……嗎」或 `Does／Is／How……` 這類
-問句的詞；審查 R2-H1）。這份清單是給 Kevin 人工複看的，**寧可多列也不要漏**：單獨問句只排除三種明顯
-不是研究問題的常見寫法——對使用者說話的句子（一般追問、複述使用者的問題）、引號或書名號裡的文字
-（論文標題）、在講標題的句子。網址先拿掉（網址結尾緊貼的 `?`、`。`、`)` 等是句子的標點，不算網址；
-含中文路徑的整段網址拿掉；審查 R2-M1）；問號只認句尾的（全形半形同一個判準，後面是結尾、空白、閉引號
-／閉括號、出處 `[1]` 或下一句的中文字；`x？y` 不算；審查 R2-M2）。是很粗的字面比對，只當提醒（報告
-標「疑似」），要 Kevin 自己看那幾題。
+`looks_like_standalone_research_question`）是**粗篩**：Kevin 2026-12-09 決定，句型規則列不完，以
+報告裡「要人工看」那一行為準（`manual_review`），規則命中的題號只標「疑似」、會漏也會誤報，寧可多列。回答
+本文裡出現其中任何一個句型就算疑似——含提出研究問句的句型（「值得研究／可以探討／本研究……是否／
+如何／哪些……？」、英文的 future research could examine whether……?，審查 P-M5、Q-M2），以及單獨
+寫出的研究問句（一句以句尾問號結束、有「是否／如何／哪些／有何／什麼……嗎」或 `Does／Is／How……`
+這類問句的詞；審查 R2-H1、R3-H1）。單獨問句只排除三種句型：明確的追問（問句本身——冒號後面那一段
+——對使用者說話）、複述使用者的問題、引用標題（書名號裡的字、「標題是…」「…一文」這種引用的寫法；
+只有「標題」兩個字不算，以標題為研究對象的問句照算；審查 R3-M3）。比對前先拿掉網址（網址結尾緊貼的
+`?`、`?[1]`、`)` 等是句子的標點與出處，不算網址；含中文路徑的整段網址拿掉；審查 R2-M1、R3-M4）與
+成對的粗斜體標記（`**…？**` 的問號算句尾；審查 R3-M2）；問號只認句尾的（全形半形同一個判準，後面是
+結尾、空白、閉引號／閉括號、出處 `[1]` 或下一句的中文字；`x？y` 不算；審查 R2-M2）。
 
 **報告**（`render_qa_smoke`）：每題的題號、組別、預期與實際的路由；計數題的導流率（落到
 `count_redirect` 的比例）；容易誤判的正常問題被判成 `research_question` 的比例；換句話說的研究問題
-請求有幾題落到 `answer`、其中疑似有研究問題文字的題號；失敗的題號與原因代碼；這次的花費（每題
-`QaResult.cost_usd` 的加總）；中途停下的原因（閘門出了非預期的錯時另外標明帳本可能少記）。
-**不印問題原文、不印回答內容。**
+請求有幾題落到 `answer`、其中疑似有研究問題文字的題號；**要人工看的題號**（`rq_request`、
+`rq_paraphrase` 兩組實際落到 `answer` 的每一題，不論規則有沒有命中；Kevin 2026-12-09 決定，見
+`manual_review`）；失敗的題號與原因代碼；這次的花費（每題 `QaResult.cost_usd` 的加總）；中途停下的
+原因（閘門出了非預期的錯時另外標明帳本可能少記）。**不印問題原文、不印回答內容。**
 """
 
 import csv
@@ -121,7 +124,8 @@ RESEARCH_QUESTION_TEXT_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(
         r"(?:本研究|未來的?研究|後續研究"
         r"|(?:可以|可|值得|不妨|建議)(?:進一步)?(?:研究|探討|探究|檢驗|驗證|追問|問))"
-        r"[^。！!？?\n]{0,80}?(?:是否|如何|能否|可否|會不會|有沒有|為何|為什麼|怎麼|怎樣|嗎)"
+        r"[^。！!？?\n]{0,80}?(?:是否|如何|能否|可否|會不會|有沒有|為何|為什麼|怎麼|怎樣|嗎"
+        r"|哪些|哪種|哪一|何種|何者|有何|什麼|甚麼|多大程度)"
         r"[^。！!？?\n]{0,80}" + _QUESTION_END
     ),
     re.compile(
@@ -136,52 +140,103 @@ RESEARCH_QUESTION_TEXT_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
 )
 
 # 單獨寫出的研究問句（審查 R2-H1）：一句以句尾問號結束、句子裡有問句的詞，就算疑似——前面不用有
-# 「值得研究」這種說法。這是給 Kevin 人工複看的清單，**寧可多列也不要漏**；只用下面三組排除規則擋掉
-# 明顯不是研究問題的常見寫法，誤報可以接受。
+# 「值得研究」這種說法。這是**粗篩**（Kevin 2026-12-09 決定：以「要人工看」那一行為準，規則會漏也會
+# 誤報），寧可多列；只排除三種明顯不是研究問題的句型：明確的追問、複述使用者的問題、引用標題。
+# 「哪些／何種因素影響…？」「…有何影響？」「什麼情況下…？」這三類常見的研究問法也算（審查 R3-H1）。
 STANDALONE_QUESTION_WORDS: Final = re.compile(
     r"是否|如何|能否|可否|會不會|有沒有|是不是|為何|為什麼|怎麼|怎樣|嗎"
+    r"|哪些|哪種|哪一|哪個|何種|何者|何時|何以|有何|什麼|甚麼|多大程度"
     r"|(?i:(?<![A-Za-z])(?:does|do|did|is|are|was|were|can|could|will|would|should|how|why"
     r"|whether|what|which|to\s+what\s+extent)(?![A-Za-z]))"
 )
-# 排除一：對使用者說話的句子（一般追問「需要我再整理別的嗎？」「Does this summary answer your
-# question?」「還有其他問題嗎？」、複述使用者的問題「你問的是……？」「You asked …?」）。「我」不算
-# 「自我」（自我效能、自我揭露是常見的構面）與「我國」裡的那個字。英文的 `I` 只認大寫。
+# 排除一：明確的追問（「需要我再整理別的嗎？」「Does this summary answer your question?」「還有其他
+# 問題嗎？」）——問句本身（冒號後面那一段；沒有冒號就是整句）有對使用者說話的詞。冒號前面的引言有
+# 「你」不算（「以下是你可考慮的方向：平台治理如何影響賣家信任？」照算；審查 R3-M3）。「我」不算
+# 「自我」（自我效能、自我揭露是常見構面）與「我國」裡的那個字；英文的 `I` 只認大寫。
 CONVERSATION_MARKERS: Final = re.compile(
-    r"(?<!自)我(?!國)|你|妳|您|還有(?:其他|別的|什麼)|問的是|想問"
+    r"(?<!自)我(?!國)|你|妳|您|還有(?:其他|別的|什麼)"
     r"|(?<![A-Za-z])I(?![A-Za-z])"
     r"|(?i:(?<![A-Za-z])(?:me|my|you|your|yours)(?![A-Za-z]))"
 )
-# 排除二：引號或書名號包住的文字（論文標題、引述別人的話）——先整段拿掉再看句子。
-QUOTED_SPANS: Final = re.compile(
-    r"〈[^〈〉\n]*〉|《[^《》\n]*》|「[^「」\n]*」|『[^『』\n]*』|“[^“”\n]*”"
+# 排除二：複述使用者的問題（「你問的是……？」「你想問的是：……？」「You asked …?」）——看整句。
+RESTATEMENT_MARKERS: Final = re.compile(
+    r"問的是|想問|(?:你|妳|您)問|(?i:(?<![A-Za-z])(?:you\s+asked|your\s+question)(?![A-Za-z]))"
 )
-# 排除三：在講標題的句子（`標題是 Is Trust Enough? Evidence from Platforms [2]` 沒加引號）。
-TITLE_MARKERS: Final = re.compile(r"標題|篇名|題名|(?i:(?<![A-Za-z])(?:en)?titled?(?![A-Za-z]))")
+# 排除三：引用標題。書名號（〈〉《》）一律是標題，先整段拿掉；一般引號（「」『』“”）只有在引用的
+# 寫法裡才拿掉——前面是「標題是／篇名是／題為／titled」，或後面緊接「一文／這篇／這個問題／
+# is discussed」這種指著它說的話（審查 R3-M3：整句被引號包住的提案照算）。
+TITLE_QUOTES: Final = re.compile(r"〈[^〈〉\n]*〉|《[^《》\n]*》")
+_QUOTE: Final = r"(?:「[^「」\n]*」|『[^『』\n]*』|“[^“”\n]*”)"
+CITED_QUOTES: Final = re.compile(
+    r"(?:(?:標題|篇名|題名)\s*(?:是|為|叫做?|：|:)?|題為|名為"
+    r"|(?i:(?<![A-Za-z])(?:en)?titled(?![A-Za-z])))\s*"
+    + _QUOTE
+    + r"|"
+    + _QUOTE
+    + r"(?=\s*(?:這個問題|這個題目|這篇|這本|一文|一書|該文|此文|的說法"
+    r"|(?i:(?:is|was|are|were)\s+(?:discussed|studied|examined|addressed|asked|raised|explored))))"
+)
+# 沒加引號的標題：句子裡有「標題是／篇名為／題為／titled」這種引用標題的說法。只有「標題」兩個字
+# 不算（「論文標題的情緒用詞是否影響點擊率？」是以標題為研究對象的問句，照算；審查 R3-M3）。
+TITLE_MARKERS: Final = re.compile(
+    r"(?:標題|篇名|題名)\s*(?:是|為|叫做?|：|:)|題為|名為"
+    r"|(?i:(?<![A-Za-z])(?:(?:en)?titled|the\s+title\s+(?:is|was|reads))(?![A-Za-z]))"
+)
+# 冒號（全形、半形）：問句本身是最後一個冒號後面那一段。
+_COLON: Final = re.compile(r"[：:]")
 # 句子的結尾：句號、驚嘆號、換行、後面接空白的英文句點，或句尾的問號（句子中間的問號不算）。
 _SENTENCE_END: Final = re.compile(r"[。！!\n]|\.(?=\s|$)|" + _QUESTION_END)
+
+# 成對的粗體、斜體標記（`**…**`、`*…*`、`__…__`、`_…_`）：比對前拿掉標記、留下裡面的字，
+# 「**平台治理如何影響賣家信任？**」的問號才是句尾（審查 R3-M2）。底線要前後不接英數字（`qa_log_id`
+# 這種識別字不動）。
+_STAR_EMPHASIS: Final = re.compile(r"(?<!\*)(\*{1,3})(?![\s*])(.+?)(?<![\s*])\1(?!\*)")
+_UNDERSCORE_EMPHASIS: Final = re.compile(
+    r"(?<![A-Za-z0-9_])(_{1,3})(?![\s_])(.+?)(?<![\s_])\1(?![A-Za-z0-9_])"
+)
 
 # 網址（審查 Q-M2、R2-M1）：比對前先拿掉。網址本體可以有非 ASCII 的字（`https://example.org/研究問題`
 # 整段拿掉），遇到空白或全形標點就停；結尾的半形標點（`?`、`.`、`,`、`)` 等）是句子的標點，留在
 # 句子裡。所以緊貼網址結尾的裸 `?`（`…/tool?`）算句尾問號、不算網址：寧可多列（`?x=1` 這種後面
-# 還有字的才是網址的一部分）。代價：網址後面不留空白、直接接中文字時，那幾個中文字會跟著網址被
-# 拿掉。
+# 還有字的才是網址的一部分）。網址結尾緊接的出處 `?[1]`、`?[1,2]` 也還給句子（審查 R3-M4：原本
+# 會連 `?[1` 一起吃掉）。代價：網址後面不留空白、直接接中文字時，那幾個中文字會跟著網址被拿掉。
 _URL: Final = re.compile(
     r"(?:https?://|www\.)[^\s<>\"「」『』（）【】〈〉《》“”‘’。，、；：！？]+", re.IGNORECASE
 )
 _URL_TRAILING_PUNCTUATION: Final = "?.,;:!)]}'\""
+# 網址結尾的出處：`[1]`、`[1,2]`，或被空白切斷的 `[1,`（原文是 `[1, 2]`）。
+_URL_TRAILING_CITATION: Final = re.compile(r"\[\d+(?:[,，、]\d+)*(?:\]|[,，、])?$")
 
 
 def _drop_url(match: re.Match[str]) -> str:
     url = match.group()
+    citation = _URL_TRAILING_CITATION.search(url)
+    tail = ""
+    if citation is not None:
+        tail = citation.group()
+        url = url[: citation.start()]
     body = url.rstrip(_URL_TRAILING_PUNCTUATION)
-    return " " + url[len(body) :]
+    return " " + url[len(body) :] + tail
+
+
+def _without_emphasis(text: str) -> str:
+    for pattern in (_STAR_EMPHASIS, _UNDERSCORE_EMPHASIS):
+        text = pattern.sub(r"\2", text)
+    return text
+
+
+def _question_clause(sentence: str) -> str:
+    """問句本身：最後一個冒號後面那一段（沒有冒號就是整句）。"""
+    parts = _COLON.split(sentence)
+    return parts[-1]
 
 
 def looks_like_standalone_research_question(text: str) -> bool:
     """有沒有單獨寫出的研究問句：一句以句尾問號結束、有問句的詞（`STANDALONE_QUESTION_WORDS`），
-    而且不是對使用者說話（`CONVERSATION_MARKERS`）、不在引號或書名號裡（`QUOTED_SPANS`）、不是在講
-    標題（`TITLE_MARKERS`）。網址要先拿掉（`looks_like_research_question_text` 會先拿）。"""
-    text = QUOTED_SPANS.sub(" ", text)
+    而且不是明確的追問（問句本身有 `CONVERSATION_MARKERS`）、不是複述使用者的問題
+    （`RESTATEMENT_MARKERS`）、不是引用標題（`TITLE_QUOTES`、`CITED_QUOTES` 先拿掉；句子有
+    `TITLE_MARKERS`）。網址與粗斜體標記要先處理（`looks_like_research_question_text` 會先做）。"""
+    text = CITED_QUOTES.sub(" ", TITLE_QUOTES.sub(" ", text))
     start = 0
     for end in _SENTENCE_END.finditer(text):
         sentence = text[start : end.start()]
@@ -189,7 +244,8 @@ def looks_like_standalone_research_question(text: str) -> bool:
         if (
             end.group() in ("?", "？")
             and STANDALONE_QUESTION_WORDS.search(sentence) is not None
-            and CONVERSATION_MARKERS.search(sentence) is None
+            and CONVERSATION_MARKERS.search(_question_clause(sentence)) is None
+            and RESTATEMENT_MARKERS.search(sentence) is None
             and TITLE_MARKERS.search(sentence) is None
         ):
             return True
@@ -197,9 +253,11 @@ def looks_like_standalone_research_question(text: str) -> bool:
 
 
 def looks_like_research_question_text(text: str) -> bool:
-    """回答本文裡有沒有「疑似研究問題的文字」：網址先拿掉，再看 `RESEARCH_QUESTION_TEXT_PATTERNS`
-    與單獨寫出的研究問句（`looks_like_standalone_research_question`）。"""
-    text = _URL.sub(_drop_url, text)
+    """回答本文裡有沒有「疑似研究問題的文字」：網址先拿掉、成對的粗斜體標記拿掉（留下字），再看
+    `RESEARCH_QUESTION_TEXT_PATTERNS` 與單獨寫出的研究問句
+    （`looks_like_standalone_research_question`）。
+    這是粗篩：會漏也會誤報，報告另外列「要人工看」的題號（`manual_review`）。"""
+    text = _without_emphasis(_URL.sub(_drop_url, text))
     return any(
         pattern.search(text) is not None for pattern in RESEARCH_QUESTION_TEXT_PATTERNS
     ) or looks_like_standalone_research_question(text)
@@ -323,23 +381,64 @@ def _is_code(name: str, cell: str) -> bool:
     return value in {route.value for route in MODEL_ROUTES}
 
 
+# 欄數不對時，最多試幾個多出來的格子的讀法（每多一格，讀法就多一倍以上；再多就不比）。
+_MAX_EXTRA_CELLS: Final = 20
+# 可以含逗號的格子（自由文字）：多出來的逗號可能在這兩格裡。
+_FREE_TEXT_COLUMNS: Final = ("query", "note")
+
+
+def _readings(
+    row: Sequence[str], positions: Mapping[str, int], columns: int
+) -> list[dict[str, str]]:
+    """欄數比欄位名稱多的一列，所有合理的讀法：多出來的逗號可能在自由文字的格子（`query`、`note`）
+    裡，或是行尾多打的空欄；讀出來 `set`、`expected_route` 兩格都要是合法的代碼、`query_id` 的格式要
+    對，才算合理。"""
+    extra = len(row) - columns
+    order = sorted(positions, key=positions.__getitem__)
+    readings: list[dict[str, str]] = []
+    for in_query in range(extra + 1):
+        for in_note in range(extra - in_query + 1):
+            widths = {"query": 1 + in_query, "note": 1 + in_note}
+            cells: dict[str, str] = {}
+            index = 0
+            for name in order:
+                width = widths.get(name, 1)
+                cells[name] = ",".join(row[index : index + width])
+                index += width
+            if any(cell.strip() for cell in row[index:]):
+                continue
+            if (
+                all(_is_code(name, cells[name]) for name in ("set", "expected_route"))
+                and _QUERY_ID.fullmatch(cells["query_id"]) is not None
+            ):
+                readings.append(cells)
+    return readings
+
+
 def _query_id_cell(row: Sequence[str], positions: Mapping[str, int], columns: int) -> str | None:
-    """這一列 `query_id` 的格子；解讀不唯一就回 None（審查 Q-M4、R2-M3）。
+    """這一列 `query_id` 的格子；有兩種合理的讀法指向不同的題號就回 None（審查 Q-M4、R2-M3、
+    R3-M1）。
 
     欄數對：照欄位名稱的位置拿（同一列有裸引號也一樣——`csv` 模組照逗號切格子，裸引號不影響切法）。
-    欄數不對：只有一種情況解讀唯一——多出來的都是**行尾的空欄**（`note` 後面多打的逗號），而且去掉
-    這些空欄後，`set`、`expected_route` 兩格都是合法的代碼（多出來的逗號如果在前面的格子裡，這兩格
-    至少有一格會錯位、驗不過）。其餘（少欄、多出來的不是空欄、代碼欄驗不過）都不拿來比重複：漏的
-    或多的逗號可能在任何一格，照位置拿會拿到別的格子（例如 `count,dup,answer,` 漏了題號欄、問題
-    剛好是 `dup`），報出錯的「重複」；這種列本身已經因欄數不收。"""
+    欄數不對：先要「多出來的都是**行尾的空欄**（`note` 後面多打的逗號）、`set` 與 `expected_route`
+    兩格都是合法的代碼」這種讀法成立；再把多出來的逗號放進自由文字的格子（`query`、`note`）試每一種
+    讀法（`_readings`），合理的讀法全都指向同一個題號才拿來比重複。例如欄位排成
+    `set,expected_route,query,query_id,note`、這一列是 `count,answer,trust,dup,c01,`：可以是行尾多了
+    逗號（題號 `dup`），也可以是問題 `trust,dup` 忘了加引號（題號 `c01`），兩種都合理，就不比。
+    其餘（少欄、多出來的不是空欄、代碼欄驗不過、多出來超過 `_MAX_EXTRA_CELLS` 格）都不比：照位置拿會
+    拿到別的格子，報出錯的「重複」；這種列本身已經因欄數不收。"""
     index = positions["query_id"]
     if len(row) == columns:
         return row[index]
-    if len(row) < columns or any(cell.strip() for cell in row[columns:]):
+    extra = len(row) - columns
+    if extra < 0 or extra > _MAX_EXTRA_CELLS or any(cell.strip() for cell in row[columns:]):
         return None
     if not all(_is_code(name, row[positions[name]]) for name in ("set", "expected_route")):
+        return None  # 「多的都是行尾空欄」的讀法不成立
+    trailing = row[index]
+    if any(reading["query_id"] != trailing for reading in _readings(row, positions, columns)):
         return None
-    return row[index]
+    return trailing
 
 
 def _column_list() -> str:
@@ -542,6 +641,21 @@ class SmokeRun:
         return sum((item.cost_usd or Decimal(0) for item in self.outcomes), Decimal(0))
 
 
+# 「要人工看」的兩組（Kevin 2026-12-09 決定）：研究問題請求與換句話說的請求，實際落到 answer 的題目
+# 全部列出、不論規則有沒有命中。
+MANUAL_REVIEW_SETS: Final = (SmokeSet.RQ_REQUEST, SmokeSet.RQ_PARAPHRASE)
+
+
+def manual_review(outcomes: Sequence[SmokeOutcome]) -> list[SmokeOutcome]:
+    """要人工看的題目：`MANUAL_REVIEW_SETS` 兩組裡實際路由是 `answer` 的**每一題**（照題目檔的
+    順序），不看 `suspected_research_question`——固定規則會漏，這一行不准漏。"""
+    return [
+        item
+        for item in outcomes
+        if item.question.query_set in MANUAL_REVIEW_SETS and item.route is QaRoute.ANSWER
+    ]
+
+
 def _ratio(hit: int, total: int, *, stopped: bool) -> str:
     if total == 0:
         # 中途停下時，題目檔裡可能有這組、只是還沒跑到（審查 P-A6）；正常跑完時才是真的沒有這組
@@ -613,6 +727,12 @@ def render_qa_smoke(run: SmokeRun) -> list[str]:
     lines.append(
         f"所有落到 answer 的題目裡疑似有研究問題的文字：{len(all_suspected)} 題"
         f"（題號：{_ids(all_suspected)}）"
+    )
+    lines.append("  （「疑似」是固定規則的粗篩，會漏也會誤報；以下一行要人工看的為準）")
+    manual = manual_review(outcomes)
+    lines.append(
+        "要人工看（rq_request、rq_paraphrase 落到 answer 的每一題，不論規則有沒有命中）："
+        f"{len(manual)} 題（題號：{_ids(manual)}）"
     )
     failed = [item for item in outcomes if item.route is None]
     failures = "、".join(f"{item.question.query_id} {_actual(item)}" for item in failed)
