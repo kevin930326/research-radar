@@ -2,7 +2,10 @@
 
 - 範例檔（`tests/fixtures/eval/qa_smoke_sample.csv`）驗得過，六種 `set` 都有。
 - 題目檔當使用者輸入驗：每一種不收的情況各一條，整份不收、指出第幾列與哪一欄；問題訊息裡**沒有
-  格子的內容**（格子放金絲雀字串）。
+  格子的內容**（格子放金絲雀字串）。審查補的（P-M1、P-M2、P-A4、P-A7）：只有真正的空行跳過
+  （`,,,,`、空白、控制字元的列照樣驗）、沒加引號的格子裡的雙引號不收、列號是每筆題目開始的那一列、
+  編碼錯誤指出列號與整份的位元組位置（BOM 也算）、格式對的題號同一列有別的錯也算進重複檢查、
+  不認得的欄位名稱（重複寫也一樣）不印出來、邊界（題號 32／33 字、檔案剛好上限、只有 BOM）。
 - `RESEARCH_QUESTION_TEXT_PATTERNS`：每一條規則各有一個抓得到的例子，正常的回答抓不到。
 - 報告：比例、題號、失敗代碼、花費加總、停下的原因；**沒有問題原文與回答內容**。
 """
@@ -73,7 +76,8 @@ def test_the_sample_file_parses_and_covers_every_set() -> None:
 
 
 def test_a_bom_and_blank_lines_are_fine() -> None:
-    text = HEADER + "count,c01,有幾篇？,count_redirect,\n\n , , , , \n"
+    # 只有真正的空行（`\n`、`\r\n`）跳過；有空白或逗號的列是資料列（見下面的不收情況，審查 P-M1）。
+    text = HEADER + "count,c01,有幾篇？,count_redirect,\n\n\r\n"
     (question,) = parse_qa_smoke_csv(b"\xef\xbb\xbf" + text.encode(), query_max_length=MAX_LENGTH)
     assert (question.query_set, question.query_id, question.query) == (
         SmokeSet.COUNT,
@@ -125,7 +129,8 @@ def test_the_header_must_be_exactly_the_five_columns(header: str, expected: str)
         (f"count,c01,問題,answer,{CANARY * 30}", "第 2 列：note 超過 500 個字"),
         (f"count,c01,{CANARY},answer", "第 2 列：有 4 欄，欄位名稱是 5 欄"),
         (f"count,c01,{CANARY},answer,,extra", "第 2 列：有 6 欄，欄位名稱是 5 欄"),
-        (f'count,c01,"{CANARY},answer,', "第 3 列：CSV 格式不對"),  # 引號沒關，讀到檔尾
+        # 引號沒關，讀到檔尾：指這一筆開始的第 2 列，另外說讀到第幾列（審查 P-M2）。
+        (f'count,c01,"{CANARY},answer,', "第 2 列：CSV 格式不對（例如引號沒有成對；讀到第 3 列）"),
     ],
 )
 def test_a_bad_row_rejects_the_whole_file_and_names_the_line_and_column(
@@ -168,6 +173,145 @@ def test_file_limits() -> None:
 def test_formula_like_cells_are_only_text() -> None:
     (question,) = parse(HEADER + "other,o01,=1+1 有幾篇,answer,@note\n")
     assert question.query == "=1+1 有幾篇"
+
+
+# --- 審查補的題目檔情況（P-M1、P-M2、P-A4、P-A7） ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        (",,,,,", "第 3 列：有 6 欄，欄位名稱是 5 欄"),
+        (",,,,", "第 3 列：set 只能是"),
+        (" ", "第 3 列：有 1 欄，欄位名稱是 5 欄"),
+        ("\x1c", "第 3 列：有 1 欄，欄位名稱是 5 欄"),  # 檔案分隔字元：`str.strip()` 會把它當空白
+        ("\x07,\x07,\x07,\x07,\x07", "第 3 列：set 有控制字元"),
+    ],
+)
+def test_a_row_with_separators_spaces_or_control_characters_is_not_a_blank_line(
+    row: str, expected: str
+) -> None:
+    # 第 2 列是正常的題目，第 3 列是要測的那一列：整份不收（不會只跑第 2 列）。
+    found = problems(HEADER + "other,o01,正常的問題,answer,\n" + row + "\n")
+    assert any(problem.startswith(expected) for problem in found), found
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        f'count,c"01,{CANARY},count_redirect,',
+        f'count,c01,有{CANARY}"幾篇,count_redirect,',
+        f'count,c01, "{CANARY}",count_redirect,',  # 引號前面有空白：csv 模組當一般的字
+        f'count,c01,問題,answer,{CANARY}"',
+    ],
+)
+def test_a_bare_quote_inside_an_unquoted_cell_is_rejected(row: str) -> None:
+    text = HEADER + row + "\n" + "other,o99,正常的問題,answer,\n"
+    assert problems(text) == (
+        "第 2 列：CSV 格式不對（沒加引號的格子裡有雙引號；要放雙引號，整格用雙引號包起來、"
+        "裡面的雙引號寫兩次）",
+    )
+
+
+def test_a_bare_quote_in_the_header_is_rejected() -> None:
+    assert problems('set,query_id,query,expected_route,no"te\n')[0].startswith(
+        "第 1 列：CSV 格式不對（沒加引號的格子裡有雙引號"
+    )
+
+
+def test_quotes_written_the_csv_way_are_fine() -> None:
+    (question,) = parse(HEADER + 'other,o01,"他說""信任""很重要，對嗎？",answer,"備註""a"""\n')
+    assert question.query == '他說"信任"很重要，對嗎？'
+
+
+def test_a_problem_in_a_multi_line_row_names_the_line_it_starts_on() -> None:
+    text = (
+        HEADER
+        + f'count,c01,"{CANARY}\n第二行",count_redirectt,\n'  # 第 2～3 列
+        + "other,c01,正常的問題,answer,\n"  # 第 4 列
+    )
+    assert problems(text) == (
+        "第 2 列：query 不收（query_invalid_character）",
+        "第 2 列：expected_route 只能是 answer、not_found、count_redirect、research_question",
+        "第 4 列：query_id 和第 2 列重複",
+    )
+
+
+def test_a_repeated_query_id_counts_even_when_its_row_has_another_problem() -> None:
+    text = (
+        HEADER
+        + f"count,c01,{CANARY},count_redirectt,\n"  # 路由亂寫，但題號格式對
+        + f"bad,c01,{CANARY},answer,\n"  # set 亂寫，題號和上一列重複
+        + f"other,c01,{CANARY},answer,\n"
+    )
+    assert problems(text) == (
+        "第 2 列：expected_route 只能是 answer、not_found、count_redirect、research_question",
+        "第 3 列：set 只能是 count、rq_request、rq_paraphrase、lookalike、no_answer、other",
+        "第 3 列：query_id 和第 2 列重複",
+        "第 4 列：query_id 和第 2 列重複",
+    )
+
+
+def test_an_encoding_problem_names_the_line_and_counts_the_bom() -> None:
+    body = (HEADER + "other,o01,正常的問題,answer,\r\n").encode()
+    bad = body + CANARY.encode() + b"\xff,o02,x,answer,\n"
+    at = len(body) + len(CANARY) + 1  # 整份第幾個位元組（1 起）
+    lines = 3  # HEADER 一列、o01 一列，壞掉的在第 3 列
+
+    tail = "個位元組讀不懂）；請另存成 UTF-8 的 CSV"
+    assert problems(bad) == (f"題目檔不是 UTF-8（第 {lines} 列、整份第 {at:,} {tail}",)
+    assert problems(b"\xef\xbb\xbf" + bad) == (
+        f"題目檔不是 UTF-8（第 {lines} 列、整份第 {at + 3:,} {tail}",
+    )
+
+
+def test_crlf_line_endings_and_a_reordered_header_are_fine() -> None:
+    text = "note,expected_route,query,query_id,set\r\n備註,answer,正常的問題,o01,other\r\n"
+    (question,) = parse(text)
+    assert (question.query_set, question.query_id, question.query, question.line) == (
+        SmokeSet.OTHER,
+        "o01",
+        "正常的問題",
+        2,
+    )
+
+
+def test_unknown_column_names_are_never_printed_even_when_repeated() -> None:
+    found = problems(f"set,query_id,query,expected_route,note,{CANARY},{CANARY}\n")
+    assert found == (
+        "第 1 列：第 6 欄的欄位名稱不認得（只收 set、query_id、query、expected_route、note）",
+        "第 1 列：第 7 欄的欄位名稱不認得（只收 set、query_id、query、expected_route、note）",
+    )
+
+
+def test_only_a_bom_is_an_empty_file() -> None:
+    assert problems(b"\xef\xbb\xbf") == (
+        "第 1 列要是欄位名稱：set、query_id、query、expected_route、note",
+    )
+
+
+@pytest.mark.parametrize(
+    "query_id",
+    ["c" + "1" * 32, "-c01", "=c01", "c01\n", "c0\n1", "c01\u200b"],
+)
+def test_query_id_edges_are_rejected(query_id: str) -> None:
+    text = HEADER + f'count,"{query_id}",{CANARY},count_redirect,\n'
+    assert any(problem.startswith("第 2 列：query_id 只能用") for problem in problems(text))
+
+
+def test_a_query_id_of_exactly_the_limit_is_fine() -> None:
+    query_id = "c" + "1" * 31
+    (question,) = parse(HEADER + f"count,{query_id},有幾篇？,count_redirect,\n")
+    assert question.query_id == query_id
+
+
+def test_a_file_of_exactly_the_size_limit_is_read() -> None:
+    body = (HEADER + "other,o01,正常的問題,answer,\n").encode()
+    exactly = body + b"\n" * (MAX_FILE_BYTES - len(body))  # 空行補到剛好上限
+    assert len(exactly) == MAX_FILE_BYTES
+    (question,) = parse_qa_smoke_csv(exactly, query_max_length=MAX_LENGTH)
+    assert question.query_id == "o01"
+    assert problems(exactly + b"\n") == (f"題目檔超過 {MAX_FILE_BYTES:,} 位元組",)
 
 
 # --- 研究問題文字的固定規則 -----------------------------------------------------------------

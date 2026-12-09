@@ -8,12 +8,17 @@
 `parse_qa_smoke_csv` 把整份檔當使用者輸入驗，有任何一個問題就整份不收，列出每個問題的列號、欄位與
 原因，**不印格子的內容**（問題原文可能貼進公開的 PR）：
 
-- 編碼一定要是 UTF-8（開頭的 BOM 可以有）；大小上限沿用評估題目檔的 `MAX_FILE_BYTES`；資料列最多
-  `MAX_SMOKE_ROWS` 題（每題都會真的呼叫一次模型、花錢）。
-- 空列（每一格都是空白）跳過；欄位數不對的列不收。
+- 編碼一定要是 UTF-8（開頭的 BOM 可以有；讀不懂時指出第幾列、整份第幾個位元組，BOM 也算在
+  位元組裡）；大小上限沿用評估題目檔的 `MAX_FILE_BYTES`；資料列最多 `MAX_SMOKE_ROWS` 題（每題都會
+  真的呼叫一次模型、花錢）。
+- 列號是每筆題目**開始**的那一列（帶引號的格子可以跨好幾列）。
+- 只有**真正的空行**（整列什麼字都沒有）跳過；有逗號（`,,,,`）、空白或控制字元的列都是資料列，
+  照樣驗欄位數與每一格（審查 P-M1）。
+- 沒加引號的格子裡出現雙引號（`c"01`）不收：格子裡要放雙引號，整格用雙引號包起來、裡面的雙引號
+  寫兩次（審查 P-M1）。
 - `set` 只收 `SmokeSet` 的六個代碼（小寫、完全相同）。
 - `query_id`：英數字開頭，之後只能是英數字、底線、連字號，最多 `SMOKE_QUERY_ID_MAX_LENGTH` 個字；
-  整份不能重複。題號會印在報告裡，所以只收 ASCII。
+  整份不能重複（同一列有別的問題時也照樣比，審查 P-A7）。題號會印在報告裡，所以只收 ASCII。
 - `query`：照問答的規則驗（`domain/retrieval.clean_search_query`，長度上限是問答的
   `query_max_length`），和成員在畫面上送出的問題同一套。
 - `expected_route`：只收模型能選的四個路由（`domain/qa.MODEL_ROUTES`）；`retrieval_only` 是伺服器
@@ -57,6 +62,7 @@ _QUERY_ID: Final = re.compile(
     rf"[A-Za-z0-9][A-Za-z0-9_-]{{0,{SMOKE_QUERY_ID_MAX_LENGTH - 1}}}", re.ASCII
 )
 _UTF8_BOM: Final = b"\xef\xbb\xbf"
+_LINE_BREAK: Final = re.compile(rb"\r\n|\r|\n")
 
 
 class SmokeSet(StrEnum):
@@ -123,14 +129,60 @@ def _has_rejected_character(value: str) -> bool:
 
 
 def _decode(data: bytes) -> str:
+    offset = 0
     if data.startswith(_UTF8_BOM):
         data = data[len(_UTF8_BOM) :]
+        offset = len(_UTF8_BOM)
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as exc:
+        # 列號照換行算（`\r\n`、`\r`、`\n` 都算一次）；位元組位置是整份的，BOM 也算（審查 P-M2）。
+        line = len(_LINE_BREAK.findall(data, 0, exc.start)) + 1
         raise QaSmokeFileError(
-            [f"題目檔不是 UTF-8（第 {exc.start + 1:,} 個位元組讀不懂）；請另存成 UTF-8 的 CSV"]
+            [
+                f"題目檔不是 UTF-8（第 {line:,} 列、整份第 {exc.start + offset + 1:,} 個位元組"
+                "讀不懂）；請另存成 UTF-8 的 CSV"
+            ]
         ) from None
+
+
+class _Lines:
+    """一行一行交給 `csv.reader`，同時留下每一行的原文：算每筆題目從第幾列開始、找沒加引號的格子裡的
+    雙引號（`csv` 模組本身會收下這種格子）。"""
+
+    def __init__(self, text: str) -> None:
+        self._lines = io.StringIO(text, newline="")
+        self.read: list[str] = []
+
+    def __iter__(self) -> _Lines:
+        return self
+
+    def __next__(self) -> str:
+        line = next(self._lines)
+        self.read.append(line)
+        return line
+
+
+def _has_bare_quote(raw: str) -> bool:
+    """一筆題目的原文裡，有沒有出現在沒加引號的格子中間的雙引號（例如 `c"01`、` "x"`）。
+
+    合法的寫法：雙引號只能是整格的開頭、結尾，或引號裡寫兩次的 `""`。"""
+    quoted = False  # 在引號裡
+    just_closed = False  # 上一個字剛關掉引號（下一個是引號＝引號裡寫兩次的 `""`）
+    field_start = True  # 這一格還沒有任何字
+    for char in raw:
+        if quoted:
+            if char == '"':
+                quoted, just_closed = False, True
+            continue
+        if char == '"':
+            if not (field_start or just_closed):
+                return True
+            quoted, just_closed, field_start = True, False, False
+            continue
+        just_closed = False
+        field_start = char in ",\r\n"
+    return False
 
 
 def _header(row: Sequence[str]) -> tuple[dict[str, int], list[str]]:
@@ -148,6 +200,11 @@ def _header(row: Sequence[str]) -> tuple[dict[str, int], list[str]]:
             positions[name] = index
     problems += [f"第 1 列：少了欄位 {name}" for name in SMOKE_COLUMNS if name not in positions]
     return positions, problems
+
+
+_BARE_QUOTE: Final = (
+    "CSV 格式不對（沒加引號的格子裡有雙引號；要放雙引號，整格用雙引號包起來、裡面的雙引號寫兩次）"
+)
 
 
 def _column_list() -> str:
@@ -221,41 +278,56 @@ def parse_qa_smoke_csv(data: bytes, *, query_max_length: int) -> tuple[SmokeQues
         raise TypeError("題目檔要是 bytes")
     if len(data) > MAX_FILE_BYTES:
         raise QaSmokeFileError([f"題目檔超過 {MAX_FILE_BYTES:,} 位元組"])
-    reader = csv.reader(io.StringIO(_decode(data), newline=""), strict=True)
+    lines = _Lines(_decode(data))
+    reader = csv.reader(lines, strict=True)
     problems: list[str] = []
     questions: list[SmokeQuestion] = []
     seen: dict[str, int] = {}
     data_rows = 0
+    start = 1  # 這一筆從第幾列開始（帶引號的格子可以跨列；審查 P-M2）
     try:
         header = next(reader, None)
         if header is None or not any(cell.strip() for cell in header):
             raise QaSmokeFileError([f"第 1 列要是欄位名稱：{_column_list()}"])
+        if _has_bare_quote("".join(lines.read[: reader.line_num])):
+            raise QaSmokeFileError([f"第 1 列：{_BARE_QUOTE}"])
         positions, header_problems = _header(header)
         if header_problems:
             raise QaSmokeFileError(header_problems)
-        for row in reader:
-            line = reader.line_num
-            if not any(cell.strip() for cell in row):
+        while True:
+            start = reader.line_num + 1
+            row = next(reader, None)
+            if row is None:
+                break
+            if not row:  # 只有真正的空行跳過（`,,,,`、空白、控制字元都算資料列；審查 P-M1）
                 continue
             data_rows += 1
             if data_rows > MAX_SMOKE_ROWS:
                 problems.append(f"題目檔超過 {MAX_SMOKE_ROWS:,} 題，後面的沒有看")
                 break
+            if _has_bare_quote("".join(lines.read[start - 1 : reader.line_num])):
+                problems.append(f"第 {start} 列：{_BARE_QUOTE}")
+                continue
             if len(row) != len(header):
-                problems.append(f"第 {line} 列：有 {len(row)} 欄，欄位名稱是 {len(header)} 欄")
+                problems.append(f"第 {start} 列：有 {len(row)} 欄，欄位名稱是 {len(header)} 欄")
                 continue
             cells = {name: row[index] for name, index in positions.items()}
-            parsed = _parse_row(line, cells, query_max_length=query_max_length)
+            parsed = _parse_row(start, cells, query_max_length=query_max_length)
             if isinstance(parsed, list):
                 problems += parsed
-                continue
-            if (earlier := seen.get(parsed.query_id)) is not None:
-                problems.append(f"第 {line} 列：query_id 和第 {earlier} 列重複")
-                continue
-            seen[parsed.query_id] = line
-            questions.append(parsed)
+            # 格式對的題號都算進重複檢查，同一列有別的問題也一樣（審查 P-A7）。
+            query_id = cells["query_id"]
+            if _QUERY_ID.fullmatch(query_id) is not None:
+                if (earlier := seen.get(query_id)) is not None:
+                    problems.append(f"第 {start} 列：query_id 和第 {earlier} 列重複")
+                    continue
+                seen[query_id] = start
+            if not isinstance(parsed, list):
+                questions.append(parsed)
     except csv.Error:
-        problems.append(f"第 {reader.line_num} 列：CSV 格式不對（例如引號沒有成對）")
+        problems.append(
+            f"第 {start} 列：CSV 格式不對（例如引號沒有成對；讀到第 {reader.line_num} 列）"
+        )
     if not problems and not questions:
         problems.append("題目檔沒有任何題目")
     if problems:
