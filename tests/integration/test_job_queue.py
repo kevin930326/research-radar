@@ -281,7 +281,7 @@ def test_unknown_job_exits_2_without_database() -> None:
     result = _radar("enqueue", "nope", env={"DATABASE_URL": "postgresql://radar_app@127.0.0.1:1/x"})
 
     assert result.returncode == 2
-    assert "可用的工作：poll-batches、sweep" in result.stderr
+    assert "可用的工作：backup、poll-batches、sweep" in result.stderr
 
 
 # --- pdf 的鎖 -----------------------------------------------------------------------------

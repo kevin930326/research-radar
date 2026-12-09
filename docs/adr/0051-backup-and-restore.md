@@ -2,6 +2,7 @@
 
 - 狀態：已接受（PR #100 合併；內文列給 Kevin 的事項另計，見索引說明）
 - 日期：2026-11-18
+- 更新：2026-12-09（決定 17 加註：每晚備份的排程與 `backup` 心跳已在 ADR-0073 做；原文不改）
 - 對應：架構文件 AD-4、AD-28；ADR-0003（部署拓撲第 5、6、8 點）；PRD FR-48；addendum AR-68；Story 3.18
 
 ## 背景
@@ -101,7 +102,7 @@ ADR-0003 已經定了大方向：`pg_dump` 18、age 加密、上傳 R2 的 `back
     | `RESTORE_INPUT_IDLE_TIMEOUT_SECONDS` | 300（5 分鐘） | 還原時「多久沒讀到備份資料就放棄」：只在等輸入（例如 SSH 斷了沒關）時計時，`psql` 正在忙（建索引）時不算；逾時殺掉 `pg_restore` 與 `psql`、不送 `COMMIT`。讀檔頭的清單也用同一個上限（審查第 2 輪 O3；清單只有幾百位元組，整段讀完的時間就是沒資料的時間），逾時時還沒連目標資料庫。 |
     | `RECOUNT_STATEMENT_TIMEOUT_MS` | 600,000（10 分鐘） | `COMMIT` 後重數筆數的交易 `SET LOCAL statement_timeout`，蓋過連線預設的短時限；萬篇級幾秒就數完，留大量餘裕。 |
 
-17. **這個 Story 不做**：`backup` 心跳、排程（7.5）、部署、R2 的 lifecycle 規則、碰任何雲端資源。搬家程序寫在 `docs/deploy/migrate-mac-to-trial.md`，刪除的步驟都標成 Kevin 手動。
+17. **這個 Story 不做**：`backup` 心跳、排程（7.5）、部署、R2 的 lifecycle 規則、碰任何雲端資源。搬家程序寫在 `docs/deploy/migrate-mac-to-trial.md`，刪除的步驟都標成 Kevin 手動。**2026-12-09 註**：`backup` 心跳與每晚排程已從 Story 7.5 拆出來做（worker 的工作 `backup_database`、試用主機台北每天 02:00、預設模式、成功才送心跳、不重試），見 ADR-0073；R2 的 lifecycle 仍由 Kevin 在後台手動設。
 
 ## 理由
 
