@@ -584,7 +584,13 @@ FAKE_DOCKER = """#!/usr/bin/env bash
 echo "tag=${RADAR_IMAGE_TAG:-} $*" >> "$FAKE_LOG"
 case "$*" in
   *"radar migrate"*) exit "${FAKE_MIGRATE_EXIT:-0}" ;;
+  *" ps --all --quiet db") echo "${FAKE_DB_CONTAINER-fake-db}" ;;
   *" ps "*) echo fake-container ;;
+  *" config --images db") echo "${FAKE_NEW_DB_IMAGE-pgvector/pgvector:0.8.7-pg18-trixie}" ;;
+  *" stop worker") exit "${FAKE_STOP_EXIT:-0}" ;;
+  *" start worker") exit "${FAKE_START_EXIT:-0}" ;;
+  "inspect --format {{.Config.Image}} fake-db")
+    echo "${FAKE_DB_IMAGE-pgvector/pgvector:0.8.7-pg18-trixie}" ;;
   inspect*) echo "${FAKE_IMAGE}" ;;
   *" logs "*) echo "Registered tunnel connection" ;;
 esac
@@ -602,6 +608,8 @@ SECRET_CONTENT = {
     ".env.radar": (
         "DATABASE_URL=x\nRADAR_ADMIN_EMAIL=x\nRADAR_ACCESS_TEAM_DOMAIN=x\n"
         "RADAR_ACCESS_AUDIENCE=x\nRADAR_SITE_ORIGIN=x\n"
+        "RADAR_HEARTBEAT_URL_SWEEP=x\nRADAR_HEARTBEAT_URL_WEEKLY_UPDATE=x\n"
+        "RADAR_HEARTBEAT_URL_POLL_BATCHES=x\nRADAR_HEARTBEAT_URL_BACKUP=x\n"
     ),
     ".env.cloudflared": "TUNNEL_TOKEN=x\n",
     ".env.migrate": "RADAR_MIGRATION_DATABASE_URL='postgresql://radar_owner:pw@db:5432/radar'\n",
