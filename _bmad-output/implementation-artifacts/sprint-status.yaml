@@ -283,7 +283,7 @@ development_status:
   5-3-每日題數與問答紀錄: review  # 2026-12-09 分支 feat/qa-daily-limit-and-log 做完等審查；四種結果存紀錄、只有有出處的 answer 扣題數（ADR-0076）
   5-4-問答畫面: backlog
   5-5-我的問答紀錄與問答的入口: backlog
-  5-6-問答的安全測試與冒煙題: review  # 2026-12-09 分支 feat/qa-safety-and-smoke（疊在 5-3 上）做完等審查；注入金絲雀與淨化測試、radar eval qa-smoke（ADR-0077）
+  5-6-問答的安全測試與冒煙題: review  # 2026-12-09 分支 feat/qa-safety-and-smoke（疊在 5-3 上）做完等審查；注入金絲雀與淨化測試、radar eval qa-smoke（ADR-0077）；12-09 Kevin 決定疑似規則只當粗篩、報告另列「要人工看」的題號
   5-7-部署到試用主機並跑冒煙測試: backlog
   epic-5-retrospective: optional
 
