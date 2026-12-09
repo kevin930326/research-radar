@@ -209,7 +209,7 @@ for (const width of [1440, 1000, 500]) {
 // 預期值是照 tests/golden/exports/README.md 的規則、對範例的 Fake Paper 1、3 手寫的。範例的作者「Test Author 1」
 // 照規則最後一個字是姓，所以姓是「1」、名是「Test Author」。
 
-const FAKE_1_APA = "1, T. A., & Author, S. (2025). Fake Paper 1: full content. MIS Quarterly, 1(1), 1–9. https://doi.org/10.9999/demo.1";
+const FAKE_1_APA = "1, T. A., & Author, S. (2025). Fake Paper 1: full content. MIS Quarterly, 1(1), 1–9. https://doi.org/10.25300/demo.1";
 const FAKE_3_BIBTEX = [
   "@article{32024fake,",
   "  author = {3, Test Author and Author, Second},",
@@ -219,7 +219,7 @@ const FAKE_3_BIBTEX = [
   "  volume = {1},",
   "  number = {1},",
   "  pages = {1--9},",
-  "  doi = {10.9999/demo.3}",
+  "  doi = {10.25300/demo.3}",
   "}",
 ];
 
@@ -269,7 +269,7 @@ const FAKE_1_RIS = [
   "IS  - 1",
   "SP  - 1",
   "EP  - 9",
-  "DO  - 10.9999/demo.1",
+  "DO  - 10.25300/demo.1",
   "ER  - ",
 ];
 
