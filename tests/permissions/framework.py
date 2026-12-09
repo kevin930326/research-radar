@@ -24,6 +24,8 @@
 - `coverage_problems` 比對 `openapi.json` 與登記表；`routes_missing_from_openapi` 找出躲在
   `openapi.json` 外面的路由（框架自己的頁面以「實際處理函式＋方法」辨認，不看路徑格式）。單元測試
   要求兩者都沒有問題，所以新增端點卻沒登記時 CI 失敗。
+- 串流端點（路由宣告的回應類別是 `text/event-stream`，目前只有問答）：換人與金絲雀測試改用串流的
+  判定（檔尾那一節）；其他端點走的仍是上面的判定，一個字都沒變。
 """
 
 import json
@@ -43,11 +45,14 @@ from fastapi import FastAPI
 from fastapi.routing import APIRoute, RouteContext, iter_route_contexts
 from fastapi.testclient import TestClient
 from httpx2 import Response
+from pydantic import BaseModel
 from starlette.types import Receive, Scope, Send
 
+from radar.domain.contracts import QaCitationSegment, QaDoneEvent
 from radar.entrypoints.api.app import REQUEST_ID_HEADER
 from radar.entrypoints.api.auth import SESSION_COOKIE
 from radar.entrypoints.api.problems import PROBLEM_MEDIA_TYPE, PROBLEM_TYPE
+from radar.entrypoints.api.qa import EVENT_NAMES as QA_EVENT_NAMES
 from radar.entrypoints.api.web import is_web_shell
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -559,6 +564,9 @@ def run_cross_member_case(case: EndpointCase, ctx: PermissionContext) -> None:
     """
     if case.exempt_reason is not None:
         raise ValueError(f"{case.endpoint} 豁免換人測試，不能跑")
+    if is_stream_endpoint(ctx.app, case.endpoint):  # 串流端點（見檔尾那一節）
+        run_stream_cross_member_case(case, ctx)
+        return
     request = case.call(ctx)
     other = ctx.send(ctx.other, case.endpoint, request)
     assert_reached(other, case.endpoint, "成員 B ")
@@ -598,6 +606,9 @@ def run_canary_case(
         AssertionError: 沒打到登記的端點、狀態不是預期的（豁免）或不是「看不到」（沒豁免）、沒接到
             這個請求的日誌、出現了金絲雀或 A 的 token。
     """
+    if case.exempt_reason is None and is_stream_endpoint(ctx.app, case.endpoint):
+        run_stream_canary_case(case, ctx, read_logs)  # 串流端點（見檔尾那一節）
+        return
     request = case.call(ctx)
     read_logs()
     request_id = uuid.uuid4().hex
@@ -642,3 +653,174 @@ def secrets_found(texts: Iterable[str], secrets: Iterable[str]) -> list[str]:
     """`texts` 裡出現了哪些秘密字串（金絲雀、別人的 token）；空清單表示都沒出現。"""
     joined = "\n".join(texts)
     return [secret for secret in secrets if secret in joined]
+
+
+# --- 串流端點（Story 5.2、ADR-0072；Kevin 2026-12-09 決定 1「甲」）------------------------------
+#
+# 回應是 SSE（`text/event-stream`）的端點放不進「404 或空清單」：成員 B 問一題一定是 200 加一條
+# 串流。哪些端點走這一套，看 app 路由表裡那條路由**宣告的回應類別**（`response_class` 的
+# `media_type`），不看 B 實際拿到的內容型別：一般端點不管回什麼，走的都是上面原本的判定，一個字
+# 都沒變；宣告成串流的端點回的不是串流，在這裡失敗。
+#
+# 「看不到」的串流判定（`assert_stream_hidden_from_other_member`），比照空清單的嚴格程度：
+# - 200、`text/event-stream`；每個事件剛好一行 `event`、一行 `data`，名稱在問答的六種之內，內容
+#   通過那種事件的 Pydantic 模型（`stream_events`）。
+# - 只能有 `status`、`route`、`done`：沒有 `citation`（出處＝A 的論文）、沒有 `text`（模型寫的字，
+#   模型看到的就是檢索到的論文）、沒有 `error`（中途壞掉的串流不能當「看不到」的證據）。
+# - `done` 剛好一個、而且是最後一個；`done` 裡的「可能相關、但沒有摘要」清單是空的（清單裡是論文
+#   ID 與標題）、`grounded` 為假、`dropped_citations` 是 0、`provenance` 是 null（沒有呼叫模型）。
+# 換人測試（`run_stream_cross_member_case`）另外要求：A 自己問（對照）要有出處；B 的串流（本文與
+# 標頭）不能有 A 的串流裡出處的論文 ID，也不能有金絲雀與 A 的 session token。
+
+EVENT_STREAM_MEDIA_TYPE = "text/event-stream"
+# B 的「看不到」串流只准這三種事件（`citation`、`text`、`error` 都不行）。
+STREAM_HIDDEN_EVENTS = frozenset({"status", "route", "done"})
+_STREAM_EVENT_MODELS: Mapping[str, type[BaseModel]] = {
+    name: model for model, name in QA_EVENT_NAMES.items()
+}
+
+
+def is_stream_endpoint(app: FastAPI, endpoint: Endpoint) -> bool:
+    """app 路由表裡處理這個端點的路由，宣告的回應類別是不是 SSE（`text/event-stream`）。
+
+    找不到這個端點的路由就回 False（走原本的判定，原本的判定會因為沒打到登記的端點而失敗）。
+    """
+    for context in iter_route_contexts(app.routes):
+        route = context.original_route
+        if not isinstance(route, APIRoute) or context.path_format != endpoint.path:
+            continue
+        if endpoint.method not in (context.methods or ()):
+            continue
+        # 沒有指定 response_class 時，FastAPI 放的是 `Default(JSONResponse)`（值在 `.value`）。
+        response_class = getattr(route.response_class, "value", route.response_class)
+        return getattr(response_class, "media_type", None) == EVENT_STREAM_MEDIA_TYPE
+    return False
+
+
+def stream_events(response: Response) -> list[tuple[str, BaseModel]]:
+    """把 SSE 回應拆成（事件名稱, 驗過的模型）。
+
+    Raises:
+        AssertionError: 不是 `text/event-stream`、某個事件不是剛好一行 `event` 加一行 `data`、
+            名稱不在問答的六種之內、內容不是 JSON 或通不過那種事件的模型。
+    """
+    assert _media_type(response) == EVENT_STREAM_MEDIA_TYPE, (
+        f"串流端點的回應要是 {EVENT_STREAM_MEDIA_TYPE}：{response.headers.get('content-type')}"
+    )
+    events: list[tuple[str, BaseModel]] = []
+    for block in response.text.split("\n\n"):
+        # `:` 開頭是 SSE 的註解行（保持連線）。
+        lines = [line for line in block.split("\n") if line and not line.startswith(":")]
+        if not lines:
+            continue
+        assert len(lines) == 2, f"每個事件要剛好一行 event、一行 data：{block!r}"
+        name_line, data_line = lines
+        assert name_line.startswith("event: "), f"事件少了 event 行：{block!r}"
+        assert data_line.startswith("data: "), f"事件少了 data 行：{block!r}"
+        name = name_line.removeprefix("event: ")
+        model = _STREAM_EVENT_MODELS.get(name)
+        assert model is not None, f"不認得的事件 {name!r}：{block!r}"
+        events.append((name, model.model_validate(json.loads(data_line.removeprefix("data: ")))))
+    return events
+
+
+def assert_stream_hidden_from_other_member(response: Response) -> None:
+    """串流端點換人測試的預期：200 加一條「什麼都沒找到」的串流（見上面這一節開頭的說明）。
+
+    Raises:
+        AssertionError: 不是 200 的 SSE、事件格式不對、有 `status`／`route`／`done` 以外的事件、
+            `done` 不是剛好一個且在最後、`done` 帶了論文或來歷。
+    """
+    assert response.status_code == 200, (
+        f"成員 B 打串流端點要得到 200 加一條空的串流，實際是 {response.status_code}："
+        f"{response.text}"
+    )
+    events = stream_events(response)
+    names = [name for name, _ in events]
+    extra = sorted(set(names) - STREAM_HIDDEN_EVENTS)
+    assert not extra, f"成員 B 的串流多了 {extra} 事件（可能帶出成員 A 的資料）：{response.text}"
+    assert names.count("done") == 1, f"成員 B 的串流要剛好一個 done：{names}"
+    assert names[-1] == "done", f"成員 B 的串流的 done 要在最後：{names}"
+    done = events[-1][1]
+    assert isinstance(done, QaDoneEvent)
+    assert done.no_abstract == (), f"成員 B 的 done 帶了論文清單：{response.text}"
+    assert done.grounded is False, f"成員 B 的回答有根據（找到了論文）：{response.text}"
+    assert done.dropped_citations == 0, f"成員 B 的回答丟過出處（模型寫過字）：{response.text}"
+    assert done.provenance is None, f"成員 B 的問題呼叫了模型（檢索到了論文）：{response.text}"
+
+
+def assert_stream_visible_to_owner(response: Response) -> frozenset[str]:
+    """串流端點的對照：成員 A 自己問要有出處、正常結束；回傳出處的論文 ID（字串）。
+
+    Raises:
+        AssertionError: 不是 200 的 SSE、沒有出處（路徑打錯、資料沒建成、檢索沒找到 A 的論文）、
+            有 `error`、沒有以 `done` 結束。
+    """
+    assert response.status_code == 200, (
+        f"對照失敗：成員 A 自己問也不是 200（{response.status_code}），換人測試不能當證據："
+        f"{response.text}"
+    )
+    events = stream_events(response)
+    names = [name for name, _ in events]
+    assert "error" not in names, f"對照失敗：成員 A 的串流有 error：{names}"
+    assert names[-1:] == ["done"], f"對照失敗：成員 A 的串流沒有以 done 結束：{names}"
+    cited = frozenset(
+        str(payload.paper_id) for _, payload in events if isinstance(payload, QaCitationSegment)
+    )
+    assert cited, f"對照失敗：成員 A 自己問沒有出處，換人測試的空串流不能當證據：{response.text}"
+    return cited
+
+
+def run_stream_cross_member_case(case: EndpointCase, ctx: PermissionContext) -> None:
+    """串流端點的換人測試：同一份請求，B 送要拿到空的串流，A 送要有出處；B 的串流（本文與標頭）
+    不能有 A 的出處論文 ID、金絲雀、A 的 session token；兩次都要打到登記的端點。
+
+    Raises:
+        AssertionError: 任何一項不符合。
+    """
+    request = case.call(ctx)
+    other = ctx.send(ctx.other, case.endpoint, request)
+    assert_reached(other, case.endpoint, "成員 B ")
+    assert_stream_hidden_from_other_member(other.response)
+    owner = ctx.send(ctx.owner, case.endpoint, request)
+    assert_reached(owner, case.endpoint, "對照（成員 A）")
+    cited = assert_stream_visible_to_owner(owner.response)
+    labels = {CANARY: "金絲雀", ctx.owner.token: "成員 A 的 session token"}
+    labels |= {paper_id: f"成員 A 的論文 ID {paper_id}" for paper_id in cited}
+    leaked = secrets_found(response_texts(other.response), labels)
+    assert leaked == [], f"成員 B 的串流出現了：{'、'.join(labels[s] for s in leaked)}"
+
+
+def run_stream_canary_case(
+    case: EndpointCase, ctx: PermissionContext, read_logs: Callable[[], str]
+) -> None:
+    """串流端點的金絲雀測試：和 `run_canary_case` 相同，只是「看不到」改用串流的判定。
+
+    Raises:
+        AssertionError: 同 `run_canary_case`。
+    """
+    request = case.call(ctx)
+    read_logs()
+    request_id = uuid.uuid4().hex
+    sent = ctx.send(ctx.other, case.endpoint, request, request_id=request_id)
+    logs = read_logs()
+
+    assert_reached(sent, case.endpoint, "成員 B ")
+    assert_stream_hidden_from_other_member(sent.response)
+    assert sent.response.headers.get(REQUEST_ID_HEADER) == request_id, (
+        f"回應的 {REQUEST_ID_HEADER} 不是送出去的那一個"
+    )
+    finished = [
+        record
+        for record in request_log_records(logs, request_id)
+        if record.get("event") == REQUEST_FINISHED_EVENT
+    ]
+    assert finished, (
+        f"沒有接到這個請求（{request_id}）的「{REQUEST_FINISHED_EVENT}」日誌，"
+        "「日誌裡沒有金絲雀」不能當證據"
+    )
+    labels = {CANARY: "金絲雀", ctx.owner.token: "成員 A 的 session token"}
+    leaked = secrets_found([*response_texts(sent.response), logs], labels)
+    assert leaked == [], (
+        f"成員 B 打 {case.endpoint} 的回應或日誌出現了：{'、'.join(labels[s] for s in leaked)}"
+    )

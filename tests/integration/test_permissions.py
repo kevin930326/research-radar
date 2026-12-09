@@ -9,6 +9,9 @@
 - 換人測試（`run_cross_member_case`）：沒有豁免的端點，同一份請求 B 送要得到 404 或空清單，A 送
   （對照）要拿得到，兩次都要打到登記的端點。Story 3.16 起有用例：論文頁（A 文獻庫裡的私人論文）與
   文獻庫的四個端點；其他端點豁免（理由寫在登記表）。
+- 問答（`POST /api/v1/qa`，SSE 串流）：測試用的 app 組好問答（假模型、假的向量，`_qa_routes`），
+  框架看路由宣告的回應類別改用串流的判定（`tests/permissions/framework.py` 檔尾那一節，Kevin
+  2026-12-09 決定 1「甲」）。
 資料全是測試自己編的（`*@example.com`、假名字）。
 """
 
@@ -18,17 +21,31 @@ from datetime import UTC, datetime
 import pytest
 from fastapi.testclient import TestClient
 
+from radar.adapters.fake import FakeLlmProvider
+from radar.adapters.fake.llm import fake_completion
 from radar.adapters.fake.login import pick_member_identity
 from radar.domain.auth_settings import AuthSettings, Environment
 from radar.domain.viewer import SystemViewer
 from radar.entrypoints.api.app import create_app
 from radar.entrypoints.api.auth import SESSION_COOKIE, build_auth_routes
 from radar.entrypoints.api.main import install_api_routes
+from radar.entrypoints.api.qa import QaRoutes, build_qa_routes
 from radar.entrypoints.logging_config import configure_logging
 from radar.repo.db import Database
 from radar.services.members import allow_member
+from radar.services.qa import QaSetup
+from radar.services.retrieval import RetrievalSetup
 from tests.database import TestDatabase, migrate
-from tests.llm_support import execute, library_routes, paper_list_routes, paper_routes
+from tests.integration.test_qa import PROMPTS, TOPIC_KEYS
+from tests.llm_support import (
+    budget_config,
+    execute,
+    gateway_config,
+    library_routes,
+    paper_list_routes,
+    paper_routes,
+    paper_search_setup,
+)
 from tests.permissions.cases import PARAMETER_CASES, REGISTRY
 from tests.permissions.framework import (
     CANARY_EMAIL,
@@ -60,6 +77,28 @@ def db(fresh_database: TestDatabase) -> TestDatabase:
     return fresh_database
 
 
+def _qa_routes(database: Database) -> QaRoutes:
+    """問答路由：檢索用真的 `config/` 與假的向量 provider（和登記表替 A 的私人論文放的向量一致），
+    模型是假的，只回一個引用 `[1]` 的回答（只有 A 的對照會呼叫到，B 的文獻庫是空的）。"""
+    search = paper_search_setup(now=NOW)
+    assert search.provider is not None
+    setup = QaSetup(
+        retrieval=RetrievalSetup(
+            embedding=search.embedding,
+            retrieval=search.retrieval,
+            cloud_policy=search.cloud_policy,
+            provider=search.provider,
+            clock=search.clock,
+        ),
+        provider=FakeLlmProvider([fake_completion("answer\n只有一篇 [1]。")]),
+        gateway=gateway_config(PROMPTS),
+        budget=budget_config(),
+        clock=lambda: NOW,
+        topic_keys=TOPIC_KEYS,
+    )
+    return build_qa_routes(database, setup, max_streams=4)
+
+
 def _log_in(client: TestClient, database: Database, email: str, name: str) -> Member:
     member_id = allow_member(SystemViewer(), database, email=email, display_name=name).member_id
     response = client.post(
@@ -88,6 +127,7 @@ def context(db: TestDatabase, capsys: pytest.CaptureFixture[str]) -> PermissionC
         paper_routes=paper_routes(database, now=NOW),
         library_routes=library_routes(database),
         paper_list_routes=paper_list_routes(database),
+        qa_routes=_qa_routes(database),
     )
     login_client = TestClient(app, base_url="https://testserver")
     owner = _log_in(login_client, database, CANARY_EMAIL, "測試甲")
