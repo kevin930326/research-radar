@@ -699,6 +699,8 @@ STREAM_FIXED_HEADERS: Mapping[str, str] = {
     "x-accel-buffering": "no",
 }
 _STREAM_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+# 沒帶 request ID 時伺服器產生的格式（`app.py` 的 `resolve_request_id`：`uuid.uuid4().hex`）。
+_GENERATED_REQUEST_ID = re.compile(r"[0-9a-f]{32}")
 _STREAM_EVENT_MODELS: Mapping[str, type[BaseModel]] = {
     name: model for model, name in QA_EVENT_NAMES.items()
 }
@@ -856,6 +858,15 @@ def run_stream_cross_member_case(case: EndpointCase, ctx: PermissionContext) -> 
     assert_stream_hidden_from_other_member(other.response)
     assert other.response.headers.get(REQUEST_ID_HEADER) == request_id, (
         f"回應的 {REQUEST_ID_HEADER} 不是送出去的那一個"
+    )
+    # 再送一次、不帶 request ID：伺服器自己產生的要是它的格式（`uuid4().hex`，32 個小寫十六進位），
+    # 不能是別的值（例如 A 的筆數，Codex 第七次複查）。
+    bare = ctx.send(ctx.other, case.endpoint, request)
+    assert_reached(bare, case.endpoint, "成員 B（不帶 request ID）")
+    assert_stream_hidden_from_other_member(bare.response)
+    generated = bare.response.headers.get(REQUEST_ID_HEADER, "")
+    assert _GENERATED_REQUEST_ID.fullmatch(generated), (
+        f"伺服器自己產生的 {REQUEST_ID_HEADER} 不是 uuid4().hex 的格式：{generated!r}"
     )
     owner = ctx.send(ctx.owner, case.endpoint, request)
     assert_reached(owner, case.endpoint, "對照（成員 A）")
