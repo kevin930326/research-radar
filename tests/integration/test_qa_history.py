@@ -40,6 +40,7 @@ from radar.domain.contracts import (
     Provenance,
     QaAnswer,
     QaCitationSegment,
+    QaDoneEvent,
     QaErrorEvent,
     QaNoAbstractItem,
     QaTextSegment,
@@ -55,8 +56,9 @@ from radar.entrypoints.api.qa import build_qa_routes
 from radar.repo import qa_history as qa_history_repo
 from radar.repo.db import Database
 from radar.repo.qa_history import create_qa_log
+from radar.services import qa as qa_service_module
 from radar.services import qa_history as qa_history_service
-from radar.services.qa import QaCompleted, QaSetup
+from radar.services.qa import QaCompleted, QaSetup, stream_question
 from radar.services.qa_history import QaHistorySetup, record_qa_answer
 from tests.database import TestDatabase
 from tests.integration.test_embeddings import NOW
@@ -432,6 +434,94 @@ def test_two_answers_finishing_together_are_both_counted(
     assert len(logs_of(db)) == 2
 
 
+def _record_into(database: Database, owner: MemberViewer) -> Any:
+    """當 `on_answer` 的真的 `record_qa_answer`（上限 `LIMIT`、時鐘 `NOW`）。"""
+    history = QaHistorySetup(daily_limit=LIMIT, budget=budget_config(), clock=lambda: NOW)
+
+    def on_answer(completed: QaCompleted) -> int:
+        return record_qa_answer(
+            owner,
+            database,
+            history,
+            question=QUESTION,
+            scope=RetrievalScope.TRACKED,
+            completed=completed,
+        )
+
+    return on_answer
+
+
+def test_leaving_right_before_on_answer_saves_nothing_and_counts_nothing(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    tracked: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 C-H2：取消旗標在「組好要交給 `on_answer` 的東西」那一步才變 True（之前看都還在）：
+    # 不叫 `on_answer`，不存不扣、不送 `done`。用包一層的 `replace`（組 `QaCompleted` 的最後一步）
+    # 在那一刻設旗標。
+    left = threading.Event()
+
+    def replace_then_leave(obj: Any, /, **changes: Any) -> Any:
+        result = replace(obj, **changes)  # `dataclasses.replace`（`services/qa` 用的同一個）
+        if isinstance(obj, QaCompleted):
+            left.set()
+        return result
+
+    monkeypatch.setattr(qa_service_module, "replace", replace_then_leave)
+    sent: list[object] = []
+
+    def emit(payload: object) -> bool:
+        sent.append(payload)
+        return True
+
+    completed = stream_question(
+        owner,
+        database,
+        qa_setup(replies(fake_completion(ANSWER))),
+        question=QUESTION,
+        scope=RetrievalScope.TRACKED,
+        emit=emit,
+        client_left=left.is_set,
+        on_answer=_record_into(database, owner),
+    )
+
+    assert completed is None
+    assert left.is_set()
+    assert QaCitationSegment(number=1, paper_id=tracked[0]) in sent  # 已經送出有效的出處
+    assert not any(isinstance(item, QaDoneEvent) for item in sent)
+    assert logs_of(db) == []
+    assert usage_of(db) == []
+
+
+def test_done_that_cannot_be_sent_after_on_answer_still_saves_and_counts(
+    db: TestDatabase, database: Database, owner: MemberViewer, tracked: list[uuid.UUID]
+) -> None:
+    # 審查 C-H2 的另一邊（ADR-0072）：`on_answer` 已經做完、`done` 才送不出去：照存、照扣。
+    sent: list[object] = []
+
+    def emit(payload: object) -> bool:
+        if isinstance(payload, QaDoneEvent):
+            return False
+        sent.append(payload)
+        return True
+
+    completed = stream_question(
+        owner,
+        database,
+        qa_setup(replies(fake_completion(ANSWER))),
+        question=QUESTION,
+        scope=RetrievalScope.TRACKED,
+        emit=emit,
+        on_answer=_record_into(database, owner),
+    )
+
+    assert completed is None
+    assert len(logs_of(db)) == 1
+    assert usage_of(db) == [(owner.member_id, TODAY, 1)]
+
+
 # --- 刪紀錄不動題數 ---------------------------------------------------------------------------
 
 
@@ -489,6 +579,73 @@ def test_the_101st_question_is_blocked_before_the_stream(
     assert usage_of(db) == [(owner.member_id, TODAY, LIMIT)]
     # 別人照常（題數是每個人自己的）。
     assert client_api.post("other", QUESTION, "tracked", {}).status_code == 200
+
+
+def _post_alone(app: Any, token: str) -> Any:
+    """用另一個 TestClient 送一題（和別的執行緒裡正在跑的那一題不共用連線與 cookie）。"""
+    client = TestClient(app, base_url="https://testserver")
+    return client.post(
+        QA_PATH,
+        json={"question": QUESTION, "scope": "tracked"},
+        headers={"Origin": DEV_ORIGIN, "Cookie": f"{SESSION_COOKIE}={token}"},
+    )
+
+
+def test_a_question_that_gets_its_slot_after_the_last_one_was_used_is_blocked(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 C-H1：只剩 1 題。第一題停在存紀錄之前；第二題過了建回應前的檢查（還剩 1 題）之後，才讓
+    # 第一題扣完最後一題、整條結束（名額還掉），第二題接著拿名額。拿到名額之後要再看一次：429、
+    # 沒有開串流、沒有呼叫模型、沒有記帳。
+    set_usage(db, owner, TODAY, LIMIT - 1)
+    llm = replies(fake_completion(ANSWER), fake_completion(ANSWER))
+    client_api = api(database, owner, other, qa_setup(llm))
+    first_recording = threading.Event()
+    first_may_record = threading.Event()
+    hooked = threading.Event()
+    real_record = qa_history_service.record_qa_answer
+    real_count = qa_history_service.count_remaining_questions
+
+    def record(*args: Any, **kwargs: Any) -> int:
+        first_recording.set()
+        assert first_may_record.wait(WAIT_LIMIT)
+        return real_record(*args, **kwargs)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def count(*args: Any, **kwargs: Any) -> int:
+            remaining = real_count(*args, **kwargs)
+            if first_recording.is_set() and not hooked.is_set():
+                # 第二題的第一次檢查（看到還剩 1 題）：放第一題去扣，等它整條結束才回。
+                hooked.set()
+                first_may_record.set()
+                first.result(timeout=WAIT_LIMIT)
+            return remaining
+
+        monkeypatch.setattr(qa_history_service, "record_qa_answer", record)
+        monkeypatch.setattr(qa_history_service, "count_remaining_questions", count)
+        first = pool.submit(client_api.ask, "owner")
+        assert first_recording.wait(WAIT_LIMIT)
+        runs, calls = qa_runs(db), qa_calls(db)
+
+        second = _post_alone(client_api.app, client_api.tokens["owner"])
+
+        _, events = first.result(timeout=WAIT_LIMIT)
+
+    assert hooked.is_set()
+    assert only_done(events).remaining_questions == 0
+    assert second.status_code == 429
+    assert second.headers["content-type"].startswith("application/problem+json")
+    assert second.json()["code"] == "qa_daily_limit_reached"
+    assert len(llm.requests) == 1  # 第二題沒有呼叫模型
+    assert (qa_runs(db), qa_calls(db)) == (runs, calls)  # 沒有新的 run、沒有記帳
+    assert usage_of(db) == [(owner.member_id, TODAY, LIMIT)]
+    assert len(logs_of(db)) == 1
 
 
 def test_the_day_turns_at_midnight_taipei_time(

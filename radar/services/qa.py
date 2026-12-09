@@ -601,9 +601,10 @@ class _QaStream:
     ) -> QaCompleted | None:
         """正常結束：先交給 `on_answer`（Story 5.3 存紀錄、加題數），再送 `done`（帶 `on_answer`
         回的剩餘題數）。瀏覽器已經離開（叫 `on_answer` 之前看取消旗標，審查 C3）就都不做、回 None；
-        `done` 沒送出去也回 None（`on_answer` 已經叫過：照存、照扣，ADR-0072、ADR-0076）。"""
-        if not self.still_connected():
-            return None
+        `done` 沒送出去也回 None（`on_answer` 已經叫過：照存、照扣，ADR-0072、ADR-0076）。
+
+        最後一次看取消旗標緊貼在叫 `on_answer` 之前（先組好要交出去的東西；審查 C-H2）：看過之後
+        到開始存紀錄之間沒有別的步驟，「照存照扣」的分界就是 `on_answer` 開始的那一刻。"""
         items = tuple(
             QaNoAbstractItem(
                 paper_id=paper.paper_id,
@@ -613,6 +614,8 @@ class _QaStream:
             for paper in no_abstract
         )
         completed = replace(completed, no_abstract=items)
+        if not self.still_connected():
+            return None
         remaining = None if self.on_answer is None else self.on_answer(completed)
         answer = completed.answer
         delivered = self.send(

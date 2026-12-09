@@ -278,5 +278,6 @@ def test_the_gate_uses_the_session_member() -> None:
     _post(_client(qa, quota), BODY)
 
     ((viewer, _question, _scope),) = qa.calls
-    assert quota.asked == [viewer]
+    # 建回應之前一次、拿到串流名額之後再一次（審查 C-H1），兩次都是登入的成員。
+    assert quota.asked == [viewer, viewer]
     assert isinstance(viewer, MemberViewer)

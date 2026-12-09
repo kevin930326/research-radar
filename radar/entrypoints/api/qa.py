@@ -9,7 +9,8 @@
   沒有 Cloudflare 金鑰 → 503 `search_embedding_unavailable`（和搜尋一樣）；同時在跑的串流已經到上限
   （`RADAR_QA_MAX_CONCURRENT_STREAMS`）→ 429 `request_rejected`（帶 `Retry-After`）；提問的成員今天
   （台北時間）的題數用完 → 429 `qa_daily_limit_reached`（Story 5.3、ADR-0076；不檢索、不呼叫模型、
-  不記帳；事前不知道這一題會走哪一條路由，所以不分種類一律擋）。
+  不記帳；事前不知道這一題會走哪一條路由，所以不分種類一律擋）。題數看兩次：建回應之前一次、拿到
+  串流名額之後送標頭之前再一次（前一題可能剛好在中間扣完最後一題、還掉名額，審查 C-H1）。
 - 一題正常結束（送 `done` 之前）：`services/qa_history.record_qa_answer` 存問答紀錄、有出處的回答
   加一題，`done` 帶今天還剩幾題（`build_qa_routes` 接在 `stream_question` 的 `on_answer`）。存紀錄
   失敗 → `error`（`internal_error`），不送 `done`、紀錄與題數都不留。
@@ -354,6 +355,8 @@ class QaEventStreamResponse(StreamingResponse):
     - 一開始在 `__call__` 裡拿同時串流的名額，拿不到就丟 429（全站的錯誤處理轉成 problem，還沒送任何
       東西）；拿到之後不管怎麼結束都在同一個 `finally` 還（請求在 `__call__` 之前就被取消時不會拿，
       不會漏，審查 A6）。
+    - 拿到名額之後、送標頭之前叫 `admit`（有給時；在工作執行緒裡）：它丟的錯（例如今天的題數用完的
+      `ApiProblemError`）原樣往外丟，不開串流、名額照還。
     - 收到 `http.disconnect`、送東西失敗或回應被取消：設取消旗標、收掉等斷線與保持連線的工作，再
       **等工作執行緒做完**（閘門停止要字、記帳、改 run）才結束；不會留下還在跑的執行緒。
     - `produce` 丟了非預期的例外：只送 `error`（`internal_error`，不帶訊息），日誌只記類別。
@@ -368,6 +371,7 @@ class QaEventStreamResponse(StreamingResponse):
         *,
         slots: _StreamSlots,
         keep_alive_seconds: float = KEEP_ALIVE_SECONDS,
+        admit: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(
             _no_body(),
@@ -377,6 +381,7 @@ class QaEventStreamResponse(StreamingResponse):
         self._produce = produce
         self._slots = slots
         self._keep_alive = keep_alive_seconds
+        self._admit = admit
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if not self._slots.acquire():
@@ -385,6 +390,11 @@ class QaEventStreamResponse(StreamingResponse):
                 429, headers={"Retry-After": str(RETRY_AFTER_SECONDS), **NO_STORE}
             )
         try:
+            if self._admit is not None:
+                # 拿到名額之後、送標頭之前的最後一關（今天的題數，審查 C-H1）：會查資料庫，放到工作
+                # 執行緒；丟 `ApiProblemError` 就不開串流（還沒送任何東西，全站的錯誤處理轉成
+                # problem），名額照樣在下面的 `finally` 還。
+                await anyio.to_thread.run_sync(self._admit)
             await self._stream(receive, send)
         finally:
             self._slots.release()
@@ -575,15 +585,24 @@ def install_qa_routes(app: FastAPI, routes: QaRoutes, auth_routes: AuthRoutes) -
             raise ApiProblemError(ErrorCode.REQUEST_INVALID, headers=NO_STORE) from None
         scope = _SCOPES[body.scope]
         viewer = member.viewer
-        # 題數用完：開串流之前擋下（不檢索、不呼叫模型、不記帳；Story 5.3、ADR-0076）。
-        if routes.remaining_questions is not None and routes.remaining_questions(viewer) <= 0:
-            log.info("問答：今天的題數用完，擋下", code=ErrorCode.QA_DAILY_LIMIT_REACHED.value)
-            raise ApiProblemError(ErrorCode.QA_DAILY_LIMIT_REACHED, headers=NO_STORE)
+        remaining_questions = routes.remaining_questions
+
+        def check_quota() -> None:
+            # 題數用完：開串流之前擋下（不檢索、不呼叫模型、不記帳；Story 5.3、ADR-0076）。
+            if remaining_questions is not None and remaining_questions(viewer) <= 0:
+                log.info("問答：今天的題數用完，擋下", code=ErrorCode.QA_DAILY_LIMIT_REACHED.value)
+                raise ApiProblemError(ErrorCode.QA_DAILY_LIMIT_REACHED, headers=NO_STORE)
+
+        # 先看一次（用完的人不必等名額）；拿到名額之後、送標頭之前再看一次（`admit`）：前一題可能在
+        # 這兩步之間扣完最後一題、還掉名額（審查 C-H1）。這樣同時串流時最多只會多「同時串流上限
+        # − 1」題（ADR-0076）。
+        check_quota()
         # 名額在回應的 `__call__` 裡拿與還（見 `QaEventStreamResponse`）。
         return QaEventStreamResponse(
             lambda emit, client_left: routes.answer(viewer, question, scope, emit, client_left),
             slots=slots,
             keep_alive_seconds=routes.keep_alive_seconds,
+            admit=None if remaining_questions is None else check_quota,
         )
 
     app.include_router(router)
