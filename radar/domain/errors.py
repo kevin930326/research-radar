@@ -152,6 +152,9 @@ class ErrorCode(StrEnum):
     # 問答的串流（Story 5.2、ADR-0072）：
     # 瀏覽器中途離開：停止向模型要字，run 記這個代碼（帳照記，輸出 token 是估的）
     QA_CLIENT_DISCONNECTED = "qa_client_disconnected"
+    # 每日題數（Story 5.3、ADR-0076）：這位成員今天（台北時間）的題數已經用完，問答端點在開串流
+    # 之前回 429，不檢索、不呼叫、不記帳
+    QA_DAILY_LIMIT_REACHED = "qa_daily_limit_reached"
     # api 沒有 Anthropic 金鑰（或問答沒有組進路由）：問答端點回 503，不檢索、不呼叫
     QA_NOT_CONFIGURED = "qa_not_configured"
 

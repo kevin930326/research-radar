@@ -180,6 +180,25 @@ def visible_own_uploads(viewer: Viewer, *, alias: str) -> str:
     return _owned_rows(viewer, _checked_alias(alias))
 
 
+def visible_owner_only_rows(viewer: Viewer, *, alias: str) -> str:
+    """只有擁有者本人讀得到的私人列（問答紀錄 `qa_log`、每日題數 `qa_usage`，Story 5.3、
+    ADR-0076）的 SQL 條件，`alias` 是查詢裡那張表的名稱或別名。
+
+    - `MemberViewer`：只有 `owner_id` 是自己的列（管理者也一樣）。
+    - `SystemViewer`、`PublicViewer`：不組查詢、直接丟錯。這兩張表沒有任何系統或公開的讀法；評估
+      指令（系統身分）也就讀不到成員的提問（FR-31）。之後真的要讓系統工作讀（例如成員離開時的
+      刪除），另外寫並記稽核。
+
+    Raises:
+        ValueError: `alias` 不是小寫識別字。
+        TypeError: `viewer` 不是 `MemberViewer`。
+    """
+    checked = _checked_alias(alias)
+    if not isinstance(viewer, MemberViewer):
+        raise TypeError(f"只給擁有者本人（MemberViewer），現在是 {type(viewer).__name__}")
+    return _owned_rows(viewer, checked)
+
+
 def _owned_rows(viewer: Viewer, alias: str) -> str:
     match viewer:
         case MemberViewer(member_id=member_id):

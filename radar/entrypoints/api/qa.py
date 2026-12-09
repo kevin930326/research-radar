@@ -7,7 +7,15 @@
 - 開串流之前就擋下的（一般的錯誤回應，不開串流）：問題不收（空的、超過 `query_max_length`、不收的
   字元）或範圍不對 → 422 `request_invalid`；api 沒有 Anthropic 金鑰 → 503 `qa_not_configured`；
   沒有 Cloudflare 金鑰 → 503 `search_embedding_unavailable`（和搜尋一樣）；同時在跑的串流已經到上限
-  （`RADAR_QA_MAX_CONCURRENT_STREAMS`）→ 429 `request_rejected`（帶 `Retry-After`）。
+  （`RADAR_QA_MAX_CONCURRENT_STREAMS`）→ 429 `request_rejected`（帶 `Retry-After`）；提問的成員今天
+  （台北時間）的題數用完 → 429 `qa_daily_limit_reached`（Story 5.3、ADR-0076；不檢索、不呼叫模型、
+  不記帳；事前不知道這一題會走哪一條路由，所以不分種類一律擋）。題數看兩次：建回應之前一次、拿到
+  串流名額之後送標頭之前再一次（前一題可能剛好在中間扣完最後一題、還掉名額，審查 C-H1）。
+- 一題正常結束（送 `done` 之前）：`services/qa_history.record_qa_answer` 存問答紀錄、有出處的回答
+  加一題，`done` 帶今天還剩幾題（`build_qa_routes` 接在 `stream_question` 的 `on_answer`）。存紀錄
+  失敗 → `error`（`internal_error`），不送 `done`、紀錄與題數都不留。
+- 問答紀錄與 `GET /api/v1/me/status` 的路由在 `entrypoints/api/qa_history.py`，由這裡的
+  `install_qa_routes` 一起裝；沒有 Anthropic 金鑰時它們照樣用資料庫組好（`build_qa_routes`）。
 - 回應是 `text/event-stream`：每個事件一段 `event: <名稱>` ＋ `data: <一行 JSON>`，名稱只有六種
   （`route`、`status`、`text`、`citation`、`done`、`error`），內容是 `domain/contracts` 的模型，
   事件順序見 `services/qa.stream_question`。`text` 的字不加 HTML、不轉義（淨化在前端的 `AiText`）。
@@ -26,7 +34,7 @@
 
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated, Any, Final, Literal
 
 import anyio
@@ -60,10 +68,17 @@ from radar.entrypoints.api.auth import (
     origin_dependency,
 )
 from radar.entrypoints.api.problems import PROBLEM_MEDIA_TYPE, ApiProblemError, ProblemDetails
+from radar.entrypoints.api.qa_history import (
+    QaHistoryRoutes,
+    build_qa_history_routes,
+    install_qa_history_routes,
+)
 from radar.entrypoints.api.web import web_mounted
 from radar.entrypoints.bootstrap import Database
 from radar.services import qa as qa_service
-from radar.services.qa import QaClientLeft, QaEmit, QaEventPayload, QaSetup
+from radar.services import qa_history as qa_history_service
+from radar.services.qa import QaClientLeft, QaCompleted, QaEmit, QaEventPayload, QaSetup
+from radar.services.qa_history import QaHistorySetup
 from radar.services.retrieval import MemberScope
 
 log = structlog.get_logger(__name__)
@@ -136,6 +151,10 @@ class QaRoutes:
       了沒有）。
     - `max_streams`：同時在跑的串流上限。
     - `keep_alive_seconds`：多久沒有事件就送一次註解行。
+    - `remaining_questions`：提問的成員今天還能問幾題（開串流之前看；0 → 429
+      `qa_daily_limit_reached`）。`build_qa_routes` 一定會給；None＝不看題數（只有直接建
+      `QaRoutes` 的單元測試用到，沒有資料庫可查）。
+    - `history`：問答紀錄與 `/me/status` 的路由；None＝那幾個端點回 503 `qa_not_configured`。
     """
 
     unavailable: ErrorCode | None
@@ -143,6 +162,8 @@ class QaRoutes:
     answer: QaAnswerFunction
     max_streams: int
     keep_alive_seconds: float = KEEP_ALIVE_SECONDS
+    remaining_questions: Callable[[MemberViewer], int] | None = None
+    history: QaHistoryRoutes | None = None
 
 
 def _never_called(*_args: object) -> Any:
@@ -162,16 +183,35 @@ def build_qa_routes(
     *,
     max_streams: int,
     unavailable: ErrorCode = ErrorCode.QA_NOT_CONFIGURED,
+    history: QaHistorySetup | None = None,
 ) -> QaRoutes:
-    """用資料庫與問答的設定組好問答路由。`setup` 是 None（api 沒有 Anthropic 金鑰回
-    `qa_not_configured`、沒有 Cloudflare 金鑰回 `search_embedding_unavailable`）→ 一律回
-    `unavailable`。"""
-    if setup is None:
-        return qa_routes_unavailable(unavailable)
+    """用資料庫與問答的設定組好問答路由。
+
+    - `setup` 是 None（api 沒有 Anthropic 金鑰回 `qa_not_configured`、沒有 Cloudflare 金鑰回
+      `search_embedding_unavailable`）→ 問答一律回 `unavailable`；問答紀錄與 `/me/status` 照樣用
+      `history` 組好（`history` 也是 None 才回 503）。
+    - `history` 沒給、`setup` 有：從 `setup` 拿（上限是檢索設定的 `qa_daily_question_limit`，
+      預算與時鐘同 `setup`）。
+    - 每一題的串流都接上 `on_answer`（存紀錄、加題數，回剩餘題數放進 `done`）；開串流之前看今天
+      還剩幾題。
+    """
+    if history is None and setup is not None:
+        history = QaHistorySetup(
+            daily_limit=setup.retrieval.retrieval.qa_daily_question_limit,
+            budget=setup.budget,
+            clock=setup.clock,
+        )
+    history_routes = None if history is None else build_qa_history_routes(database, history)
+    if setup is None or history is None:
+        return replace(qa_routes_unavailable(unavailable), history=history_routes)
     ready = setup
+    quota = history
 
     def check_question(question: str) -> str:
         return qa_service.check_question(ready, question)
+
+    def remaining_questions(viewer: MemberViewer) -> int:
+        return qa_history_service.count_remaining_questions(viewer, database, quota)
 
     def answer(
         viewer: MemberViewer,
@@ -180,6 +220,12 @@ def build_qa_routes(
         emit: QaEmit,
         client_left: QaClientLeft,
     ) -> object:
+        def on_answer(completed: QaCompleted) -> int:
+            # 這一題的提問者、清理過的問題與範圍（Story 5.3）。
+            return qa_history_service.record_qa_answer(
+                viewer, database, quota, question=question, scope=scope, completed=completed
+            )
+
         return qa_service.stream_question(
             viewer,
             database,
@@ -188,10 +234,16 @@ def build_qa_routes(
             scope=scope,
             emit=emit,
             client_left=client_left,
+            on_answer=on_answer,
         )
 
     return QaRoutes(
-        unavailable=None, check_question=check_question, answer=answer, max_streams=max_streams
+        unavailable=None,
+        check_question=check_question,
+        answer=answer,
+        max_streams=max_streams,
+        remaining_questions=remaining_questions,
+        history=history_routes,
     )
 
 
@@ -303,6 +355,8 @@ class QaEventStreamResponse(StreamingResponse):
     - 一開始在 `__call__` 裡拿同時串流的名額，拿不到就丟 429（全站的錯誤處理轉成 problem，還沒送任何
       東西）；拿到之後不管怎麼結束都在同一個 `finally` 還（請求在 `__call__` 之前就被取消時不會拿，
       不會漏，審查 A6）。
+    - 拿到名額之後、送標頭之前叫 `admit`（有給時；在工作執行緒裡）：它丟的錯（例如今天的題數用完的
+      `ApiProblemError`）原樣往外丟，不開串流、名額照還。
     - 收到 `http.disconnect`、送東西失敗或回應被取消：設取消旗標、收掉等斷線與保持連線的工作，再
       **等工作執行緒做完**（閘門停止要字、記帳、改 run）才結束；不會留下還在跑的執行緒。
     - `produce` 丟了非預期的例外：只送 `error`（`internal_error`，不帶訊息），日誌只記類別。
@@ -317,6 +371,7 @@ class QaEventStreamResponse(StreamingResponse):
         *,
         slots: _StreamSlots,
         keep_alive_seconds: float = KEEP_ALIVE_SECONDS,
+        admit: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(
             _no_body(),
@@ -326,6 +381,7 @@ class QaEventStreamResponse(StreamingResponse):
         self._produce = produce
         self._slots = slots
         self._keep_alive = keep_alive_seconds
+        self._admit = admit
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if not self._slots.acquire():
@@ -334,6 +390,11 @@ class QaEventStreamResponse(StreamingResponse):
                 429, headers={"Retry-After": str(RETRY_AFTER_SECONDS), **NO_STORE}
             )
         try:
+            if self._admit is not None:
+                # 拿到名額之後、送標頭之前的最後一關（今天的題數，審查 C-H1）：會查資料庫，放到工作
+                # 執行緒；丟 `ApiProblemError` 就不開串流（還沒送任何東西，全站的錯誤處理轉成
+                # problem），名額照樣在下面的 `finally` 還。
+                await anyio.to_thread.run_sync(self._admit)
             await self._stream(receive, send)
         finally:
             self._slots.release()
@@ -427,7 +488,10 @@ _QA_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
         ),
     },
     429: {
-        "description": "同時在跑的問答已經到上限（`request_rejected`，帶 `Retry-After`）",
+        "description": (
+            "同時在跑的問答已經到上限（`request_rejected`，帶 `Retry-After`），或提問的成員今天的"
+            "題數用完了（`qa_daily_limit_reached`）"
+        ),
         "content": {PROBLEM_MEDIA_TYPE: {"schema": _PROBLEM_SCHEMA}},
     },
     503: {
@@ -511,7 +575,8 @@ def install_qa_routes(app: FastAPI, routes: QaRoutes, auth_routes: AuthRoutes) -
         `citation`、`done`（失敗是 `error`）。開串流之前：問題或範圍不收 422 `request_invalid`，
         沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和
         登入的成員不同 409 `member_changed`、格式不對 400 `expected_member_invalid`；問答做不到
-        503；同時在跑的問答到上限 429。"""
+        503；同時在跑的問答到上限 429 `request_rejected`；今天的題數用完 429
+        `qa_daily_limit_reached`。"""
         if routes.unavailable is not None:
             raise ApiProblemError(routes.unavailable, headers=NO_STORE)
         try:
@@ -520,12 +585,26 @@ def install_qa_routes(app: FastAPI, routes: QaRoutes, auth_routes: AuthRoutes) -
             raise ApiProblemError(ErrorCode.REQUEST_INVALID, headers=NO_STORE) from None
         scope = _SCOPES[body.scope]
         viewer = member.viewer
+        remaining_questions = routes.remaining_questions
+
+        def check_quota() -> None:
+            # 題數用完：開串流之前擋下（不檢索、不呼叫模型、不記帳；Story 5.3、ADR-0076）。
+            if remaining_questions is not None and remaining_questions(viewer) <= 0:
+                log.info("問答：今天的題數用完，擋下", code=ErrorCode.QA_DAILY_LIMIT_REACHED.value)
+                raise ApiProblemError(ErrorCode.QA_DAILY_LIMIT_REACHED, headers=NO_STORE)
+
+        # 先看一次（用完的人不必等名額）；拿到名額之後、送標頭之前再看一次（`admit`）：前一題可能在
+        # 這兩步之間扣完最後一題、還掉名額（審查 C-H1）。這樣同時串流時最多只會多「同時串流上限
+        # − 1」題（ADR-0076）。
+        check_quota()
         # 名額在回應的 `__call__` 裡拿與還（見 `QaEventStreamResponse`）。
         return QaEventStreamResponse(
             lambda emit, client_left: routes.answer(viewer, question, scope, emit, client_left),
             slots=slots,
             keep_alive_seconds=routes.keep_alive_seconds,
+            admit=None if remaining_questions is None else check_quota,
         )
 
     app.include_router(router)
+    install_qa_history_routes(app, routes.history, auth_routes)
     app.openapi = qa_openapi(app)  # type: ignore[method-assign]

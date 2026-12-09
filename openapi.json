@@ -826,7 +826,7 @@
     "/api/v1/qa": {
       "post": {
         "summary": "Ask Question",
-        "description": "問一題（提問的人是登入的成員自己），回 SSE：事件依序是 `status`、`route`、`text`／\n`citation`、`done`（失敗是 `error`）。開串流之前：問題或範圍不收 422 `request_invalid`，\n沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和\n登入的成員不同 409 `member_changed`、格式不對 400 `expected_member_invalid`；問答做不到\n503；同時在跑的問答到上限 429。",
+        "description": "問一題（提問的人是登入的成員自己），回 SSE：事件依序是 `status`、`route`、`text`／\n`citation`、`done`（失敗是 `error`）。開串流之前：問題或範圍不收 422 `request_invalid`，\n沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和\n登入的成員不同 409 `member_changed`、格式不對 400 `expected_member_invalid`；問答做不到\n503；同時在跑的問答到上限 429 `request_rejected`；今天的題數用完 429\n`qa_daily_limit_reached`。",
         "operationId": "ask_question",
         "requestBody": {
           "content": {
@@ -853,7 +853,7 @@
             }
           },
           "429": {
-            "description": "同時在跑的問答已經到上限（`request_rejected`，帶 `Retry-After`）",
+            "description": "同時在跑的問答已經到上限（`request_rejected`，帶 `Retry-After`），或提問的成員今天的題數用完了（`qa_daily_limit_reached`）",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -864,6 +864,187 @@
           },
           "503": {
             "description": "問答做不到：api 沒有 Anthropic 金鑰（`qa_not_configured`）或沒有 Cloudflare 金鑰（`search_embedding_unavailable`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/qa/history": {
+      "get": {
+        "summary": "List Qa History",
+        "description": "自己的問答紀錄的一頁（一次 20 筆，新到舊）：`items`、`next_cursor`、`total`；`cursor` 是\n上一頁的 `next_cursor`，格式不對 422，沒登入 401；`X-Radar-Expected-Member` 和登入的成員\n不同 409 `member_changed`、格式不對 400 `expected_member_invalid`；問答紀錄沒有組進來\n503。",
+        "operationId": "list_qa_history",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QaHistoryPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete All Qa History",
+        "description": "刪掉自己的全部問答紀錄（包含還沒列到畫面上的；直接刪，無法復原；今天用掉的題數不變），\n回刪了幾筆（沒有紀錄是 0）。沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；\n`X-Radar-Expected-Member` 和登入的成員不同 409、格式不對 400；問答紀錄沒有組進來 503。",
+        "operationId": "delete_all_qa_history",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QaHistoryDeleted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/qa/history/{entry_id}": {
+      "get": {
+        "summary": "Get Qa History Entry",
+        "description": "自己的一筆問答紀錄的完整內容（問題、範圍、當時的回答、沒有摘要的清單、時間）。不存在、\n別人的、ID 不是 UUID 都回同一個 404，沒登入 401；`X-Radar-Expected-Member` 和登入的成員\n不同 409、格式不對 400；問答紀錄沒有組進來 503。",
+        "operationId": "get_qa_history_entry",
+        "parameters": [
+          {
+            "name": "entry_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Entry Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QaHistoryEntry"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Qa History Entry",
+        "description": "刪掉自己的一筆問答紀錄（直接刪，無法復原；今天用掉的題數不變），回刪了幾筆。不存在、\n別人的、ID 不是 UUID 都回同一個 404，沒登入 401；`Origin` 缺少或不是本站 403\n`origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409、格式不對 400；問答紀錄\n沒有組進來 503。",
+        "operationId": "delete_qa_history_entry",
+        "parameters": [
+          {
+            "name": "entry_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Entry Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QaHistoryDeleted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/me/status": {
+      "get": {
+        "summary": "Get Member Status",
+        "description": "我的狀態：今天還能問幾題（台北時間的日期）、每天的上限、問答是否熔斷（只檢索）。沒登入\n401；`X-Radar-Expected-Member` 和登入的成員不同 409、格式不對 400；問答紀錄沒有組進來\n503。",
+        "operationId": "get_member_status",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1766,6 +1947,33 @@
         "title": "MemberResponse",
         "description": "一位成員：ID 與顯示名稱（不含 email）。"
       },
+      "MemberStatus": {
+        "properties": {
+          "remaining_questions": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Remaining Questions"
+          },
+          "daily_question_limit": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Daily Question Limit"
+          },
+          "qa_retrieval_only": {
+            "type": "boolean",
+            "title": "Qa Retrieval Only"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "remaining_questions",
+          "daily_question_limit",
+          "qa_retrieval_only"
+        ],
+        "title": "MemberStatus",
+        "description": "`GET /api/v1/me/status`（架構文件「背景進度」）：這一輪只有問答的欄位——今天還能問幾題\n（台北時間的日期）、每天的上限、問答是不是熔斷了（只檢索）。上傳的欄位是 Story 6.4 之後加。"
+      },
       "PaperAbstract": {
         "properties": {
           "content": {
@@ -2263,6 +2471,7 @@
               "not_authenticated",
               "not_found",
               "origin_rejected",
+              "qa_daily_limit_reached",
               "qa_not_configured",
               "request_invalid",
               "request_rejected",
@@ -2329,6 +2538,286 @@
         "title": "Provenance",
         "description": "AI 區塊的來歷（ADR-0015）：模型、產生時間、模型看的是什麼、是否經人工核對。\n\n只有人工值時 `model` 與 `input_kind` 都是 null。"
       },
+      "QaAnswer": {
+        "properties": {
+          "route": {
+            "$ref": "#/components/schemas/QaRoute"
+          },
+          "segments": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/QaTextSegment"
+                },
+                {
+                  "$ref": "#/components/schemas/QaCitationSegment"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "kind",
+                "mapping": {
+                  "citation": "#/components/schemas/QaCitationSegment",
+                  "text": "#/components/schemas/QaTextSegment"
+                }
+              }
+            },
+            "type": "array",
+            "title": "Segments"
+          },
+          "dropped_citations": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Dropped Citations"
+          },
+          "grounded": {
+            "type": "boolean",
+            "title": "Grounded"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Provenance"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "topic_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Topic Key"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "route",
+          "segments",
+          "dropped_citations",
+          "grounded",
+          "provenance"
+        ],
+        "title": "QaAnswer",
+        "description": "保存下來的回答只有這一種形狀（ADR-0006 第 6 點）：成員的問答紀錄、展示問答、示範站的\n`qa.json` 都存它（存進資料表是 Story 5.3）。\n\n- `route`：這一題怎麼處理。回答到最後一個通過驗證的出處都沒有 → 記成 `not_found`。\n- `segments`：依序排列的文字段與出處段；只有 `answer` 有（其他路由不留模型寫的字）。\n- `dropped_citations`：拿掉幾個出處（沒通過驗證）。\n- `grounded`：有沒有依據（＝`route` 是 `answer`：至少一個通過驗證的出處）。\n- `provenance`：AI 標章的來歷；沒有呼叫模型（只檢索、沒有可以送的論文）時是 null。\n- `topic_key`：計數題導流帶的主題 key（只有 `count_redirect`、而且是分類表裡的主題時有；\n  Story 5.3、ADR-0076）。"
+      },
+      "QaCitationSegment": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "citation",
+            "title": "Kind",
+            "default": "citation"
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Number"
+          },
+          "paper_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Paper Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "number",
+          "paper_id"
+        ],
+        "title": "QaCitationSegment",
+        "description": "一個驗證過的出處（串流的 `citation` 事件也是它）：這一題的編號與論文 ID。論文 ID 由伺服器查\n這一題的編號表，不是模型寫的（ADR-0006 第 3 點）。"
+      },
+      "QaHistoryDeleted": {
+        "properties": {
+          "deleted_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Deleted Count"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "deleted_count"
+        ],
+        "title": "QaHistoryDeleted",
+        "description": "刪除問答紀錄的結果：刪了幾筆（刪單筆是 1；全部刪除可以是 0）。"
+      },
+      "QaHistoryEntry": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Question"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "personal",
+              "lab",
+              "tracked"
+            ],
+            "title": "Scope"
+          },
+          "answer": {
+            "$ref": "#/components/schemas/QaAnswer"
+          },
+          "no_abstract": {
+            "items": {
+              "$ref": "#/components/schemas/QaNoAbstractItem"
+            },
+            "type": "array",
+            "title": "No Abstract"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "question",
+          "scope",
+          "answer",
+          "no_abstract",
+          "created_at"
+        ],
+        "title": "QaHistoryEntry",
+        "description": "一筆問答紀錄的完整內容：問題、範圍、當時的回答（`QaAnswer`）、「可能相關、但沒有摘要」\n清單、時間（UTC）。論文只有 ID：標題由前端另外查（之後看不到的論文就是 404，ADR-0076）。"
+      },
+      "QaHistoryItem": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Question"
+          },
+          "route": {
+            "type": "string",
+            "enum": [
+              "answer",
+              "not_found",
+              "count_redirect",
+              "research_question"
+            ],
+            "title": "Route"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "question",
+          "route",
+          "created_at"
+        ],
+        "title": "QaHistoryItem",
+        "description": "問答紀錄清單的一筆（摘要）：紀錄 ID、問題、路由（四種之一）、時間（UTC）。"
+      },
+      "QaHistoryPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/QaHistoryItem"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor",
+          "total"
+        ],
+        "title": "QaHistoryPage",
+        "description": "問答紀錄的一頁（照時間新到舊）：這一頁的筆、下一頁的位置（沒有下一頁是 null）、總筆數。"
+      },
+      "QaNoAbstractItem": {
+        "properties": {
+          "paper_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Paper Id"
+          },
+          "cited_by_count": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cited By Count"
+          },
+          "publication_year": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Publication Year"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "paper_id",
+          "cited_by_count",
+          "publication_year"
+        ],
+        "title": "QaNoAbstractItem",
+        "description": "「可能相關、但沒有摘要」清單的一篇：論文 ID、被引用次數、發表年份（書目由前端用論文列端點\n拿；不放任何 AI 寫的字）。"
+      },
       "QaQuestionBody": {
         "properties": {
           "question": {
@@ -2353,6 +2842,40 @@
         ],
         "title": "QaQuestionBody",
         "description": "問答的請求內容：問題與範圍。提問的人一律是登入的成員自己（不能在這裡指定）。"
+      },
+      "QaRoute": {
+        "type": "string",
+        "enum": [
+          "answer",
+          "not_found",
+          "count_redirect",
+          "research_question",
+          "retrieval_only"
+        ],
+        "title": "QaRoute",
+        "description": "這一題怎麼處理（AD-13：值固定五個）。前四個由模型第一行的標記決定；`retrieval_only` 由\n伺服器在呼叫模型前決定（預算熔斷，AD-13、NFR-3）。"
+      },
+      "QaTextSegment": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "text",
+            "title": "Kind",
+            "default": "text"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Text"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "title": "QaTextSegment",
+        "description": "回答的一段文字（串流的 `text` 事件也是它）。模型寫的字，照不可信的文字處理：後端不加 HTML、\n不轉義，畫面一律經 `AiText` 淨化（ADR-0006 第 5 點、ADR-0010）。"
       },
       "ResearchModelBlock": {
         "properties": {
@@ -2761,37 +3284,9 @@
         "title": "ZhSummaryContent",
         "description": "有效的中文重點。`reported_fields`：有成員回報可能有誤、還沒處理的欄位（照四欄的順序）。"
       },
-      "QaCitationSegment": {
-        "additionalProperties": false,
-        "description": "一個驗證過的出處（串流的 `citation` 事件也是它）：這一題的編號與論文 ID。論文 ID 由伺服器查\n這一題的編號表，不是模型寫的（ADR-0006 第 3 點）。",
-        "properties": {
-          "kind": {
-            "const": "citation",
-            "default": "citation",
-            "title": "Kind",
-            "type": "string"
-          },
-          "number": {
-            "minimum": 1,
-            "title": "Number",
-            "type": "integer"
-          },
-          "paper_id": {
-            "format": "uuid",
-            "title": "Paper Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "number",
-          "paper_id"
-        ],
-        "title": "QaCitationSegment",
-        "type": "object"
-      },
       "QaDoneEvent": {
         "additionalProperties": false,
-        "description": "串流的 `done` 事件：正常結束。\n\n- `dropped_citations`、`grounded`、`provenance`：同 `QaAnswer`。\n- `no_abstract`：「可能相關、但沒有摘要」清單（`retrieval_only` 沒有檢索，是空的）。\n- 剩餘題數是 Story 5.3 的事，這裡沒有。",
+        "description": "串流的 `done` 事件：正常結束。\n\n- `dropped_citations`、`grounded`、`provenance`：同 `QaAnswer`。\n- `no_abstract`：「可能相關、但沒有摘要」清單（`retrieval_only` 沒有檢索，是空的）。\n- `remaining_questions`：這一題算完之後，提問的成員今天還能問幾題（台北時間的日期；Story 5.3、\n  ADR-0076）。問答紀錄沒有組進來時是 null。",
         "properties": {
           "dropped_citations": {
             "minimum": 0,
@@ -2818,6 +3313,19 @@
             },
             "title": "No Abstract",
             "type": "array"
+          },
+          "remaining_questions": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Remaining Questions"
           }
         },
         "required": [
@@ -2867,59 +3375,6 @@
         "title": "QaErrorEvent",
         "type": "object"
       },
-      "QaNoAbstractItem": {
-        "additionalProperties": false,
-        "description": "「可能相關、但沒有摘要」清單的一篇：論文 ID、被引用次數、發表年份（書目由前端用論文列端點\n拿；不放任何 AI 寫的字）。",
-        "properties": {
-          "paper_id": {
-            "format": "uuid",
-            "title": "Paper Id",
-            "type": "string"
-          },
-          "cited_by_count": {
-            "anyOf": [
-              {
-                "minimum": 0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cited By Count"
-          },
-          "publication_year": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Publication Year"
-          }
-        },
-        "required": [
-          "paper_id",
-          "cited_by_count",
-          "publication_year"
-        ],
-        "title": "QaNoAbstractItem",
-        "type": "object"
-      },
-      "QaRoute": {
-        "description": "這一題怎麼處理（AD-13：值固定五個）。前四個由模型第一行的標記決定；`retrieval_only` 由\n伺服器在呼叫模型前決定（預算熔斷，AD-13、NFR-3）。",
-        "enum": [
-          "answer",
-          "not_found",
-          "count_redirect",
-          "research_question",
-          "retrieval_only"
-        ],
-        "title": "QaRoute",
-        "type": "string"
-      },
       "QaRouteEvent": {
         "additionalProperties": false,
         "description": "串流的 `route` 事件：這一題怎麼處理。`topic_key` 只有 `count_redirect`、而且是分類表裡的\n主題時有（趨勢頁連結帶著它）。",
@@ -2966,28 +3421,6 @@
         "title": "QaStatusEvent",
         "type": "object"
       },
-      "QaTextSegment": {
-        "additionalProperties": false,
-        "description": "回答的一段文字（串流的 `text` 事件也是它）。模型寫的字，照不可信的文字處理：後端不加 HTML、\n不轉義，畫面一律經 `AiText` 淨化（ADR-0006 第 5 點、ADR-0010）。",
-        "properties": {
-          "kind": {
-            "const": "text",
-            "default": "text",
-            "title": "Kind",
-            "type": "string"
-          },
-          "text": {
-            "minLength": 1,
-            "title": "Text",
-            "type": "string"
-          }
-        },
-        "required": [
-          "text"
-        ],
-        "title": "QaTextSegment",
-        "type": "object"
-      },
       "QaStreamEvents": {
         "additionalProperties": false,
         "description": "問答串流（`text/event-stream`）的六種事件：欄位名＝SSE 的 `event:` 名稱，型別＝那種事件的\n`data:`（一行 JSON）。只用來把事件的型別列進 `openapi.json`、讓前端產生型別；回應本身不是這個\n物件（ADR-0006 第 4 點、ADR-0072）。",
@@ -3020,64 +3453,6 @@
           "error"
         ],
         "title": "QaStreamEvents",
-        "type": "object"
-      },
-      "QaAnswer": {
-        "additionalProperties": false,
-        "description": "保存下來的回答只有這一種形狀（ADR-0006 第 6 點）：成員的問答紀錄、展示問答、示範站的\n`qa.json` 都存它（存進資料表是 Story 5.3）。\n\n- `route`：這一題怎麼處理。回答到最後一個通過驗證的出處都沒有 → 記成 `not_found`。\n- `segments`：依序排列的文字段與出處段；只有 `answer` 有（其他路由不留模型寫的字）。\n- `dropped_citations`：拿掉幾個出處（沒通過驗證）。\n- `grounded`：有沒有依據（＝`route` 是 `answer`：至少一個通過驗證的出處）。\n- `provenance`：AI 標章的來歷；沒有呼叫模型（只檢索、沒有可以送的論文）時是 null。",
-        "properties": {
-          "route": {
-            "$ref": "#/components/schemas/QaRoute"
-          },
-          "segments": {
-            "items": {
-              "discriminator": {
-                "mapping": {
-                  "citation": "#/components/schemas/QaCitationSegment",
-                  "text": "#/components/schemas/QaTextSegment"
-                },
-                "propertyName": "kind"
-              },
-              "oneOf": [
-                {
-                  "$ref": "#/components/schemas/QaTextSegment"
-                },
-                {
-                  "$ref": "#/components/schemas/QaCitationSegment"
-                }
-              ]
-            },
-            "title": "Segments",
-            "type": "array"
-          },
-          "dropped_citations": {
-            "minimum": 0,
-            "title": "Dropped Citations",
-            "type": "integer"
-          },
-          "grounded": {
-            "title": "Grounded",
-            "type": "boolean"
-          },
-          "provenance": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Provenance"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "route",
-          "segments",
-          "dropped_citations",
-          "grounded",
-          "provenance"
-        ],
-        "title": "QaAnswer",
         "type": "object"
       }
     }

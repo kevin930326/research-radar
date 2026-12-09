@@ -759,8 +759,8 @@ def test_the_answer_reaches_the_browser_but_not_the_database_or_the_logs(
     assert qa_ledger(db)[0][3] == "end_turn"  # 正常收完：照供應商的用量
     # 對照：`tables_containing` 真的掃得到 `llm_call`（寫進去的 request ID 找得到）。
     assert "llm_call" in tables_containing(db, "req_fake_0001")
-    assert tables_containing(db, answer_canary) == []
-    assert tables_containing(db, question_canary) == []
+    assert tables_containing(db, answer_canary) == ["qa_log"]
+    assert tables_containing(db, question_canary) == ["qa_log"]
     assert answer_canary not in repr(logs)
     assert question_canary not in repr(logs)
     # 送出的出處（論文 ID）也不進日誌（NFR-15，審查 A19）。
@@ -1035,8 +1035,8 @@ def _framework_member(client: TestClient, database: Database, email: str, name: 
 def test_the_registered_qa_case_hides_my_private_paper_from_another_member(
     db: TestDatabase, database: Database, published: uuid.UUID
 ) -> None:
-    # 權限框架的換人測試只收 404 或 JSON 空清單，串流端點放不進去（ADR-0072、決定紀錄）；這裡用
-    # 框架的登記、送法與「打到登記的端點」核對，換成串流的判定：B 的串流沒有 A 的金絲雀、token、
+    # 權限框架的換人測試已經有串流的判定（`run_stream_cross_member_case`，ADR-0072）；這裡另外用
+    # 框架的登記、送法與「打到登記的端點」再核對一次：B 的串流沒有 A 的金絲雀、token、
     # 論文 ID，A 自己問（對照）出處是那篇私人論文。檢索用正式的設定與假的 provider（和登記的向量
     # 一致）。
     case = REGISTRY.cases[Endpoint("POST", QA_PATH)]

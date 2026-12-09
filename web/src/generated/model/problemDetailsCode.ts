@@ -18,6 +18,7 @@ export const ProblemDetailsCode = {
   not_authenticated: 'not_authenticated',
   not_found: 'not_found',
   origin_rejected: 'origin_rejected',
+  qa_daily_limit_reached: 'qa_daily_limit_reached',
   qa_not_configured: 'qa_not_configured',
   request_invalid: 'request_invalid',
   request_rejected: 'request_rejected',
