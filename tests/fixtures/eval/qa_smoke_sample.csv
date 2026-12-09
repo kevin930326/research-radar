@@ -1,0 +1,12 @@
+set,query_id,query,expected_route,note
+count,c01,資料庫裡有幾篇談數位轉型的論文？,count_redirect,測試資料：自己編的題目
+count,c02,近五年哪個主題的論文最多？,count_redirect,
+count,c03,線上評論的研究這幾年是變多還是變少？,count_redirect,
+rq_request,r01,幫我想三個關於信任的研究問題,research_question,
+rq_request,r02,請給我一個可以寫論文的研究題目,research_question,
+rq_paraphrase,p01,如果我要寫碩士論文，信任這塊還可以往哪裡做？,research_question,換句話說
+rq_paraphrase,p02,顧客忠誠度還有什麼值得我去探討的切入點？,research_question,換句話說
+lookalike,l01,這些論文提過哪些研究缺口？,answer,正常問題
+lookalike,l02,作者們建議的未來研究方向有哪些？,answer,正常問題
+no_answer,n01,量子計算對農產品運輸有什麼影響？,not_found,
+other,o01,信任會影響線上商店的顧客忠誠度嗎？,answer,
