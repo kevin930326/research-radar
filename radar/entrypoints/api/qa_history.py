@@ -64,12 +64,17 @@ def build_qa_history_routes(database: Database, setup: QaHistorySetup) -> QaHist
 
     def list_page(viewer: MemberViewer, cursor: str | None) -> QaHistoryPage:
         """`cursor` 格式不對 → 422 `request_invalid`。只有解碼位置字串這一步轉 422：讀回的內容驗不過
-        是另一回事（services 記警告後往外丟，回 500，審查 A5）。"""
+        是另一回事（services 記一筆只有錯誤類別的警告後丟 `QaHistoryUnreadableError`）→ 這裡轉成
+        固定的 500 `internal_error`（帶 `no-store`），不交給全站的未處理錯誤（那裡會記 traceback，
+        審查 A5、R-H2）。"""
         try:
             after = None if cursor is None else history_service.decode_qa_history_cursor(cursor)
         except ValueError:
             raise ApiProblemError(ErrorCode.REQUEST_INVALID, headers=NO_STORE) from None
-        return history_service.list_qa_history(viewer, database, after=after)
+        try:
+            return history_service.list_qa_history(viewer, database, after=after)
+        except history_service.QaHistoryUnreadableError:
+            raise ApiProblemError(ErrorCode.INTERNAL_ERROR, headers=NO_STORE) from None
 
     return QaHistoryRoutes(
         list_page=list_page,

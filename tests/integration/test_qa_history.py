@@ -15,19 +15,26 @@
 - 沒有 Anthropic 金鑰：問答 503，紀錄端點與 `/me/status` 照樣能用；沒組問答紀錄：五個端點 503。
 - `/me/status`：A 用掉的題數不影響 B 看到的剩餘題數；熔斷時 `qa_retrieval_only` 是真。
 - 日誌、稽核事件不帶問題、回答、論文 ID；讀回的 `answer` 不合格式 → 和不存在一樣 404。
+- 讀回的內容驗不過：清單是 500（`no-store`）、單筆是 404；正式日誌設定渲染出來的所有輸出（含
+  traceback）都沒有問題原文（審查 R-H2）。
 
 模型一律是假的；問題、回答、向量都是測試自己編的。同步用 `threading.Barrier`（有上限），不固定等。
 """
 
+import json
+import logging
 import threading
 import uuid
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from typing import Any
 
 import anyio
 import pytest
+import structlog
 from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
@@ -54,6 +61,7 @@ from radar.entrypoints.api.app import create_app
 from radar.entrypoints.api.auth import SESSION_COOKIE, build_auth_routes
 from radar.entrypoints.api.main import install_api_routes
 from radar.entrypoints.api.qa import build_qa_routes
+from radar.entrypoints.logging_config import configure_logging
 from radar.repo import qa_history as qa_history_repo
 from radar.repo.db import Database
 from radar.repo.qa_history import create_qa_log
@@ -940,6 +948,50 @@ def test_the_page_and_the_total_come_from_one_snapshot(
     assert logs_of(db) == []  # 真的在中間刪掉了
 
 
+@contextmanager
+def rendered_logs(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> Iterator[Callable[[], str]]:
+    """換上正式的日誌設定（`configure_logging`：JSON 寫到 stdout，traceback 由 `format_exc_info`
+    渲染），標準 logging 的紀錄另外也交給 `caplog`；離開時還原原本的設定。要在測試本體裡用（設定
+    當下的 `sys.stdout` 才是 `capsys` 擷取的那一個）。
+
+    給一個函式：到目前為止伺服器寫出的全部日誌文字（stdout、stderr、`caplog` 格式化後的紀錄，含
+    traceback）。不用 `capture_logs`：它只留事件欄位、不渲染 traceback（審查 R-H2）。
+    """
+    root = logging.getLogger()
+    saved_handlers, saved_level = list(root.handlers), root.level
+    saved_structlog = structlog.get_config()
+    capsys.readouterr()  # 之前的輸出不算
+    configure_logging()
+    root.addHandler(caplog.handler)
+    written: list[str] = []
+
+    def everything() -> str:
+        captured = capsys.readouterr()
+        written.extend((captured.out, captured.err))
+        return "".join(written) + caplog.text
+
+    try:
+        yield everything
+    finally:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+        for handler in saved_handlers:
+            root.addHandler(handler)
+        root.setLevel(saved_level)
+        structlog.configure(**saved_structlog)
+
+
+def json_records(output: str) -> list[dict[str, Any]]:
+    """`rendered_logs` 輸出裡 JSON 的那幾行（stdout 的日誌）。"""
+    records: list[dict[str, Any]] = []
+    for line in output.splitlines():
+        if line.startswith("{"):
+            records.append(json.loads(line))
+    return records
+
+
 def test_a_stored_summary_that_fails_validation_is_an_error_not_a_bad_cursor(
     db: TestDatabase,
     database: Database,
@@ -947,9 +999,13 @@ def test_a_stored_summary_that_fails_validation_is_an_error_not_a_bad_cursor(
     other: MemberViewer,
     tracked: list[uuid.UUID],
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # 審查 A5：讀回的清單驗不過（資料表的 CHECK 擋得住，這裡換掉 repo 的讀取來模擬）：不是 422
-    # `request_invalid`，是 500，記一筆只有錯誤類別的警告。
+    # `request_invalid`，是固定的 500，記一筆只有錯誤類別的警告。
+    # 審查 R-H2：pydantic 的驗證錯誤文字含 `input_value`（這裡就是帶金絲雀的問題）；伺服器寫出的
+    # 任何日誌（含全站錯誤處理的 traceback）都不能有它。
     canary = "canary-qa-history-list-6b3f"
 
     def broken(*_args: object, **_kwargs: object) -> Any:
@@ -958,19 +1014,75 @@ def test_a_stored_summary_that_fails_validation_is_an_error_not_a_bad_cursor(
     monkeypatch.setattr(qa_history_service, "list_qa_logs", broken)
     client_api = api(database, owner, other, qa_setup(replies()))
 
-    with capture_logs() as logs:
+    with rendered_logs(capsys, caplog) as output_so_far:
         response = call(client_api, "owner", "GET", HISTORY_PATH)
+        output = output_so_far()
 
-    assert (response.status_code, response.json()["code"]) == (500, "internal_error")
-    warned = [entry for entry in logs if entry.get("event") == "問答紀錄清單讀回的內容不合格式"]
+    assert (response.status_code, response.json()) == (
+        500,
+        {
+            "type": "about:blank",
+            "title": "Internal Server Error",
+            "status": 500,
+            "code": "internal_error",
+        },
+    )
+    assert canary not in response.text
+    assert canary not in output
+    assert response.headers["cache-control"] == "no-store"
+    warned = [
+        {key: record[key] for key in ("event", "error_type", "level")}
+        for record in json_records(output)
+        if record.get("event") == "問答紀錄清單讀回的內容不合格式"
+    ]
     assert warned == [
         {
             "event": "問答紀錄清單讀回的內容不合格式",
             "error_type": "ValidationError",
-            "log_level": "warning",
+            "level": "warning",
         }
     ]
-    assert canary not in repr(logs)
+    # services 丟出的錯誤本身也不接著驗證錯誤：就算哪天沒在 api 轉掉、交給全站錯誤處理記
+    # traceback（Starlette 的中介層會把 `__context__` 接回成 `__cause__`），也帶不出原始輸入。
+    with pytest.raises(qa_history_service.QaHistoryUnreadableError) as raised:
+        qa_history_service.list_qa_history(owner, database, after=None)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert canary not in str(raised.value)
+
+
+def test_a_corrupted_record_puts_nothing_of_it_into_any_log(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 審查 R-H2 的單筆讀取：驗不過的值本身就是金絲雀（會出現在 pydantic 訊息的 `input_value`），
+    # 問題原文也帶金絲雀。回 404、只記錯誤類別，渲染出來的日誌都沒有它（這一路不往外丟例外）。
+    canary = "canary-qa-history-entry-91c4"
+    (mine,) = put_logs(database, owner, tracked[0], 1, prefix=canary)
+    execute(
+        db,
+        "UPDATE qa_log SET answer = jsonb_set(answer, '{dropped_citations}', to_jsonb(%s::text))"
+        " WHERE id = %s",
+        canary,
+        mine,
+    )
+    client_api = api(database, owner, other, qa_setup(replies()))
+
+    with rendered_logs(capsys, caplog) as output_so_far:
+        response = call(client_api, "owner", "GET", f"{HISTORY_PATH}/{mine}")
+        output = output_so_far()
+
+    assert (response.status_code, response.json()["code"]) == (404, "not_found")
+    assert canary not in response.text
+    assert [record["error_type"] for record in json_records(output) if "error_type" in record] == [
+        "ValidationError"
+    ]
+    assert canary not in output
 
 
 def test_one_record_has_the_whole_answer(

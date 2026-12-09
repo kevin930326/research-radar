@@ -76,6 +76,15 @@ DELETE_ALL_QA_LOGS_ACTION = "delete_all_qa_logs"
 QA_LOG_TARGET = "qa_log"
 
 
+class QaHistoryUnreadableError(Exception):
+    """問答紀錄清單讀回的內容不合模型（api 回 500 `internal_error`）。
+
+    不帶 pydantic 的訊息、也不接著原本的例外（在 `except` 區塊外面丟，連 `__context__` 都沒有）：
+    驗證錯誤的文字含 `input_value`（可能是問題原文），一路帶上去會被寫進 traceback 的日誌（審查
+    R-H2）。
+    """
+
+
 @dataclass(frozen=True)
 class QaHistorySetup:
     """問答紀錄與題數要的設定（行程啟動時組好；services 不讀設定檔）：每天的上限
@@ -250,21 +259,37 @@ def list_qa_history(
 
     Raises:
         TypeError: `viewer` 不是 `MemberViewer`。
-        pydantic.ValidationError: 讀回的列不合模型（記警告後原樣丟出）。
+        QaHistoryUnreadableError: 讀回的列不合模型（記一筆只有錯誤類別的警告後丟出，沒有
+            `__cause__`、`__context__`）。
     """
     # 清單與總筆數從同一份快照讀（唯讀、REPEATABLE READ）：中間有別的請求刪紀錄時兩個數字仍對得上
     # （審查 C-M6）。讀回的列驗不過（資料表的 CHECK 擋得住的欄位，正常不會發生）：記一筆只有錯誤
-    # 類別的警告後往外丟（500），不當成 cursor 不對（審查 A5）。
-    try:
-        with database.read_only_snapshot_transaction() as connection:
-            items = list_qa_logs(viewer, connection, after=after, limit=QA_HISTORY_PAGE_SIZE + 1)
-            total = count_qa_logs(viewer, connection)
-    except ValidationError as error:
-        log.warning("問答紀錄清單讀回的內容不合格式", error_type=type(error).__name__)
-        raise
+    # 類別的警告，再丟一個不帶 pydantic 訊息的錯誤（api 回 500，不當成 cursor 不對，審查 A5）。
+    # 這個錯誤在 `except` 區塊**外面**才丟：連 `__context__` 都沒有。只寫 `from None` 不夠——它
+    # 留著 `__context__`，而 Starlette 的中介層（`BaseHTTPMiddleware.call_next`）會用
+    # `raise exc from exc.__cause__ or exc.__context__` 把它接回去，全站錯誤處理記 traceback 時就會
+    # 帶出含 `input_value`（可能是問題原文）的驗證訊息（審查 R-H2）。
+    read = _read_history_page(viewer, database, after=after)
+    if read is None:
+        raise QaHistoryUnreadableError
+    items, total = read
     page, more = items[:QA_HISTORY_PAGE_SIZE], len(items) > QA_HISTORY_PAGE_SIZE
     next_cursor = encode_qa_history_cursor(page[-1]) if more else None
     return QaHistoryPage(items=tuple(page), next_cursor=next_cursor, total=total)
+
+
+def _read_history_page(
+    viewer: MemberViewer, database: Database, *, after: tuple[dt.datetime, uuid.UUID] | None
+) -> tuple[list[QaHistoryItem], int] | None:
+    """一頁（多讀一筆，看有沒有下一頁）與總筆數；讀回的列驗不過：記一筆只有錯誤類別的警告、
+    回 None。"""
+    try:
+        with database.read_only_snapshot_transaction() as connection:
+            items = list_qa_logs(viewer, connection, after=after, limit=QA_HISTORY_PAGE_SIZE + 1)
+            return items, count_qa_logs(viewer, connection)
+    except ValidationError as error:
+        log.warning("問答紀錄清單讀回的內容不合格式", error_type=type(error).__name__)
+        return None
 
 
 def get_qa_history_entry(
