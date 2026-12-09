@@ -15,6 +15,7 @@
   traceback 會印出來。
 - 等待與次數的預設值和 `Settings` 的 `object_store_*` 一致；正式程式由 `bootstrap.py` 從設定傳入。
 - 讀不到的鍵丟 `ObjectNotFoundError`。
+- `delete`（Story 6.1）：刪一個不存在的鍵不算錯。
 - `put_stream`（備份檔，Story 3.18）邊讀邊分段上傳、不重試；讀串流時丟出的例外原樣往上丟，
   boto3 會放棄這次分段上傳，bucket 裡不留這個鍵。
 """
@@ -147,7 +148,7 @@ def is_retryable(error: Exception) -> bool:
 
 
 class S3ObjectStore:
-    """`put`／`get` 一個 bucket 裡的物件。"""
+    """`put`／`get`／`delete` 一個 bucket 裡的物件。"""
 
     def __init__(
         self,
@@ -219,6 +220,22 @@ class S3ObjectStore:
             if str(exc.response.get("Error", {}).get("Code", "")) in NOT_FOUND_ERROR_CODES:
                 raise ObjectNotFoundError(key) from None
             raise
+
+    def delete(self, key: str) -> None:
+        """刪掉這個鍵（`delete_object`，一個請求；可重試的錯誤照 `_with_retry` 重試）。
+
+        S3 與 R2 刪一個不存在的鍵本來就回成功；有的相容服務回「找不到」，這裡也當成功（刪不存在的
+        物件不算錯，ADR-0013「保存的 PDF」第 5 點）。
+
+        Raises:
+            ClientError: 不重試的錯誤回應（例如沒有權限），或可重試的錯誤回應次數用完。
+            ObjectStoreUnavailableError: 連線類的錯誤次數用完，或其他不重試的 botocore 錯誤。
+        """
+        try:
+            self._with_retry(lambda: self._client.delete_object(Bucket=self._bucket, Key=key))
+        except ClientError as exc:
+            if str(exc.response.get("Error", {}).get("Code", "")) not in NOT_FOUND_ERROR_CODES:
+                raise
 
     def _backoff(self, error: Exception) -> bool | float:
         """stamina 的退避判斷：不重試回 False；照一般退避回 True；照 `Retry-After` 回秒數。

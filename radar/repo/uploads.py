@@ -1,0 +1,513 @@
+"""上傳的三張表（`upload_batch`、`upload_item`、`pdf_file`）：表的定義與唯一的寫入者（Story 6.1、
+ADR-0013、ADR-0075、AD-4、AD-24）。
+
+- 三張表都有 NOT NULL 的 `owner_id`；讀取一律帶 `repo/visibility.visible_own_uploads` 的條件
+  （成員只讀得到自己的、系統全部、訪客沒有）。
+- `upload_item.owner_id` 一定等於它那一批的擁有者：複合外鍵（`batch_id`, `owner_id`）→
+  `upload_batch`（`id`, `owner_id`）。`pdf_file.owner_id` 一定等於它接手的那個項目的擁有者：複合外鍵
+  （`object_id`, `owner_id`）→ `upload_item`（`id`, `owner_id`）。
+- 改 `upload_item` 的狀態只經 `update_upload_item_status`：它自己呼叫
+  `domain/uploads.plan_transition`，不在轉換表裡的一步寫不進去。資料庫另外守住「放掉了不能
+  變回來」這幾條（遷移 0028 的 CHECK 與觸發器，清單在 ADR-0075）。
+- 「這個物件還有沒有人要」（`find_object_wanted`）與「算不算配額」（`count_upload_quota`）各只有
+  這一個查詢（ADR-0013「保存的 PDF」第 2、7、10 點）。
+- 應用程式角色對三張表都沒有 DELETE（遷移 0028 收回）：列只新增、改狀態或標成已刪除。
+- 寫入一律用 `text()` SQL；函式收呼叫端開好的交易連線，不 commit。
+"""
+
+import uuid
+from typing import Final
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Column,
+    Connection,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    RowMapping,
+    Table,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    text,
+)
+
+from radar.domain.uploads import (
+    COUNTED_STATUSES,
+    INITIAL_STATUS,
+    PENDING_STATUSES,
+    PdfAcquisition,
+    PdfFile,
+    PdfProcessing,
+    PdfVersion,
+    QuotaUsage,
+    UploadBatch,
+    UploadItem,
+    UploadItemState,
+    UploadStatus,
+    plan_transition,
+)
+from radar.domain.viewer import Viewer
+from radar.repo.models import Base
+from radar.repo.visibility import visible_own_uploads, visible_to_system_only
+
+# --- 表的定義（`alembic check` 拿來和資料庫比對；遷移 0028 建表） -----------------------------
+
+_STATUS_VALUES: Final = (
+    "'received', 'identifying', 'matched', 'duplicate', 'needs_confirm', 'needs_manual',"
+    " 'declined', 'mismatch_confirm', 'replace_confirm', 'over_quota', 'lookup_deferred',"
+    " 'failed', 'expired'"
+)
+_TERMINAL_VALUES: Final = "'matched', 'duplicate', 'declined', 'expired', 'over_quota'"
+
+upload_batch_table = Table(
+    "upload_batch",
+    Base.metadata,
+    Column("id", Uuid, primary_key=True, server_default=text("uuidv7()")),
+    Column("owner_id", Uuid, ForeignKey("member.id"), nullable=False),
+    Column("declared", Boolean, nullable=False),
+    Column("share_out_of_scope", Boolean, nullable=False, server_default=text("false")),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("results_seen_at", DateTime(timezone=True)),
+    # 複合外鍵的目標（`upload_item` 的擁有者一定等於這一批的擁有者）。
+    UniqueConstraint("id", "owner_id"),
+    # 自己的批次照時間列；也當 `owner_id` 外鍵的索引。
+    Index("ix_upload_batch_owner_id_created_at", "owner_id", "created_at"),
+    CheckConstraint("NOT (declared AND share_out_of_scope)", name="share_requires_undeclared"),
+)
+
+upload_item_table = Table(
+    "upload_item",
+    Base.metadata,
+    # ID 由 api 在開始收檔時產生（ADR-0013「傳到一半的檔案」第 1 點），預設值照全專案的規則。
+    Column("id", Uuid, primary_key=True, server_default=text("uuidv7()")),
+    Column("batch_id", Uuid, nullable=False),
+    Column("owner_id", Uuid, nullable=False),
+    Column("status", Text, nullable=False, server_default=text("'received'")),
+    Column("prior_status", Text),
+    Column("sha256", Text, nullable=False),
+    Column("size_bytes", BigInteger, nullable=False),
+    Column("original_filename", Text, nullable=False),
+    Column("doi", Text),
+    Column("title", Text),
+    Column("page_count", Integer),
+    Column("stored_at", DateTime(timezone=True)),
+    Column("released_at", DateTime(timezone=True)),
+    # 沒勾聲明的暫存檔刪掉的時間（ADR-0013「三道防線」第 1 道）。
+    Column("tmp_deleted_at", DateTime(timezone=True)),
+    # 最後一次變成 `failed` 或開始等確認取代的時間（保留期從這裡起算）。
+    Column("retention_started_at", DateTime(timezone=True)),
+    # 每次改狀態都更新（6.2 登記 sweep 用；`radar/domain/sweep.py` 開頭的條件要 NOT NULL）。
+    Column(
+        "status_changed_at", DateTime(timezone=True), nullable=False, server_default=text("now()")
+    ),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    ForeignKeyConstraint(["batch_id", "owner_id"], ["upload_batch.id", "upload_batch.owner_id"]),
+    # 複合外鍵的目標（`pdf_file` 的擁有者一定等於這個項目的擁有者）。
+    UniqueConstraint("id", "owner_id"),
+    # 外鍵的索引；也用來列出一批的項目。
+    Index("ix_upload_item_batch_id_owner_id", "batch_id", "owner_id"),
+    # 配額的查詢（一位成員、照狀態分群）。
+    Index("ix_upload_item_owner_id_status", "owner_id", "status"),
+    CheckConstraint(f"status IN ({_STATUS_VALUES})", name="status_values"),
+    CheckConstraint(
+        f"prior_status IS NULL OR prior_status IN ({_STATUS_VALUES})", name="prior_status_values"
+    ),
+    CheckConstraint("prior_status IS NULL OR prior_status <> status", name="prior_status_differs"),
+    CheckConstraint("prior_status IS NOT NULL OR status = 'received'", name="initial_status"),
+    CheckConstraint(
+        f"(released_at IS NOT NULL) = (status IN ({_TERMINAL_VALUES}))",
+        name="released_iff_terminal",
+    ),
+    CheckConstraint(
+        "status NOT IN ('failed', 'replace_confirm') OR retention_started_at IS NOT NULL",
+        name="retention_when_waiting",
+    ),
+    CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="sha256_format"),
+    CheckConstraint("size_bytes > 0", name="size_positive"),
+    CheckConstraint("length(original_filename) > 0", name="original_filename_not_empty"),
+    CheckConstraint("page_count IS NULL OR page_count > 0", name="page_count_positive"),
+)
+
+pdf_file_table = Table(
+    "pdf_file",
+    Base.metadata,
+    Column("id", Uuid, primary_key=True, server_default=text("uuidv7()")),
+    Column("owner_id", Uuid, nullable=False),
+    Column("paper_id", Uuid, ForeignKey("paper.id"), nullable=False, index=True),
+    # 物件編號：當初那個上傳項目的 ID（存放位置由它決定，一個物件只對一筆）。
+    Column("object_id", Uuid, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("size_bytes", BigInteger, nullable=False),
+    Column("original_filename", Text, nullable=False),
+    Column("page_count", Integer),
+    Column("uploaded_at", DateTime(timezone=True), nullable=False),
+    Column("acquisition", Text),
+    Column("license", Text),
+    Column("declared_at", DateTime(timezone=True), nullable=False),
+    Column("processing", Text, nullable=False, server_default=text("'store_only'")),
+    Column("version", Text, nullable=False, server_default=text("'unknown'")),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    # 檔案刪除後列要留著（AD-26 的例外）；填了不能清空（觸發器）。
+    Column("deleted_at", DateTime(timezone=True)),
+    ForeignKeyConstraint(["object_id", "owner_id"], ["upload_item.id", "upload_item.owner_id"]),
+    UniqueConstraint("object_id"),
+    # 外鍵（`object_id`, `owner_id`）的完整索引。
+    Index("ix_pdf_file_object_id_owner_id", "object_id", "owner_id"),
+    # 一位成員對一篇論文只有一份還沒刪的（ADR-0013「同一篇的第二份 PDF」第 7 點）。
+    Index(
+        "uq_pdf_file_owner_id_paper_id_live",
+        "owner_id",
+        "paper_id",
+        unique=True,
+        postgresql_where=text("deleted_at IS NULL"),
+    ),
+    CheckConstraint(
+        "acquisition IS NULL OR acquisition IN ('open_access', 'subscription', 'other')",
+        name="acquisition_values",
+    ),
+    CheckConstraint("processing IN ('store_only')", name="processing_values"),
+    CheckConstraint(
+        "version IN ('preprint', 'accepted', 'published', 'unknown')", name="version_values"
+    ),
+    CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="sha256_format"),
+    CheckConstraint("size_bytes > 0", name="size_positive"),
+    CheckConstraint("length(original_filename) > 0", name="original_filename_not_empty"),
+    CheckConstraint("page_count IS NULL OR page_count > 0", name="page_count_positive"),
+)
+
+# --- SQL ----------------------------------------------------------------------------------
+
+_BATCH_COLUMNS: Final = "id, owner_id, declared, share_out_of_scope, created_at, results_seen_at"
+_ITEM_COLUMNS: Final = (
+    "id, batch_id, owner_id, status, prior_status, sha256, size_bytes, original_filename, doi,"
+    " title, page_count, stored_at, released_at, tmp_deleted_at, retention_started_at,"
+    " status_changed_at, created_at"
+)
+_PDF_COLUMNS: Final = (
+    "id, owner_id, paper_id, object_id, sha256, size_bytes, original_filename, page_count,"
+    " uploaded_at, acquisition, license, declared_at, processing, version, created_at, deleted_at"
+)
+_STATE_COLUMNS: Final = "id, owner_id, status, prior_status, stored_at, released_at"
+_COUNTED: Final = tuple(sorted(status.value for status in COUNTED_STATUSES))
+_PENDING: Final = tuple(sorted(status.value for status in PENDING_STATUSES))
+
+
+def _batch(row: RowMapping) -> UploadBatch:
+    return UploadBatch(
+        id=row["id"],
+        owner_id=row["owner_id"],
+        declared=row["declared"],
+        share_out_of_scope=row["share_out_of_scope"],
+        created_at=row["created_at"],
+        results_seen_at=row["results_seen_at"],
+    )
+
+
+def _optional_status(value: str | None) -> UploadStatus | None:
+    return None if value is None else UploadStatus(value)
+
+
+def _item(row: RowMapping) -> UploadItem:
+    return UploadItem(
+        id=row["id"],
+        batch_id=row["batch_id"],
+        owner_id=row["owner_id"],
+        status=UploadStatus(row["status"]),
+        prior_status=_optional_status(row["prior_status"]),
+        sha256=row["sha256"],
+        size_bytes=row["size_bytes"],
+        original_filename=row["original_filename"],
+        doi=row["doi"],
+        title=row["title"],
+        page_count=row["page_count"],
+        stored_at=row["stored_at"],
+        released_at=row["released_at"],
+        tmp_deleted_at=row["tmp_deleted_at"],
+        retention_started_at=row["retention_started_at"],
+        status_changed_at=row["status_changed_at"],
+        created_at=row["created_at"],
+    )
+
+
+def _state(row: RowMapping, *, declared: bool) -> UploadItemState:
+    return UploadItemState(
+        id=row["id"],
+        owner_id=row["owner_id"],
+        declared=declared,
+        status=UploadStatus(row["status"]),
+        prior_status=_optional_status(row["prior_status"]),
+        stored_at=row["stored_at"],
+        released_at=row["released_at"],
+    )
+
+
+def _pdf_file(row: RowMapping) -> PdfFile:
+    acquisition = row["acquisition"]
+    return PdfFile(
+        id=row["id"],
+        owner_id=row["owner_id"],
+        paper_id=row["paper_id"],
+        object_id=row["object_id"],
+        sha256=row["sha256"],
+        size_bytes=row["size_bytes"],
+        original_filename=row["original_filename"],
+        page_count=row["page_count"],
+        uploaded_at=row["uploaded_at"],
+        acquisition=None if acquisition is None else PdfAcquisition(acquisition),
+        license=row["license"],
+        declared_at=row["declared_at"],
+        processing=PdfProcessing(row["processing"]),
+        version=PdfVersion(row["version"]),
+        created_at=row["created_at"],
+        deleted_at=row["deleted_at"],
+    )
+
+
+# --- 寫入 ---------------------------------------------------------------------------------
+
+
+def create_upload_batch(
+    connection: Connection, *, owner_id: uuid.UUID, declared: bool, share_out_of_scope: bool
+) -> UploadBatch:
+    """新增一批（`share_out_of_scope` 只有 `declared` 為假時可以為真，資料庫的 CHECK 擋）。
+    不 commit。"""
+    row = (
+        connection.execute(
+            text(
+                "INSERT INTO upload_batch (owner_id, declared, share_out_of_scope)"
+                f" VALUES (:owner_id, :declared, :share) RETURNING {_BATCH_COLUMNS}"
+            ),
+            {"owner_id": owner_id, "declared": declared, "share": share_out_of_scope},
+        )
+        .mappings()
+        .one()
+    )
+    return _batch(row)
+
+
+def create_upload_item(
+    connection: Connection,
+    *,
+    item_id: uuid.UUID,
+    batch_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    sha256: str,
+    size_bytes: int,
+    original_filename: str,
+) -> UploadItem:
+    """新增一個項目，狀態一律是 `received`（ADR-0013「傳到一半的檔案」第 2 點）。`item_id` 是 api
+    開始收檔時產生的那一個。`owner_id` 和批次的擁有者不同時被複合外鍵擋下。不 commit。"""
+    row = (
+        connection.execute(
+            text(
+                "INSERT INTO upload_item"
+                " (id, batch_id, owner_id, status, sha256, size_bytes, original_filename)"
+                " VALUES (:id, :batch_id, :owner_id, :status, :sha256, :size_bytes, :filename)"
+                f" RETURNING {_ITEM_COLUMNS}"
+            ),
+            {
+                "id": item_id,
+                "batch_id": batch_id,
+                "owner_id": owner_id,
+                "status": INITIAL_STATUS.value,
+                "sha256": sha256,
+                "size_bytes": size_bytes,
+                "filename": original_filename,
+            },
+        )
+        .mappings()
+        .one()
+    )
+    return _item(row)
+
+
+def update_upload_item_status(
+    connection: Connection, state: UploadItemState, target: UploadStatus
+) -> UploadItemState | None:
+    """把項目從 `state.status` 改成 `target`：**改 `upload_item` 狀態的唯一函式**。
+
+    先經 `plan_transition` 檢查（不在轉換表裡、已經放掉、聲明與保存的條件不符都丟例外，
+    什麼都不寫）；再一句 UPDATE 寫入：`status`、`prior_status`（改之前的值）、`status_changed_at`
+    （現在）、要放掉時
+    `released_at`、進 `failed`／`replace_confirm` 時 `retention_started_at`。
+
+    `state` 要是呼叫端在同一個交易裡鎖住重讀的值（`find_upload_item_state(..., lock=True)`）。UPDATE
+    另外比對狀態與 `released_at` 沒變；對不上（不該發生，鎖住時不會）回 None、什麼都沒寫。
+    不 commit。
+
+    Raises:
+        InvalidUploadTransitionError: 這一步不允許。
+    """
+    transition = plan_transition(state, target)
+    row = (
+        connection.execute(
+            text(
+                "UPDATE upload_item SET status = :target, prior_status = :current,"
+                " status_changed_at = clock_timestamp(),"
+                " released_at = CASE WHEN :release THEN clock_timestamp() ELSE released_at END,"
+                " retention_started_at = CASE WHEN :retention THEN clock_timestamp()"
+                " ELSE retention_started_at END"
+                " WHERE id = :id AND status = :current AND released_at IS NULL"
+                f" RETURNING {_STATE_COLUMNS}"
+            ),
+            {
+                "id": state.id,
+                "target": transition.target.value,
+                "current": transition.current.value,
+                "release": transition.release,
+                "retention": transition.start_retention,
+            },
+        )
+        .mappings()
+        .one_or_none()
+    )
+    return None if row is None else _state(row, declared=state.declared)
+
+
+# --- 讀取 ---------------------------------------------------------------------------------
+
+
+def find_upload_batch(
+    viewer: Viewer, connection: Connection, batch_id: uuid.UUID
+) -> UploadBatch | None:
+    """`viewer` 看得到的那一批；不存在或是別人的回 None。"""
+    visible = visible_own_uploads(viewer, alias="upload_batch")
+    row = (
+        connection.execute(
+            text(f"SELECT {_BATCH_COLUMNS} FROM upload_batch WHERE {visible} AND id = :id"),
+            {"id": batch_id},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    return None if row is None else _batch(row)
+
+
+def find_upload_item(
+    viewer: Viewer, connection: Connection, item_id: uuid.UUID
+) -> UploadItem | None:
+    """`viewer` 看得到的那一個項目；不存在或是別人的回 None。"""
+    visible = visible_own_uploads(viewer, alias="upload_item")
+    row = (
+        connection.execute(
+            text(f"SELECT {_ITEM_COLUMNS} FROM upload_item WHERE {visible} AND id = :id"),
+            {"id": item_id},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    return None if row is None else _item(row)
+
+
+def find_upload_item_state(
+    viewer: Viewer, connection: Connection, item_id: uuid.UUID, *, lock: bool
+) -> UploadItemState | None:
+    """狀態函式要看的值（含批次的 `declared`）；不存在或是別人的回 None。`lock` 為真時鎖住這一列
+    （`FOR UPDATE OF upload_item`，交易結束才放），給接著呼叫 `update_upload_item_status` 用。"""
+    visible = visible_own_uploads(viewer, alias="upload_item")
+    columns = ", ".join(f"upload_item.{name.strip()}" for name in _STATE_COLUMNS.split(","))
+    suffix = " FOR UPDATE OF upload_item" if lock else ""
+    row = (
+        connection.execute(
+            text(
+                f"SELECT {columns}, upload_batch.declared FROM upload_item"
+                " JOIN upload_batch ON upload_batch.id = upload_item.batch_id"
+                f" WHERE {visible} AND upload_item.id = :id{suffix}"
+            ),
+            {"id": item_id},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    return None if row is None else _state(row, declared=row["declared"])
+
+
+def find_pdf_file(viewer: Viewer, connection: Connection, pdf_file_id: uuid.UUID) -> PdfFile | None:
+    """`viewer` 看得到的那一筆 `pdf_file`（含已刪除的；呼叫端看 `deleted_at`）；不存在或是別人的回
+    None（AD-4：只給擁有者）。"""
+    visible = visible_own_uploads(viewer, alias="pdf_file")
+    row = (
+        connection.execute(
+            text(f"SELECT {_PDF_COLUMNS} FROM pdf_file WHERE {visible} AND id = :id"),
+            {"id": pdf_file_id},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    return None if row is None else _pdf_file(row)
+
+
+def find_object_wanted(viewer: Viewer, connection: Connection, object_id: uuid.UUID) -> bool:
+    """「這個物件還有沒有人要」的唯一定義（ADR-0013「保存的 PDF」第 2 點）：
+
+    - 那個 `upload_item` 存在而且還沒放掉（`released_at` 是空的；**不看 `stored_at`**：紀錄先寫、
+      才開始搬，搬到一半的也算），或
+    - 有還沒刪的 `pdf_file`，物件編號是它。
+
+    只給 `SystemViewer`（放掉 PDF 與補刪是系統的事，要看到每一位成員的紀錄）。
+
+    Raises:
+        TypeError: `viewer` 不是 `SystemViewer`。
+    """
+    system_only = visible_to_system_only(viewer)
+    wanted: bool = connection.execute(
+        text(
+            f"SELECT {system_only} AND ("
+            " EXISTS (SELECT 1 FROM upload_item"
+            " WHERE upload_item.id = :object_id AND upload_item.released_at IS NULL)"
+            " OR EXISTS (SELECT 1 FROM pdf_file"
+            " WHERE pdf_file.object_id = :object_id AND pdf_file.deleted_at IS NULL))"
+        ),
+        {"object_id": object_id},
+    ).scalar_one()
+    return wanted
+
+
+def count_upload_quota(
+    viewer: Viewer, connection: Connection, *, owner_id: uuid.UUID
+) -> QuotaUsage:
+    """`owner_id` 的配額用量（位元組）：「算不算配額」的唯一定義（ADR-0013「保存的 PDF」第 7 點）。
+
+    - 已經算進配額的＝還沒刪的 `pdf_file` ＋ 停在 `needs_manual`／`mismatch_confirm`／`failed`
+      的項目。
+    - 收進來還沒算的＝停在 `received`／`identifying`／`needs_confirm`／`lookup_deferred`／
+      `replace_confirm` 的項目。
+    - 項目只算勾了聲明的批次、還沒放掉的。一個物件只算一次：項目交給 `pdf_file` 之後（`matched`、
+      已放掉）只算 `pdf_file`；萬一有 `pdf_file` 指著一個還在這兩群的項目，那個項目不算。
+
+    `viewer` 看不到的列不算（成員查別人的會得到 0）。
+    """
+    item_visible = visible_own_uploads(viewer, alias="upload_item")
+    pdf_visible = visible_own_uploads(viewer, alias="pdf_file")
+    row = (
+        connection.execute(
+            text(
+                "WITH items AS ("
+                " SELECT upload_item.status, upload_item.size_bytes FROM upload_item"
+                " JOIN upload_batch ON upload_batch.id = upload_item.batch_id"
+                f" WHERE {item_visible} AND upload_item.owner_id = :owner_id"
+                " AND upload_batch.declared AND upload_item.released_at IS NULL"
+                " AND NOT EXISTS (SELECT 1 FROM pdf_file AS handed"
+                " WHERE handed.object_id = upload_item.id)"
+                ")"
+                " SELECT"
+                " COALESCE((SELECT sum(pdf_file.size_bytes) FROM pdf_file"
+                f" WHERE {pdf_visible} AND pdf_file.owner_id = :owner_id"
+                " AND pdf_file.deleted_at IS NULL), 0)"
+                " + COALESCE((SELECT sum(size_bytes) FROM items"
+                " WHERE status = ANY (:counted)), 0) AS counted,"
+                " COALESCE((SELECT sum(size_bytes) FROM items"
+                " WHERE status = ANY (:pending)), 0) AS pending"
+            ),
+            {"owner_id": owner_id, "counted": list(_COUNTED), "pending": list(_PENDING)},
+        )
+        .mappings()
+        .one()
+    )
+    return QuotaUsage(counted=int(row["counted"]), pending=int(row["pending"]))

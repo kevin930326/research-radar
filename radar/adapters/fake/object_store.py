@@ -1,4 +1,4 @@
-"""`ObjectStore` 的替身：放在記憶體的 dict，記下每次 put。"""
+"""`ObjectStore` 的替身：放在記憶體的 dict，記下每次 put 與 delete。"""
 
 from dataclasses import dataclass, field
 from io import Reader
@@ -18,6 +18,7 @@ class FakeObjectStore:
     objects: dict[str, bytes] = field(default_factory=dict)
     content_types: dict[str, str] = field(default_factory=dict)
     puts: list[FakePut] = field(default_factory=list)
+    deletes: list[str] = field(default_factory=list)
 
     def put(self, key: str, data: bytes, *, content_type: str) -> None:
         self.puts.append(FakePut(key, data, content_type))
@@ -36,3 +37,9 @@ class FakeObjectStore:
             return self.objects[key]
         except KeyError:
             raise ObjectNotFoundError(key) from None
+
+    def delete(self, key: str) -> None:
+        """刪掉這個鍵；沒有這個鍵不算錯（和真的物件儲存一樣）。"""
+        self.deletes.append(key)
+        self.objects.pop(key, None)
+        self.content_types.pop(key, None)

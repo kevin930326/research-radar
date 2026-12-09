@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationInfo, fi
 from radar.domain.backup import check_age_recipient
 from radar.domain.jobs import WORKER_HEARTBEAT_SECONDS
 from radar.domain.policy import CloudPolicy
+from radar.domain.storage_keys import check_object_prefix
 from radar.domain.weekly_run import DEFAULT_MAX_FAILURES
 
 DATABASE_URL_SCHEMES = frozenset({"postgresql", "postgresql+psycopg"})
@@ -142,6 +143,10 @@ class Settings(BaseModel):
     object_store_retry_wait_max: float = Field(default=5.0, gt=0, le=300)
     object_store_retry_wait_jitter: float = Field(default=0.5, ge=0, le=60)
     object_store_retry_after_max: int = Field(default=30, ge=0, le=600)
+    # 物件儲存的前綴（Story 6.1、ADR-0075）：上傳的 PDF 的 `tmp/`、`pdf/` 前面接它。
+    # 正式與試用是空的，量測環境是 `bench/`（Story 6.3）；只收空字串或一段小寫英數與連字號
+    # 加結尾斜線。
+    object_store_prefix: str = ""
     # 送雲端的放行（AD-9、ADR-0029）：付費全文與上傳的 PDF 內容可不可以送 Anthropic／Cloudflare。
     # 預設關；圖書館回覆允許時只改這個設定，不改程式。
     paywalled_fulltext_llm: bool = False
@@ -239,6 +244,11 @@ class Settings(BaseModel):
                     " RADAR_ANTHROPIC_RETRY_AFTER_MAX 取大的；還在跑的呼叫會被誤判逾時）"
                 )
         return value
+
+    @field_validator("object_store_prefix")
+    @classmethod
+    def _check_object_store_prefix(cls, value: str) -> str:
+        return check_object_prefix(value)
 
     @field_validator("object_store_endpoint_url")
     @classmethod

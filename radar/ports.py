@@ -189,3 +189,10 @@ class ObjectStore(Protocol):
             ObjectNotFoundError: 沒有這個鍵。
         """
         ...
+
+    def delete(self, key: str) -> None:
+        """刪掉這個鍵（Story 6.1）。沒有這個鍵不算錯（可以重送）。
+
+        只給 `services/uploads.release_stored_pdf` 用（架構測試）。
+        """
+        ...
