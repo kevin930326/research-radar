@@ -42,6 +42,7 @@ from typing import Any
 import pytest
 from typer.testing import Result
 
+import radar.domain.qa_smoke as qa_smoke_domain
 import radar.entrypoints.cli.evaluation as cli_evaluation
 import radar.services.llm_gateway as llm_gateway
 import radar.services.qa_smoke as qa_smoke_service
@@ -975,7 +976,7 @@ def test_an_error_while_tallying_one_question_keeps_the_finished_ones(
 ) -> None:
     # 審查 R5-H2：整理第 3 題（p02）的結果（smoke_outcome）時丟錯（訊息帶金絲雀）——當成非預期的錯
     # 停在 p02，之前跑完的 r01、p01 照印、要人工看照列，例外訊息不印。
-    real = qa_smoke_service.smoke_outcome
+    real = qa_smoke_domain.smoke_outcome
 
     def tally(question: Any, result: Any) -> Any:
         if question.query_id == "p02":
