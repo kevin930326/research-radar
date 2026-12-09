@@ -1067,6 +1067,15 @@ def press_ctrl_c() -> None:
     os.kill(os.getpid(), signal.SIGINT)
 
 
+@pytest.fixture
+def default_sigint() -> Any:
+    """這幾條測試開始時 SIGINT 是 Python 預設的處理（跑測試的行程可能繼承了「忽略」），結束後換回
+    原本的。"""
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, before)
+
+
 class CtrlCOnCall:
     """第 `at` 次呼叫模型時（正在等這一題的問答）按 Ctrl+C。"""
 
@@ -1102,6 +1111,7 @@ class LogThatInterrupts:
 
 
 def test_a_real_ctrl_c_while_waiting_for_an_answer_stops_at_that_question(
+    default_sigint: None,
     db: TestDatabase,
     database: Database,
     env: Path,
@@ -1127,6 +1137,7 @@ def test_a_real_ctrl_c_while_waiting_for_an_answer_stops_at_that_question(
 
 
 def test_a_ctrl_c_between_questions_skips_the_next_one_and_keeps_the_finished_ones(
+    default_sigint: None,
     db: TestDatabase,
     database: Database,
     env: Path,
@@ -1159,6 +1170,7 @@ def test_a_ctrl_c_between_questions_skips_the_next_one_and_keeps_the_finished_on
 
 
 def test_a_ctrl_c_while_wrapping_up_keeps_the_stop_reason_that_was_already_set(
+    default_sigint: None,
     db: TestDatabase,
     database: Database,
     env: Path,
@@ -1194,6 +1206,7 @@ def test_a_ctrl_c_while_wrapping_up_keeps_the_stop_reason_that_was_already_set(
 
 @pytest.mark.parametrize("raise_it", [False, True], ids=["ctrl-c", "raised-directly"])
 def test_a_ctrl_c_after_the_last_question_still_prints_the_whole_report(
+    default_sigint: None,
     db: TestDatabase,
     database: Database,
     env: Path,
@@ -1224,6 +1237,7 @@ def test_a_ctrl_c_after_the_last_question_still_prints_the_whole_report(
 
 
 def test_a_ctrl_c_while_printing_the_report_waits_until_it_is_printed(
+    default_sigint: None,
     db: TestDatabase,
     database: Database,
     env: Path,
@@ -1253,6 +1267,7 @@ def test_a_ctrl_c_while_printing_the_report_waits_until_it_is_printed(
 
 
 def test_a_ctrl_c_before_the_first_question_ends_the_command_as_before(
+    default_sigint: None,
     db: TestDatabase,
     database: Database,
     env: Path,
@@ -1279,3 +1294,29 @@ def test_a_ctrl_c_before_the_first_question_ends_the_command_as_before(
     assert "要人工看" not in result.output
     assert llm.requests == []
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler  # 指令結束後換回原本的
+
+
+def test_an_ignored_ctrl_c_stays_ignored(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 執行的行程原本就忽略 Ctrl+C（SIG_IGN）：指令不換掉它，跑的途中送 SIGINT 也照樣被忽略。
+    before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        inner = FakeLlmProvider([fake_completion(text) for text in MANUAL_REPLIES.values()])
+        fake_providers(monkeypatch, CtrlCOnCall(inner, 3))
+
+        result = smoke("--member", str(owner.member_id), input=manual_data())
+
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGINT, before)
+    assert result.exit_code == 0, result.output
+    lines = report(result.output)
+    assert lines[1] == "問答冒煙題：題目檔 4 題，跑了 4 題"
+    assert MANUAL_REVIEW_LINE in lines
+    assert len(inner.requests) == 4

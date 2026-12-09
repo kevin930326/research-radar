@@ -486,8 +486,12 @@ def _smoke_interrupts(progress: SmokeProgress) -> Iterator[None]:
     """冒煙題的 Ctrl+C（審查 R6-H1、R6-M1）：第一題開始之前、或正在等某一題的問答時，照原本的
     做法丟 `KeyboardInterrupt`（還沒跑就照 Typer 原本的處理結束；跑到一半就停在那一題）；其他時候
     （兩題之間、收尾、關閉連線、印報告）只記下來，下一題不跑，報告印完才以退出碼 1 結束。只在主
-    執行緒換（Python 只准主執行緒設訊號處理），離開時換回原本的處理。"""
-    if threading.current_thread() is not threading.main_thread():
+    執行緒換（Python 只准主執行緒設訊號處理），離開時換回原本的處理；原本就設成忽略 Ctrl+C
+    （SIG_IGN）時不換，照樣忽略。"""
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+    ):
         yield
         return
 
