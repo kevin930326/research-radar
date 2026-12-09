@@ -39,6 +39,7 @@ from http import HTTPStatus
 from pathlib import Path
 from types import CodeType
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import quote
 
 from fastapi import FastAPI
@@ -699,8 +700,8 @@ STREAM_FIXED_HEADERS: Mapping[str, str] = {
     "x-accel-buffering": "no",
 }
 _STREAM_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
-# 沒帶 request ID 時伺服器產生的格式（`app.py` 的 `resolve_request_id`：`uuid.uuid4().hex`）。
-_GENERATED_REQUEST_ID = re.compile(r"[0-9a-f]{32}")
+# 沒帶 request ID 時伺服器產生 ID 的模組（`resolve_request_id` 用的是這個模組裡的 `uuid`）。
+_REQUEST_ID_MODULE = "radar.entrypoints.api.app"
 _STREAM_EVENT_MODELS: Mapping[str, type[BaseModel]] = {
     name: model for model, name in QA_EVENT_NAMES.items()
 }
@@ -859,21 +860,26 @@ def run_stream_cross_member_case(case: EndpointCase, ctx: PermissionContext) -> 
     assert other.response.headers.get(REQUEST_ID_HEADER) == request_id, (
         f"回應的 {REQUEST_ID_HEADER} 不是送出去的那一個"
     )
-    # 再送一次、不帶 request ID：伺服器自己產生的要是它的格式（`uuid4().hex`，32 個小寫十六進位），
-    # 不能是別的值（例如 A 的筆數，Codex 第七次複查）。
-    bare = ctx.send(ctx.other, case.endpoint, request)
+    # 再送一次、不帶 request ID：只在 `app.py` 裡把 ID 產生器換成回已知值，回應要剛好是它
+    # （格式合格、值卻夾帶 A 的筆數也擋得住，Codex 第七、八次複查）。
+    expected_id = uuid.uuid4().hex
+    with patch(f"{_REQUEST_ID_MODULE}.uuid") as fake_uuid:
+        fake_uuid.uuid4.return_value.hex = expected_id
+        bare = ctx.send(ctx.other, case.endpoint, request)
     assert_reached(bare, case.endpoint, "成員 B（不帶 request ID）")
     assert_stream_hidden_from_other_member(bare.response)
-    generated = bare.response.headers.get(REQUEST_ID_HEADER, "")
-    assert _GENERATED_REQUEST_ID.fullmatch(generated), (
-        f"伺服器自己產生的 {REQUEST_ID_HEADER} 不是 uuid4().hex 的格式：{generated!r}"
+    assert bare.response.headers.get(REQUEST_ID_HEADER) == expected_id, (
+        f"不帶 {REQUEST_ID_HEADER} 時，回應的不是伺服器產生的那一個"
     )
     owner = ctx.send(ctx.owner, case.endpoint, request)
     assert_reached(owner, case.endpoint, "對照（成員 A）")
     cited = assert_stream_visible_to_owner(owner.response)
     labels = {CANARY: "金絲雀", ctx.owner.token: "成員 A 的 session token"}
     labels |= {paper_id: f"成員 A 的論文 ID {paper_id}" for paper_id in cited}
-    leaked = secrets_found(response_texts(other.response), labels)
+    # B 的兩次回應（帶 ID、不帶 ID）都要掃（Codex 第八次複查）。
+    leaked = secrets_found(
+        [*response_texts(other.response), *response_texts(bare.response)], labels
+    )
     assert leaked == [], f"成員 B 的串流出現了：{'、'.join(labels[s] for s in leaked)}"
 
 
