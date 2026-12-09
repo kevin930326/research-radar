@@ -8,7 +8,7 @@ prompt 的內容全部是測試自己編的（不是正式的 prompt）。登記
 
 import threading
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -38,6 +38,7 @@ from radar.domain.llm import (
     LlmBatchStatus,
     LlmRequest,
     LlmResult,
+    LlmStreamEvent,
     frozen_schema_json,
 )
 from radar.domain.papers import PaperOrigin, ParsedPaper
@@ -344,6 +345,19 @@ class GatedProvider:
         if self.before_reply is not None:
             self.before_reply()
         return self.inner.complete(request)
+
+    def stream_complete(self, request: LlmRequest) -> Generator[LlmStreamEvent]:
+        """`LlmProvider` 的串流（Story 5.2）：和 `complete` 同一道閘門（通知 `entered`、等
+        `release`、叫 `before_reply`），再交給包著的替身（審查 A17）。開始取第一個事件時才經過閘門
+        （請求真的送出的那一刻）。"""
+        with self._lock:
+            self.calls += 1
+        self.entered.set()
+        if not self.release.wait(self.timeout):
+            raise AssertionError("GatedProvider 等不到 release")
+        if self.before_reply is not None:
+            self.before_reply()
+        yield from self.inner.stream_complete(request)
 
     def submit_batch(self, requests: Sequence[LlmBatchRequest]) -> str:
         """`LlmProvider` 的 Batch 送出（Story 2.9）：直接交給包著的替身，不經閘門。"""

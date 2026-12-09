@@ -86,6 +86,9 @@ class Settings(BaseModel):
     api_port: int = Field(default=8000, ge=1, le=65535)
     # 收到 SIGTERM 後等手上的請求做完的上限（秒）；compose 的 stop_grace_period 要比它長。
     api_shutdown_graceful_timeout: int = Field(default=10, ge=1, le=300)
+    # 問答（Story 5.2、ADR-0072）同時最多幾條串流；再多的回 429。每條串流占一條工作執行緒與一條
+    # 對 Anthropic 的連線（不占資料庫連線：只在檢索、記帳時短暫借用）。
+    qa_max_concurrent_streams: int = Field(default=4, ge=1, le=16)
     # worker 收到 SIGTERM 後等手上的工作做完的上限（秒）；compose 的 stop_grace_period 要比它長。
     worker_shutdown_graceful_timeout: int = Field(default=30, ge=1, le=600)
     # worker 同時跑幾個工作（ADR-0019）；pdf 佇列另有同一把鎖，同時只跑一個。

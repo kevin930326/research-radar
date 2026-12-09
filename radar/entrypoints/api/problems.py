@@ -48,6 +48,9 @@ PROBLEM_STATUS: Final[Mapping[ErrorCode, HTTPStatus]] = MappingProxyType(
         # 503；分得出是哪一種的是 `code`。不降級成只用關鍵字。
         ErrorCode.SEARCH_QUOTA_EXHAUSTED: HTTPStatus.SERVICE_UNAVAILABLE,
         ErrorCode.SEARCH_EMBEDDING_UNAVAILABLE: HTTPStatus.SERVICE_UNAVAILABLE,
+        # 問答（`POST /api/v1/qa`，Story 5.2、ADR-0072）：api 沒有 Anthropic 金鑰，問答做不到。和
+        # 搜尋的兩種一樣是「伺服器這邊做不到」，503。
+        ErrorCode.QA_NOT_CONFIGURED: HTTPStatus.SERVICE_UNAVAILABLE,
     }
 )
 
@@ -75,6 +78,7 @@ ProblemCode = Literal[
     "not_authenticated",
     "not_found",
     "origin_rejected",
+    "qa_not_configured",
     "request_invalid",
     "request_rejected",
     "search_embedding_unavailable",

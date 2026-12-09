@@ -16,10 +16,25 @@
   模擬斷線）；每次下載都從頭回整份。沒準備的 ID：查狀態丟 404 的 `LlmConfigurationError`、下載丟
   `FakeRepliesExhaustedError`。查過的 ID 記在 `retrieved`、下載過的記在 `downloaded`。
   `fake_batch_status(...)` 產生一個狀態。假的狀態與結果都不是真的錄的，形狀照官方文件。
+- `stream_complete`（Story 5.2、ADR-0072）：吃**同一種**排好的回覆（所以 `complete` 的測試不用
+  改）。`Completion` 的文字照 `stream_chunk_size` 個字元一段切開，依序送 `LlmStreamOpened` →
+  `LlmStreamStarted` → `LlmStreamText`… → `LlmStreamFinished`（結尾照 `interpret_completion` 判讀，
+  拒答、截斷照樣在結尾丟，帶 `Completion` 的用量）；`LlmError` 在第一個事件之前丟（模擬連不上）。
+  不送 `LlmStreamUsage`（中途的累計用量由 Anthropic adapter 的測試與閘門的假 HTTP 測試守）。
+  測試可以指定：
+  - `stream_chunk_size`：每段幾個字元（建構時給，之後也可以改屬性）；
+  - `stream_error_after`：`(段數, 錯誤)`，下一次串流送完這麼多段後丟這個錯誤（模擬中途斷線、
+    供應商送錯誤事件），用過就清掉；
+  - `on_stream_chunk`：每送出一段之前在取字的執行緒裡呼叫（帶目前總段數），讓測試用事件同步。
+  `streamed_chunks` 是所有串流一共被要了幾段文字；`streams_stopped_early` 是幾條串流沒送到
+  `LlmStreamFinished` 就結束（呼叫端 `close()`、`stream_error_after` 丟錯、結尾判讀丟錯都算）。
+- `fake_stream_of(result)`：把一個已判讀的 `LlmResult` 切成串流事件（給只有 `complete` 的測試
+  替身補 `stream_complete` 用）。
 """
 
 from collections import deque
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -35,6 +50,11 @@ from radar.domain.llm import (
     LlmError,
     LlmRequest,
     LlmResult,
+    LlmStreamEvent,
+    LlmStreamFinished,
+    LlmStreamOpened,
+    LlmStreamStarted,
+    LlmStreamText,
     LlmUsage,
     interpret_completion,
     snapshot_llm_batch_request,
@@ -42,6 +62,7 @@ from radar.domain.llm import (
 )
 
 FAKE_MODEL = "claude-haiku-5-5"
+FAKE_STREAM_CHUNK_SIZE = 8
 _DAY = timedelta(hours=24)
 _HOUR = timedelta(hours=1)
 
@@ -84,6 +105,36 @@ def fake_completion(
     )
 
 
+def _pieces(text: str, size: int) -> list[str]:
+    if size < 1:
+        raise ValueError("stream_chunk_size 至少是 1")
+    return [text[start : start + size] for start in range(0, len(text), size)]
+
+
+def _started(
+    response_id: str, request_id: str | None, model: str, usage: LlmUsage
+) -> LlmStreamStarted:
+    # 開始時的輸出 token 只是個小數字（照供應商 `message_start` 的樣子）；輸入是確切的。
+    return LlmStreamStarted(
+        response_id=response_id,
+        request_id=request_id,
+        model=model,
+        usage=replace(usage, output_tokens=min(usage.output_tokens, 1)),
+    )
+
+
+def fake_stream_of(
+    result: LlmResult, *, chunk_size: int = FAKE_STREAM_CHUNK_SIZE
+) -> Generator[LlmStreamEvent]:
+    """把一個已判讀的 `LlmResult` 切成串流事件（連線開好 → 開始 → 每 `chunk_size` 個字元一段 →
+    結束）。"""
+    yield LlmStreamOpened(result.request_id)
+    yield _started(result.response_id, result.request_id, result.model, result.usage)
+    for piece in _pieces(result.text, chunk_size):
+        yield LlmStreamText(piece)
+    yield LlmStreamFinished(replace(result, raw=None))
+
+
 def fake_batch_status(
     provider_batch_id: str,
     processing_status: BatchProcessingStatus = BatchProcessingStatus.ENDED,
@@ -117,8 +168,14 @@ class FakeLlmProvider:
         replies: Iterable[Completion | LlmError] = (),
         *,
         batch_replies: Iterable[str | BaseException] = (),
+        stream_chunk_size: int = FAKE_STREAM_CHUNK_SIZE,
     ) -> None:
         self._replies: deque[Completion | LlmError] = deque(replies)
+        self.stream_chunk_size = stream_chunk_size
+        self.stream_error_after: tuple[int, LlmError] | None = None
+        self.on_stream_chunk: Callable[[int], None] | None = None
+        self.streamed_chunks = 0
+        self.streams_stopped_early = 0
         self.requests: list[LlmRequest] = []
         self._batch_replies: deque[str | BaseException] = deque(batch_replies)
         self.batch_requests: list[tuple[LlmBatchRequest, ...]] = []
@@ -194,3 +251,35 @@ class FakeLlmProvider:
         if isinstance(reply, LlmError):
             raise reply
         return interpret_completion(checked, reply)
+
+    def stream_complete(self, request: LlmRequest) -> Generator[LlmStreamEvent]:
+        checked = snapshot_llm_request(request)
+        self.requests.append(checked)
+        if not self._replies:
+            raise FakeRepliesExhaustedError(
+                f"FakeLlmProvider 沒有準備好的回覆（這是第 {len(self.requests)} 次呼叫）"
+            )
+        reply = self._replies.popleft()
+        if isinstance(reply, LlmError):
+            raise reply
+        failure, self.stream_error_after = self.stream_error_after, None
+        text = "".join(block.text or "" for block in reply.blocks if block.type == "text")
+        finished = False
+        try:
+            yield LlmStreamOpened(reply.request_id)
+            yield _started(reply.response_id, reply.request_id, reply.model, reply.usage)
+            for index, piece in enumerate(_pieces(text, self.stream_chunk_size)):
+                if failure is not None and index == failure[0]:
+                    raise failure[1]
+                self.streamed_chunks += 1
+                if self.on_stream_chunk is not None:
+                    self.on_stream_chunk(self.streamed_chunks)
+                yield LlmStreamText(piece)
+            if failure is not None:
+                raise failure[1]
+            result = interpret_completion(checked, reply)
+            finished = True
+            yield LlmStreamFinished(replace(result, raw=None))
+        finally:
+            if not finished:
+                self.streams_stopped_early += 1
