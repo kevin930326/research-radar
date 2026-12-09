@@ -1044,9 +1044,10 @@ export const getCubeUrl = () => {
 }
 
 /**
- * 計數方塊：每本追蹤期刊每一年算數的論文篇數（`total`）與其中有摘要的篇數
- * （`with_abstract`），加上規則用到的設定值（`params`）與目前已發佈的快照（還沒有是 null）。
- * 只有計數，比例由前端算。沒登入 401。
+ * 計數方塊：每本追蹤期刊每一年算數的論文篇數（`total`）、其中有摘要的篇數
+ * （`with_abstract`）、還沒分類的篇數（`pending_classification`）、每個主題（`topic`）、
+ * 每兩個主題的組合（`topic_pair`）、每個方法（`method`）的篇數，加上規則用到的設定值
+ * （`params`）與目前已發佈的快照（還沒有是 null）。只有計數，比例由前端算。沒登入 401。
  * @summary Cube
  */
 export const cube = async ( options?: RequestInit): Promise<cubeResponse> => {

@@ -34,6 +34,7 @@ CRONTAB = ROOT / "deploy" / "crontab"
 ENQUEUE_COMMAND = re.compile(
     r"docker compose --project-directory /opt/research-radar exec -T worker"
     r" radar enqueue (?P<schedule>[a-z][a-z0-9-]*)"
+    r" 2>&1 \| logger -t radar-cron"
 )
 CRON_FIELD = r"[0-9*/,-]+"
 CRON_LINE = re.compile(rf"(?P<when>(?:{CRON_FIELD}\s+){{4}}{CRON_FIELD})\s+(?P<command>.+)")
@@ -184,7 +185,7 @@ def test_weekly_update_runs_once_a_week() -> None:
     lines = [
         line
         for line in CRONTAB.read_text(encoding="utf-8").splitlines()
-        if line.endswith(" radar enqueue weekly-update")
+        if line.endswith(" radar enqueue weekly-update 2>&1 | logger -t radar-cron")
     ]
     assert len(lines) == 1
     match = CRON_LINE.fullmatch(lines[0].strip())
@@ -201,7 +202,9 @@ def test_weekly_update_runs_once_a_week() -> None:
 
 def test_sweep_runs_every_15_minutes() -> None:
     lines = [
-        line for line in CRONTAB.read_text(encoding="utf-8").splitlines() if line.endswith(" sweep")
+        line
+        for line in CRONTAB.read_text(encoding="utf-8").splitlines()
+        if line.endswith(" sweep 2>&1 | logger -t radar-cron")
     ]
     assert len(lines) == 1
     assert lines[0].startswith("*/15 * * * * ")

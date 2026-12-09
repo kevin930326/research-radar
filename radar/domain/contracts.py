@@ -878,8 +878,10 @@ def build_trend_params(trend: TrendConfig, journals: JournalsConfig) -> TrendPar
 class CubeResponse(BaseModel):
     """成員版的計數方塊（`GET /api/v1/cube`）：只有計數，不給比例（AD-19）。
 
-    - `rows`：Story 1.10 定義的 `total` 與 `with_abstract` 兩種列（期刊照設定的順序、年份遞增）；
-      主題、方法等其他種類等用到的 Story 再加（ADR-0062）。
+    - `rows`：六種列（期刊照設定的順序、年份遞增；同一格依 `total`、`with_abstract`、
+      `pending_classification`、`topic`、`topic_pair`、`method`，key 用 "C" 定序）。`total`、
+      `with_abstract` 每一格都有；`pending_classification` 是有效分類沒有任何主題的篇數、0 篇不列；
+      `topic_pair` 不含 `unclassified`、一篇有三個主題算三格（Story 9.2、ADR-0074）。
     - `params`：規則用到的設定值。
     - `snapshot`：目前已發佈的快照；一個都還沒發佈時是 null，這時 `rows` 是空的（算數的論文只算
       已發佈快照的，AD-5）。
