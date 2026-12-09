@@ -8,6 +8,8 @@
 - 試用（`trial`）＋假登入：一定要設定 Access 的 team 網域與 audience、管理者 email、站台來源
   （https），每次假登入都驗 `Cf-Access-Jwt-Assertion`，只登入管理者這一位。
 - 正式（`production`，沒設時的預設）＋假登入：不啟動。
+- 量測（`bench`，Story 6.3、ADR-0079）＋假登入：不啟動（量測腳本直接在量測資料庫建 session）。
+  量測環境另有三道保護（`radar/domain/bench.py`），api 與 worker 都檢查。
 - 假登入與 Google 登入同時開：不啟動（Google 登入在 Epic 7；這裡先只有旗標）。
 """
 
@@ -29,6 +31,8 @@ class Environment(StrEnum):
     DEVELOPMENT = "development"
     TRIAL = "trial"
     PRODUCTION = "production"
+    # 量測環境（Story 6.3）：另一個 Compose 專案 `radar-bench`，只放自己產生的測試資料。
+    BENCH = "bench"
 
 
 class FakeLoginMode(StrEnum):
@@ -45,6 +49,15 @@ _DEFAULT_PORTS: Final = {"http": 80, "https": 443}
 _HOST_LABEL: Final = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _TEAM_DOMAIN: Final = re.compile(rf"{_HOST_LABEL}(?:\.{_HOST_LABEL})+")
 _AUDIENCE: Final = re.compile(r"[\x21-\x7e]{1,256}")
+
+
+class EnvironmentSettings(BaseModel):
+    """只讀 `RADAR_ENVIRONMENT`：worker 與 CLI 用（它們不讀登入設定），判斷要不要檢查量測環境的
+    三道保護。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    environment: Environment = Environment.PRODUCTION
 
 
 class AuthSettings(BaseModel):
@@ -147,6 +160,8 @@ def auth_settings_problems(settings: AuthSettings, env_name: Callable[[str], str
         problems.append(
             f"正式環境（{env_name('environment')} 是 production 或沒設定）不能開假登入（{fake}）"
         )
+    if settings.fake_login and settings.environment is Environment.BENCH:
+        problems.append(f"量測環境（{env_name('environment')} 是 bench）不能開假登入（{fake}）")
     if settings.fake_login and settings.environment is Environment.TRIAL:
         required = {
             "access_team_domain": settings.access_team_domain,

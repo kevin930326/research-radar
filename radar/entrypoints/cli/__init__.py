@@ -125,6 +125,7 @@ from radar.entrypoints.bootstrap import (
     code_version,
 )
 from radar.entrypoints.cli.backup import backup, restore
+from radar.entrypoints.cli.bench import bench_app
 from radar.entrypoints.cli.classification import classification_app
 from radar.entrypoints.cli.demo_export import export_demo
 from radar.entrypoints.cli.evaluation import eval_app
@@ -219,6 +220,8 @@ annotations_app = typer.Typer(help="人工標註金標準的試算表。", no_ar
 app.add_typer(annotations_app, name="annotations")
 # 搜尋的評估題組（Story 4.4）。
 app.add_typer(eval_app, name="eval")
+# 量測環境（Story 6.3、ADR-0079）：只在 RADAR_ENVIRONMENT=bench 時能用。
+app.add_typer(bench_app, name="bench")
 # Ctrl-C 中斷時的退出碼（128 + SIGINT）。
 INTERRUPTED_EXIT_CODE = 130
 

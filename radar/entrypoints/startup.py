@@ -9,6 +9,9 @@
 
 只讀設定檔與 prompt 檔，不讀秘密、不連線；訊息只有檔名、欄位路徑與原因。api 不接（之後由主對話
 決定）。
+
+`bench_startup_problems`：量測環境（`RADAR_ENVIRONMENT=bench`）的三道保護（Story 6.3、ADR-0079），
+api、worker 啟動時與 `radar bench check` 都呼叫這一個。
 """
 
 from collections.abc import Callable
@@ -16,6 +19,7 @@ from pathlib import Path
 
 from radar.config import (
     ConfigError,
+    env_name,
     load_budget_config,
     load_context_values,
     load_llm_batch_config,
@@ -23,7 +27,11 @@ from radar.config import (
     load_taxonomy,
     load_zh_summary_rules,
 )
-from radar.entrypoints.bootstrap import DEFAULT_PROMPTS_DIR
+from radar.domain.auth_settings import Environment
+from radar.domain.bench import bench_settings_problems
+from radar.domain.settings import Settings
+from radar.entrypoints.bootstrap import DEFAULT_PROMPTS_DIR, build_database
+from radar.services.bench import bench_database_problems
 from radar.services.prompt_loader import registry_problems
 
 _LOADERS: tuple[Callable[[], object], ...] = (
@@ -50,3 +58,25 @@ def check_ai_config(prompts_root: Path = DEFAULT_PROMPTS_DIR) -> None:
             problems.extend(exc.problems)
     if problems:
         raise ConfigError(problems)
+
+
+def bench_startup_problems(settings: Settings, environment: Environment) -> list[str]:
+    """量測環境的三道保護（空清單＝可以啟動）。不是量測環境：空清單、不連線。
+
+    先看設定（資料庫名稱、金鑰、物件儲存前綴）；設定不對就到此為止，**不連資料庫**（名稱不是
+    `_bench` 結尾的資料庫一次都不連）。設定對了才開一條連線、在唯讀交易裡數論文與非測試成員；
+    連不上或查不了也不啟動（不能確認是空的）。訊息不含任何設定值。
+    """
+    if environment is not Environment.BENCH:
+        return []
+    problems = bench_settings_problems(settings, env_name)
+    if problems:
+        return problems
+    database = build_database(settings, pool_size=1)
+    try:
+        return bench_database_problems(database)
+    except Exception as exc:
+        # 例外訊息可能含主機與帳號，只留類別名稱。
+        return [f"量測環境：查不了資料庫是不是空的（{type(exc).__name__}），不啟動"]
+    finally:
+        database.close_idle_connections()
