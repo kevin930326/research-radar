@@ -393,8 +393,8 @@ def _qa(ctx: PermissionContext) -> EndpointRequest:
     # 不豁免（成員資料端點）。A 的私人論文（標題與摘要有金絲雀）在 A 的文獻庫，向量和假 provider 對
     # 問題算出來的一樣：A 用 personal 問，檢索找得到它、出處是它；B 用同一份請求問，自己的文獻庫是
     # 空的，串流裡不能有金絲雀與這篇的 ID。回應是 SSE 串流（`text/event-stream`），不是 404 或 JSON
-    # 清單；串流的換人檢查在 `tests/integration/test_qa_stream.py`
-    # （`test_the_registered_qa_case_hides_my_private_paper_from_another_member`，ADR-0072）。
+    # 清單；換人測試由權限框架的串流判定做（`run_stream_cross_member_case`，ADR-0072），
+    # `tests/integration/test_qa_stream.py` 另有一條用同一個登記逐項核對。
     owner_paper = _private_paper_in_owner_library(ctx)
     put_vector(ctx.extras["test_database"], owner_paper, _search_query_vector(), model=_MODEL)
     return EndpointRequest(
