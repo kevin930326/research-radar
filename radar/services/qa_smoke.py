@@ -10,6 +10,10 @@
 - **費用照記、受預算限制**：閘門照常寫 `derivation_run` 與帳本；`answer_question` 回
   `retrieval_only`（預算熔斷或問答的預算用完）就停下，之後的題目不跑。檢索的錯（Workers AI
   額度用完、連不上、向量模型對不上）與其他非預期的錯也停下（只記錯誤的類別名稱），已經跑完的題目照樣回給呼叫端印報告。
+- **閘門出了非預期的錯也停下**（審查 P-H1）：`answer_question` 回 `llm_gateway_error`（例如模型已經
+  回覆、寫帳本卻失敗）時，這一題照失敗列進報告，然後停下——帳本可能少記這一題，報告的花費會少算，
+  下一題的預算檢查也看不到它，不能接著花錢。其他原因的失敗（路由不對、截斷、逾時等，帳都記好了）
+  照常列失敗、接著跑下一題。
 - 日誌只記題數與停下的原因，不記問題與回答（NFR-15）。
 """
 
@@ -18,6 +22,7 @@ from collections.abc import Sequence
 
 import structlog
 
+from radar.domain.errors import ErrorCode
 from radar.domain.qa import QaRoute
 from radar.domain.qa_smoke import SmokeOutcome, SmokeQuestion, SmokeRun, SmokeStop, smoke_outcome
 from radar.domain.retrieval import SearchEmbeddingUnavailableError, SearchQuotaExhaustedError
@@ -89,6 +94,8 @@ def run_qa_smoke(
                 stopped = SmokeStop.BUDGET_EXHAUSTED
             else:
                 outcomes.append(smoke_outcome(question, result))
+                if result.failure_reason is ErrorCode.LLM_GATEWAY_ERROR:
+                    stopped = SmokeStop.LLM_GATEWAY_ERROR
         if stopped is not None:
             stopped_at = question.query_id
             break

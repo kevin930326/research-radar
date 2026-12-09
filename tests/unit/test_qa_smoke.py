@@ -328,6 +328,12 @@ def test_a_file_of_exactly_the_size_limit_is_read() -> None:
         (4, "這個研究缺口可以做成一篇論文。"),
         (5, "建議未來進一步探討的方向包括平台信任 [1]。"),
         (6, "未來研究可以比較不同平台 [2]。"),
+        # 直接寫出來的研究問句（審查 P-M5）。
+        (7, "遠距團隊的權責透明度是否會提高員工採用協作平台的意願？[1]"),
+        (7, "平台治理如何影響賣家的信任?"),
+        (8, "信任會提高顧客忠誠度嗎？"),
+        (9, "Does platform trust increase seller loyalty? [1]"),
+        (9, "One could ask whether trust mediates satisfaction?"),
     ],
 )
 def test_each_rule_catches_its_example(index: int, sample: str) -> None:
@@ -343,6 +349,12 @@ def test_each_rule_catches_its_example(index: int, sample: str) -> None:
         "在本資料庫範圍內未找到相關的研究。",
         "作者用 PLS 分析 RQS 量表的資料 [1]。",  # RQS 不是 RQ
         "研究結果顯示信任有正向影響 [1]。",
+        # 審查 P-M5：`RQ` 後面直接接英數字的識別字不算；不是問句的「是否／如何」也不算。
+        "作者把量表叫做 RQ2scale [1]。",
+        "量表代號 RQ_2 [1]。",
+        "作者探討信任是否影響忠誠度 [1]。",
+        "研究結果說明了信任如何影響忠誠度 [2]。",
+        "The study shows how trust shapes loyalty [1].",
     ],
 )
 def test_ordinary_answers_are_not_flagged(sample: str) -> None:
@@ -472,7 +484,10 @@ def test_the_report_has_the_rates_ids_failures_and_cost() -> None:
 def test_the_report_says_where_it_stopped_and_handles_empty_sets() -> None:
     lines = render_qa_smoke(SmokeRun((), 3, SmokeStop.BUDGET_EXHAUSTED, "c01"))
 
-    assert "計數題的導流率（落到 count_redirect）：沒有這組題目" in lines
+    # 0 題跑完時不說「沒有這組題目」（題目檔裡可能有，只是還沒跑到；審查 P-A6）。
+    assert "符合預期：還沒有跑完任何題目" in lines
+    assert "計數題的導流率（落到 count_redirect）：這組沒有跑完的題目" in lines
+    assert not any("沒有這組題目" in line for line in lines)
     assert "換句話說的研究問題請求落到 answer：0/0 題（題號：無）" in lines
     assert "這次的花費（每題記帳的費用加總）：US$0.000000" in lines
     assert lines[-1] == (

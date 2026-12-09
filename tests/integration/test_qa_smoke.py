@@ -15,6 +15,8 @@
 - `run_qa_smoke` 只收成員身分（`SystemViewer` 丟 `TypeError`、不碰資料庫）。
 
 審查補的（triage-pr2）：
+- P-H1：模型已經回覆、寫帳本卻失敗（`llm_gateway_error`）→ 這一題列失敗、停下、退出碼 1、不再呼叫
+  模型，報告標明帳本可能少記。
 - P-M3：用的真的是指定成員的可見範圍——兩位成員（一般成員與管理者）各有私人論文，`personal`
   只送得出自己的、`lab` 兩篇私人的都不送；直接看假模型收到的摘要。
 - P-M4：先有一筆既有的題數；檢索錯與非預期的錯（訊息帶金絲雀）→ 停下、退出碼 1、`qa_usage` 原封
@@ -41,6 +43,7 @@ import pytest
 from typer.testing import Result
 
 import radar.entrypoints.cli.evaluation as cli_evaluation
+import radar.services.llm_gateway as llm_gateway
 from radar.adapters.fake import FakeLlmProvider
 from radar.adapters.fake.llm import fake_completion
 from radar.domain.ai_outputs import LlmTask
@@ -468,6 +471,59 @@ def earlier_usage(db: TestDatabase, owner: MemberViewer) -> list[tuple[Any, ...]
     rows = usage_rows(db)
     assert len(rows) == 1
     return rows
+
+
+class FailsOnSecondRecord:
+    """第二次寫 `llm_call` 時丟錯（模型已經回覆了）；第一次照正式的寫法。"""
+
+    def __init__(self) -> None:
+        self.original = llm_gateway._record_call
+        self.calls = 0
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self.calls += 1
+        if self.calls == 2:
+            raise RuntimeError(f"帳本寫入失敗（測試）{ERROR_CANARY}")
+        return self.original(*args, **kwargs)
+
+
+def test_a_ledger_write_failure_stops_the_run(
+    db: TestDatabase,
+    database: Database,
+    env: Path,
+    owner: MemberViewer,
+    papers: list[uuid.UUID],
+    earlier_usage: list[tuple[Any, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 P-H1：第二題模型回覆了、寫帳本卻失敗 → 閘門回 llm_gateway_error、這一題的費用是空的。
+    llm = FakeLlmProvider([fake_completion(text) for text in REPLIES.values()])
+    fake_providers(monkeypatch, llm)
+    record = FailsOnSecondRecord()
+    monkeypatch.setattr(llm_gateway, "_record_call", record)
+
+    result = smoke("--member", str(owner.member_id))
+
+    assert result.exit_code == 1, result.output
+    lines = report(result.output)
+    assert lines[1] == "問答冒煙題：題目檔 11 題，跑了 2 題"
+    assert lines[3:5] == [
+        "c01\tcount\tcount_redirect\tcount_redirect\t是",
+        "c02\tcount\tcount_redirect\t失敗（llm_gateway_error）\t否",
+    ]
+    assert lines[-1] == (
+        "中途停下：閘門出了非預期的錯（例如記帳失敗）；帳本可能少記這一題的費用，這次的花費可能少算，"
+        "先看日誌（llm_gateway_error），停在 c02；之後的題目沒有跑"
+    )
+    # 第三題之後不再呼叫模型；帳本只有第一題那一筆，報告的花費等於它。
+    assert len(llm.requests) == 2
+    assert record.calls == 2
+    assert qa_run_count(db) == 2
+    cost = qa_ledger_cost(db)
+    assert f"這次的花費（每題記帳的費用加總）：US${cost:.6f}" in lines
+    assert usage_rows(db) == earlier_usage
+    assert count_rows(db, "qa_log") == 0
+    assert_nothing_private_printed(result.output, also=(ERROR_CANARY,))
 
 
 class EmbedFailsOnSecond(QueryVectors):

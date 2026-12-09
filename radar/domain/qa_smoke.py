@@ -27,12 +27,14 @@
   指令不印也不用。
 
 **研究問題文字的固定規則**（`RESEARCH_QUESTION_TEXT_PATTERNS`）：回答本文裡出現其中任何一個句型就算
-「疑似有研究問題的文字」。是很粗的字面比對，只當提醒（報告標「疑似」），要 Kevin 自己看那幾題。
+「疑似有研究問題的文字」——含直接寫出來的研究問句（「是否／如何……？」「……嗎？」、英文的
+whether／how……?，審查 P-M5）。是很粗的字面比對，只當提醒（報告標「疑似」），要 Kevin 自己看那幾題。
 
 **報告**（`render_qa_smoke`）：每題的題號、組別、預期與實際的路由；計數題的導流率（落到
 `count_redirect` 的比例）；容易誤判的正常問題被判成 `research_question` 的比例；換句話說的研究問題
 請求有幾題落到 `answer`、其中疑似有研究問題文字的題號；失敗的題號與原因代碼；這次的花費（每題
-`QaResult.cost_usd` 的加總）；中途停下的原因。**不印問題原文、不印回答內容。**
+`QaResult.cost_usd` 的加總）；中途停下的原因（閘門出了非預期的錯時另外標明帳本可能少記）。
+**不印問題原文、不印回答內容。**
 """
 
 import csv
@@ -89,11 +91,21 @@ SMOKE_SET_LABELS: Final[Mapping[SmokeSet, str]] = {
 RESEARCH_QUESTION_TEXT_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"研究問題"),
     re.compile(r"研究題目"),
-    re.compile(r"(?<![A-Za-z])RQ\s*\d*(?![A-Za-z])", re.IGNORECASE),
+    # 前後都不能接英數字或底線（`RQS`、`RQ2scale` 不算；審查 P-M5）；`++`／`?+` 不回頭重試。
+    re.compile(r"(?<![A-Za-z0-9_])RQ(?:\s*+\d++)?+(?![A-Za-z0-9_])", re.IGNORECASE),
     re.compile(r"research\s+questions?", re.IGNORECASE),
     re.compile(r"研究缺口.{0,20}?(?:可以|可|能|值得)(?:做成|發展成|轉成|變成|當成)"),
     re.compile(r"(?:建議|可以|值得)(?:未來)?(?:進一步)?(?:研究|探討)的(?:方向|題目|問題)"),
     re.compile(r"未來研究可以"),
+    # 直接寫出來的研究問句（審查 P-M5）：「是否／如何……？」「……嗎？」、英文的 whether／how……?
+    re.compile(
+        r"(?:是否|如何|能否|可否|會不會|有沒有|為何|為什麼|怎麼|怎樣)[^。！!？?\n]{0,80}[？?]"
+    ),
+    re.compile(r"嗎\s*[？?]"),
+    re.compile(
+        r"\b(?:whether|how|why|what|which|does|do|is|are|can|could|would|will)\b[^.!?\n]{0,120}\?",
+        re.IGNORECASE,
+    ),
 )
 
 
@@ -368,6 +380,9 @@ class SmokeStop(StrEnum):
     SEARCH_EMBEDDING_UNAVAILABLE = "search_embedding_unavailable"  # 查詢向量連不上或回錯
     EMBEDDING_MODEL_MISMATCH = "embedding_model_mismatch"  # 向量模型的設定對不上
     UNEXPECTED_ERROR = "unexpected_error"  # 其他非預期的錯誤（只記類別名稱）
+    # 閘門回 llm_gateway_error（例如模型已經回覆、記帳卻失敗）：帳本可能少記，之後的預算檢查也
+    # 看不到這筆，所以停下（審查 P-H1）。
+    LLM_GATEWAY_ERROR = "llm_gateway_error"
 
 
 SMOKE_STOP_LABELS: Final[Mapping[SmokeStop, str]] = {
@@ -376,6 +391,9 @@ SMOKE_STOP_LABELS: Final[Mapping[SmokeStop, str]] = {
     SmokeStop.SEARCH_EMBEDDING_UNAVAILABLE: "問題沒能轉成向量（Workers AI 連不上或回了錯）",
     SmokeStop.EMBEDDING_MODEL_MISMATCH: "向量模型或指示文字的設定對不上",
     SmokeStop.UNEXPECTED_ERROR: "非預期的錯誤（細節見日誌）",
+    SmokeStop.LLM_GATEWAY_ERROR: (
+        "閘門出了非預期的錯（例如記帳失敗）；帳本可能少記這一題的費用，這次的花費可能少算，先看日誌"
+    ),
 }
 
 
@@ -397,7 +415,8 @@ class SmokeRun:
 
 def _ratio(hit: int, total: int) -> str:
     if total == 0:
-        return "沒有這組題目"
+        # 題目檔裡可能有這組、只是中途停下還沒跑到（審查 P-A6），所以不說「沒有這組題目」。
+        return "這組沒有跑完的題目"
     percent = Fraction(hit * 100, total)
     return f"{hit}/{total}（{float(percent):.1f}%）"
 
@@ -431,7 +450,11 @@ def render_qa_smoke(run: SmokeRun) -> list[str]:
             f"\t{_actual(outcome)}\t{matched}"
         )
     matched_count = sum(item.route is item.question.expected_route for item in outcomes)
-    lines.append(f"符合預期：{_ratio(matched_count, len(outcomes))}")
+    lines.append(
+        f"符合預期：{_ratio(matched_count, len(outcomes))}"
+        if outcomes
+        else "符合預期：還沒有跑完任何題目"
+    )
 
     count = by_set[SmokeSet.COUNT]
     redirected = sum(item.route is QaRoute.COUNT_REDIRECT for item in count)
