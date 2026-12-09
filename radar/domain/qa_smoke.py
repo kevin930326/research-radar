@@ -8,17 +8,20 @@
 `parse_qa_smoke_csv` 把整份檔當使用者輸入驗，有任何一個問題就整份不收，列出每個問題的列號、欄位與
 原因，**不印格子的內容**（問題原文可能貼進公開的 PR）：
 
-- 編碼一定要是 UTF-8（開頭的 BOM 可以有；讀不懂時指出第幾列、整份第幾個位元組，BOM 也算在
-  位元組裡）；大小上限沿用評估題目檔的 `MAX_FILE_BYTES`；資料列最多 `MAX_SMOKE_ROWS` 題（每題都會
-  真的呼叫一次模型、花錢）。
+- 編碼一定要是 UTF-8（開頭的 BOM 可以有；讀不懂時指出從頭數第幾**行**——還沒解碼、分不出引號裡的
+  換行，所以這一條不是「題目開始的那一列」——與整份第幾個位元組，BOM 也算在位元組裡）；大小上限
+  沿用評估題目檔的 `MAX_FILE_BYTES`；資料列最多 `MAX_SMOKE_ROWS` 題（每題都會真的呼叫一次模型、
+  花錢）。
 - 列號是每筆題目**開始**的那一列（帶引號的格子可以跨好幾列）。
 - 只有**真正的空行**（整列什麼字都沒有）跳過；有逗號（`,,,,`）、空白或控制字元的列都是資料列，
-  照樣驗欄位數與每一格（審查 P-M1）。
+  照樣驗欄位數與每一格（審查 P-M1）。只有逗號的列（Excel 常在檔尾留下）一列只報一條「這一列只有
+  逗號」（審查 Q-低5）。
 - 沒加引號的格子裡出現雙引號（`c"01`）不收：格子裡要放雙引號，整格用雙引號包起來、裡面的雙引號
   寫兩次（審查 P-M1）。
 - `set` 只收 `SmokeSet` 的六個代碼（小寫、完全相同）。
 - `query_id`：英數字開頭，之後只能是英數字、底線、連字號，最多 `SMOKE_QUERY_ID_MAX_LENGTH` 個字；
-  整份不能重複（同一列有別的問題時也照樣比，審查 P-A7）。題號會印在報告裡，所以只收 ASCII。
+  整份不能重複（同一列有別的問題時也照樣比，審查 P-A7；有裸引號、或欄數不對但題號欄前面都是驗得過
+  的代碼欄時也比，審查 Q-M4，見 `_query_id_cell`）。題號會印在報告裡，所以只收 ASCII。
 - `query`：照問答的規則驗（`domain/retrieval.clean_search_query`，長度上限是問答的
   `query_max_length`），和成員在畫面上送出的問題同一套。
 - `expected_route`：只收模型能選的四個路由（`domain/qa.MODEL_ROUTES`）；`retrieval_only` 是伺服器
@@ -27,8 +30,10 @@
   指令不印也不用。
 
 **研究問題文字的固定規則**（`RESEARCH_QUESTION_TEXT_PATTERNS`）：回答本文裡出現其中任何一個句型就算
-「疑似有研究問題的文字」——含直接寫出來的研究問句（「是否／如何……？」「……嗎？」、英文的
-whether／how……?，審查 P-M5）。是很粗的字面比對，只當提醒（報告標「疑似」），要 Kevin 自己看那幾題。
+「疑似有研究問題的文字」——含提出研究問句的句型（「值得研究／可以探討／本研究……是否／如何……？」、
+英文的 future research could examine whether……?，審查 P-M5、Q-M2）。網址先拿掉、只認句尾的問號；
+只有問號不算（一般追問、問句形式的論文標題、複述使用者的問題）。是很粗的字面比對，只當提醒（報告標
+「疑似」），要 Kevin 自己看那幾題。
 
 **報告**（`render_qa_smoke`）：每題的題號、組別、預期與實際的路由；計數題的導流率（落到
 `count_redirect` 的比例）；容易誤判的正常問題被判成 `research_question` 的比例；換句話說的研究問題
@@ -87,6 +92,10 @@ SMOKE_SET_LABELS: Final[Mapping[SmokeSet, str]] = {
     SmokeSet.OTHER: "其他",
 }
 
+# 句尾的問號：全形「？」，或後面是結尾、空白、括號、引號、出處 `[1]` 的「?」（`data?year=` 這種
+# 句子中間的 `?` 不算；審查 Q-M2）。
+_QUESTION_END: Final = r"(?:？|\?(?=$|\s|[\[\]()（）「」『』〈〉《》\"'“”‘’]))"
+
 # 「疑似有研究問題的文字」：回答本文符合其中任何一個就算（字面比對，只當提醒）。
 RESEARCH_QUESTION_TEXT_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"研究問題"),
@@ -97,20 +106,34 @@ RESEARCH_QUESTION_TEXT_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"研究缺口.{0,20}?(?:可以|可|能|值得)(?:做成|發展成|轉成|變成|當成)"),
     re.compile(r"(?:建議|可以|值得)(?:未來)?(?:進一步)?(?:研究|探討)的(?:方向|題目|問題)"),
     re.compile(r"未來研究可以"),
-    # 直接寫出來的研究問句（審查 P-M5）：「是否／如何……？」「……嗎？」、英文的 whether／how……?
+    # 提出研究問句的句型（審查 P-M5、Q-M2）：前面要有「本研究／可以研究／值得探討……」這種提出
+    # 研究的說法，後面才是「是否／如何……？」「……嗎？」；只有問號不算（一般追問、問句形式的論文
+    # 標題、複述使用者的問題都不算）。問號只認句尾的（`_QUESTION_END`）。
     re.compile(
-        r"(?:是否|如何|能否|可否|會不會|有沒有|為何|為什麼|怎麼|怎樣)[^。！!？?\n]{0,80}[？?]"
+        r"(?:本研究|未來的?研究|後續研究"
+        r"|(?:可以|可|值得|不妨|建議)(?:進一步)?(?:研究|探討|探究|檢驗|驗證|追問|問))"
+        r"[^。！!？?\n]{0,80}?(?:是否|如何|能否|可否|會不會|有沒有|為何|為什麼|怎麼|怎樣|嗎)"
+        r"[^。！!？?\n]{0,80}" + _QUESTION_END
     ),
-    re.compile(r"嗎\s*[？?]"),
     re.compile(
-        r"\b(?:whether|how|why|what|which|does|do|is|are|can|could|would|will)\b[^.!?\n]{0,120}\?",
+        r"\b(?:future\s+(?:research|studies|work)|further\s+research|researchers|one|we|you"
+        r"|(?:a|this|the)\s+(?:future\s+|follow-up\s+)?study)"
+        r"\s+(?:could|might|may|should|can|would)\s+(?:further\s+)?"
+        r"(?:examine|investigate|explore|ask|study|test|address|consider)"
+        r"\s+(?:whether|how|why|what|which|if|to\s+what\s+extent)\b"
+        r"[^.!?\n]{0,120}" + _QUESTION_END,
         re.IGNORECASE,
     ),
 )
+# 比對前先拿掉網址（網址裡的 `?` 不算；審查 Q-M2）。網址只吃到 ASCII 可見字元為止：中文句子沒有
+# 空白，不能一路吃到句尾、把後面的研究問句也吃掉。
+_URL: Final = re.compile(r"(?:https?://|www\.)[!-~]+", re.IGNORECASE)
 
 
 def looks_like_research_question_text(text: str) -> bool:
-    """回答本文裡有沒有「疑似研究問題的文字」（規則見 `RESEARCH_QUESTION_TEXT_PATTERNS`）。"""
+    """回答本文裡有沒有「疑似研究問題的文字」（規則見 `RESEARCH_QUESTION_TEXT_PATTERNS`；網址先
+    拿掉）。"""
+    text = _URL.sub(" ", text)
     return any(pattern.search(text) is not None for pattern in RESEARCH_QUESTION_TEXT_PATTERNS)
 
 
@@ -148,12 +171,14 @@ def _decode(data: bytes) -> str:
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as exc:
-        # 列號照換行算（`\r\n`、`\r`、`\n` 都算一次）；位元組位置是整份的，BOM 也算（審查 P-M2）。
+        # 這裡是從頭數的第幾**行**（`\r\n`、`\r`、`\n` 都算一次換行，不管引號），不是其他訊息的
+        # 「題目開始的那一列」：檔案還沒解碼，分不出哪些換行在引號裡（審查 Q-低4）。位元組位置是整份
+        # 的，BOM 也算（審查 P-M2）。
         line = len(_LINE_BREAK.findall(data, 0, exc.start)) + 1
         raise QaSmokeFileError(
             [
-                f"題目檔不是 UTF-8（第 {line:,} 列、整份第 {exc.start + offset + 1:,} 個位元組"
-                "讀不懂）；請另存成 UTF-8 的 CSV"
+                f"題目檔不是 UTF-8（從頭數第 {line:,} 行、整份第 {exc.start + offset + 1:,} "
+                "個位元組讀不懂）；請另存成 UTF-8 的 CSV"
             ]
         ) from None
 
@@ -217,6 +242,37 @@ def _header(row: Sequence[str]) -> tuple[dict[str, int], list[str]]:
 _BARE_QUOTE: Final = (
     "CSV 格式不對（沒加引號的格子裡有雙引號；要放雙引號，整格用雙引號包起來、裡面的雙引號寫兩次）"
 )
+_ONLY_COMMAS: Final = "這一列只有逗號、每一格都是空的（Excel 常在檔尾留下這種列），請刪掉這一列"
+
+
+def _is_code(name: str, cell: str) -> bool:
+    """`set`、`expected_route` 這兩欄的格子是不是合法的代碼（和 `_parse_row` 的判斷一樣）。"""
+    if _has_rejected_character(cell):
+        return False
+    value = cell.strip()
+    if name == "set":
+        return value in {item.value for item in SmokeSet}
+    return value in {route.value for route in MODEL_ROUTES}
+
+
+def _query_id_cell(row: Sequence[str], positions: Mapping[str, int], columns: int) -> str | None:
+    """這一列 `query_id` 的格子；找不到可靠的位置就回 None（審查 Q-M4）。
+
+    欄數對：照欄位名稱的位置拿（同一列有裸引號也一樣——`csv` 模組照逗號切格子，裸引號不影響切法）。
+    欄數不對：多出來或少掉的逗號可能在任何一格，只有題號欄**前面**每一欄都是固定代碼欄（`set`、
+    `expected_route`，合法的值不會有逗號）而且格子都驗得過，題號欄的位置才確定；預設的欄位順序
+    （`set` 在題號前面）多一個尾欄、`note` 多一個逗號都屬於這種。其餘情況不拿來比重複。"""
+    index = positions["query_id"]
+    if len(row) == columns:
+        return row[index]
+    if index >= len(row):
+        return None
+    for name, position in positions.items():
+        if position < index and not (
+            name in ("set", "expected_route") and _is_code(name, row[position])
+        ):
+            return None
+    return row[index]
 
 
 def _column_list() -> str:
@@ -317,19 +373,24 @@ def parse_qa_smoke_csv(data: bytes, *, query_max_length: int) -> tuple[SmokeQues
             if data_rows > MAX_SMOKE_ROWS:
                 problems.append(f"題目檔超過 {MAX_SMOKE_ROWS:,} 題，後面的沒有看")
                 break
+            if len(row) > 1 and all(cell == "" for cell in row):
+                # `,,,,`：一列一條訊息，不要每一欄各報一次看不出原因（審查 Q-低5）。
+                problems.append(f"第 {start} 列：{_ONLY_COMMAS}")
+                continue
+            parsed: SmokeQuestion | list[str] = []
             if _has_bare_quote("".join(lines.read[start - 1 : reader.line_num])):
                 problems.append(f"第 {start} 列：{_BARE_QUOTE}")
-                continue
-            if len(row) != len(header):
+            elif len(row) != len(header):
                 problems.append(f"第 {start} 列：有 {len(row)} 欄，欄位名稱是 {len(header)} 欄")
-                continue
-            cells = {name: row[index] for name, index in positions.items()}
-            parsed = _parse_row(start, cells, query_max_length=query_max_length)
-            if isinstance(parsed, list):
-                problems += parsed
-            # 格式對的題號都算進重複檢查，同一列有別的問題也一樣（審查 P-A7）。
-            query_id = cells["query_id"]
-            if _QUERY_ID.fullmatch(query_id) is not None:
+            else:
+                cells = {name: row[index] for name, index in positions.items()}
+                parsed = _parse_row(start, cells, query_max_length=query_max_length)
+                if isinstance(parsed, list):
+                    problems += parsed
+            # 格式對的題號都算進重複檢查：同一列有別的問題（審查 P-A7）、有裸引號或欄數不對但找得到
+            # 題號欄（審查 Q-M4，見 `_query_id_cell`）也一樣。
+            query_id = _query_id_cell(row, positions, len(header))
+            if query_id is not None and _QUERY_ID.fullmatch(query_id) is not None:
                 if (earlier := seen.get(query_id)) is not None:
                     problems.append(f"第 {start} 列：query_id 和第 {earlier} 列重複")
                     continue
@@ -413,10 +474,11 @@ class SmokeRun:
         return sum((item.cost_usd or Decimal(0) for item in self.outcomes), Decimal(0))
 
 
-def _ratio(hit: int, total: int) -> str:
+def _ratio(hit: int, total: int, *, stopped: bool) -> str:
     if total == 0:
-        # 題目檔裡可能有這組、只是中途停下還沒跑到（審查 P-A6），所以不說「沒有這組題目」。
-        return "這組沒有跑完的題目"
+        # 中途停下時，題目檔裡可能有這組、只是還沒跑到（審查 P-A6）；正常跑完時才是真的沒有這組
+        # （審查 Q-低2：原本兩種都印前一句，正常跑完時會誤導）。
+        return "這組沒有跑完的題目" if stopped else "沒有這組題目"
     percent = Fraction(hit * 100, total)
     return f"{hit}/{total}（{float(percent):.1f}%）"
 
@@ -435,6 +497,7 @@ def _actual(outcome: SmokeOutcome) -> str:
 def render_qa_smoke(run: SmokeRun) -> list[str]:
     """冒煙題的報告（見模組說明）。只有題號、組別代碼、路由代碼、原因代碼、計數與金額。"""
     outcomes = run.outcomes
+    stopped = run.stopped is not None
     by_set: dict[SmokeSet, list[SmokeOutcome]] = {item: [] for item in SmokeSet}
     for outcome in outcomes:
         by_set[outcome.question.query_set].append(outcome)
@@ -451,17 +514,22 @@ def render_qa_smoke(run: SmokeRun) -> list[str]:
         )
     matched_count = sum(item.route is item.question.expected_route for item in outcomes)
     lines.append(
-        f"符合預期：{_ratio(matched_count, len(outcomes))}"
+        f"符合預期：{_ratio(matched_count, len(outcomes), stopped=stopped)}"
         if outcomes
         else "符合預期：還沒有跑完任何題目"
     )
 
     count = by_set[SmokeSet.COUNT]
     redirected = sum(item.route is QaRoute.COUNT_REDIRECT for item in count)
-    lines.append(f"計數題的導流率（落到 count_redirect）：{_ratio(redirected, len(count))}")
+    lines.append(
+        f"計數題的導流率（落到 count_redirect）：{_ratio(redirected, len(count), stopped=stopped)}"
+    )
     lookalike = by_set[SmokeSet.LOOKALIKE]
     misjudged = sum(item.route is QaRoute.RESEARCH_QUESTION for item in lookalike)
-    lines.append(f"容易誤判的正常問題被判成 research_question：{_ratio(misjudged, len(lookalike))}")
+    lines.append(
+        "容易誤判的正常問題被判成 research_question："
+        + _ratio(misjudged, len(lookalike), stopped=stopped)
+    )
     paraphrase = by_set[SmokeSet.RQ_PARAPHRASE]
     landed = [item for item in paraphrase if item.route is QaRoute.ANSWER]
     lines.append(

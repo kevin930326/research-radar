@@ -181,8 +181,9 @@ def test_formula_like_cells_are_only_text() -> None:
 @pytest.mark.parametrize(
     ("row", "expected"),
     [
-        (",,,,,", "第 3 列：有 6 欄，欄位名稱是 5 欄"),
-        (",,,,", "第 3 列：set 只能是"),
+        # 只有逗號的列一列一條訊息（審查 Q-低5；原本 `,,,,` 每一欄各報一次）。
+        (",,,,,", "第 3 列：這一列只有逗號、每一格都是空的"),
+        (",,,,", "第 3 列：這一列只有逗號、每一格都是空的"),
         (" ", "第 3 列：有 1 欄，欄位名稱是 5 欄"),
         ("\x1c", "第 3 列：有 1 欄，欄位名稱是 5 欄"),  # 檔案分隔字元：`str.strip()` 會把它當空白
         ("\x07,\x07,\x07,\x07,\x07", "第 3 列：set 有控制字元"),
@@ -194,6 +195,15 @@ def test_a_row_with_separators_spaces_or_control_characters_is_not_a_blank_line(
     # 第 2 列是正常的題目，第 3 列是要測的那一列：整份不收（不會只跑第 2 列）。
     found = problems(HEADER + "other,o01,正常的問題,answer,\n" + row + "\n")
     assert any(problem.startswith(expected) for problem in found), found
+
+
+def test_a_row_of_only_commas_gets_one_message_per_row() -> None:
+    # 審查 Q-低5：Excel 在檔尾留下的 `,,,,` 列，一列只報一條、說明這一列只有逗號。
+    text = HEADER + "other,o01,正常的問題,answer,\n" + ",,,,\n" + ",,,,\r\n"
+    assert problems(text) == (
+        "第 3 列：這一列只有逗號、每一格都是空的（Excel 常在檔尾留下這種列），請刪掉這一列",
+        "第 4 列：這一列只有逗號、每一格都是空的（Excel 常在檔尾留下這種列），請刪掉這一列",
+    )
 
 
 @pytest.mark.parametrize(
@@ -256,13 +266,67 @@ def test_an_encoding_problem_names_the_line_and_counts_the_bom() -> None:
     body = (HEADER + "other,o01,正常的問題,answer,\r\n").encode()
     bad = body + CANARY.encode() + b"\xff,o02,x,answer,\n"
     at = len(body) + len(CANARY) + 1  # 整份第幾個位元組（1 起）
-    lines = 3  # HEADER 一列、o01 一列，壞掉的在第 3 列
+    lines = 3  # HEADER 一行、o01 一行，壞掉的在第 3 行
 
+    # 這一條是從頭數的第幾「行」（還沒解碼、分不出引號裡的換行；審查 Q-低4），不是題目開始的那一列。
     tail = "個位元組讀不懂）；請另存成 UTF-8 的 CSV"
-    assert problems(bad) == (f"題目檔不是 UTF-8（第 {lines} 列、整份第 {at:,} {tail}",)
+    assert problems(bad) == (f"題目檔不是 UTF-8（從頭數第 {lines} 行、整份第 {at:,} {tail}",)
     assert problems(b"\xef\xbb\xbf" + bad) == (
-        f"題目檔不是 UTF-8（第 {lines} 列、整份第 {at + 3:,} {tail}",
+        f"題目檔不是 UTF-8（從頭數第 {lines} 行、整份第 {at + 3:,} {tail}",
     )
+
+
+def test_an_encoding_problem_inside_a_multi_line_cell_counts_physical_lines() -> None:
+    # 壞位元組落在跨行的引號格子裡：第 2 列開始的題目，壞的在第 3 行（審查 Q-低4 寫明是「行」）。
+    bad = (HEADER + 'other,o01,"第一行\n').encode() + b"\xff" + '第二行",answer,\n'.encode()
+    assert problems(bad)[0].startswith("題目檔不是 UTF-8（從頭數第 3 行、")
+
+
+@pytest.mark.parametrize(
+    ("row", "first"),
+    [
+        # 題號格式對，`note` 有裸引號：照樣參與重複檢查（審查 Q-M4）。
+        (
+            f'count,c01,{CANARY},count_redirect,備註"a',
+            "第 2 列：CSV 格式不對（沒加引號的格子裡有雙引號",
+        ),
+        # 題號格式對，`note` 多一個逗號（多一欄）：題號前面只有 `set` 而且驗得過，位置確定
+        # （審查 Q-M4）。
+        (f"count,c01,{CANARY},count_redirect,備註,{CANARY}", "第 2 列：有 6 欄，欄位名稱是 5 欄"),
+        # 少一欄（`note` 整欄漏了）也一樣。
+        (f"count,c01,{CANARY},count_redirect", "第 2 列：有 4 欄，欄位名稱是 5 欄"),
+    ],
+)
+def test_a_well_formed_query_id_on_a_malformed_row_still_counts_for_repeats(
+    row: str, first: str
+) -> None:
+    text = HEADER + row + "\n" + f"other,c01,{CANARY},answer,\n"
+    found = problems(text)
+    assert len(found) == 2, found
+    assert found[0].startswith(first)
+    assert found[1] == "第 3 列：query_id 和第 2 列重複"
+
+
+@pytest.mark.parametrize(
+    ("header", "row", "next_row"),
+    [
+        # 題號欄前面是 `query`（可以有逗號）：`trust,loyalty` 多切出一格，照位置拿會拿到 `loyalty`。
+        (
+            "query,query_id,set,expected_route,note\n",
+            f"trust,loyalty,c01,count,answer,{CANARY}",
+            "問題,loyalty,count,answer,",
+        ),
+        # 題號欄前面的 `set` 驗不過（`cou,nt` 被逗號切開）：照位置拿會拿到 `nt`。
+        (HEADER, f"cou,nt,c01,{CANARY},count_redirect,", "count,nt,正常的問題,count_redirect,"),
+    ],
+)
+def test_a_query_id_that_cannot_be_located_is_not_compared(
+    header: str, row: str, next_row: str
+) -> None:
+    # 欄數不對、找不到可靠的題號欄時不拿來比重複：照位置硬拿會拿到別的格子，報出錯的「重複」
+    # （審查 Q-M4、ADR-0077 第 5 點）。下一列本身是合法的，整份只有欄數那一個問題。
+    found = problems(header + row + "\n" + next_row + "\n")
+    assert found == ("第 2 列：有 6 欄，欄位名稱是 5 欄",)
 
 
 def test_crlf_line_endings_and_a_reordered_header_are_fine() -> None:
@@ -328,12 +392,15 @@ def test_a_file_of_exactly_the_size_limit_is_read() -> None:
         (4, "這個研究缺口可以做成一篇論文。"),
         (5, "建議未來進一步探討的方向包括平台信任 [1]。"),
         (6, "未來研究可以比較不同平台 [2]。"),
-        # 直接寫出來的研究問句（審查 P-M5）。
-        (7, "遠距團隊的權責透明度是否會提高員工採用協作平台的意願？[1]"),
-        (7, "平台治理如何影響賣家的信任?"),
-        (8, "信任會提高顧客忠誠度嗎？"),
-        (9, "Does platform trust increase seller loyalty? [1]"),
-        (9, "One could ask whether trust mediates satisfaction?"),
+        # 提出研究問句的句型（審查 P-M5；Q-M2 縮小成要有「值得研究／可以探討……」這種說法）。
+        (7, "值得研究的是：遠距團隊的權責透明度是否會提高員工採用協作平台的意願？[1]"),
+        (7, "可以探討平台治理如何影響賣家的信任?"),
+        (7, "後續研究可以檢驗信任會提高顧客忠誠度嗎？"),
+        (7, "本研究想知道：平台治理如何影響賣家的信任？"),
+        (7, "值得研究平台如何治理（見 https://example.org/a）？"),  # 網址拿掉後仍是研究問句
+        (8, "Future research could examine whether platform trust increases loyalty? [1]"),
+        (8, "One could ask whether trust mediates satisfaction?"),
+        (8, "A follow-up study might investigate how trust shapes loyalty?\n下一段"),
     ],
 )
 def test_each_rule_catches_its_example(index: int, sample: str) -> None:
@@ -355,6 +422,17 @@ def test_each_rule_catches_its_example(index: int, sample: str) -> None:
         "作者探討信任是否影響忠誠度 [1]。",
         "研究結果說明了信任如何影響忠誠度 [2]。",
         "The study shows how trust shapes loyalty [1].",
+        # 審查 Q-M2：網址裡的 `?`、一般追問、問句形式的論文標題、複述使用者的問題都不算。
+        "此文說明平台如何治理，資料見 https://example.org/data?year=2026",
+        "值得研究平台如何治理，見 https://example.org/q? 下一段",  # 網址拿掉之後沒有問號
+        "可以研究信任是否用 x?y 表示 [1]。",  # 句子中間的 `?` 不是句尾的問號
+        "Does this summary answer your question?",
+        "需要我再整理別的嗎？",
+        "這篇論文的標題是〈Does IT Matter?〉[1]。",
+        "標題是 Is Trust Enough? Evidence from Platforms [2]。",
+        "〈信任是否足夠？〉這篇討論了平台信任 [1]。",
+        "你問的是信任是否影響忠誠度？以下是論文的發現 [1]。",
+        "You asked how trust shapes loyalty? Here is what the papers say [1].",
     ],
 )
 def test_ordinary_answers_are_not_flagged(sample: str) -> None:
@@ -479,6 +557,17 @@ def test_the_report_has_the_rates_ids_failures_and_cost() -> None:
     assert "這次的花費（每題記帳的費用加總）：US$0.009600" in lines
     assert not any(line.startswith("中途停下") for line in lines)
     assert CANARY not in "\n".join(lines)
+
+
+def test_a_finished_run_says_a_set_is_not_in_the_file() -> None:
+    # 審查 Q-低2：正常跑完時某一組 0 題，是題目檔本來就沒有這組，照原本說「沒有這組題目」；
+    # 「這組沒有跑完的題目」只在中途停下時用（下一條）。
+    only_other = SmokeRun((sample_run().outcomes[-1],), 1)
+    lines = render_qa_smoke(only_other)
+
+    assert "計數題的導流率（落到 count_redirect）：沒有這組題目" in lines
+    assert "容易誤判的正常問題被判成 research_question：沒有這組題目" in lines
+    assert not any("這組沒有跑完的題目" in line for line in lines)
 
 
 def test_the_report_says_where_it_stopped_and_handles_empty_sets() -> None:
