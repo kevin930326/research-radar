@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Final
 
 import structlog
+from pydantic import ValidationError
 
 from radar.domain.audit import member_audit_event
 from radar.domain.budget import BudgetConfig
@@ -121,6 +122,13 @@ def _remaining(setup: QaHistorySetup, used: int) -> int:
     return max(0, setup.daily_limit - used)
 
 
+def _own_id(actor: MemberViewer) -> uuid.UUID | None:
+    """`require` 要的資源擁有者：這幾個動作的資源都是 actor 自己的。型別說是成員，但執行期拿到
+    系統或公開身分時不先取 `member_id`（會丟 `AttributeError`），交給 `require` 照權限表擋成
+    `PermissionDeniedError`（審查 A6）。"""
+    return actor.member_id if isinstance(actor, MemberViewer) else None
+
+
 # --- 存紀錄＋加題數 ---------------------------------------------------------------------------
 
 
@@ -140,12 +148,14 @@ def record_qa_answer(
         ValueError: 時鐘沒有時區、範圍不是成員的三種。
         Exception: 資料庫的錯原樣丟出（整個交易退回：紀錄與題數都不留）。
     """
-    require(actor, Action.ASK_QUESTION, actor.member_id)
+    require(actor, Action.ASK_QUESTION, _own_id(actor))
     answer = completed.answer
     now = setup.clock()
     day = usage_date(now)
     saved = answer.route is not QaRoute.RETRIEVAL_ONLY
-    counted = answer.route is QaRoute.ANSWER  # `QaAnswer` 保證：answer ⇔ 有通過驗證的出處
+    # `QaAnswer` 保證 answer ⇔ 有通過驗證的出處（`grounded`）；這裡兩個都看，多一道便宜的防線
+    # （審查 A7）。
+    counted = answer.route is QaRoute.ANSWER and answer.grounded
     scope_name = _scope_name(scope)
     with database.transaction() as connection:
         if saved:
@@ -236,14 +246,22 @@ def decode_qa_history_cursor(value: str) -> tuple[dt.datetime, uuid.UUID]:
 def list_qa_history(
     viewer: MemberViewer, database: Database, *, after: tuple[dt.datetime, uuid.UUID] | None
 ) -> QaHistoryPage:
-    """`viewer` 自己的問答紀錄的一頁（從 `after` 之後；None 是第一頁），加上總筆數。
+    """`viewer` 自己的問答紀錄的一頁（從 `after` 之後；None 是第一頁），加上總筆數（同一份快照）。
 
     Raises:
         TypeError: `viewer` 不是 `MemberViewer`。
+        pydantic.ValidationError: 讀回的列不合模型（記警告後原樣丟出）。
     """
-    with database.transaction() as connection:
-        items = list_qa_logs(viewer, connection, after=after, limit=QA_HISTORY_PAGE_SIZE + 1)
-        total = count_qa_logs(viewer, connection)
+    # 清單與總筆數從同一份快照讀（唯讀、REPEATABLE READ）：中間有別的請求刪紀錄時兩個數字仍對得上
+    # （審查 C-M6）。讀回的列驗不過（資料表的 CHECK 擋得住的欄位，正常不會發生）：記一筆只有錯誤
+    # 類別的警告後往外丟（500），不當成 cursor 不對（審查 A5）。
+    try:
+        with database.read_only_snapshot_transaction() as connection:
+            items = list_qa_logs(viewer, connection, after=after, limit=QA_HISTORY_PAGE_SIZE + 1)
+            total = count_qa_logs(viewer, connection)
+    except ValidationError as error:
+        log.warning("問答紀錄清單讀回的內容不合格式", error_type=type(error).__name__)
+        raise
     page, more = items[:QA_HISTORY_PAGE_SIZE], len(items) > QA_HISTORY_PAGE_SIZE
     next_cursor = encode_qa_history_cursor(page[-1]) if more else None
     return QaHistoryPage(items=tuple(page), next_cursor=next_cursor, total=total)
@@ -279,7 +297,7 @@ def delete_qa_history_entry(
         PermissionDeniedError: `actor` 不是成員（權限表）。
     """
     # 刪的 SQL 只刪 `owner_id` 是 actor 的列，所以資源的擁有者就是 actor 自己。
-    require(actor, Action.DELETE_QA_LOG, actor.member_id)
+    require(actor, Action.DELETE_QA_LOG, _own_id(actor))
     with database.transaction() as connection:
         if not delete_qa_log(connection, owner_id=actor.member_id, log_id=log_id):
             return None
@@ -295,7 +313,7 @@ def delete_all_qa_history(actor: MemberViewer, database: Database) -> QaHistoryD
     Raises:
         PermissionDeniedError: `actor` 不是成員（權限表）。
     """
-    require(actor, Action.DELETE_QA_LOG, actor.member_id)
+    require(actor, Action.DELETE_QA_LOG, _own_id(actor))
     with database.transaction() as connection:
         deleted = delete_qa_logs(connection, owner_id=actor.member_id)
         if deleted:

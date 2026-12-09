@@ -122,6 +122,12 @@ _DELETE_LOGS: Final = text("DELETE FROM qa_log WHERE owner_id = :owner_id")
 _NO_ABSTRACT: Final = TypeAdapter(tuple[QaNoAbstractItem, ...])
 
 
+def _aware(value: dt.datetime, name: str) -> None:
+    """沒有時區的時間不收（`timestamptz` 會照連線的時區解讀，存錯時間；審查 A16）。"""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} 要帶時區")
+
+
 def _item(row: RowMapping) -> QaHistoryItem:
     return QaHistoryItem(
         id=row["id"], question=row["question"], route=row["route"], created_at=row["created_at"]
@@ -153,7 +159,12 @@ def create_qa_log(
     created_at: dt.datetime,
 ) -> uuid.UUID:
     """新增一筆問答紀錄，回它的 ID。`route` 取 `answer.route`（`retrieval_only` 由資料表的 CHECK
-    擋下）。在呼叫端開好的交易裡做，不 commit。"""
+    擋下）。在呼叫端開好的交易裡做，不 commit。
+
+    Raises:
+        ValueError: `created_at` 沒有時區。
+    """
+    _aware(created_at, "created_at")
     items = [item.model_dump(mode="json") for item in no_abstract]
     value = connection.execute(
         _CREATE_LOG,
@@ -203,11 +214,13 @@ def list_qa_logs(
     時間與 ID）之後最多 `limit` 筆。
 
     Raises:
-        ValueError: `limit` 不是正整數；讀回的列不合模型。
+        ValueError: `limit` 不是正整數、`after` 的時間沒有時區；讀回的列不合模型。
         TypeError: `viewer` 不是 `MemberViewer`。
     """
     if type(limit) is not int or limit < 1:
         raise ValueError("limit 要是正整數")
+    if after is not None:
+        _aware(after[0], "after 的時間")
     visible = visible_owner_only_rows(viewer, alias="qa_log")
     keyset = "" if after is None else " AND (created_at, id) < (:after_at, :after_id)"
     rows = (

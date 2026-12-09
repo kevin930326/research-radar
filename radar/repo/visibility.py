@@ -178,10 +178,10 @@ def visible_owner_only_rows(viewer: Viewer, *, alias: str) -> str:
         ValueError: `alias` 不是小寫識別字。
         TypeError: `viewer` 不是 `MemberViewer`。
     """
-    _checked_alias(alias)
+    checked = _checked_alias(alias)
     if not isinstance(viewer, MemberViewer):
         raise TypeError(f"只給擁有者本人（MemberViewer），現在是 {type(viewer).__name__}")
-    return _owned_rows(viewer, alias)
+    return _owned_rows(viewer, checked)
 
 
 def _owned_rows(viewer: Viewer, alias: str) -> str:

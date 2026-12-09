@@ -4,15 +4,15 @@
  * Research Radar
  * OpenAPI spec version: 0.1.0
  */
-import type { QaRoute } from './qaRoute.ts';
+import type { QaHistoryItemRoute } from './qaHistoryItemRoute.ts';
 
 /**
- * 問答紀錄清單的一筆（摘要）：紀錄 ID、問題、路由、時間（UTC）。
+ * 問答紀錄清單的一筆（摘要）：紀錄 ID、問題、路由（四種之一）、時間（UTC）。
  */
 export interface QaHistoryItem {
   id: string;
   /** @minLength 1 */
   question: string;
-  route: QaRoute;
+  route: QaHistoryItemRoute;
   created_at: string;
 }

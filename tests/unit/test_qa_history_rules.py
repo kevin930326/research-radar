@@ -14,7 +14,7 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from fastapi.testclient import TestClient
@@ -31,15 +31,27 @@ from radar.domain.contracts import (
     QaHistoryDeleted,
     QaHistoryEntry,
     QaHistoryItem,
+    QaHistoryPage,
+    QaStoredRouteName,
     QaTextSegment,
 )
+from radar.domain.permissions import PermissionDeniedError
 from radar.domain.qa import QaRoute
-from radar.domain.retrieval import RetrievalConfig
+from radar.domain.retrieval import RetrievalConfig, RetrievalScope
 from radar.domain.viewer import MemberViewer, PublicViewer, SystemViewer
+from radar.entrypoints.api.auth import SESSION_COOKIE
+from radar.repo.qa_history import create_qa_log, list_qa_logs
 from radar.repo.visibility import visible_owner_only_rows
-from radar.services.qa_history import QaHistorySetup, usage_date
+from radar.services.qa import QaCompleted
+from radar.services.qa_history import (
+    QaHistorySetup,
+    delete_all_qa_history,
+    delete_qa_history_entry,
+    record_qa_answer,
+    usage_date,
+)
 from tests.llm_support import budget_config
-from tests.unit.test_api_auth import ORIGIN
+from tests.unit.test_api_auth import GOOD_TOKEN, ORIGIN
 from tests.unit.test_api_qa import BODY, FakeQa, _app, _post
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -128,6 +140,9 @@ def test_only_count_redirect_carries_a_topic_key() -> None:
     for route in (QaRoute.ANSWER, QaRoute.NOT_FOUND, QaRoute.RESEARCH_QUESTION):
         with pytest.raises(ValidationError, match="主題 key"):
             _answer(route, topic_key="fintech_blockchain")
+    # 只檢索也不帶（審查 A15）。
+    with pytest.raises(ValidationError, match="主題 key"):
+        _answer(QaRoute.RETRIEVAL_ONLY, topic_key="fintech_blockchain")
 
 
 def test_the_topic_key_defaults_to_none_without_a_schema_default() -> None:
@@ -154,7 +169,7 @@ def test_a_record_never_has_retrieval_only() -> None:
             created_at=AT,
         )
     item = QaHistoryItem(id=uuid.uuid4(), question="問題", route=QaRoute.NOT_FOUND, created_at=AT)
-    assert item.route is QaRoute.NOT_FOUND
+    assert item.route == QaRoute.NOT_FOUND.value
 
 
 @pytest.mark.parametrize("scope", ["all", "", "Lab"])
@@ -193,6 +208,87 @@ def test_counts_are_never_negative() -> None:
         )
     done = QaDoneEvent(dropped_citations=0, grounded=False, provenance=None, no_abstract=())
     assert done.remaining_questions is None  # 沒有接題數的呼叫端（例如單元測試）不帶
+
+
+def test_the_list_says_exactly_the_four_stored_routes() -> None:
+    # 審查 C-L1：清單的 `route` 在規格裡只列四種（串流共用的 `QaRoute` 仍是五種）。
+    schema = QaHistoryItem.model_json_schema(mode="serialization")
+
+    assert set(get_args(QaStoredRouteName)) == {route.value for route in QaRoute} - {
+        QaRoute.RETRIEVAL_ONLY.value
+    }
+    assert set(schema["properties"]["route"]["enum"]) == set(get_args(QaStoredRouteName))
+
+
+@pytest.mark.parametrize("total", ["3", True, 3.0])
+def test_the_total_must_be_a_real_integer(total: object) -> None:
+    # 審查 A17。
+    with pytest.raises(ValidationError):
+        QaHistoryPage.model_validate({"items": (), "next_cursor": None, "total": total})
+
+
+def test_the_remaining_questions_never_exceed_the_limit() -> None:
+    # 審查 A18。
+    with pytest.raises(ValidationError, match="上限"):
+        MemberStatus(remaining_questions=101, daily_question_limit=100, qa_retrieval_only=False)
+    full = MemberStatus(remaining_questions=100, daily_question_limit=100, qa_retrieval_only=False)
+    assert full.remaining_questions == 100
+
+
+class _NoDatabase:
+    """不該被用到的資料庫：一碰就失敗（權限先擋下時什麼都不做）。"""
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"不該碰資料庫：{name}")
+
+
+_SETUP = QaHistorySetup(daily_limit=100, budget=budget_config(), clock=lambda: AT)
+
+
+@pytest.mark.parametrize("actor", [SystemViewer(), PublicViewer()], ids=["system", "public"])
+def test_only_members_can_save_or_delete_records(actor: Any) -> None:
+    # 審查 A6：型別說是成員，但執行期拿到別的身分時是權限錯誤（不是先取 `member_id` 的
+    # `AttributeError`），而且什麼都沒碰。
+    database: Any = _NoDatabase()
+    completed = QaCompleted(_answer(QaRoute.ANSWER), None, None)
+
+    with pytest.raises(PermissionDeniedError):
+        record_qa_answer(
+            actor,
+            database,
+            _SETUP,
+            question="問題",
+            scope=RetrievalScope.LAB,
+            completed=completed,
+        )
+    with pytest.raises(PermissionDeniedError):
+        delete_qa_history_entry(actor, database, uuid.uuid4())
+    with pytest.raises(PermissionDeniedError):
+        delete_all_qa_history(actor, database)
+
+
+def test_the_repo_refuses_times_without_a_timezone() -> None:
+    # 審查 A16：在碰資料庫之前就擋下。
+    connection: Any = _NoDatabase()
+    naive = datetime(2026, 11, 15, 12, 0)
+
+    with pytest.raises(ValueError, match="時區"):
+        create_qa_log(
+            connection,
+            owner_id=uuid.uuid4(),
+            question="問題",
+            scope="lab",
+            answer=_answer(QaRoute.NOT_FOUND),
+            no_abstract=(),
+            created_at=naive,
+        )
+    with pytest.raises(ValueError, match="時區"):
+        list_qa_logs(
+            MemberViewer(uuid.uuid4(), is_admin=False),
+            connection,
+            after=(naive, uuid.uuid4()),
+            limit=21,
+        )
 
 
 # --- 只給擁有者 -------------------------------------------------------------------------------
@@ -281,3 +377,61 @@ def test_the_gate_uses_the_session_member() -> None:
     # 建回應之前一次、拿到串流名額之後再一次（審查 C-H1），兩次都是登入的成員。
     assert quota.asked == [viewer, viewer]
     assert isinstance(viewer, MemberViewer)
+
+
+class Quotas:
+    """假的「今天還剩幾題」：照順序回 `answers` 的數字（記下被問了幾次）。"""
+
+    def __init__(self, *answers: int) -> None:
+        self.answers = list(answers)
+        self.asked: list[MemberViewer] = []
+
+    def __call__(self, viewer: MemberViewer) -> int:
+        self.asked.append(viewer)
+        return self.answers.pop(0)
+
+
+def test_the_quota_is_checked_again_after_taking_a_slot_and_the_slot_comes_back() -> None:
+    # 審查 C-H1：建回應之前還剩 1 題，拿到名額之後已經 0 題 → 429、沒有開串流；名額還回去，
+    # 下一題（只有一個名額）照常。
+    qa, quota = FakeQa(max_streams=1), Quotas(1, 0, 1, 1)
+    client = TestClient(_app(replace(qa.routes(), remaining_questions=quota)), base_url=ORIGIN)
+
+    blocked = _post(client, BODY)
+
+    assert blocked.status_code == 429
+    assert blocked.headers["content-type"].startswith("application/problem+json")
+    assert blocked.headers["cache-control"] == "no-store"
+    assert blocked.json()["code"] == "qa_daily_limit_reached"
+    assert qa.calls == []
+    assert len(quota.asked) == 2
+    assert _post(client, BODY).status_code == 200
+    assert len(qa.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("headers", "status", "code"),
+    [
+        ({"Origin": "https://evil.example.com"}, 403, "origin_rejected"),
+        ({"X-Radar-Expected-Member": str(uuid.UUID(int=99))}, 409, "member_changed"),
+        ({"X-Radar-Expected-Member": "not-a-uuid"}, 400, "expected_member_invalid"),
+    ],
+    ids=["origin", "member_changed", "expected_member_invalid"],
+)
+def test_origin_and_the_expected_member_are_checked_before_the_quota(
+    headers: dict[str, str], status: int, code: str
+) -> None:
+    # 審查 A11：這幾關擋下的請求連題數都不查。
+    qa, quota = FakeQa(), Quota(0)
+    client = _client(qa, quota)
+    client.cookies.clear()
+
+    response = client.post(
+        "/api/v1/qa",
+        json=BODY,
+        headers={"Cookie": f"{SESSION_COOKIE}={GOOD_TOKEN}", "Origin": ORIGIN} | headers,
+    )
+
+    assert (response.status_code, response.json()["code"]) == (status, code)
+    assert quota.asked == []
+    assert qa.calls == []

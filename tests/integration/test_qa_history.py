@@ -42,6 +42,7 @@ from radar.domain.contracts import (
     QaCitationSegment,
     QaDoneEvent,
     QaErrorEvent,
+    QaHistoryItem,
     QaNoAbstractItem,
     QaTextSegment,
 )
@@ -301,6 +302,9 @@ def test_an_answer_without_a_valid_citation_is_saved_as_not_found_and_not_counte
 # --- 不存不扣 ---------------------------------------------------------------------------------
 
 
+CITED_LONG = f"answer\n信任 [1] {LONG_TEXT}"  # 先有一個有效的出處，後面還很長
+
+
 def test_leaving_midway_saves_nothing_and_counts_nothing(
     db: TestDatabase,
     database: Database,
@@ -308,17 +312,27 @@ def test_leaving_midway_saves_nothing_and_counts_nothing(
     other: MemberViewer,
     tracked: list[uuid.UUID],
 ) -> None:
-    llm = FakeLlmProvider([fake_completion(f"answer\n{LONG_TEXT}")], stream_chunk_size=4)
+    # 已經送出有效的出處之後才離開（審查 C-M2）：照樣不存不扣。
+    llm = FakeLlmProvider([fake_completion(CITED_LONG)], stream_chunk_size=4)
     client_api = api(database, owner, other, qa_setup(llm))
     exchange = Exchange()
 
-    def leave_after_two_texts(current: Exchange) -> None:
-        if len(payloads(events_of(bytes(current.received)), QaTextSegment)) >= 2:
+    def leave_after_a_citation_and_two_texts(current: Exchange) -> None:
+        events = events_of(bytes(current.received))
+        if payloads(events, QaCitationSegment) and len(payloads(events, QaTextSegment)) >= 2:
             current.leave.set()
 
-    anyio.run(drive, client_api.app, client_api.tokens["owner"], exchange, leave_after_two_texts)
+    anyio.run(
+        drive,
+        client_api.app,
+        client_api.tokens["owner"],
+        exchange,
+        leave_after_a_citation_and_two_texts,
+    )
 
-    assert "done" not in names(events_of(bytes(exchange.received)))
+    events = events_of(bytes(exchange.received))
+    assert payloads(events, QaCitationSegment) == [QaCitationSegment(number=1, paper_id=tracked[0])]
+    assert "done" not in names(events)
     assert qa_runs(db) == [(None, "query", "failed", "qa_client_disconnected")]
     assert logs_of(db) == []
     assert usage_of(db) == []
@@ -347,11 +361,15 @@ def test_a_model_failure_saves_nothing_and_counts_nothing(
     other: MemberViewer,
     tracked: list[uuid.UUID],
 ) -> None:
-    llm = FakeLlmProvider([fake_completion(f"answer\n{LONG_TEXT}")], stream_chunk_size=6)
-    llm.stream_error_after = (4, LlmServerError("供應商出錯（測試）", status=529))
+    # 已經送出有效的出處之後才出錯（審查 C-M2）：只有 `error`、沒有 `done`，不存不扣。
+    llm = FakeLlmProvider([fake_completion(CITED_LONG)], stream_chunk_size=6)
+    llm.stream_error_after = (10, LlmServerError("供應商出錯（測試）", status=529))
     _, events = api(database, owner, other, qa_setup(llm)).ask("owner")
 
+    assert payloads(events, QaCitationSegment) == [QaCitationSegment(number=1, paper_id=tracked[0])]
     assert payloads(events, QaErrorEvent) == [QaErrorEvent(code="llm_server_error")]
+    assert names(events)[-1] == "error"
+    assert "done" not in names(events)
     assert logs_of(db) == []
     assert usage_of(db) == []
 
@@ -686,6 +704,84 @@ def test_the_date_is_taipei_not_utc(
     assert usage_of(db) == [(owner.member_id, date(2026, 12, 10), 1)]
 
 
+def test_a_question_that_crosses_midnight_counts_on_the_new_day(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    # 審查 C-M1：同一題在台北 12-09 23:59:59 通過檢查（那天還剩 1 題），檢索時時鐘走到 12-10
+    # 00:00:00：只加新的一天，`done` 給新一天的剩餘。
+    clock = Clock(datetime(2026, 12, 9, 15, 59, 59, tzinfo=UTC))
+    set_usage(db, owner, date(2026, 12, 9), LIMIT - 1)
+
+    class MidnightVectors(QueryVectors):
+        def embed_query(self, text: Any) -> list[float]:
+            clock.now = datetime(2026, 12, 9, 16, 0, tzinfo=UTC)
+            return super().embed_query(text)
+
+    vectors = MidnightVectors()
+    setup = at(qa_setup(replies(fake_completion(ANSWER)), embedding=vectors), clock)
+    _, events = api(database, owner, other, setup).ask("owner")
+
+    assert vectors.queries  # 真的在串流中途撥了時鐘
+    assert only_done(events).remaining_questions == LIMIT - 1
+    assert usage_of(db) == [
+        (owner.member_id, date(2026, 12, 9), LIMIT - 1),
+        (owner.member_id, date(2026, 12, 10), 1),
+    ]
+
+
+def test_more_used_than_the_limit_still_shows_zero_and_blocks(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    # 審查 A10：已用的比上限多（例如同時串流多扣的，或上限調低）：剩餘夾在 0、照樣 429；題數用完
+    # 時本人的其他端點照常。
+    set_usage(db, owner, TODAY, LIMIT + 5)
+    (mine,) = put_logs(database, owner, tracked[0], 1, prefix="甲")
+    llm = replies(fake_completion(ANSWER))
+    client_api = api(database, owner, other, qa_setup(llm))
+
+    blocked = client_api.post("owner", QUESTION, "tracked", {})
+    status = call(client_api, "owner", "GET", STATUS_PATH)
+    listed = call(client_api, "owner", "GET", HISTORY_PATH)
+    entry = call(client_api, "owner", "GET", f"{HISTORY_PATH}/{mine}")
+
+    assert (blocked.status_code, blocked.json()["code"]) == (429, "qa_daily_limit_reached")
+    assert llm.requests == []
+    assert (status.status_code, status.json()["remaining_questions"]) == (200, 0)
+    assert (listed.status_code, listed.json()["total"]) == (200, 1)
+    assert entry.status_code == 200
+    assert call(client_api, "owner", "DELETE", f"{HISTORY_PATH}/{mine}").status_code == 200
+
+
+def test_an_answer_marked_not_grounded_is_never_counted(
+    db: TestDatabase, database: Database, owner: MemberViewer, tracked: list[uuid.UUID]
+) -> None:
+    # 審查 A7：`QaAnswer` 的驗證保證 answer ⇔ 有出處；萬一拿到沒驗過的物件（`model_copy` 不驗），
+    # 扣題數也要看 `grounded`。
+    inconsistent = grounded(tracked[0]).model_copy(update={"grounded": False})
+    history = QaHistorySetup(daily_limit=LIMIT, budget=budget_config(), clock=lambda: NOW)
+
+    remaining = record_qa_answer(
+        owner,
+        database,
+        history,
+        question=QUESTION,
+        scope=RetrievalScope.TRACKED,
+        completed=QaCompleted(inconsistent, None, None),
+    )
+
+    assert remaining == LIMIT
+    assert usage_of(db) == []
+    assert len(logs_of(db)) == 1
+
+
 # --- 清單、單筆 -------------------------------------------------------------------------------
 
 
@@ -697,6 +793,8 @@ def test_history_lists_twenty_at_a_time_newest_first_with_the_total(
     tracked: list[uuid.UUID],
 ) -> None:
     ids = put_logs(database, owner, tracked[0], 45, prefix="甲")
+    # 另一位成員同一時間也有紀錄（審查 C-M4）：翻頁不會混進來。
+    put_logs(database, other, tracked[0], 45, prefix="乙")
     client_api = api(database, owner, other, qa_setup(replies()))
 
     seen: list[str] = []
@@ -725,6 +823,156 @@ def test_history_lists_twenty_at_a_time_newest_first_with_the_total(
     }
 
 
+def put_same_time_logs(
+    database: Database, member: MemberViewer, paper_id: uuid.UUID, count: int
+) -> list[uuid.UUID]:
+    """`count` 筆時間完全一樣的紀錄（只靠 ID 排先後），回 ID。"""
+    with database.transaction() as connection:
+        return [
+            create_qa_log(
+                connection,
+                owner_id=member.member_id,
+                question=f"同時 第 {number} 題",
+                scope="tracked",
+                answer=grounded(paper_id),
+                no_abstract=(),
+                created_at=NOW,
+            )
+            for number in range(count)
+        ]
+
+
+def pages(api: StreamApi, who: str, cursor: str | None = None) -> list[dict[str, Any]]:
+    """`who` 從 `cursor` 一路翻到最後一頁，回每一頁的 JSON。"""
+    found: list[dict[str, Any]] = []
+    for _ in range(10):
+        params = {} if cursor is None else {"cursor": cursor}
+        response = call(api, who, "GET", HISTORY_PATH, params=params)
+        assert response.status_code == 200
+        found.append(response.json())
+        cursor = found[-1]["next_cursor"]
+        if cursor is None:
+            return found
+    raise AssertionError("翻不完")
+
+
+def test_exactly_twenty_records_fit_on_one_page(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    # 審查 A14：剛好 20 筆時沒有下一頁。
+    put_logs(database, owner, tracked[0], 20, prefix="甲")
+    client_api = api(database, owner, other, qa_setup(replies()))
+
+    (page,) = pages(client_api, "owner")
+
+    assert (len(page["items"]), page["next_cursor"], page["total"]) == (20, None, 20)
+
+
+def test_records_with_the_same_time_split_across_pages_without_gaps(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    # 審查 A14、C-M4：25 筆時間一樣（20 筆那一頁的邊界落在同一個時間裡），另一位成員也有同一時間
+    # 的紀錄：兩頁合起來剛好是自己的 25 筆，不重複、不漏、不混進別人的。
+    mine = put_same_time_logs(database, owner, tracked[0], 25)
+    put_same_time_logs(database, other, tracked[0], 25)
+    client_api = api(database, owner, other, qa_setup(replies()))
+
+    found = pages(client_api, "owner")
+
+    assert [len(page["items"]) for page in found] == [20, 5]
+    seen = [item["id"] for page in found for item in page["items"]]
+    assert seen == sorted((str(item) for item in mine), reverse=True)  # 同時間照 ID 新到舊
+
+
+def test_another_members_cursor_only_pages_through_my_own_records(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+) -> None:
+    # 審查 C-M4：乙拿甲的 `next_cursor` 來翻：只會拿到乙自己、比那個位置舊的紀錄，總數是乙的。
+    put_logs(database, owner, tracked[0], 45, prefix="甲")
+    theirs = put_logs(database, other, tracked[0], 3, prefix="乙")
+    client_api = api(database, owner, other, qa_setup(replies()))
+    owner_cursor = call(client_api, "owner", "GET", HISTORY_PATH).json()["next_cursor"]
+    assert owner_cursor is not None
+
+    found = pages(client_api, "other", owner_cursor)
+
+    items = [item for page in found for item in page["items"]]
+    assert [item["id"] for item in items] == [str(item) for item in reversed(theirs)]
+    assert all(item["question"].startswith("乙") for item in items)
+    assert {page["total"] for page in found} == {3}
+
+
+def test_the_page_and_the_total_come_from_one_snapshot(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 C-M6：讀完這一頁、算總數之前，另一個請求刪光了紀錄（另一條連線、已提交）：這一頁的
+    # 筆數和總數仍是同一份資料。
+    put_logs(database, owner, tracked[0], 25, prefix="甲")
+    real_count = qa_history_repo.count_qa_logs
+
+    def count_after_someone_deleted(viewer: Any, connection: Any) -> int:
+        execute(db, "DELETE FROM qa_log WHERE owner_id = %s", owner.member_id)
+        return real_count(viewer, connection)
+
+    monkeypatch.setattr(qa_history_service, "count_qa_logs", count_after_someone_deleted)
+    client_api = api(database, owner, other, qa_setup(replies()))
+
+    page = call(client_api, "owner", "GET", HISTORY_PATH).json()
+
+    assert (len(page["items"]), page["total"]) == (20, 25)
+    assert logs_of(db) == []  # 真的在中間刪掉了
+
+
+def test_a_stored_summary_that_fails_validation_is_an_error_not_a_bad_cursor(
+    db: TestDatabase,
+    database: Database,
+    owner: MemberViewer,
+    other: MemberViewer,
+    tracked: list[uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 審查 A5：讀回的清單驗不過（資料表的 CHECK 擋得住，這裡換掉 repo 的讀取來模擬）：不是 422
+    # `request_invalid`，是 500，記一筆只有錯誤類別的警告。
+    canary = "canary-qa-history-list-6b3f"
+
+    def broken(*_args: object, **_kwargs: object) -> Any:
+        return QaHistoryItem.model_validate({"question": canary})
+
+    monkeypatch.setattr(qa_history_service, "list_qa_logs", broken)
+    client_api = api(database, owner, other, qa_setup(replies()))
+
+    with capture_logs() as logs:
+        response = call(client_api, "owner", "GET", HISTORY_PATH)
+
+    assert (response.status_code, response.json()["code"]) == (500, "internal_error")
+    warned = [entry for entry in logs if entry.get("event") == "問答紀錄清單讀回的內容不合格式"]
+    assert warned == [
+        {
+            "event": "問答紀錄清單讀回的內容不合格式",
+            "error_type": "ValidationError",
+            "log_level": "warning",
+        }
+    ]
+    assert canary not in repr(logs)
+
+
 def test_one_record_has_the_whole_answer(
     db: TestDatabase,
     database: Database,
@@ -750,6 +998,20 @@ def test_one_record_has_the_whole_answer(
     assert entry["created_at"] == "2026-11-15T04:00:00Z"
 
 
+# 每次都不一樣的標頭（請求 ID）不比。
+VOLATILE_HEADERS = frozenset({"x-request-id"})
+
+
+def problem_view(response: Any) -> tuple[int, Any, dict[str, str]]:
+    """一個錯誤回應拿來比對的部分：狀態碼、本文、標頭（拿掉每次不同的）。"""
+    headers = {
+        name.lower(): value
+        for name, value in response.headers.items()
+        if name.lower() not in VOLATILE_HEADERS
+    }
+    return response.status_code, response.json(), headers
+
+
 def test_another_members_record_is_not_found_and_not_listed(
     db: TestDatabase,
     database: Database,
@@ -770,6 +1032,18 @@ def test_another_members_record_is_not_found_and_not_listed(
     assert listed.json() == {"items": [], "next_cursor": None, "total": 0}
     assert len(logs_of(db)) == 1  # A 的那一筆還在
     assert qa_audit(db) == []
+    # 和真的不存在、不是 UUID 的完全一樣：狀態碼、本文、標頭（審查 C-M4）。
+    missing, bad = uuid.uuid4(), "not-a-uuid"
+    for method in ("GET", "DELETE"):
+        reference = problem_view(call(client_api, "other", method, f"{HISTORY_PATH}/{missing}"))
+        assert problem_view(call(client_api, "other", method, f"{HISTORY_PATH}/{mine}")) == (
+            reference
+        )
+        assert problem_view(call(client_api, "other", method, f"{HISTORY_PATH}/{bad}")) == (
+            reference
+        )
+        assert reference[:2] == (404, not_found)
+    assert len(logs_of(db)) == 1
 
 
 def test_a_bad_cursor_or_id_is_rejected(

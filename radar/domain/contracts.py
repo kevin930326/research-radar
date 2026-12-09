@@ -1114,18 +1114,20 @@ def _stored_route(route: QaRoute) -> QaRoute:
     return route
 
 
-# 存進問答紀錄的路由：四種（`retrieval_only` 不存，Kevin 2026-12-09 決定）。
-StoredQaRoute = Annotated[QaRoute, AfterValidator(_stored_route)]
+# 存進問答紀錄的路由：四種（`retrieval_only` 不存，Kevin 2026-12-09 決定）。值和 `QaRoute` 的四種
+# 一樣（單元測試核對）；寫成 Literal，`openapi.json` 的清單才只列這四種（審查 C-L1；串流共用的
+# `QaRoute` 仍是五種）。
+QaStoredRouteName = Literal["answer", "not_found", "count_redirect", "research_question"]
 
 
 class QaHistoryItem(BaseModel):
-    """問答紀錄清單的一筆（摘要）：紀錄 ID、問題、路由、時間（UTC）。"""
+    """問答紀錄清單的一筆（摘要）：紀錄 ID、問題、路由（四種之一）、時間（UTC）。"""
 
     model_config = _FROZEN
 
     id: uuid.UUID
     question: _Text
-    route: StoredQaRoute
+    route: QaStoredRouteName
     created_at: UtcDateTime
 
 
@@ -1136,7 +1138,7 @@ class QaHistoryPage(BaseModel):
 
     items: tuple[QaHistoryItem, ...]
     next_cursor: str | None
-    total: int = Field(ge=0)
+    total: int = Field(ge=0, strict=True)
 
 
 class QaHistoryEntry(BaseModel):
@@ -1175,3 +1177,9 @@ class MemberStatus(BaseModel):
     remaining_questions: int = Field(ge=0, strict=True)
     daily_question_limit: int = Field(ge=1, strict=True)
     qa_retrieval_only: StrictBool
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if self.remaining_questions > self.daily_question_limit:
+            raise ValueError("剩餘題數不會超過每天的上限")
+        return self

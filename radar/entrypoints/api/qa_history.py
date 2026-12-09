@@ -48,6 +48,7 @@ from radar.services.qa_history import QaHistorySetup
 class QaHistoryRoutes:
     """問答紀錄與成員狀態路由要用的函式（`build_qa_history_routes` 組；測試換成假的函式）。
 
+    `list_page`：`cursor` 格式不對丟 `ApiProblemError`（422 `request_invalid`）。
     `get_entry`／`delete_entry`：不存在或是別人的回 None。
     """
 
@@ -62,8 +63,12 @@ def build_qa_history_routes(database: Database, setup: QaHistorySetup) -> QaHist
     """用資料庫與題數的設定組好問答紀錄與成員狀態路由。"""
 
     def list_page(viewer: MemberViewer, cursor: str | None) -> QaHistoryPage:
-        """`cursor` 格式不對丟 `ValueError`（路由轉成 422）。"""
-        after = None if cursor is None else history_service.decode_qa_history_cursor(cursor)
+        """`cursor` 格式不對 → 422 `request_invalid`。只有解碼位置字串這一步轉 422：讀回的內容驗不過
+        是另一回事（services 記警告後往外丟，回 500，審查 A5）。"""
+        try:
+            after = None if cursor is None else history_service.decode_qa_history_cursor(cursor)
+        except ValueError:
+            raise ApiProblemError(ErrorCode.REQUEST_INVALID, headers=NO_STORE) from None
         return history_service.list_qa_history(viewer, database, after=after)
 
     return QaHistoryRoutes(
@@ -134,10 +139,7 @@ def install_qa_history_routes(
         不同 409 `member_changed`、格式不對 400 `expected_member_invalid`；問答紀錄沒有組進來
         503。"""
         history = ready()
-        try:
-            page = history.list_page(member.viewer, cursor)
-        except ValueError:
-            raise ApiProblemError(ErrorCode.REQUEST_INVALID, headers=NO_STORE) from None
+        page = history.list_page(member.viewer, cursor)
         response.headers.update(NO_STORE)
         return page
 

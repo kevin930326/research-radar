@@ -2715,7 +2715,14 @@
             "title": "Question"
           },
           "route": {
-            "$ref": "#/components/schemas/QaRoute"
+            "type": "string",
+            "enum": [
+              "answer",
+              "not_found",
+              "count_redirect",
+              "research_question"
+            ],
+            "title": "Route"
           },
           "created_at": {
             "type": "string",
@@ -2732,7 +2739,7 @@
           "created_at"
         ],
         "title": "QaHistoryItem",
-        "description": "問答紀錄清單的一筆（摘要）：紀錄 ID、問題、路由、時間（UTC）。"
+        "description": "問答紀錄清單的一筆（摘要）：紀錄 ID、問題、路由（四種之一）、時間（UTC）。"
       },
       "QaHistoryPage": {
         "properties": {

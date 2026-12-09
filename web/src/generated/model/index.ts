@@ -57,6 +57,7 @@ export * from './qaHistoryDeleted.ts';
 export * from './qaHistoryEntry.ts';
 export * from './qaHistoryEntryScope.ts';
 export * from './qaHistoryItem.ts';
+export * from './qaHistoryItemRoute.ts';
 export * from './qaHistoryPage.ts';
 export * from './qaNoAbstractItem.ts';
 export * from './qaQuestionBody.ts';
