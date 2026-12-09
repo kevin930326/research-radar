@@ -6,9 +6,11 @@
 """
 
 import ast
+import importlib.util
 import re
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -751,6 +753,22 @@ def test_measure_script_parses_on_the_host_python() -> None:
     ast.parse(BENCH_MEASURE.read_text(encoding="utf-8"), feature_version=HOST_PYTHON)
     with pytest.raises(SyntaxError):
         ast.parse("try:\n    pass\nexcept A, B:\n    pass\n", feature_version=HOST_PYTHON)
+
+
+def test_measure_shell_scripts_parse() -> None:
+    # worker 容器裡跑的 watcher 與本機暫存列舉（`sh -c`）：語法錯誤時試跑才會發現，這裡先擋。
+    spec = importlib.util.spec_from_file_location("bench_measure_shell_check", BENCH_MEASURE)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclass 要從 sys.modules 找到模組
+    spec.loader.exec_module(module)
+    for name in ("WATCH_SH", "LOCAL_WORK_SH"):
+        script = getattr(module, name)
+        assert isinstance(script, str)
+        assert script.strip()
+        result = subprocess.run(["sh", "-n", "-c", script], capture_output=True, check=False)
+        assert result.returncode == 0, (name, result.stderr)
 
 
 def test_measure_script_checks_guards_before_anything_else() -> None:

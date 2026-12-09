@@ -154,13 +154,37 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
   - 重疊情境另外用 `text-heavy` 再跑一組（`worker-read-text-heavy-with-two-enqueues`，同樣每項 `--runs` 次）。
   - 某一次量測中途出錯（例如 worker 被核心砍掉、容器結束）：已經量好的結果照寫，那一次記失敗、之後的不量，結束碼 1。
     登出失敗也讓結束碼變 1（報告照寫）。
+- 2026-12-10 第三輪（Codex 第二次複查 N8～N13；上一條「重疊要證明」裡 enqueue 用外層 shell 時間的做法由這一條取代）：
+  - **重疊只看行程本身的生命期**：worker 容器裡一個 watcher（`sh`，`WATCH_SH`）不睡地一輪一輪看 `/proc`，用同一個
+    時鐘（`date +%s%N`）記兩個 `radar enqueue` 行程與讀檔子行程各自的 PID、第一次看到、最後一次看到。行程用 PID 加
+    `/proc/<pid>/stat` 的 starttime 認，不是殭屍才算活著；enqueue 由 watcher 自己用 `(exec radar enqueue sweep) &`
+    起，comm 變成 `radar`（exec 之後）才算。每一輪的檢查落在前後兩次記時間之間，所以「第一次看到」記那一輪之後的時間、
+    「最後一次看到」記那一輪之前的時間：區間一定在行程真正的生命期之內，watcher 沒看到的短暫重疊不算（保守）。判定只用
+    這些區間：單獨的「兩個 enqueue」那一項要兩者同時存活，讀檔那兩項要三者同時存活；外層 shell 記的起訖只放進結果當參考。
+    watcher 一輪的間隔（最長、平均）與輪數寫進 JSON，表格多一欄「watcher 最長間隔」。
+  - **讀檔子行程要是這一次的**：每一項開始前 procrastinate 佇列裡不能有 `todo`／`doing`（與已不用的 `aborting`）工作，
+    有就等它結束（有期限）；等不到，那一次記失敗、之後的不量。不刪工作、不改佇列。watcher 第一輪看完印 `ready`，之後才
+    上傳；它記下看過的每一個讀檔子行程，以及「出現在這之後」（前一輪還沒看到它的那一輪開始之前的時間）、「消失在這之前」
+    （第一次看不到它的那一輪的時間）。只接受恰好一個子行程，而且「出現在這之後」不早於這次辨認工作的 `started` 事件、
+    「消失在這之前」不晚於它的結束事件（`succeeded`／`failed`…），辨認工作恰好一筆、開始與結束各一次。資料庫的事件時間
+    與 watcher 的時間都是同一台 Docker 主機核心的 `CLOCK_REALTIME`（容器沒有自己的時鐘）；事件時間是交易開始的時間，
+    `started` 不晚於子行程出現、結束事件不早於子行程消失，比較的方向是保守的。
+  - **重啟的身分在等就緒之前就固定**：`compose restart` 一回來就用 `docker inspect --format` 讀 `StartedAt`、
+    `RestartCount`（`StartedAt` 要變、在跑、沒換容器、`RestartCount` 照受控重啟的規則），等就緒的每一輪、就緒時、量完時
+    都要和它一樣。受控的 `compose restart` 不增加 `RestartCount`：2026-12-10 在這台 Mac（Docker Desktop）把 api、worker
+    各重啟兩次，`RestartCount` 都還是 0；多出來就是重啟策略自己又重啟過（例如就緒前被 OOM 砍掉），那一次算失敗。
+  - **兩筆都排入的事件順序要完整**：「第一筆 deferred ≤ 第一筆離開 todo < 第二筆 deferred」（第二筆自己也要 deferred ≤
+    離開 todo）；兩筆同一刻排入、事件倒置、缺任何一個時間都算失敗。
+  - **本機暫存資料夾的列舉失敗判失敗**：`ls -A` 自己的結束碼不是 0、路徑在但不是資料夾，印別的、結束碼 4；量測腳本只收
+    「結束碼 0、恰好一行 `count <數>`」，其他都當列舉失敗（不當成已清空），那一次讀檔算失敗。
+  - **登出只看狀態碼**：不解析回應；2xx 算成功，其他狀態碼與任何例外都記 `logout_failed`，報告照寫、結束碼 1。
 - 每一次讀檔都驗證：工作 `succeeded`、項目 `identifying`、頁數對、有標題、暫存刪了、沒有讀不了的原因（2026-12-10
   第二輪起從同一個項目的日誌讀，見上一條）。任何一次不對就
   不進餘裕表、另列「失敗」，腳本結束碼 1（2026-12-10 補，審查 test3-1）。`text-heavy` 讀不了而原因是 `memory_limit` 時
   照實另列「讀不了」（這本身是要的數據），不算失敗。`--scale` 不是 1 時，項目名稱前加「試跑-」、檔名 `trial-bench-…`、
   表格第一行標明「試跑，不是正式量測」。
 - 等待都有條件：api 等健康檢查、worker 等**這次重啟之後**才登記的 `procrastinate_workers`（重啟前先記下最大的 id）、
-  辨認等工作變成 `succeeded`／`failed`、取樣容器等 `ready`，都有上限；取樣容器名稱固定（`radar-bench-sampler`），沒在
+  辨認等工作變成 `succeeded`／`failed`、取樣容器等 `ready`、每一項開始前等佇列清空、watcher 等子行程出現與結束，都有上限；取樣容器名稱固定（`radar-bench-sampler`），沒在
   期限內開始、結束不了或出錯時用 `compose kill` 停掉（`run --rm` 起的容器由 Docker 自動移除；`compose rm` 不處理
   `run` 起的一次性容器）。只有「閒置量多久」是固定的量測時間窗。
 
@@ -186,6 +210,8 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
 - 兩個同時的 `radar enqueue` 在 worker 容器裡跑，它們的記憶體也算進 worker 的 cgroup（這正是要量的）；重疊項目裡等子行程
   的 `sh` 迴圈與 `grep` 也在 worker 的 cgroup 裡，只多幾 MiB。
 - 重疊項目的 `sh` 迴圈不睡、一直用 `grep` 看 `/proc`（要記得準），會吃一點 CPU、讓讀檔慢一點；記憶體只多幾 MiB。
+  2026-12-10 第三輪的 watcher 一輪約 0.5～1 ms（試跑最長 2.8～6.7 ms）：比這更短的重疊看不到、不算，只會讓結果偏保守。
+  單獨的「兩個 enqueue」那一項也由同一個 watcher 起 enqueue，所以它的 `sh` 也算進 worker 的 cgroup（只多幾 MiB）。
 - `radar bench session` 建量測成員改呼叫既有的 `allow_member`：它只收 `Database`、自己開交易，所以用一個把外層同一條
   連線直接交出去的小包裝（`services/bench.py` 的 `_OpenTransaction`，只支援 `transaction()`），既有函式不用改。
 - 盤點的兩句（有沒有論文、非測試成員數）在同一個快照：`count_bench_blockers` 第一句把交易設成 REPEATABLE READ（不合成

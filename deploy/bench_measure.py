@@ -25,17 +25,26 @@
    worker 400 MiB（不是就停）；中間每 50 ms 讀一次 `memory.current` 取最大值；結束時再讀一次。
    `memory.peak` 從那次重啟算起，**包含重啟到量完之間的啟動峰值**。剩餘＝`memory.max −
    max(memory.peak, 取樣最大值)`。OOM 用重啟之後的絕對值：`oom`、`oom_kill` 分開記，都要是 0。
-   量完再確認容器沒換、`StartedAt` 與 `RestartCount` 沒變（量測期間沒有重啟）。
+   `StartedAt`、`RestartCount` 在 `compose restart` 一回來、等就緒**之前**就讀（受控重啟不增加
+   `RestartCount`，2026-12-10 在這台 Mac 實測），等就緒的每一輪、就緒時、量完時都要和它一樣。
 6. 每一次讀檔都從**同一個項目**讀結果：資料庫（工作狀態、項目狀態、頁數、有沒有標題、暫存刪了沒）
    加 worker 日誌裡這個項目的「讀好了／讀不了」紀錄（讀不了的原因），再看 worker 本機的暫存資料夾
    清空了沒。全部符合才算成功；失敗的那一次不進餘裕表、另外列。第一頁文字內容流很大的 PDF 讀不了、
    原因是 `memory_limit`，而且其餘條件（工作 `succeeded`、項目 `failed`、暫存照規則留著、本機暫存
    清空）都成立時，照實另列（這本身就是要的數據），不算失敗。
-7. 重疊項目（讀檔的同時跑兩個 `radar enqueue sweep`）：worker 容器裡同一個 `sh -c` 用同一個時鐘
-   （`date +%s%N`）記讀檔子行程（看 `/proc`）與兩個 enqueue 各自的開始、結束；三者沒有共同區間，
-   那一次算失敗。兩個 enqueue 逐行程收結束碼與輸出：一個排入、一個「已經在排隊」，排入的工作 ID
-   （從它的輸出讀）要恰好是開始之後唯一的一筆 sweep，而且 `succeeded`；開始之後的辨認工作恰好一筆、
-   是這次上傳的項目（這段時間只有這一份在讀）。
+7. 每一項開始前，procrastinate 佇列裡不能有任何 todo／doing 的工作（有就有期限地等它結束；
+   等不到，那一次算失敗、之後的不量；不刪工作、不改佇列）。
+   兩個 `radar enqueue sweep` 的項目（單獨跑、讀檔的同時跑）：worker 容器裡同一個 watcher（`sh`）
+   不睡地一輪一輪看 `/proc`，用同一個時鐘（`date +%s%N`）記兩個 enqueue 行程與讀檔子行程各自的
+   PID、第一次看到、最後一次看到。區間取保守的一側（第一次看到＝那一輪看完之後的時間、最後一次
+   看到＝那一輪開始之前的時間），一定落在行程真正的生命期之內；watcher 沒看到的短暫重疊不算。
+   判定只用這些區間：單獨那一項要兩個 enqueue 同時存活，讀檔那一項要三者同時存活；外層 shell
+   記的時間只留著當參考。watcher 一輪的間隔（最大、平均）寫進結果。讀檔子行程只接受恰好一個，
+   而且要「本次辨認工作開始之後才出現、本次工作結束時已經消失」（和資料庫的事件時間比；資料庫
+   與 worker 容器在同一台 Docker 主機的核心上，同一個時鐘）。兩個 enqueue 逐行程收結束碼與輸出：
+   一個排入、一個「已經在排隊」，或兩個都排入而且第二筆在第一筆離開 todo 之後才排入；排入的
+   工作 ID 要恰好是開始之後的 sweep，而且都 `succeeded`；開始之後的辨認工作恰好一筆、是這次
+   上傳的項目。
 8. 某一次量測中途出錯（例如 worker 被核心砍掉、容器結束）：已經量好的結果照樣寫檔，那一次記失敗，
    之後的項目不量，結束碼 1。
 9. 每一項量 `--runs` 次（預設 3），結果寫成 JSON 與 Markdown 表到 `--out`。`--scale` 不是 1 時，
@@ -62,7 +71,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -173,73 +182,167 @@ result = {cid: {"start": start[cid], "end": snapshot(p), "max_current": highest[
 print(json.dumps({"samples": samples, "containers": result}), flush=True)
 """
 
-# 在 worker 容器裡跑（sh -c）的兩個 enqueue：每個在自己的子 shell 裡，開始前、結束後各記一次
-# `date +%s%N`（同一個時鐘），收 `radar enqueue sweep` 自己的結束碼；輸出各自寫一個檔。
-_ENQUEUES_START_SH = r"""
+# 在 worker 容器裡跑（sh -c）的 watcher。$1 是模式：`child`＝先等讀檔子行程出現再起兩個 enqueue、
+# 一直看到子行程與兩個 enqueue 都結束；`none`＝直接起兩個 enqueue、看到它們都結束。$2 是期限（秒）。
+#
+# 每一輪：（`child` 模式）用 grep 找指令列是讀檔子行程的行程、讀每個看過的行程的 /proc/<pid>/stat，
+# 再記一次時間（`date +%s%N`，同一個時鐘）。這一輪的檢查都落在上一輪的時間與這一輪的時間之間，所以
+# 這一輪看到還活著的行程，「最後一次看到」記上一輪的時間（不晚於它真正結束）、第一次看到時「第一次
+# 看到」記這一輪的時間（不早於它真正出現）；子行程另外記「出現在這個時間之後」（前一輪還沒看到它：
+# 前一輪開始之前的時間）與「消失在這個時間之前」（第一輪看不到它的那一輪的時間）。行程用 PID 加
+# /proc 的 starttime 認，不是殭屍才算活著；enqueue 要 comm 已經是 `radar`（exec 之後）才算。
+# 期限到了印 `deadline`、結束碼 3。看完印：
+#   watch <模式> <開始> <結束> <輪數> <最大間隔>
+#   proc enqueue <1|2> <pid> <starttime> <第一次看到> <最後一次看到>
+#   proc child <pid> <starttime> <第一次看到> <最後一次看到> <出現在這之後> <消失在這之前>
+#   enqueue <1|2> <起的時間> <看到結束的時間> <結束碼>      （外層 shell 的時間，只當參考）
+#   @@ output 1／@@ output 2（各自的輸出）、@@ end
+# 沒有值的欄位印 `-`。第一輪看完印 `ready`（量測腳本看到才開始上傳）。
+WATCH_SH = (
+    r"""
+mode=$1
 out=$(mktemp -d)
-enqueue() {
-  s=$(date +%s%N)
-  radar enqueue sweep >"$out/$1" 2>&1
-  c=$?
-  echo "enqueue $1 $s $(date +%s%N) $c" >"$out/t$1"
+kids=
+p1=
+p2=
+e1_start=
+e2_start=
+e1_first=
+e2_first=
+e1_last=
+e2_last=
+g1=
+g2=
+l0=
+status=0
+rounds=0
+maxgap=0
+stat_of() {
+  read -r _a s_comm s_state _b _c _d _e _f _g _h _i _j _k _l _m _n _o _p _q _r _s s_start _t \
+    2>/dev/null <"/proc/$1/stat"
 }
-enqueue 1 & p1=$!
-enqueue 2 & p2=$!
-"""
-# 收尾：等兩個子 shell，印兩個 enqueue 的區間與結束碼，再逐個印輸出。
-_ENQUEUES_FINISH_SH = r"""
-wait "$p1"
-wait "$p2"
-cat "$out/t1" "$out/t2" 2>/dev/null
+living() {
+  stat_of "$1" || return 1
+  case $s_state in Z|X|x) return 1 ;; esac
+  return 0
+}
+enqueue_alive() {
+  eval "pid=\$p$1 start=\$e$1_start"
+  alive=0
+  if [ -n "$pid" ] && living "$pid"; then
+    if [ -z "$start" ]; then
+      if [ "$s_comm" = "(radar)" ]; then start=$s_start; alive=1; fi
+    elif [ "$s_start" = "$start" ]; then
+      alive=1
+    fi
+  fi
+  eval "e$1_start=\$start a$1=\$alive"
+}
+scan_kids() {
+  for f in $(grep -a -l -e '"""
+    + CHILD_PATTERN
+    + r"""' /proc/[0-9]*/cmdline 2>/dev/null); do
+    pid=${f#/proc/}
+    pid=${pid%/cmdline}
+    case $pid in ''|*[!0-9]*) continue ;; esac
+    if stat_of "$pid"; then key=${pid}_$s_start; else key=${pid}_gone; fi
+    case " $kids " in
+      *" $key "*) ;;
+      *) kids="$kids $key"; eval "k_${key}_after=\$before" ;;
+    esac
+  done
+  alive_kids=
+  for key in $kids; do
+    pid=${key%%_*}
+    start=${key#*_}
+    if [ "$start" != gone ] && living "$pid" && [ "$s_start" = "$start" ]; then
+      alive_kids="$alive_kids $key"
+    else
+      eval "[ -n \"\${k_${key}_gone-}\" ] || k_${key}_gone=now"
+    fi
+  done
+}
+launch() {
+  l0=$(date +%s%N)
+  (exec radar enqueue sweep >"$out/1" 2>&1) &
+  p1=$!
+  (exec radar enqueue sweep >"$out/2" 2>&1) &
+  p2=$!
+}
+deadline=$(( $(date +%s) + $2 ))
+begin=$(date +%s%N)
+prev=$begin
+before=-
+while :; do
+  alive_kids=
+  if [ "$mode" = child ]; then scan_kids; fi
+  enqueue_alive 1
+  enqueue_alive 2
+  now=$(date +%s%N)
+  rounds=$((rounds + 1))
+  gap=$((now - prev))
+  if [ "$gap" -gt "$maxgap" ]; then maxgap=$gap; fi
+  for key in $kids; do
+    eval "[ \"\${k_${key}_gone-}\" != now ] || k_${key}_gone=\$now"
+  done
+  for key in $alive_kids; do
+    eval "[ -n \"\${k_${key}_first-}\" ] || k_${key}_first=\$now; k_${key}_last=\$prev"
+  done
+  if [ "$a1" = 1 ]; then [ -n "$e1_first" ] || e1_first=$now; e1_last=$prev; fi
+  if [ "$a2" = 1 ]; then [ -n "$e2_first" ] || e2_first=$now; e2_last=$prev; fi
+  if [ "$rounds" = 1 ]; then echo ready; fi
+  if [ -z "$p1" ]; then
+    if [ "$mode" = none ] || [ -n "$alive_kids" ]; then launch; fi
+  else
+    if [ -z "$g1" ] && ! living "$p1"; then g1=$now; fi
+    if [ -z "$g2" ] && ! living "$p2"; then g2=$now; fi
+    if [ -n "$g1" ] && [ -n "$g2" ] && [ -z "$alive_kids" ]; then break; fi
+  fi
+  if [ $((now / 1000000000)) -gt "$deadline" ]; then
+    echo deadline
+    status=3
+    break
+  fi
+  before=$prev
+  prev=$now
+done
+c1=-
+c2=-
+if [ -n "$p1" ]; then wait "$p1"; c1=$?; wait "$p2"; c2=$?; fi
+echo "watch $mode $begin $now $rounds $maxgap"
+echo "proc enqueue 1 ${p1:--} ${e1_start:--} ${e1_first:--} ${e1_last:--}"
+echo "proc enqueue 2 ${p2:--} ${e2_start:--} ${e2_first:--} ${e2_last:--}"
+for key in $kids; do
+  eval "first=\${k_${key}_first:--} last=\${k_${key}_last:--}"
+  eval "after=\${k_${key}_after:--} gone=\${k_${key}_gone:--}"
+  echo "proc child ${key%%_*} ${key#*_} $first $last $after $gone"
+done
+if [ -n "$p1" ]; then
+  echo "enqueue 1 $l0 ${g1:--} $c1"
+  echo "enqueue 2 $l0 ${g2:--} $c2"
+fi
 echo "@@ output 1"; cat "$out/1" 2>/dev/null
 echo "@@ output 2"; cat "$out/2" 2>/dev/null
 echo "@@ end"
 rm -rf "$out"
+exit "$status"
 """
-TWO_ENQUEUES_SH = _ENQUEUES_START_SH + _ENQUEUES_FINISH_SH
-
-# 讀檔的同時跑兩個 enqueue（期限 $1 秒）：先看 /proc 等到讀檔子行程出現，記第一次看到之後的
-# 時間（不早於它真的開始）；起兩個 enqueue；之後每一輪先記時間、再確認同一個行程還在，最後一次
-# 還在的那一輪的時間是它的結束（不晚於它真的結束）。子行程的區間因此一定在它真正的生命期之內。
-ENQUEUES_DURING_READ_SH = (
-    r"""
-deadline=$(( $(date +%s) + $1 ))
-pid=
-while [ -z "$pid" ]; do
-  hit=$(grep -a -l -e '"""
-    + CHILD_PATTERN
-    + r"""' /proc/[0-9]*/cmdline 2>/dev/null | head -n 1)
-  if [ -n "$hit" ]; then
-    first=$(date +%s%N)
-    pid=${hit#/proc/}
-    pid=${pid%/cmdline}
-  elif [ "$(date +%s)" -gt "$deadline" ]; then
-    echo "child-not-seen"
-    exit 3
-  fi
-done
-"""
-    + _ENQUEUES_START_SH
-    + r"""
-last=$first
-while :; do
-  t=$(date +%s%N)
-  grep -a -q -e '"""
-    + CHILD_PATTERN
-    + r"""' "/proc/$pid/cmdline" 2>/dev/null || break
-  last=$t
-  if [ "$(date +%s)" -gt "$deadline" ]; then echo "child-still-running"; break; fi
-done
-echo "child $pid $first $last"
-"""
-    + _ENQUEUES_FINISH_SH
 )
 
-# worker 本機放讀檔暫存檔的資料夾（radar/entrypoints/bootstrap 的 PDF_WORK_DIR_NAME）裡
-# 還有幾個東西。
+# worker 本機放讀檔暫存檔的資料夾（radar/entrypoints/bootstrap 的 PDF_WORK_DIR_NAME）裡還有
+# 幾個東西：印 `count <數>`。資料夾不在是 0；在但不是資料夾、或列舉失敗（看 `ls` 自己的結束碼，
+# 不經管線），印別的、結束碼 4（量測腳本判這一次失敗，不當成已清空）。
 LOCAL_WORK_SH = r"""
 d="${TMPDIR:-/tmp}/radar-upload"
-if [ -d "$d" ]; then ls -A "$d" | wc -l; else echo 0; fi
+if [ ! -e "$d" ]; then echo "count 0"; exit 0; fi
+if [ ! -d "$d" ]; then echo "not-a-directory"; exit 4; fi
+if ! list=$(ls -A "$d"); then echo "list-failed"; exit 4; fi
+if [ -z "$list" ]; then
+  echo "count 0"
+else
+  n=$(printf '%s\n' "$list" | wc -l)
+  echo "count $((n))"
+fi
 """
 
 
@@ -360,13 +463,25 @@ class Instance:
     restart_count: int
 
 
+# 受控的 `compose restart` 讓 `RestartCount` 增加多少：2026-12-10 在這台 Mac（Docker Desktop）實測，
+# api、worker 各重啟兩次都還是 0（`RestartCount` 只算重啟策略自己重啟的次數）。
+CONTROLLED_RESTART_COUNT_STEP = 0
+
+
 def new_start_problems(before: ContainerInfo, after: ContainerInfo) -> list[str]:
-    """重啟之後是不是新的一次啟動（`StartedAt` 變了）而且在跑。"""
+    """重啟之後是不是新的一次啟動（`StartedAt` 變了）、在跑，而且 `RestartCount` 只照受控重啟的規則
+    變（多出來的是重啟策略自己又重啟過，例如就緒前被 OOM 砍掉）。"""
     problems: list[str] = []
     if after.started_at == before.started_at:
         problems.append(f"重啟後 StartedAt 沒變（{after.started_at}），不是新的一次啟動")
     if after.status != "running":
         problems.append(f"重啟後狀態是 {after.status}")
+    expected_count = before.restart_count + CONTROLLED_RESTART_COUNT_STEP
+    if after.restart_count != expected_count:
+        problems.append(
+            f"重啟後 RestartCount 是 {after.restart_count}，應該是 {expected_count}"
+            "（容器自己又重啟過）"
+        )
     return problems
 
 
@@ -403,13 +518,34 @@ def latest_worker_row() -> int:
 
 
 def restart(service: str) -> Instance:
-    """重啟 `service`、等它好了（api：健康檢查；worker：**這次重啟之後**才登記的那一列），確認是新的
-    一次啟動（`StartedAt` 和重啟前不同），回這一次啟動。"""
-    before = container_info(container_id(service))
+    """重啟 `service`、等它好了（api：健康檢查；worker：**這次重啟之後**才登記的那一列），回這一次
+    啟動。
+
+    `compose restart` 一回來、等就緒**之前**就讀容器的 `StartedAt`、`RestartCount`，確認是新的一次
+    啟動、沒換容器、`RestartCount` 照受控重啟的規則；等就緒的每一輪與就緒時都要和它一樣（就緒前
+    又重啟過，就不會被當成這一次的起點）。"""
+    before_cid = container_id(service)
+    before = container_info(before_cid)
     worker_row = latest_worker_row() if service == "worker" else 0
     compose("restart", service)
+    cid = container_id(service)
+    first = container_info(cid)
+    problems = new_start_problems(before, first)
+    if cid != before_cid:
+        problems.append("重啟換了容器")
+    if problems:
+        raise BenchError(f"{service}：{'；'.join(problems)}")
+    instance = Instance(service, cid, first.started_at, first.restart_count)
+
+    def changed() -> list[str]:
+        return check_instance(instance)
+
     if service == "api":
-        wait_until("api 健康", lambda: services().get("api", {}).get("Health") == "healthy")
+        wait_until(
+            "api 健康",
+            lambda: services().get("api", {}).get("Health") == "healthy",
+            abort=changed,
+        )
     else:
         wait_until(
             "worker 接上佇列",
@@ -417,13 +553,12 @@ def restart(service: str) -> Instance:
                 services().get("worker", {}).get("State") == "running"
                 and latest_worker_row() > worker_row
             ),
+            abort=changed,
         )
-    cid = container_id(service)
-    after = container_info(cid)
-    problems = new_start_problems(before, after)
+    problems = changed()
     if problems:
-        raise BenchError(f"{service}：{'；'.join(problems)}")
-    return Instance(service, cid, after.started_at, after.restart_count)
+        raise BenchError(f"就緒時：{'；'.join(problems)}")
+    return instance
 
 
 # --- 取樣 -------------------------------------------------------------------------------------
@@ -554,15 +689,21 @@ def bench_session() -> str:
     raise BenchError("radar bench session 沒有回 session")
 
 
-def _request(token: str, method: str, path: str, body: Any, headers: dict[str, str]) -> Any:
+def _api_request(
+    token: str, method: str, path: str, body: Any, headers: dict[str, str]
+) -> urllib.request.Request:
     if not path.startswith("/api/"):
         raise BenchError("只呼叫量測 api 的路徑")
-    request = urllib.request.Request(
+    return urllib.request.Request(
         API_BASE + path,
         data=body,
         method=method,
         headers={"Cookie": f"{SESSION_COOKIE}={token}", "Origin": API_BASE, **headers},
     )
+
+
+def _request(token: str, method: str, path: str, body: Any, headers: dict[str, str]) -> Any:
+    request = _api_request(token, method, path, body, headers)
     try:
         with _OPENER.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             data = response.read()
@@ -572,11 +713,17 @@ def _request(token: str, method: str, path: str, body: Any, headers: dict[str, s
 
 
 def logout(token: str) -> bool:
-    """撤銷量測的 session（結束時一定做）。失敗印出來、回 False（結束碼非 0，報告照寫）。"""
+    """撤銷量測的 session（結束時一定做）。只看狀態碼（2xx 算成功），不解析回應內容；任何例外都印
+    出來、回 False（報告照寫，記 `logout_failed`、結束碼非 0）。"""
     try:
-        _request(token, "POST", "/api/v1/auth/logout", b"", {})
-    except (BenchError, OSError) as exc:
-        print(f"登出失敗：{exc}", file=sys.stderr)
+        request = _api_request(token, "POST", "/api/v1/auth/logout", b"", {})
+        with _OPENER.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+            status = int(response.status)
+    except Exception as exc:
+        print(f"登出失敗：{type(exc).__name__}：{str(exc)[:300]}", file=sys.stderr)
+        return False
+    if not 200 <= status < 300:
+        print(f"登出失敗：回 {status}", file=sys.stderr)
         return False
     return True
 
@@ -671,13 +818,27 @@ def read_record(item_id: str, since: str) -> dict[str, Any]:
     return read_events(out, item_id)
 
 
-def local_work_files() -> int:
-    """worker 本機的讀檔暫存資料夾裡還有幾個東西（讀完不管成不成功都要清空）。"""
-    out = compose("exec", "-T", "worker", "sh", "-c", LOCAL_WORK_SH).strip()
-    try:
-        return int(out)
-    except ValueError:
-        raise BenchError("讀不到 worker 本機暫存資料夾的內容數") from None
+def parse_local_work(output: str, returncode: int) -> int | None:
+    """`LOCAL_WORK_SH` 的結果：結束碼 0 而且恰好一行 `count <數>` 才算列舉成功，回數量；其他（列舉
+    失敗、不是資料夾、格式不對）回 None（`judge_read` 判失敗，不當成已清空）。"""
+    lines = output.strip().splitlines()
+    if returncode != 0 or len(lines) != 1:
+        return None
+    word, _, number = lines[0].partition(" ")
+    if word != "count" or not number.isdigit():
+        return None
+    return int(number)
+
+
+def local_work_files() -> int | None:
+    """worker 本機的讀檔暫存資料夾裡還有幾個東西（讀完不管成不成功都要清空）；列舉失敗是 None。"""
+    result = subprocess.run(
+        [*COMPOSE, "exec", "-T", "worker", "sh", "-c", LOCAL_WORK_SH],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return parse_local_work(result.stdout, result.returncode)
 
 
 def collect_read_outcome(item_id: str, since: str, database: Mapping[str, Any]) -> dict[str, Any]:
@@ -705,6 +866,58 @@ def jobs_after(task: str, before: int) -> list[tuple[int, str, str]]:
         before=int(before),
     )
     return [(int(row[0]), row[1], row[2]) for row in rows]
+
+
+def busy_jobs() -> list[tuple[int, str, str]]:
+    """procrastinate 佇列裡還沒做完的工作：（id、狀態、工作名稱）。`aborting` 在 procrastinate v3
+    已經不用，仍一起算（保守）。"""
+    rows = psql(
+        "SELECT id, status, task_name FROM procrastinate_jobs"
+        " WHERE status::text IN ('todo', 'doing', 'aborting') ORDER BY id;"
+    )
+    return [(int(row[0]), row[1], row[2]) for row in rows]
+
+
+def wait_queue_idle(timeout: float = JOB_TIMEOUT_SECONDS) -> None:
+    """每一項開始前：佇列裡不能有任何 todo／doing 的工作（例如前一次失敗留下的辨認工作）。有就等它
+    結束（有期限）；等不到丟 BenchError（那一次算失敗、之後的不量）。不刪工作、不改佇列。"""
+    try:
+        wait_until("佇列裡的工作做完", lambda: not busy_jobs(), timeout)
+    except BenchError as exc:
+        left = busy_jobs()
+        raise BenchError(f"{exc}；還沒做完的工作：{left[:5]}") from None
+
+
+# 這次上傳的辨認工作與它的事件時間（資料庫的時鐘，微秒）：（id、started 幾筆、第一筆 started、
+# 結束事件幾筆、最後一筆結束事件）；沒有那個事件是 None。
+IdentifyJob = tuple[int, int, int | None, int, int | None]
+
+
+def identify_jobs_of(item_id: str) -> list[IdentifyJob]:
+    rows = psql(
+        "SELECT j.id,"
+        " count(*) FILTER (WHERE e.type = 'started'),"
+        " coalesce((extract(epoch FROM min(e.at) FILTER (WHERE e.type = 'started'))"
+        " * 1000000)::bigint::text, ''),"
+        " count(*) FILTER (WHERE e.type::text IN ('succeeded', 'failed', 'aborted', 'cancelled')),"
+        " coalesce((extract(epoch FROM max(e.at) FILTER"
+        " (WHERE e.type::text IN ('succeeded', 'failed', 'aborted', 'cancelled')))"
+        " * 1000000)::bigint::text, '')"
+        " FROM procrastinate_jobs AS j LEFT JOIN procrastinate_events AS e ON e.job_id = j.id"
+        " WHERE j.task_name = 'identify_upload' AND j.args->>'upload_item_id' = :'item_id'"
+        " GROUP BY j.id ORDER BY j.id;",
+        item_id=str(uuid.UUID(item_id)),
+    )
+    return [
+        (
+            int(row[0]),
+            int(row[1]),
+            int(row[2]) if row[2] else None,
+            int(row[3]),
+            int(row[4]) if row[4] else None,
+        )
+        for row in rows
+    ]
 
 
 def max_job_id() -> int:
@@ -934,7 +1147,9 @@ def judge_read(
         (outcome.get("job") == "succeeded", f"工作是 {outcome.get('job')}"),
         (
             outcome.get("local_work_files") == 0,
-            f"worker 本機暫存還有 {outcome.get('local_work_files')} 個",
+            "worker 本機暫存列舉失敗（不當成已清空）"
+            if outcome.get("local_work_files") is None
+            else f"worker 本機暫存還有 {outcome.get('local_work_files')} 個",
         ),
     ]
     if allow_memory_limit and reason in EXPECTED_READ_FAILURES:
@@ -970,18 +1185,90 @@ def judge_read(
     return ("ok", None) if not problems else ("failed", "；".join(problems))
 
 
+@dataclass(frozen=True)
+class ProcSpan:
+    """watcher 看到的一個行程：PID、/proc 的 starttime（認同一個行程用；沒讀到是 "-" 或 "gone"）、
+    第一次看到、最後一次看到（ns；都在它真正的生命期之內）。子行程另外有「出現在這之後」與「消失在
+    這之前」（ns）。沒有值是 None。"""
+
+    pid: int | None
+    start_ticks: str
+    first_ns: int | None
+    last_ns: int | None
+    appeared_after_ns: int | None = None
+    gone_before_ns: int | None = None
+
+    def interval(self) -> tuple[int, int] | None:
+        """看到它活著的區間；沒有長度（只看到一輪或沒看到）是 None。"""
+        if self.first_ns is None or self.last_ns is None or self.first_ns >= self.last_ns:
+            return None
+        return (self.first_ns, self.last_ns)
+
+
 @dataclass
 class EnqueueReport:
-    """worker 容器裡那個 `sh -c` 印的：子行程與兩個 enqueue 的區間（同一個時鐘，ns）、結束碼、
-    輸出。"""
+    """worker 容器裡 watcher（`WATCH_SH`）印的：watcher 自己的輪數與間隔、兩個 enqueue 與讀檔子行程
+    各自的區間（同一個時鐘，ns）、外層 shell 的時間與結束碼（參考）、各自的輸出。"""
 
-    # 讀檔子行程：（第一次看到之後的時間, 最後一次還在的那一輪的時間）；沒有這一項是 None。
-    child: tuple[int, int] | None = None
-    # "1"、"2" →（開始, 結束, 結束碼）。
-    runs: dict[str, tuple[int, int, int]] = field(default_factory=dict)
+    # {"mode", "begin_ns", "end_ns", "rounds", "max_gap_ns"}；沒有這一行是 None。
+    watch: dict[str, Any] | None = None
+    # "1"、"2" → watcher 看到的 enqueue 行程。
+    enqueue_procs: dict[str, ProcSpan] = field(default_factory=dict)
+    # watcher 看到的每一個讀檔子行程。
+    children: list[ProcSpan] = field(default_factory=list)
+    # "1"、"2" →（外層 shell 起的時間, 看到結束的時間, 結束碼）；時間只當參考，沒有是 None。
+    runs: dict[str, tuple[int | None, int | None, int]] = field(default_factory=dict)
     outputs: dict[str, str] = field(default_factory=dict)
-    # child-not-seen、child-still-running 這類標記。
+    # deadline 這類標記。
     notes: list[str] = field(default_factory=list)
+
+
+def _number(word: str) -> int | None:
+    """watcher 印的數字欄位；`-` 是沒有值。"""
+    if word == "-":
+        return None
+    if not word.isdigit():
+        raise ValueError(word)
+    return int(word)
+
+
+def _parse_report_line(report: EnqueueReport, words: list[str]) -> bool:
+    """一行 watcher 的紀錄；認得回 True。"""
+    if len(words) == 6 and words[0] == "watch":
+        numbers = [_number(word) for word in words[2:]]
+        if any(number is None for number in numbers):
+            raise ValueError("watch")
+        begin, end, rounds, max_gap = numbers
+        report.watch = {
+            "mode": words[1],
+            "begin_ns": begin,
+            "end_ns": end,
+            "rounds": rounds,
+            "max_gap_ns": max_gap,
+        }
+    elif len(words) == 7 and words[:2] == ["proc", "enqueue"] and words[2] in {"1", "2"}:
+        report.enqueue_procs[words[2]] = ProcSpan(
+            _number(words[3]), words[4], _number(words[5]), _number(words[6])
+        )
+    elif len(words) == 8 and words[:2] == ["proc", "child"]:
+        report.children.append(
+            ProcSpan(
+                _number(words[2]),
+                words[3],
+                _number(words[4]),
+                _number(words[5]),
+                _number(words[6]),
+                _number(words[7]),
+            )
+        )
+    elif len(words) == 5 and words[0] == "enqueue" and words[1] in {"1", "2"}:
+        code = _number(words[4])
+        if code is None:
+            raise ValueError("code")
+        report.runs[words[1]] = (_number(words[2]), _number(words[3]), code)
+    else:
+        return False
+    return True
 
 
 def parse_enqueue_report(text: str) -> EnqueueReport:
@@ -999,15 +1286,13 @@ def parse_enqueue_report(text: str) -> EnqueueReport:
         if current is not None:
             buffer.append(line)
             continue
-        words = line.split()
+        if line.strip() in {"", "ready"}:
+            continue
         try:
-            if len(words) == 4 and words[0] == "child":
-                report.child = (int(words[2]), int(words[3]))
-            elif len(words) == 5 and words[0] == "enqueue" and words[1] in {"1", "2"}:
-                report.runs[words[1]] = (int(words[2]), int(words[3]), int(words[4]))
-            elif line.strip():
-                report.notes.append(line.strip()[:200])
+            known = _parse_report_line(report, line.split())
         except ValueError:
+            known = False
+        if not known:
             report.notes.append(line.strip()[:200])
     if current is not None:
         report.outputs[current] = "\n".join(buffer)
@@ -1118,49 +1403,118 @@ def judge_enqueues(
 
 
 def _second_after_first_left_todo(sweeps: Sequence[SweepJob]) -> list[str]:
-    """兩筆 sweep：後排入的那一筆的 `deferred` 時間晚於先排入那一筆離開 todo 的時間。"""
-    if any(job[2] is None for job in sweeps):
-        return ["資料庫沒有兩筆 sweep 的排入時間，證明不了第二筆是第一筆離開 todo 之後才排入"]
-    first, second = sorted(sweeps, key=lambda job: (job[2], job[0]))
-    if first[3] is None or second[2] is None or not second[2] > first[3]:
+    """兩筆 sweep 的事件順序：第一筆 deferred ≤ 第一筆離開 todo < 第二筆 deferred（第二筆自己也要
+    deferred ≤ 離開 todo）。缺任何一個時間、事件倒置、兩筆同一刻排入，都證明不了，算失敗。"""
+    if len(sweeps) != 2 or any(job[2] is None or job[3] is None for job in sweeps):
         return [
-            f"兩個都排入，但第二筆 {second[0]}（排入 {second[2]}）在第一筆 {first[0]} 還是 todo 時"
-            f"（離開 todo {first[3]}）就排入了：去重沒擋住"
+            "資料庫沒有兩筆 sweep 完整的排入與離開 todo 時間，"
+            "證明不了第二筆是第一筆離開 todo 之後才排入"
+        ]
+    first, second = sorted(sweeps, key=lambda job: (job[2] or 0, job[0]))
+    d1, l1, d2, l2 = first[2], first[3], second[2], second[3]
+    if d1 is None or l1 is None or d2 is None or l2 is None:  # 上面已經擋過；給型別檢查看
+        return ["sweep 的時間不完整"]
+    if d1 == d2:
+        return [f"兩筆 sweep {first[0]}、{second[0]} 同一刻排入（{d1}），分不出先後"]
+    if not d1 <= l1 or not d2 <= l2:
+        return [
+            f"sweep 的事件倒置：{first[0]} 排入 {d1}、離開 todo {l1}；"
+            f"{second[0]} 排入 {d2}、離開 todo {l2}"
+        ]
+    if not l1 < d2:
+        return [
+            f"兩個都排入，但第二筆 {second[0]}（排入 {d2}）在第一筆 {first[0]} 還是 todo 時"
+            f"（離開 todo {l1}）就排入了：去重沒擋住"
         ]
     return []
 
 
-def judge_overlap(report: EnqueueReport) -> tuple[list[str], dict[str, Any]]:
-    """讀檔子行程與兩個 enqueue 的區間（同一個時鐘）要有共同區間。回（問題, 三個區間與共同區間
-    長度）。"""
-    intervals: dict[str, tuple[int, int]] = {}
+def _gap_detail(watch: Mapping[str, Any] | None) -> dict[str, Any]:
+    """watcher 一輪的間隔：最大、平均（ms）與輪數。"""
+    if watch is None:
+        return {"rounds": None, "max_gap_ms": None, "mean_gap_ms": None}
+    rounds = int(watch["rounds"])
+    span = int(watch["end_ns"]) - int(watch["begin_ns"])
+    return {
+        "rounds": rounds,
+        "max_gap_ms": round(int(watch["max_gap_ns"]) / 1e6, 2),
+        "mean_gap_ms": round(span / rounds / 1e6, 3) if rounds else None,
+    }
+
+
+def judge_overlap(report: EnqueueReport, *, with_child: bool) -> tuple[list[str], dict[str, Any]]:
+    """只用 watcher 看到的行程區間判定重疊：兩個 enqueue（`with_child` 時再加恰好一個讀檔子行程）
+    要同時存活（共同區間長度是正的）。watcher 沒看到的短暫重疊不算。外層 shell 的時間只放進結果當
+    參考。回（問題, 區間、共同區間長度、watcher 的間隔）。"""
     problems: list[str] = []
-    if report.child is None:
-        problems.append("沒有記到讀檔子行程的區間")
-    else:
-        intervals["child"] = report.child
+    spans: dict[str, ProcSpan] = {}
+    if report.watch is None:
+        problems.append("沒有 watcher 的紀錄")
     for n in ("1", "2"):
-        run = report.runs.get(n)
-        if run is None:
-            problems.append(f"沒有記到第 {n} 個 enqueue 的區間")
+        proc = report.enqueue_procs.get(n)
+        if proc is None:
+            problems.append(f"watcher 沒有第 {n} 個 enqueue 的紀錄")
         else:
-            intervals[f"enqueue_{n}"] = (run[0], run[1])
-    for name, (begin, end) in intervals.items():
-        if begin > end:
-            problems.append(f"{name} 的區間開始比結束晚")
+            spans[f"enqueue_{n}"] = proc
+    if with_child:
+        if len(report.children) == 1:
+            spans["child"] = report.children[0]
+        else:
+            problems.append(f"watcher 看到 {len(report.children)} 個讀檔子行程（應該恰好一個）")
+    intervals: dict[str, tuple[int, int]] = {}
+    for name, proc in spans.items():
+        interval = proc.interval()
+        if interval is None:
+            problems.append(f"watcher 沒有看到 {name} 有長度的存活區間")
+        else:
+            intervals[name] = interval
     common_ns: int | None = None
     if not problems:
         common_ns = min(end for _, end in intervals.values()) - max(
             begin for begin, _ in intervals.values()
         )
         if common_ns <= 0:
-            problems.append("讀檔子行程與兩個 enqueue 沒有共同區間（沒有真的重疊）")
+            who = "讀檔子行程與兩個 enqueue" if with_child else "兩個 enqueue"
+            problems.append(f"watcher 沒有看到{who}同時存活（沒有真的重疊）")
     detail = {
         "intervals_ns": {name: list(span) for name, span in intervals.items()},
+        "pids": {name: proc.pid for name, proc in spans.items()},
         "common_ns": common_ns,
         "common_ms": None if common_ns is None else round(common_ns / 1e6, 1),
+        "watcher": _gap_detail(report.watch),
+        "shell_reference_ns": {n: list(run) for n, run in report.runs.items()},
     }
     return problems, detail
+
+
+def judge_child(children: Sequence[ProcSpan], jobs: Sequence[IdentifyJob]) -> list[str]:
+    """讀檔子行程是這一次的：這次上傳恰好一筆辨認工作、它恰好開始一次又結束一次；watcher 恰好看到
+    一個讀檔子行程，而且它在這筆工作開始之後才出現（前一輪還沒看到它的時間不早於工作開始）、工作
+    結束時已經消失（看到它不見的那一輪的時間不晚於工作結束）。兩邊的時間是同一台 Docker 主機核心的
+    時鐘（資料庫微秒、watcher 奈秒）。"""
+    if len(jobs) != 1:
+        return [f"這次上傳的辨認工作有 {len(jobs)} 筆（應該恰好一筆）"]
+    job_id, started_count, started_us, end_count, ended_us = jobs[0]
+    if started_count != 1 or end_count != 1 or started_us is None or ended_us is None:
+        return [
+            f"辨認工作 {job_id} 開始 {started_count} 次、結束 {end_count} 次（應該各一次），"
+            "對不上子行程"
+        ]
+    if len(children) != 1:
+        return [f"watcher 看到 {len(children)} 個讀檔子行程（應該恰好一個）"]
+    child = children[0]
+    problems: list[str] = []
+    if child.appeared_after_ns is None or child.appeared_after_ns < started_us * 1000:
+        problems.append(
+            f"讀檔子行程 {child.pid} 不能確定是辨認工作 {job_id} 開始之後才出現"
+            f"（出現在 {child.appeared_after_ns} 之後，工作開始 {started_us * 1000}）"
+        )
+    if child.gone_before_ns is None or child.gone_before_ns > ended_us * 1000:
+        problems.append(
+            f"讀檔子行程 {child.pid} 不能確定在辨認工作 {job_id} 結束時已經消失"
+            f"（消失在 {child.gone_before_ns} 之前，工作結束 {ended_us * 1000}）"
+        )
+    return problems
 
 
 def judge_binding(identify_jobs: Sequence[tuple[int, str, str]], item_id: str) -> list[str]:
@@ -1200,11 +1554,14 @@ def summarize(report: Mapping[str, Any]) -> str:
     lines += [
         f"每項 {report['runs']} 次；取樣每 {report['sample_interval_ms']} ms；"
         "memory.peak 從量測前那次重啟算起（含啟動峰值）；"
-        "剩餘＝memory.max − max(peak, 取樣最大值)；OOM 是重啟之後的次數。",
+        "剩餘＝memory.max − max(peak, 取樣最大值)；OOM 是重啟之後的次數；"
+        "共同區間是 worker 容器裡的 watcher 看到兩個 enqueue（與讀檔子行程）同時存活的長度，"
+        "watcher 一輪最長的間隔另列（比它短的重疊看不到，不算）。",
         "",
         "| 項目 | 成功次數 | 取樣最大值 MiB（每次） | memory.peak MiB（每次） | 上限 MiB"
-        " | 剩餘 MiB（最少） | OOM（oom／oom_kill） | 共同區間 ms（每次） | 兩個 enqueue（每次） |",
-        "|---|---|---|---|---|---|---|---|---|",
+        " | 剩餘 MiB（最少） | OOM（oom／oom_kill） | 共同區間 ms（每次）"
+        " | watcher 最長間隔 ms（每次） | 兩個 enqueue（每次） |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     failures: list[str] = []
     expected: list[str] = []
@@ -1219,9 +1576,10 @@ def summarize(report: Mapping[str, Any]) -> str:
                     f"（peak {run['peak_since_restart_mib']} MiB、剩餘 {run['remaining_mib']} MiB）"
                 )
         if not good:
-            lines.append(f"| {item} | 0／{len(runs)} | — | — | — | — | — | — | — |")
+            lines.append(f"| {item} | 0／{len(runs)} | — | — | — | — | — | — | — | — |")
             continue
         overlaps = [run.get("overlap", {}).get("common_ms") for run in good]
+        gaps = [run.get("overlap", {}).get("watcher", {}).get("max_gap_ms") for run in good]
         outcomes = [run.get("enqueue_outcome", {}).get("kind") for run in good]
         lines.append(
             f"| {item} | {len(good)}／{len(runs)}"
@@ -1231,6 +1589,7 @@ def summarize(report: Mapping[str, Any]) -> str:
             f" | {min(run['remaining_mib'] for run in good)}"
             f" | {sum(run['oom'] for run in good)}／{sum(run['oom_kill'] for run in good)}"
             f" | {'、'.join('—' if ms is None else str(ms) for ms in overlaps)}"
+            f" | {'、'.join('—' if ms is None else str(ms) for ms in gaps)}"
             f" | {'、'.join(kind or '—' for kind in outcomes)} |"
         )
     lines += ["", "## 失敗（不進上表）", ""] + (failures or ["（沒有）"])
@@ -1273,6 +1632,7 @@ def _read_problems(
 
 
 def measure_idle(service: str, seconds: float) -> dict[str, Any]:
+    wait_queue_idle()
     instance = restart(service)
     with sampling(instance) as result:
         time.sleep(seconds)  # 量測的時間窗（閒置多久），不是等東西
@@ -1281,6 +1641,7 @@ def measure_idle(service: str, seconds: float) -> dict[str, Any]:
 
 
 def measure_api_receive(token: str, pdf: Path, kind: PdfKind) -> dict[str, Any]:
+    wait_queue_idle()
     instance = restart("api")
     started = time.monotonic()
     with sampling(instance) as result:
@@ -1299,6 +1660,7 @@ def measure_api_receive(token: str, pdf: Path, kind: PdfKind) -> dict[str, Any]:
 def measure_worker_read(
     token: str, pdf: Path, kind: PdfKind, *, allow_memory_limit: bool = False
 ) -> dict[str, Any]:
+    wait_queue_idle()
     instance = restart("worker")
     started = time.monotonic()
     with sampling(instance) as result:
@@ -1327,32 +1689,63 @@ def _wait_sweeps(before: int, abort: Abort) -> list[SweepJob]:
 def _enqueue_detail(report: EnqueueReport) -> dict[str, Any]:
     """JSON 結果裡留下的 enqueue 紀錄（輸出只留最後一段）。"""
     return {
-        "runs": {n: list(run) for n, run in report.runs.items()},
+        "watch": report.watch,
+        "enqueue_procs": {n: asdict(proc) for n, proc in report.enqueue_procs.items()},
+        "children": [asdict(proc) for proc in report.children],
+        "shell_runs": {n: list(run) for n, run in report.runs.items()},
         "outputs_tail": {n: out[-600:] for n, out in report.outputs.items()},
         "notes": report.notes,
     }
 
 
+def _read_watch_ready(watcher: subprocess.Popen[str]) -> None:
+    """等 watcher 印 `ready`（第一輪看完），有期限；之後才開始上傳，子行程才不會在 watcher 開始之前
+    就出現。"""
+    assert watcher.stdout is not None
+    ready, _, _ = select.select([watcher.stdout], [], [], SAMPLER_READY_TIMEOUT_SECONDS)
+    line = watcher.stdout.readline() if ready else ""
+    if line.strip() != "ready":
+        raise BenchError(f"worker 容器裡的 watcher 沒有開始：{line.strip()[-200:]}")
+
+
+def _start_watcher(mode: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [*COMPOSE, "exec", "-T", "worker", "sh", "-c", WATCH_SH,
+         "radar-bench-watch", mode, str(CHILD_TIMEOUT_SECONDS)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+
+
+def _watcher_problems(watcher: subprocess.Popen[str], output: str, err: str) -> list[str]:
+    if watcher.returncode == 0:
+        return []
+    return [f"watcher 的 sh 結束碼 {watcher.returncode}（{(output + err).strip()[-200:]}）"]
+
+
 def measure_two_enqueues() -> dict[str, Any]:
+    """同時兩個 `radar enqueue sweep`：worker 容器裡的 watcher 起兩個、看 `/proc` 記它們的區間，
+    要兩者真的同時存活。"""
+    wait_queue_idle()
     instance = restart("worker")
     before = max_job_id()
     with sampling(instance) as result:
-        completed = subprocess.run(
-            [*COMPOSE, "exec", "-T", "worker", "sh", "-c", TWO_ENQUEUES_SH],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        report = parse_enqueue_report(completed.stdout)
+        watcher = _start_watcher("none")
+        try:
+            output, err = watcher.communicate(timeout=CHILD_TIMEOUT_SECONDS + 120)
+        except BaseException:
+            watcher.kill()
+            watcher.communicate()
+            raise
+        report = parse_enqueue_report(output)
         sweeps = _wait_sweeps(before, abort=lambda: check_instance(instance))
-    problems: list[str] = []
-    if completed.returncode != 0:
-        problems.append(f"跑兩個 enqueue 的 sh 結束碼 {completed.returncode}")
+    problems = _watcher_problems(watcher, output, err)
+    overlap_problems, overlap = judge_overlap(report, with_child=False)
     enqueue_problems, enqueue_outcome = judge_enqueues(report, sweeps)
-    problems += enqueue_problems + check_instance(instance)
+    problems += overlap_problems + enqueue_problems + check_instance(instance)
     memory = container_result(result[0], instance.cid, "worker")
     return {
         **finish_run(memory, problems),
+        "overlap": overlap,
         "enqueue": _enqueue_detail(report),
         "enqueue_outcome": enqueue_outcome,
     }
@@ -1363,9 +1756,10 @@ def measure_read_with_two_enqueues(
 ) -> dict[str, Any]:
     """worker 讀一份 PDF 的同時跑兩個 `radar enqueue sweep`（ADR-0003「取捨」那一條的重疊情境）。
 
-    worker 容器裡同一個 `sh -c` 看 `/proc` 等到讀檔子行程出現，再同時起兩個 enqueue；三者的區間用
-    同一個時鐘記，沒有共同區間就算失敗。開始之後的辨認工作恰好一筆、是這次上傳的項目（這段時間只有
-    這一份在讀，看到的子行程就是讀它的）。"""
+    開始前佇列是空的。worker 容器裡的 watcher 第一輪看完才上傳；它看到讀檔子行程出現就起兩個
+    enqueue，記三者的區間（同一個時鐘），三者沒有同時存活就算失敗。子行程只接受恰好一個，而且要在
+    這次上傳的辨認工作開始之後才出現、工作結束時已經消失；開始之後的辨認工作恰好一筆、是這次的項目。"""
+    wait_queue_idle()
     instance = restart("worker")
 
     def alive() -> list[str]:
@@ -1373,12 +1767,9 @@ def measure_read_with_two_enqueues(
 
     before = max_job_id()
     with sampling(instance) as result:
-        watcher = subprocess.Popen(
-            [*COMPOSE, "exec", "-T", "worker", "sh", "-c", ENQUEUES_DURING_READ_SH,
-             "enqueues-during-read", str(CHILD_TIMEOUT_SECONDS)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )  # fmt: skip
+        watcher = _start_watcher("child")
         try:
+            _read_watch_ready(watcher)
             item_id = upload(token, pdf)
             output, err = watcher.communicate(timeout=CHILD_TIMEOUT_SECONDS + 120)
         except BaseException:
@@ -1388,16 +1779,13 @@ def measure_read_with_two_enqueues(
         database = wait_identify(item_id, abort=alive)
         report = parse_enqueue_report(output)
         sweeps = _wait_sweeps(before, abort=alive)
-    problems: list[str] = []
-    if watcher.returncode != 0:
-        problems.append(
-            f"等子行程與兩個 enqueue 的 sh 結束碼 {watcher.returncode}"
-            f"（{(output + err).strip()[-200:]}）"
-        )
-    overlap_problems, overlap = judge_overlap(report)
+    problems = _watcher_problems(watcher, output, err)
+    overlap_problems, overlap = judge_overlap(report, with_child=True)
     enqueue_problems, enqueue_outcome = judge_enqueues(report, sweeps)
     problems += overlap_problems + enqueue_problems
     problems += judge_binding(jobs_after("identify_upload", before), item_id)
+    identify_jobs = identify_jobs_of(item_id)
+    problems += judge_child(report.children, identify_jobs)
     problems += check_instance(instance)
     outcome = collect_read_outcome(item_id, instance.started_at, database)
     read_problems, expected = _read_problems(outcome, kind, allow_memory_limit)
@@ -1409,6 +1797,8 @@ def measure_read_with_two_enqueues(
         "overlap": overlap,
         "enqueue": _enqueue_detail(report),
         "enqueue_outcome": enqueue_outcome,
+        # 這次上傳的辨認工作：id、started 幾筆、第一筆 started（µs）、結束事件幾筆、最後一筆（µs）。
+        "identify_jobs": [list(job) for job in identify_jobs],
     }
 
 
