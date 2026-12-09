@@ -4,11 +4,11 @@ AD-13、AD-26、ADR-0076）。
 - `qa_log`：一題正常結束的紀錄（`answer`、`not_found`、`count_redirect`、`research_question` 四種；
   `retrieval_only` 不存）。存問題原文、範圍、`route`、`answer`（`QaAnswer` 的 JSON）、「可能相關、
   但沒有摘要」清單（JSON 陣列）與時間（應用程式的時鐘寫入，不用資料庫的 `now()`）。`owner_id`
-  NOT NULL。應用程式角色沒有 UPDATE（遷移 0028 收回）：一筆只會新增、刪除。刪除直接刪，不複製到
+  NOT NULL。應用程式角色沒有 UPDATE（遷移 0029 收回）：一筆只會新增、刪除。刪除直接刪，不複製到
   `deleted_record`（AD-26 的例外）。
 - `qa_usage`：（成員, 台北時間的日期）一列，`question_count` 是那天用掉幾題。加一是一句
   `INSERT … ON CONFLICT … DO UPDATE … RETURNING`（兩條同時結束都會算到）。應用程式角色沒有
-  DELETE、UPDATE 只有 `question_count` 一欄（遷移 0028）：刪問答紀錄不會讓題數歸零。
+  DELETE、UPDATE 只有 `question_count` 一欄（遷移 0029）：刪問答紀錄不會讓題數歸零。
 - 讀取一律帶 `repo/visibility.visible_owner_only_rows` 的條件：只有擁有者本人（`MemberViewer`）
   讀得到，系統與公開身分直接丟錯。
 - 從資料庫讀回的 `answer`、`no_abstract` 一律再經 Pydantic 模型驗（模型輸出當使用者輸入）；驗不過
@@ -53,7 +53,7 @@ from radar.domain.viewer import Viewer
 from radar.repo.models import Base
 from radar.repo.visibility import visible_owner_only_rows
 
-# --- 表的定義（`alembic check` 拿來和資料庫比對；遷移 0028 建表） -----------------------------
+# --- 表的定義（`alembic check` 拿來和資料庫比對；遷移 0029 建表） -----------------------------
 
 qa_log_table = Table(
     "qa_log",

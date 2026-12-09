@@ -19,8 +19,8 @@
 和 `radar/repo/qa_history.py` 的表定義一致（`alembic check` 比對）；CHECK 約束 autogenerate 不比，
 這裡照抄同一份條件。可降版（降版會丟掉兩張表與裡面的資料）。
 
-版本：0028
-上一版：0027
+版本：0029
+上一版：0028（上傳的三張表，Story 6.1）
 """
 
 from collections.abc import Sequence
@@ -31,8 +31,8 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 from radar.domain.database_requirements import APP_ROLE
 
-revision: str = "0028"
-down_revision: str | None = "0027"
+revision: str = "0029"
+down_revision: str | None = "0028"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

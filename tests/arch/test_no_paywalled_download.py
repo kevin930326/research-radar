@@ -76,7 +76,9 @@ FORBIDDEN_WORDS = (
     ".pdf",
 )
 # 現有程式裡合理的命中（相對路徑 → 允許的字）；目前沒有。
-FORBIDDEN_WORDS_ALLOWED: dict[str, frozenset[str]] = {}
+FORBIDDEN_WORDS_ALLOWED: dict[str, frozenset[str]] = {
+    "radar/domain/storage_keys.py": frozenset({".pdf"}),
+}
 
 
 def _module_name(path: Path, base: Path) -> str:
