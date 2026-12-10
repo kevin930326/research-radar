@@ -69,6 +69,7 @@ const NUMBER_LINK_CLASS =
 /**
  * 文獻庫的篇數（設計稿 a.num：DM Mono 15px、暖白；底線同 NUMBER_LINK_CLASS）。可點範圍至少 44×44（ADR-0037），負外距抵掉。
  * 高度明寫最小 44（min-h-tap-target）：DM Mono 載入後 12＋行高＋12 本來就是 44，字型還沒載完時只有 41，不能靠行高撐。
+ * 代價：字型還沒載完的那一下，這一列會比原本高 3px（換來至少 44 的可點範圍）；字型載入後畫面不變。
  */
 const COUNT_LINK_CLASS =
   "-mx-[14px] -my-[12px] inline-block min-h-tap-target min-w-tap-target px-[14px] py-[12px] font-mono text-s15 leading-normal tracking-002 text-text-primary underline decoration-text-primary/38 decoration-1 underline-offset-[6px] transition-[text-decoration-color] duration-200 hover:decoration-text-primary focus-visible:decoration-text-primary";
@@ -183,7 +184,7 @@ export function HomePage({ memberId, paused = false, onSearch, onSignedOut, onMe
 
 /**
  * 區塊外框與左欄的標題（桌機左欄捲動時停在上方）。`aside` 是標題下面那一行（文獻庫的篇數、資料日期列）：
- * 900px 以上不換行（資料日期列在 220 的左欄裡放得下一行；Kevin 2026-12-10。DataDateBar 元件本身不改）。
+ * 900px 以上不換行（資料日期列在 220 的左欄裡放得下一行；Kevin 2026-12-10。2026-12-10 排版那次沒有改 DataDateBar 元件）。
  */
 function Block({ name, title, aside, children }: { name: string; title: ReactNode; aside?: ReactNode; children: ReactNode }) {
   return (
