@@ -302,12 +302,12 @@
 
 ### 五個函式
 
-共同的約定照 `trend-types.ts` 檔頭：輸入是計數方塊的列、`params`（上面 `TrendParams`）、選的期刊、`asOf`（快照的截至時間）；回傳不四捨五入；計數壞掉（篇數不是非負整數、某一格的主題或組合比總篇數多、組合的 `key_a` 不是字母順序在前的）丟 `RangeError`，畫面當成「沒有載入成功」。這些檢查**不限選的期刊與年份**。
+共同的約定照 `trend-types.ts` 檔頭：輸入是計數方塊的列、`params`（上面 `TrendParams`）、選的期刊、`asOf`（快照的截至時間）；回傳不四捨五入。`pairShareOfTopics`、`pairRanking`、`axisTotals` 三個共同的檢查：計數壞掉（篇數不是非負整數、某一格的主題或組合比總篇數多、組合的 `key_a` 不是字母順序在前的）丟 `RangeError`，畫面當成「沒有載入成功」；這些檢查**不限選的期刊與年份**。`coverageByYear` 的檢查比較少（見第 3 點）；`formatPercent1`、`formatPoints` 不吃計數列。
 
 1. **`pairShareOfTopics(rows, params, journals, asOf, keys)`**（`trend.ts`）：兩個主題都有的論文，占兩個主題各自的幾成。年份軸上每一年回 `{ year, total, pairCount, sides }`；`sides` 照 `keys` 的順序，每一邊 `{ key, count, share, reason }`。判斷順序寫死：先做檢查；`total === 0` → 兩邊都是 `share: null`、`reason: "empty_year"`；否則每一邊各自看，`count === 0` → `share: null`、`reason: "topic_empty_year"`（規則 8 的表新加的代碼）；否則 `share = pairCount / count`，一次除法。另外丟 `RangeError`：`keys` 兩個一樣；加總之後 `pairCount` 比任何一邊的 `count` 多；任何一邊的 `count` 比 `total` 多。
 2. **`pairRanking(rows, params, journals, asOf, pairs)`**（`trend.ts`）：組合照最近幾年的篇數排，回 `{ years, entries }`，`entries` 每筆 `{ keys, count }`。`years`＝`trendYears` 的 `lastYear` 往前數共 `growth_window_years` 年（和成長的後一組同一組年份，Kevin 2026-12-10 決定）；這幾年裡有空年也不跳過、不補年；早於追蹤起始年的算 0 篇。排序：`count` 由多到少，一樣多照 `pairs` 傳進來的順序（穩定排序；畫面傳設定檔的順序）。`pairs` 裡同一組出現不只一次時不合併、各算一筆。兩個代號一樣丟 `RangeError`。
-3. **`coverageByYear(rows, params, journals, asOf)`**（`coverage.ts`）：選的期刊每一年合起來的有摘要比例，回 `{ year, total, withAbstract, ratio, reason }`；`total === 0` → `ratio: null`、`reason: "empty_year"`；否則 `ratio = withAbstract / total`，一次除法。只算選的期刊；當年度用 `trend.ts` 的 `dateIn` 算（沒寫時區的 `asOf` 丟 `RangeError`，和趨勢函式同一套）；壞的列與「有摘要比總數多」的檢查不限期刊與年份（審查後改的）。
-4. **`formatPercent1(ratio)`、`formatPoints(diff)`**（`format.ts`）：顯示位數只由這裡決定（規則 7）。`formatPercent1`：`tenths = Math.floor(Number((ratio * 1000).toPrecision(12)) + 0.5)`，輸出 `(tenths / 10).toFixed(1) + "%"`（0.183 → "18.3%"）；`null` 回 `null`；不是 0～1 的有限數丟 `RangeError`。`formatPoints`：先取絕對值、同一套四捨五入得到 `tenths`；`tenths` 是 0 回 "0.0"（沒有正負號）；正數加 "+"、負數加 U+2212「−」；不含單位；因為先取絕對值，正負對稱（−0.0015 → "−0.2"）。
+3. **`coverageByYear(rows, params, journals, asOf)`**（`coverage.ts`）：選的期刊每一年合起來的有摘要比例，回 `{ year, total, withAbstract, ratio, reason }`；`total === 0` → `ratio: null`、`reason: "empty_year"`；否則 `ratio = withAbstract / total`，一次除法。只算選的期刊；當年度用 `trend.ts` 的 `dateIn` 算（沒寫時區的 `asOf` 丟 `RangeError`，和趨勢函式同一套）；只看 `total`、`with_abstract` 兩種列，其他列（`topic`、`topic_pair` 等）不檢查，壞了也不丟錯；這兩種列的篇數不是非負整數、或某一格「有摘要比總數多」丟 `RangeError`，這兩個檢查不限期刊與年份（審查後改的）。`journals` 會去掉重複，每一年照傳入的順序相加。
+4. **`formatPercent1(ratio)`、`formatPoints(diff)`**（`format.ts`）：顯示位數只由這裡決定（規則 7）。`formatPercent1`：`tenths = Math.floor(Number((ratio * 1000).toPrecision(12)) + 0.5)`，輸出 `(tenths / 10).toFixed(1) + "%"`（0.183 → "18.3%"）；`null` 回 `null`；不是 0～1 的有限數丟 `RangeError`。`formatPoints`：輸入是 `null` 回 `null`；不是有限數、或不在 −1～1 丟 `RangeError`；先取絕對值、同一套四捨五入得到 `tenths`；`tenths` 是 0 回 "0.0"（沒有正負號）；正數加 "+"、負數加 U+2212「−」；不含單位；因為先取絕對值，正負對稱（−0.0015 → "−0.2"）。
 5. **`axisTotals(rows, params, journals, asOf)`**（`trend.ts`）：回 `{ fromYear, toYear, total, unclassified, pendingClassification }`。`fromYear` 是追蹤起始年，`toYear` 是**當年度**（不是 `lastYear`）；三個數是選的期刊在這段年份的 `total` 列、`key_a` 是 `unclassified` 的 `topic` 列、`pending_classification` 列各自的加總，照 `rows` 的順序累加。頁尾「有 N 篇不屬於任何主題」用 `unclassified`，不含還沒分類的（Kevin 2026-12-10 決定）。**示範站不推算還沒分類的篇數**（ADR-0074：示範站的主題類列不含標籤不公開的論文，用減的會偏大）。任何一格（不限選的期刊與年份）`pending_classification` 比 `total` 多丟 `RangeError`（審查後加的）。
 
 `TrendReason` 多了 `"topic_empty_year"`，`stats.reason.topic_empty_year` 的畫面文字是「那一年沒有電子商務的論文」（`EXPERIENCE.md` 畫面 5「主題交集」第 3 點）。
@@ -324,7 +324,7 @@
 | `v5-format.json` | `formatPercent1`、`formatPoints`（只有 `description` 與 `cases`） |
 | `v5-axis-totals.json` | `axisTotals`（含 `pending_classification` 比總數多丟錯） |
 
-前四個和 `trend-NN-*.json` 同一種寫法（輸入的計數方塊、設定值、資料截止日＋預期結果）；案例可以蓋掉 `journals`、`rows`、`params`（審查後加的，用來測不同設定）。
+除了 `v5-format.json`，其他四個和 `trend-NN-*.json` 同一種寫法（輸入的計數方塊、設定值、資料截止日＋預期結果）；案例可以蓋掉 `journals`、`rows`、`params`（審查後加的，用來測不同設定）。五個檔的案例都寫 `expected` 或 `error`（只會有一個；`error` 寫錯誤類別的名字，目前只有 `RangeError`），寫法以 `tests/golden/stats/README.md` 為準。
 
 ### 對照值的畫法與主題交集
 
