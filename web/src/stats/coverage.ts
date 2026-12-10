@@ -103,3 +103,60 @@ export function coverageTable(rows: readonly CubeRow[], params: TrendParams, jou
     ratio: ratioOf(withAbstract, total),
   };
 }
+
+/** 選的期刊合起來的一年（`coverageByYear`）。 */
+export interface CoverageYear {
+  year: number;
+  /** 選的期刊那一年的總篇數（`total` 列加總）。 */
+  total: number;
+  /** 選的期刊那一年有摘要的篇數（`with_abstract` 列加總）。 */
+  withAbstract: number;
+  /** withAbstract ÷ total，一次除法，不四捨五入；total 是 0 時 null。 */
+  ratio: number | null;
+  /** ratio 是 null 時是 `empty_year`，否則 null。 */
+  reason: CoverageReason | null;
+}
+
+/**
+ * 選的期刊合起來每一年的有摘要比例。年份軸（追蹤起始年到當年度，和 `coverageTable` 的 `years` 相同）上每一年一筆，遞增。
+ * 只算 `journals` 裡的期刊（去掉重複）；`coverageTable` 的全部合計含不在清單裡的期刊，這個不含。出版年比當年度晚的不算。
+ * 不套偏低的門檻（沒有 `low`）。
+ *
+ * 運算順序（寫死）：每一年 `total`、`withAbstract` 各自把選的期刊那一格的篇數照 `journals` 的順序從 0 開始相加（整數）；
+ * `ratio = withAbstract / total`（一次除法）；`total === 0` → `ratio: null`、`reason: "empty_year"`。
+ *
+ * 丟 RangeError：選的期刊裡任何一個（期刊, 年份）格子（同一格的列先加總；不限年份軸）的篇數是負的、或有摘要的比總數多。
+ * 不在選的期刊裡的格子不檢查。
+ */
+export function coverageByYear(rows: readonly CubeRow[], params: TrendParams, journals: readonly string[], asOf: string): CoverageYear[] {
+  const currentYear = yearIn(asOf, params.timezone);
+  const selected = [...new Set(journals)];
+  const chosen = new Set(selected);
+  const counts = new Map<string, { total: number; withAbstract: number }>();
+  for (const row of rows) {
+    if ((row.dim !== "total" && row.dim !== "with_abstract") || !chosen.has(row.journal)) continue;
+    const key = `${row.journal}\u0000${row.year}`;
+    const cell = counts.get(key) ?? { total: 0, withAbstract: 0 };
+    if (row.dim === "total") cell.total += row.n;
+    else cell.withAbstract += row.n;
+    counts.set(key, cell);
+  }
+  for (const [key, cell] of counts) {
+    if (cell.total < 0 || cell.withAbstract < 0 || cell.withAbstract > cell.total) {
+      throw new RangeError(`bad counts for ${key.replace("\u0000", " ")}: ${cell.withAbstract}/${cell.total}`);
+    }
+  }
+  const years: CoverageYear[] = [];
+  for (let year = params.tracking_start_year; year <= currentYear; year += 1) {
+    let total = 0;
+    let withAbstract = 0;
+    for (const journal of selected) {
+      const found = counts.get(`${journal}\u0000${year}`);
+      total += found?.total ?? 0;
+      withAbstract += found?.withAbstract ?? 0;
+    }
+    const ratio = ratioOf(withAbstract, total);
+    years.push({ year, total, withAbstract, ratio, reason: ratio === null ? "empty_year" : null });
+  }
+  return years;
+}

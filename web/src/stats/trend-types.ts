@@ -18,7 +18,8 @@ import type { CubeRow, TrendParams } from "../generated/model";
 export type { CubeRow, TrendParams };
 
 /** 算不出來的原因（ADR-0011 規則 8 的表；一個代碼只有一個意思）。 */
-export type TrendReason = "empty_year" | "group_all_empty" | "baseline_all_empty" | "no_papers";
+/** `topic_empty_year`：那一年選的期刊有論文、但這個主題 0 篇，算不出「兩個主題都有的占這個主題幾成」（只有這個意思）。 */
+export type TrendReason = "empty_year" | "group_all_empty" | "baseline_all_empty" | "no_papers" | "topic_empty_year";
 
 /** 當年度有沒有納入「成長最快」（規則 3；先看分界日）。 */
 export type CurrentYearStatus = "included" | "before_cutoff" | "current_year_empty";
@@ -130,4 +131,58 @@ export interface LaterPapersFilter {
   journal: string[];
   /** earliestYear 到 latestYear 的每一年，遞增。 */
   year: number[];
+}
+
+/** 兩個主題都有的論文占一個主題幾成（`pairShareOfTopics`）的一邊。 */
+export interface PairShareSide {
+  /** 主題代號（照 `keys` 傳進來的順序，不是字母順序）。 */
+  key: string;
+  /** 這個主題這一年在選的期刊的篇數（`topic` 列、`key_a` 是這個代號）。 */
+  count: number;
+  /** pairCount ÷ count，一次除法，不四捨五入。算不出來時 null。 */
+  share: number | null;
+  /** 那一年選的期刊沒有論文是 `empty_year`；有論文但這個主題 0 篇是 `topic_empty_year`；算得出來是 null。 */
+  reason: "empty_year" | "topic_empty_year" | null;
+}
+
+/** `pairShareOfTopics` 的一年。 */
+export interface PairShareYear {
+  /** 年份軸上的一年（遞增）。 */
+  year: number;
+  /** 選的期刊那一年的總篇數（`total` 列加總）。 */
+  total: number;
+  /** 兩個主題都有的篇數（`topic_pair` 列；`key_a` 是字母順序在前的代號）。 */
+  pairCount: number;
+  /** 照 `keys` 傳進來的順序，一個主題一份。 */
+  sides: [PairShareSide, PairShareSide];
+}
+
+/** `pairRanking` 的一列。 */
+export interface PairRankingEntry {
+  /** 兩個主題代號，照傳進來的樣子（不重排）。 */
+  keys: [string, string];
+  /** `PairRanking.years` 這幾年、選的期刊的 `topic_pair` 篇數加總。 */
+  count: number;
+}
+
+/** 兩個主題的組合照最近幾年的篇數排（`pairRanking`）。 */
+export interface PairRanking {
+  /** 加總的年份：`TrendYears.lastYear` 與它的前 `growth_window_years − 1` 年，遞增（和「成長最快」後一組的年份相同）。 */
+  years: number[];
+  /** 篇數由多到少；一樣多照 `pairs` 傳進來的順序。 */
+  entries: PairRankingEntry[];
+}
+
+/** 年份軸上的合計（`axisTotals`）。 */
+export interface AxisTotals {
+  /** 年份軸第一年（`params.tracking_start_year`）。 */
+  fromYear: number;
+  /** 年份軸最後一年（當年度；不是 `TrendYears.lastYear`）。 */
+  toYear: number;
+  /** 選的期刊在年份軸上的總篇數（`total` 列加總）。 */
+  total: number;
+  /** 不屬於任何主題的篇數（`topic` 列、`key_a` 是 `unclassified`）。 */
+  unclassified: number;
+  /** 還沒分類的篇數（`pending_classification` 列）。 */
+  pendingClassification: number;
 }
