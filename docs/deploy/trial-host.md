@@ -571,7 +571,7 @@ cd /opt/research-radar && docker compose restart api worker
 ```
 
 - 預期看到：`Container radar-trial-api-1 Started`、`Container radar-trial-worker-1 Started`。
-- 不對的話：`docker compose up -d --no-build --no-deps api worker`。`--no-deps` 讓它只重建點名的服務、不動資料庫；資料庫如果沒在跑，這一條也不會幫你開，先查資料庫為什麼停了。
+- 不對的話：`docker compose up -d --no-build --no-deps api worker`。`--no-deps` 讓它只處理點名的服務、不動資料庫；資料庫如果沒在跑，這一條也不會幫你開：先 `docker compose ps db` 看狀態，停著就 `docker compose start db`（和第 3 項的退回同一條），不要用 `up` 開資料庫。
 
 ```sh
 ./smoke.sh https://<公開的主機名稱>
@@ -683,7 +683,7 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
    - 檢查（只印名稱與長度）：`awk -F= '/^RADAR_HEARTBEAT_URL_/ {print $1, length($0) - length($1) - 1}' .env.radar`，
      四個名稱都在、長度都不是 0。
    - 網址要到下一次換版（`release.sh` 會重建 api、worker）才會被讀到；不換版時用
-     `docker compose up -d --no-build --no-deps --force-recreate api worker` 讓它們重讀設定。
+     `docker compose up -d --no-build --no-deps --force-recreate api worker` 讓它們重讀設定（`--no-deps`：只處理 api、worker，不動資料庫；見第 11 步第 2 項）。
 
 3. **排程的紀錄**：crontab 每一行的輸出都接到 `logger -t radar-cron`，進主機的系統日誌：
 
