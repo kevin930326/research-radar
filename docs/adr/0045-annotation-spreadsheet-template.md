@@ -88,6 +88,7 @@
 ## 要 Kevin 決定
 
 1. **Epic 8 的匯入介面**：epics 8.1 寫「從標準輸入讀 CSV」，這裡的範本是三張表的 xlsx。解析函式收 bytes，Epic 8 可以直接 `radar eval import-gold abstract < A.xlsx`；要不要把 epics 8.1 改成 xlsx（這個 Story 不改 epics）。
+   - **已決定（Kevin 2026-12-09）**：用 xlsx，8.1 的金標準匯入沿用 `parse_annotation_workbook`，epics 8.1 已改成從標準輸入讀 xlsx；8.5 的判定試算表（要下拉清單）也跟著改成 xlsx（欄位和這裡的範本不同，解析另寫）。
 2. **全文層級 20 篇怎麼選**：這次不自動選，`full_text` 欄留給 Kevin 標 `yes`。
 3. **DOI 欄寫全部 DOI**（上面取捨第 1 條）是否接受。
 4. **全文層級 20 篇的研究情境與構面怎麼評估**：

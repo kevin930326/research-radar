@@ -3299,9 +3299,9 @@ So that 之後每一種評估都讀同一份金標準。
 **Then** `gold_label` 記論文、層級（分類專用／摘要層級／全文層級）、標註者代號（只允許 `A`、`B`）、欄位與值、匯入時間；`eval_run` 記哪一種評估、時間、模型、提示詞版本、樣本數、結果摘要、花費
 **And** 兩張表在 3.18 的 schema 體檢歸成共用資料；備份照常包含
 
-**Given** `radar eval import-gold <層級>` 從標準輸入讀 CSV
-**When** Kevin 在試用主機上經 SSH 串流匯入（`ssh … radar eval import-gold abstract < 檔案.csv`，和 4.4 同一個做法）
-**Then** 用 2.13 寫好的解析函式；分類的 `key` 不在分類表、構面欄位格式不對、標註者代號不是 `A`／`B` 的列一律拒收並印出列號與原因，整份不匯入
+**Given** `radar eval import-gold <層級>` 從標準輸入讀 xlsx（2.13 產生、標註者填好的那份試算表；Kevin 2026-12-09 決定）
+**When** Kevin 在試用主機上經 SSH 串流匯入（`ssh … radar eval import-gold abstract < 檔案.xlsx`，和 4.4 同一個做法）
+**Then** 用 2.13 寫好的解析函式 `domain/annotations.parse_annotation_workbook`（ADR-0045）；分類的 `key` 不在分類表、構面欄位格式不對、標註者代號不是 `A`／`B` 的列一律拒收並印出列號與原因，整份不匯入
 **And** 同一層級、同一位標註者重匯時整批取代，印出新增、改變、刪除各幾筆
 **And** 每篇論文依 `domain/eval_split.py` 標出調整組或測試組；印出各層級各組的篇數
 **And** 日誌與輸出不印標註內容，只印篇數
@@ -3318,6 +3318,7 @@ So that 之後每一種評估都讀同一份金標準。
   - 經 SSH 從標準輸入串流匯入的做法：`radar eval import-queries`（Story 4.4）。
 - **還沒有的**：`gold_label` 表與它的遷移、`radar eval import-gold`、重匯時整批取代並印新增／改變／刪除各幾筆、印各層級各組的篇數、`eval_run` 給 AI 評估用的 `kind` 與欄位（提示詞版本、花費等；要用新遷移改既有的表，不是新建）、確認 `evals/` 與 `tests/` 底下沒有真實標註檔的架構測試。
 - **對不上的兩處**：(1) 第一個 Given 寫「`gold_label` 與 `eval_run` 兩張表 / When migration」，但 `eval_run` 已經存在。(2) 第二個 Given 寫「從標準輸入讀 CSV」，同一段又寫「用 2.13 寫好的解析函式」；那個函式只讀 xlsx（ADR-0045 的範本選 xlsx、沒選 CSV 的選項 C）。這個矛盾 ADR-0045 已經列為它的「要 Kevin 決定」第 1 題，兩種寫法只能照做一種，開工前要先由 Kevin 定匯入格式。
+- **2026-12-09 更新**：(2) Kevin 決定用 xlsx、沿用 `parse_annotation_workbook`；上面第二個 Given 已改成 xlsx。(1) 照舊，開工時處理。
 - 8.2～8.8 沒有再提到要新建 `eval_run`；它們寫的「寫一筆 `eval_run`」都是用同一張表。
 
 ### Story 8.2：主題分類一致率與標註者間一致性
@@ -3412,10 +3413,10 @@ So that 捏造率是一個公開、有根據的數字。
 
 **Given** `radar eval summary-sheet --seed <數字>`
 **When** 執行
-**Then** 從摘要層級 50 篇的測試組抽 20 篇（不夠 20 篇時從調整組補，報告寫明），產生判定試算表：每篇每個欄位（研究問題、方法、理論、發現）一列，附原文摘要與那一欄的中文，三個問題「忠於原文嗎？」「有沒有捏造原文沒有的內容？」「是不是逐句翻譯？」，答案用下拉清單限制成「是／否」
-**And** 試算表經 SSH 從主機拿回（`ssh … > 檔案.csv`），不進 repo
+**Then** 從摘要層級 50 篇的測試組抽 20 篇（不夠 20 篇時從調整組補，報告寫明），產生判定試算表：每篇每個欄位（研究問題、方法、理論、發現）一列，附原文摘要與那一欄的中文，三個問題「忠於原文嗎？」「有沒有捏造原文沒有的內容？」「是不是逐句翻譯？」，答案用下拉清單限制成「是／否」；試算表是 xlsx（CSV 放不了下拉清單；和 8.1 同一個決定，Kevin 2026-12-09）
+**And** 試算表經 SSH 從主機拿回（`ssh … > 檔案.xlsx`），不進 repo
 
-**Given** `radar eval import-summary-judgments` 從標準輸入讀
+**Given** `radar eval import-summary-judgments` 從標準輸入讀（填好的 xlsx）
 **When** 匯入並計算
 **Then** 捏造率＝「有捏造」的欄位數 ÷ 判定的欄位數，附樣本數與 95% 信賴區間；對照目標 5% `[ASSUMPTION]` 寫「達到」或「沒達到」
 **And** 另列「不忠於原文」「逐句翻譯」的比例

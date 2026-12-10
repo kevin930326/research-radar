@@ -207,6 +207,9 @@ actual_hours:
   - {round: "epic-4h5＋epic-4h6", stories: "合併後收尾：更新 72 張 e2e 截圖並關掉兩處截圖動畫、補記 epic-4h 工時、4.2／4.3／4.5 改 done 與兩條驗收條件註記、清理 worktree 與分支（PR 200～202，不是 Story）", estimate_h: null, elapsed_h: 24, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
   - {round: epic-3q, stories: "3.19 第一次部署：部署檔與手冊（PR 209、210）＋Kevin 在主機照手冊做完第 1～11 步", estimate_h: null, elapsed_h: 5, kevin_h_low: 2.0, kevin_h_high: 2.0, rough: true}
   - {round: epic-3r, stories: "3.19 收尾：smoke.sh 查 sweep 的修正、手冊照實際做法更正、ADR 與進度回寫（PR 211、212，不是新的 Story）", estimate_h: null, elapsed_h: 1.3, kevin_h_low: 0.3, kevin_h_high: 0.3, rough: true}
+  - {round: "epic-4i～epic-4i3", stories: "壞的中文重點降級顯示不回 500、升 filelock、補記工時（PR 203～205，不是 Story）", estimate_h: null, elapsed_h: 15.5, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
+  - {round: epic-4j, stories: "跨分頁、回報草稿綁定版本、EXPERIENCE.md 一句（PR 206～208，不是 Story）", estimate_h: null, elapsed_h: 1.7, kevin_h_low: 0.1, kevin_h_high: 0.1, rough: true}
+  - {round: "4.6 冒煙測試", stories: "4.6（不開 PR，主機 9b58d49）", estimate_h: null, elapsed_h: 1, kevin_h_low: 0.25, kevin_h_high: 0.25, rough: true}
 
 generated: 11-14-2026 03:46
 last_updated: 11-17-2026 03:10
@@ -268,13 +271,13 @@ development_status:
   3-20-主題-方法多選可以選任一個或同時符合: done  # 2026-11-27 新增（Kevin 2026-11-26 決定）；估計 3 h，後端 PR A、前端 PR B 一起看
   epic-3-retrospective: optional
 
-  epic-4: in-progress
+  epic-4: done
   4-1-混合檢索: done  # 2026-11-28 PR 159、163 合併；Mac 的真實資料庫已遷移到 0024
   4-2-找論文加上搜尋框: done
   4-3-找相似論文: done
   4-4-搜尋的評估題組-最小版本: done  # 2026-11-28 PR 165 合併；Kevin 在 Mac 的真實資料量測：19 題、前 10 名命中率 84.2%（目標 ≥70%）；試用主機上線後要重跑
   4-5-系統首頁-兩步版: done
-  4-6-部署到試用主機並跑冒煙測試: backlog
+  4-6-部署到試用主機並跑冒煙測試: done  # 2026-12-09 主機（版本 9b58d49）冒煙通過——`smoke.sh` 六段＋手動三項（中文搜尋有結果、找相似論文、系統首頁）
   epic-4-retrospective: optional
 
   epic-5: in-progress
@@ -288,9 +291,9 @@ development_status:
   epic-5-retrospective: optional
 
   epic-6: in-progress
-  6-1-上傳的資料表與狀態函式: review  # 2026-12-09 PR 開著等合併；三張表、狀態函式、放掉 PDF 的唯一入口（ADR-0075）
-  6-2-收檔: review
-  6-3-讀-pdf-的子行程與記憶體量測-含量測環境: in-progress  # 程式在第一個 PR；量測環境與量測在第二個 PR（環境、三道保護、量測腳本見 ADR-0079；數字由主對話量完寫回 ADR-0003、0013）
+  6-1-上傳的資料表與狀態函式: done  # PR 220 已合併；三張表、狀態函式、放掉 PDF 的唯一入口（ADR-0075）
+  6-2-收檔: done  # PR 223 已合併
+  6-3-讀-pdf-的子行程與記憶體量測-含量測環境: done  # PR 223、225 已合併；程式在第一個 PR；量測環境與量測在第二個 PR（環境、三道保護、量測腳本見 ADR-0079；數字由主對話量完寫回 ADR-0003、0013）
   6-4-對到論文-加入文獻庫: backlog
   6-5-使用者確認-手填-不加入-取代: backlog
   6-6-定時清理: backlog
