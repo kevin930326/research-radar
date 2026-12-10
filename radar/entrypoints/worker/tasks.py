@@ -25,6 +25,7 @@ from radar.config import (
     load_models_config,
     load_taxonomy,
     load_trend_config,
+    load_uploads_config,
     load_zh_summary_rules,
 )
 from radar.domain.ai_outputs import CallMode
@@ -34,6 +35,7 @@ from radar.domain.demo_export import DemoExportFailure
 from radar.domain.jobs import (
     BACKUP_DATABASE,
     EMBED_PAPERS,
+    IDENTIFY_UPLOAD,
     PLAN_LLM_BATCHES,
     POLL_BATCHES,
     RUN_DEMO_EXPORT,
@@ -47,6 +49,7 @@ from radar.domain.settings import Settings
 from radar.domain.sweep import SWEEP_REGISTRY
 from radar.domain.viewer import SystemViewer
 from radar.entrypoints.bootstrap import (
+    LazyObjectStore,
     WorkerParts,
     build_backup_tools,
     build_embedding_provider,
@@ -54,6 +57,7 @@ from radar.entrypoints.bootstrap import (
     build_llm_provider,
     build_object_store,
     build_paper_source,
+    build_pdf_head_reader,
     code_version,
 )
 from radar.ports import LlmProvider
@@ -69,6 +73,7 @@ from radar.services.llm_batches import (
 from radar.services.llm_gateway import expire_stale_runs
 from radar.services.scheduled import run_checked_scheduled_job, run_scheduled_job
 from radar.services.sweep import sweep
+from radar.services.uploads import IdentifySetup, identify_upload
 from radar.services.weekly_update import (
     WeeklyFetchSetup,
     advance_weekly_update,
@@ -402,6 +407,37 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
             # 抓取時的錯誤不經過上面的轉換：由 service 處理、原樣往上丟。
             yield setup
 
+    # 辨認上傳的 PDF 共用一個物件儲存：第一次辨認才建（worker 啟動時不連物件儲存、不載入 boto3），
+    # 之後每一份都用同一個（不每份重建連線池）。
+    upload_store = LazyObjectStore(settings)
+
+    def identify_upload_job(upload_item_id: uuid.UUID) -> None:
+        # 辨認上傳的 PDF（Story 6.2、6.3、ADR-0078）：api 收好一份之後排入、停在 received 太久的由
+        # sweep 補排。上限每次從 config/uploads.yaml 讀（啟動時已驗證過一次）。
+        error_type: str | None = None
+        try:
+            config = load_uploads_config()
+            store = upload_store()
+            read_head = build_pdf_head_reader(config)
+        except ConfigError:
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if error_type is not None:
+            # 在 except 外面丟，不串原例外（見 AdapterSetupError）。
+            raise AdapterSetupError(error_type)
+        identify_upload(
+            SystemViewer(),
+            parts.database,
+            IdentifySetup(
+                config=config,
+                object_store=store,
+                read_head=read_head,
+                prefix=settings.object_store_prefix,
+            ),
+            upload_item_id,
+        )
+
     register_job(app, SWEEP, sweep_job, **retry)
     register_job(app, WEEKLY_UPDATE, weekly_update_job, **retry)
     register_job(app, RUN_WEEKLY_UPDATE, run_weekly_update_job, **retry)
@@ -443,3 +479,6 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
         max_retries=0,
         retry_wait=settings.job_retry_wait,
     )
+    # 辨認上傳的 PDF 照一般的工作層重試（物件儲存或資料庫暫時出錯）：讀不了的 PDF 不會丟例外（項目
+    # 已改成 failed），重跑不會重讀；已經讀過的項目重跑只收尾（ADR-0078）。
+    register_job(app, IDENTIFY_UPLOAD, identify_upload_job, **retry)

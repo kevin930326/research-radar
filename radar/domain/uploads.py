@@ -10,14 +10,26 @@
   `repo/uploads.count_upload_quota`。
 - `pdf_file` 的固定選項：`PdfAcquisition`、`PdfVersion`、`PdfProcessing`（ADR-0013「保存的檔案記錄
   什麼」）。
+- 收檔與讀前幾頁（Story 6.2、6.3、ADR-0078）：上限設定 `UploadsConfig`、兩種配額判斷、檔名標頭的
+  解碼、子行程的結束代碼與輸出驗證（`parse_pdf_head`）。
 """
 
+import json
+import re
+import unicodedata
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Final
+from urllib.parse import unquote
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from radar.domain.fingerprints import named_lock_key
+from radar.domain.identifiers import InvalidIdentifierError, normalize_doi
+from radar.domain.member_text_characters import is_rejected_character, looks_blank
 
 
 class UploadStatus(StrEnum):
@@ -288,3 +300,233 @@ class PdfFile:
     version: PdfVersion
     created_at: datetime
     deleted_at: datetime | None
+
+
+# --- 收檔與讀 PDF（Story 6.2、6.3、ADR-0078） -------------------------------------------------
+
+MIB: Final = 1024 * 1024
+
+
+class UploadsConfig(BaseModel):
+    """`config/uploads.yaml`（數字的意思見那份檔案的註解；AD-18，啟動時驗證）。大小的單位是 MiB。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    max_files_per_batch: int = Field(ge=1, le=1000, strict=True)
+    max_file_mib: int = Field(ge=1, le=1024, strict=True)
+    quota_mib: int = Field(ge=1, le=1_000_000, strict=True)
+    grace_mib: int = Field(ge=0, le=1024, strict=True)
+    read_pages: int = Field(ge=1, le=20, strict=True)
+    reader_memory_mib: int = Field(ge=64, le=4096, strict=True)
+    reader_timeout_seconds: int = Field(ge=1, le=600, strict=True)
+    # 上限 4：每份在 api 裡約佔 25 MiB（ADR-0078 §2a 的估算），api 的 `mem_limit` 350 MiB 扣掉閒置
+    # 約 116 MiB（ADR-0003 2026-12-07 的實測）剩約 234 MiB，再留一半給其他請求、boto3 與記憶體碎片，
+    # 約 117 MiB ÷ 25 MiB ≈ 4。
+    max_concurrent_uploads: int = Field(ge=1, le=4, strict=True)
+    receive_idle_seconds: int = Field(ge=1, le=600, strict=True)
+    receive_total_seconds: int = Field(ge=1, le=3600, strict=True)
+
+    @property
+    def max_file_bytes(self) -> int:
+        return self.max_file_mib * MIB
+
+    @property
+    def quota_bytes(self) -> int:
+        return self.quota_mib * MIB
+
+    @property
+    def grace_bytes(self) -> int:
+        return self.grace_mib * MIB
+
+    @property
+    def reader_memory_bytes(self) -> int:
+        return self.reader_memory_mib * MIB
+
+
+def upload_owner_lock_key(owner_id: uuid.UUID) -> int:
+    """一位上傳者的交易級 advisory lock 鍵（ADR-0013「保存的 PDF」第 8、9 點）：寫 `upload_item`
+    前的配額與份數檢查、辨認後的配額檢查都先拿這把鎖，同時收好幾份不會各自都過。名稱帶
+    `upload_owner:` 前綴，和其他鎖分在不同的命名空間。"""
+    return named_lock_key(f"upload_owner:{uuid.UUID(str(owner_id))}")
+
+
+def receive_quota_allows(usage: QuotaUsage, size_bytes: int, config: UploadsConfig) -> bool:
+    """收檔時的粗檢查（「保存的 PDF」第 8 點）：已經算進配額的＋收進來還沒算的＋這一份，不超過
+    「配額＋寬限」。寬限是這位成員總共的額度（前面收進來還沒算的都加在裡面）。"""
+    return usage.counted + usage.pending + size_bytes <= config.quota_bytes + config.grace_bytes
+
+
+def counted_quota_allows(usage: QuotaUsage, size_bytes: int, config: UploadsConfig) -> bool:
+    """項目從「還沒算的」變成「算進配額的」時的檢查（「保存的 PDF」第 9 點）：已經算進配額的＋
+    這一份，不超過配額（不含寬限）。"""
+    return usage.counted + size_bytes <= config.quota_bytes
+
+
+# 原始檔名（`X-Radar-Filename` 標頭，百分比編碼的 UTF-8）：解碼後最多幾個字元；標頭本身最多幾個
+# 字元（一個字元最多 4 個位元組，每個位元組編碼成 3 個字元）。
+MAX_FILENAME_LENGTH: Final = 255
+MAX_FILENAME_HEADER_LENGTH: Final = MAX_FILENAME_LENGTH * 12
+
+
+class InvalidUploadFilenameError(ValueError):
+    """原始檔名不收。訊息固定，不帶檔名（檔名不寫進日誌與錯誤訊息）。"""
+
+    def __init__(self) -> None:
+        super().__init__("原始檔名不收")
+
+
+# 百分比編碼裡不合規的 `%`：後面不是兩個十六進位字元（`unquote` 會把它原樣留著）。
+_BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
+# 只有點的檔名（`.`、`..`）：之後下載時當檔名會變成目前或上一層的資料夾。
+_DOT_NAMES: Final = frozenset({".", ".."})
+
+
+def decode_upload_filename(header: str) -> str:
+    """`X-Radar-Filename` 的值 → 原始檔名（當使用者輸入驗證）。
+
+    標頭只收 ASCII、最多 `MAX_FILENAME_HEADER_LENGTH` 個字元，每個 `%` 後面都是兩個十六進位字元；
+    百分比解碼要是合法的 UTF-8；解碼後轉成 NFC，整串（含頭尾）不含控制字元、看不見的格式字元
+    （`member_text_characters` 的共用清單）與路徑分隔字元（`/`、`\\`）；去掉頭尾空白後要有
+    1～`MAX_FILENAME_LENGTH` 個字元，不能只有點（`.`、`..`）。
+
+    Raises:
+        InvalidUploadFilenameError: 上面任何一項不成立。
+    """
+    if not isinstance(header, str) or len(header) > MAX_FILENAME_HEADER_LENGTH:
+        raise InvalidUploadFilenameError
+    if not header.isascii() or _BAD_PERCENT.search(header):
+        raise InvalidUploadFilenameError
+    try:
+        name = unquote(header, encoding="utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise InvalidUploadFilenameError from None
+    name = unicodedata.normalize("NFC", name)
+    # 先看整串再去頭尾空白：`strip` 會把頭尾的換行等控制字元默默去掉。
+    if any(char in "/\\" or is_rejected_character(char) for char in name):
+        raise InvalidUploadFilenameError
+    name = name.strip()
+    if not name or len(name) > MAX_FILENAME_LENGTH or looks_blank(name) or name in _DOT_NAMES:
+        raise InvalidUploadFilenameError
+    return name
+
+
+# 讀 PDF 的子行程回傳的值（ADR-0078「子行程」）：標題最多幾個字元、頁數上限、DOI 候選最多幾個字元。
+MAX_READ_TITLE_LENGTH: Final = 500
+MAX_READ_PAGE_COUNT: Final = 100_000
+MAX_READ_DOI_LENGTH: Final = 300
+# 讀 PDF 的子行程的結束碼（`adapters/pdf/child.py` 用、`adapters/pdf` 認）：0 是讀好了。
+# 記憶體分四種：讀的時候在配置的那一刻被位址空間上限擋下（`MemoryError`，只有 Linux）、看門的
+# 執行緒取樣看到超過、設不了位址空間的上限（Linux 上不讀）、設上限的期間就配置不了（`MemoryError`，
+# 還沒開始讀，不是 PDF 造成的）。父行程前兩種對到 `memory_limit`，細分的原因放在
+# `PdfReadError.detail`；後兩種對到 `memory_limit_unavailable`。
+READER_EXIT_USAGE: Final = 2
+READER_EXIT_UNREADABLE: Final = 3
+READER_EXIT_MEMORY: Final = 4
+READER_EXIT_MEMORY_SAMPLED: Final = 5
+READER_EXIT_LIMIT_UNAVAILABLE: Final = 6
+READER_EXIT_LIMIT_SETUP_MEMORY: Final = 7
+# 子行程的輸出最多讀幾個位元組（JSON；標題 500 字元的 UTF-8 加上跳脫也放得下）。
+MAX_READ_OUTPUT_BYTES: Final = 16 * 1024
+
+
+class PdfReadFailure(StrEnum):
+    """讀 PDF 失敗的原因（只寫日誌；項目一律變成 `failed`）。"""
+
+    UNREADABLE = "unreadable"  # 損壞、加密、不是 PDF、子行程自己出錯、本機檔超過單檔上限
+    MEMORY_LIMIT = "memory_limit"  # 超過子行程的記憶體上限
+    # Linux：設不了位址空間的上限，或設上限的期間就配置不了；不讀
+    MEMORY_LIMIT_UNAVAILABLE = "memory_limit_unavailable"
+    TIME_LIMIT = "time_limit"  # 超過子行程的時間上限（整個行程群組被結束）
+    OUTPUT_INVALID = "output_invalid"  # 子行程的輸出不是約定的形狀，或超過長度上限
+
+
+class PdfMemoryGuard(StrEnum):
+    """`memory_limit` 是哪一道擋下的（`PdfReadError.detail`，寫進日誌）。"""
+
+    ADDRESS_SPACE = "address_space"  # Linux 的位址空間上限：配置的那一刻失敗
+    SAMPLED = "sampled"  # 看門的執行緒取樣看到實際用到的記憶體超過
+    KILLED = "killed"  # 被 SIGKILL 結束、不是父行程送的（容器的 OOM killer）
+
+
+class PdfReadError(Exception):
+    """讀 PDF 失敗。訊息只有原因代碼，不帶 PDF 的任何內容。`detail` 是細分的原因（目前只有
+    `memory_limit` 用：哪一道擋下的）。"""
+
+    def __init__(self, reason: PdfReadFailure, detail: PdfMemoryGuard | None = None) -> None:
+        super().__init__(f"讀 PDF 失敗（{reason.value}）")
+        self.reason = reason
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class PdfHead:
+    """讀前幾頁得到的：DOI（`normalize_doi` 過的，沒有是 None）、推測的標題（沒有是 None）、
+    頁數。"""
+
+    doi: str | None
+    title: str | None
+    page_count: int
+
+
+_HEAD_KEYS: Final = frozenset({"doi", "title", "page_count"})
+
+
+def _encodes(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def parse_pdf_head(payload: bytes) -> PdfHead:
+    """子行程的輸出 → `PdfHead`（當使用者輸入驗證：長度、型別、頁數範圍）。
+
+    輸出要是一個 JSON 物件，鍵剛好是 `doi`、`title`、`page_count`：
+    - `page_count`：整數（不收布林）、1～`MAX_READ_PAGE_COUNT`。
+    - `title`：null，或 1～`MAX_READ_TITLE_LENGTH` 個字元、不是空白、不含控制字元與看不見的格式字元
+      的字串。
+    - `doi`：null，或最多 `MAX_READ_DOI_LENGTH` 個字元的字串；用 `normalize_doi` 正規化，看不懂的
+      當成沒有（規則式比對本來就可能抓到不是 DOI 的字）。
+    - 字串都要編得成 UTF-8（JSON 的 `\\uD800` 這種跳脫會解出落單的代理字元，資料庫存不進去）。
+
+    Raises:
+        PdfReadError: 原因 `output_invalid`（超過長度、不是 JSON、數字位數超過 Python 的上限、型別
+            或範圍不對、多鍵或少鍵、字串編不成 UTF-8）。
+    """
+    if not isinstance(payload, bytes) or len(payload) > MAX_READ_OUTPUT_BYTES:
+        raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
+    try:
+        value = json.loads(payload.decode("utf-8"))
+    except ValueError, RecursionError:
+        # ValueError 含 UnicodeDecodeError、JSONDecodeError 與超長整數（超過 4300 位）。
+        raise PdfReadError(PdfReadFailure.OUTPUT_INVALID) from None
+    if not isinstance(value, dict) or set(value) != _HEAD_KEYS:
+        raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
+    page_count = value["page_count"]
+    if (
+        not isinstance(page_count, int)
+        or isinstance(page_count, bool)
+        or not 1 <= page_count <= MAX_READ_PAGE_COUNT
+    ):
+        raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
+    title = value["title"]
+    if title is not None and (
+        not isinstance(title, str)
+        or len(title) > MAX_READ_TITLE_LENGTH
+        or looks_blank(title)
+        or any(is_rejected_character(char) for char in title)
+    ):
+        raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
+    raw_doi = value["doi"]
+    if raw_doi is not None and (not isinstance(raw_doi, str) or len(raw_doi) > MAX_READ_DOI_LENGTH):
+        raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
+    if not all(_encodes(text) for text in (title, raw_doi) if text is not None):
+        raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
+    doi: str | None = None
+    if raw_doi is not None:
+        try:
+            doi = normalize_doi(raw_doi)
+        except InvalidIdentifierError:
+            doi = None
+    return PdfHead(doi=doi, title=title, page_count=page_count)

@@ -377,6 +377,58 @@ def update_upload_item_status(
     return None if row is None else _state(row, declared=state.declared)
 
 
+def update_upload_item_stored(connection: Connection, item_id: uuid.UUID) -> bool:
+    """記下勾了聲明的 PDF 搬好的時間（`stored_at`，ADR-0013「傳到一半的檔案」第 4 點第 (2) 步）。
+
+    呼叫端在同一個交易裡先鎖住這一列重讀、確認還沒放掉；這裡再比對 `stored_at` 是空的、
+    `released_at` 是空的，對不上回 False、什麼都沒寫（已經記過了，或同時被放掉）。不 commit。
+    """
+    row = connection.execute(
+        text(
+            "UPDATE upload_item SET stored_at = clock_timestamp()"
+            " WHERE id = :id AND stored_at IS NULL AND released_at IS NULL RETURNING id"
+        ),
+        {"id": item_id},
+    ).one_or_none()
+    return row is not None
+
+
+def update_upload_item_tmp_deleted(connection: Connection, item_id: uuid.UUID) -> bool:
+    """記下沒勾聲明的暫存檔刪掉的時間（`tmp_deleted_at`，ADR-0013「三道防線」第 1 道、FR-49）。
+
+    已經記過的回 False、不改（資料庫的觸發器也不准改）。不 commit。
+    """
+    row = connection.execute(
+        text(
+            "UPDATE upload_item SET tmp_deleted_at = clock_timestamp()"
+            " WHERE id = :id AND tmp_deleted_at IS NULL RETURNING id"
+        ),
+        {"id": item_id},
+    ).one_or_none()
+    return row is not None
+
+
+def update_upload_item_reading(
+    connection: Connection,
+    item_id: uuid.UUID,
+    *,
+    doi: str | None,
+    title: str | None,
+    page_count: int,
+) -> bool:
+    """存讀 PDF 得到的 DOI、推測的標題、頁數（Story 6.3）。值要是 `domain/uploads.parse_pdf_head`
+    驗過的。只寫還沒放掉、還沒存過頁數的項目；對不上回 False、什麼都沒寫。不改狀態。不 commit。
+    """
+    row = connection.execute(
+        text(
+            "UPDATE upload_item SET doi = :doi, title = :title, page_count = :page_count"
+            " WHERE id = :id AND released_at IS NULL AND page_count IS NULL RETURNING id"
+        ),
+        {"id": item_id, "doi": doi, "title": title, "page_count": page_count},
+    ).one_or_none()
+    return row is not None
+
+
 # --- 讀取 ---------------------------------------------------------------------------------
 
 
@@ -522,3 +574,13 @@ def count_upload_quota(
         .one()
     )
     return QuotaUsage(counted=int(row["counted"]), pending=int(row["pending"]))
+
+
+def count_upload_batch_items(viewer: Viewer, connection: Connection, batch_id: uuid.UUID) -> int:
+    """`viewer` 看得到的那一批已經收下的項目數（所有狀態都算；收檔時檢查一批的份數上限）。"""
+    visible = visible_own_uploads(viewer, alias="upload_item")
+    count: int = connection.execute(
+        text(f"SELECT count(*) FROM upload_item WHERE {visible} AND batch_id = :batch_id"),
+        {"batch_id": batch_id},
+    ).scalar_one()
+    return count

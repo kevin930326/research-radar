@@ -29,6 +29,7 @@ from radar.domain.retrieval import RetrievalConfig
 from radar.domain.settings import MigrationSettings, Settings, heartbeat_url_field
 from radar.domain.taxonomy import Taxonomy, taxonomy_registry_problems
 from radar.domain.trend_config import TrendConfig
+from radar.domain.uploads import UploadsConfig
 from radar.domain.validators.zh_summary import (
     ZhSummaryAcronyms,
     ZhSummaryRules,
@@ -197,6 +198,7 @@ TREND_FILE = "trend.yaml"
 # 檢索（Story 4.1、ADR-0005）：搜尋、找相似論文、問答的 `services/retrieval.retrieve` 讀
 # （`load_retrieval_config`）。
 RETRIEVAL_FILE = "retrieval.yaml"
+UPLOADS_FILE = "uploads.yaml"
 
 
 def config_dir(environ: Mapping[str, str] | None = None) -> Path:
@@ -419,6 +421,22 @@ def load_retrieval_config(environ: Mapping[str, str] | None = None) -> Retrieval
     """
     problems: list[str] = []
     config = _load_yaml_model(config_dir(environ), RETRIEVAL_FILE, RetrievalConfig, problems)
+    if problems or config is None:
+        raise ConfigError(problems)
+    return config
+
+
+def load_uploads_config(environ: Mapping[str, str] | None = None) -> UploadsConfig:
+    """讀 `RADAR_CONFIG_DIR` 下的 `uploads.yaml`（一批幾份、單檔大小、配額與寬限、讀 PDF 的頁數與
+    子行程的記憶體、時間上限；Story 6.2、6.3、ADR-0078）並驗證。
+
+    讀法與錯誤格式和 `load_domain_config` 相同（「檔名：欄位路徑：原因」）。
+
+    Raises:
+        ConfigError: 缺檔、不是合法 YAML、鍵寫兩次或內容不對（例如超出範圍、多鍵、寫成字串）。
+    """
+    problems: list[str] = []
+    config = _load_yaml_model(config_dir(environ), UPLOADS_FILE, UploadsConfig, problems)
     if problems or config is None:
         raise ConfigError(problems)
     return config

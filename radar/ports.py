@@ -5,7 +5,7 @@
 """
 
 from collections.abc import Generator, Iterator, Sequence
-from io import Reader
+from io import Reader, Writer
 from typing import Protocol
 
 from radar.domain.llm import (
@@ -220,5 +220,36 @@ class ObjectStore(Protocol):
         """刪掉這個鍵（Story 6.1）。沒有這個鍵不算錯（可以重送）。
 
         只給 `services/uploads.release_stored_pdf` 用（架構測試）。
+        """
+        ...
+
+    def copy(self, source: str, target: str) -> None:
+        """在物件儲存裡把 `source` 複製到 `target`（Story 6.2）：一個請求做完（`copy_object`），
+        不用會自動分段的複製（中斷時會留下看不到的分段，ADR-0013「傳到一半的檔案」第 4 點）。
+        `target` 已經有東西就覆寫（同樣的內容再蓋一次）。
+
+        Raises:
+            ObjectNotFoundError: `source` 不在（和其他錯誤分得出來）。
+        """
+        ...
+
+    def get_into(self, key: str, target: Writer[bytes]) -> None:
+        """把物件一段一段寫進 `target`，不整個讀進記憶體（Story 6.3：worker 把 PDF 交給子行程）。
+        讀到一半失敗時 `target` 可能只有一部分，呼叫端丟掉它；不重試。
+
+        Raises:
+            ObjectNotFoundError: 沒有這個鍵。
+        """
+        ...
+
+    def discard_tmp(self, key: str) -> None:
+        """刪掉暫存區的一個物件（Story 6.2）。只收 `domain/storage_keys.is_upload_tmp_key` 認得的
+        鍵，其他鍵（含 `pdf/` 底下保存的 PDF）一律不刪、丟 `ValueError`。沒有這個鍵不算錯。
+
+        只給 `services/uploads.discard_upload_tmp` 用（架構測試）；刪保存的 PDF 仍然只有
+        `delete`／`release_stored_pdf` 那一個入口。
+
+        Raises:
+            ValueError: `key` 不是暫存區的鍵。
         """
         ...

@@ -38,7 +38,7 @@ from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
 from types import CodeType
-from typing import Any
+from typing import Any, Final
 from unittest.mock import patch
 from urllib.parse import quote
 
@@ -114,6 +114,10 @@ class Member:
     email: str
 
 
+# 對照（成員 A 自己送）准用的狀態碼：讀取 200、建一筆新的 201。只准這兩個，框架只會更嚴。
+OWNER_STATUSES: Final = frozenset({200, 201})
+
+
 @dataclass(frozen=True)
 class EndpointRequest:
     """一個用例唯一的一份請求：路徑參數、查詢、本文。
@@ -127,6 +131,19 @@ class EndpointRequest:
     # 串流端點：用例建的、成員 A 的對照裡出處要剛好是這幾篇的論文 ID（字串）。不交（空的）時串流的
     # 換人測試直接失敗；其他端點不看（#217 留下的 M1）。
     owner_paper_ids: frozenset[str] = frozenset()
+    # 原始內容的請求（Story 6.2 收檔的 PUT，本文是 PDF 本身）：`content` 有值時送它、不送 `body`；
+    # `headers` 是這個端點要的標頭（例如原始檔名），兩位成員送的一樣。
+    content: bytes | None = None
+    headers: Mapping[str, str] = field(default_factory=dict)
+    # 成員 A 自己送這一份要拿到的狀態碼（剛好這個值）：讀取是 200；收檔的 PUT 建一筆新的，是 201。
+    # 只准 `OWNER_STATUSES` 裡的值（對照一定是「主人拿得到」，不能設成 404 之類讓對照失效）。
+    owner_status: int = 200
+
+    def __post_init__(self) -> None:
+        if self.content is not None and self.body is not None:
+            raise ValueError("content 與 body 只能給一個")
+        if self.owner_status not in OWNER_STATUSES:
+            raise ValueError(f"owner_status 只能是 {sorted(OWNER_STATUSES)}")
 
 
 @dataclass(frozen=True)
@@ -236,14 +253,18 @@ class PermissionContext:
     ) -> SentRequest:
         """以 `member` 的身分送登記的端點：方法與路徑樣板來自 `endpoint`，其餘來自 `request`。"""
         headers = {} if request_id is None else {REQUEST_ID_HEADER: request_id}
+        headers = {**request.headers, **headers}
+        body: dict[str, Any] = (
+            {"json": request.body} if request.content is None else {"content": request.content}
+        )
         self._recorder.route = None
         response = self._send(
             member,
             endpoint.method,
             endpoint_url(endpoint, request.path_params),
             params=dict(request.query),
-            json=request.body,
             headers=headers,
+            **body,
         )
         return SentRequest(response, _reached(self.app, self._recorder.route))
 
@@ -548,13 +569,14 @@ def snapshot_is_well_formed(value: object) -> bool:
     return True
 
 
-def assert_visible_to_owner(response: Response) -> None:
-    """對照的預期：成員 A 自己打同一筆資料，200 且有內容（清單的話 `items` 不是空的）。
+def assert_visible_to_owner(response: Response, *, status: int = 200) -> None:
+    """對照的預期：成員 A 自己打同一筆資料，剛好 `status`（預設 200）且有內容（清單的話 `items`
+    不是空的）。
 
     Raises:
         AssertionError: 拿不到（路徑打錯、資料沒建成、權限寫錯把主人也擋掉）。
     """
-    assert response.status_code == 200, (
+    assert response.status_code == status, (
         f"對照失敗：成員 A 自己也拿不到（{response.status_code}），換人測試的 404 不能當證據："
         f"{response.text}"
     )
@@ -585,7 +607,7 @@ def run_cross_member_case(case: EndpointCase, ctx: PermissionContext) -> None:
     )
     owner = ctx.send(ctx.owner, case.endpoint, request)
     assert_reached(owner, case.endpoint, "對照（成員 A）")
-    assert_visible_to_owner(owner.response)
+    assert_visible_to_owner(owner.response, status=request.owner_status)
 
 
 def request_log_records(logs: str, request_id: str) -> list[dict[str, Any]]:
