@@ -20,7 +20,10 @@ import { journalAbbreviation } from "./CoveragePage";
 import { externalUrl, formatCount } from "./paper-format";
 
 // 系統首頁：兩步版（Story 4.5；EXPERIENCE.md 畫面 11、State Patterns「11. 系統首頁」；
-// 設計稿 docs/ux/reference/screens/home-member-two-step.html，Kevin 2026-12-02 確認；決定以 epic-4h TASK「Kevin 2026-12-02 的決定」為準）。
+// 設計稿 docs/ux/reference/screens/home-member-two-step.html，Kevin 2026-12-02 確認、2026-12-10 排版修正版同一天定案；
+// 決定以 epic-4h TASK「Kevin 2026-12-02 的決定」與 home-fix-1210 TASK「Kevin 已經決定的事」為準）。
+// - 排版（2026-12-10）：三個兩欄區塊 900px 以上左欄 220、間距 40（資料現況左欄的日期列不換行）；第二步每篇論文 1200px 以上
+//   文字最寬 600、右邊 168 的動作欄（間距 48，兩個動作上下疊、靠右）；期刊 · 年份和找論文、我的文獻庫同一種排法。
 // - 畫面上沒有大標題：只給螢幕報讀器的 h1「系統首頁」（決定第 10 點），四個區塊的標題是 h2。
 // - 找論文：搜尋框與三個例句（SearchBox 的首頁樣子），送出與按例句都到 /search?q=…；不等任何資料就可以用。空著送出不動。
 // - 還沒有題目？從這裡開始（兩步；畫面 11 的三步與趨勢圖照 AR-67 先不放）：
@@ -33,6 +36,7 @@ import { externalUrl, formatCount } from "./paper-format";
 //   文獻庫有論文時這一區排在「還沒有題目？」上面（決定第 4 點）；還沒讀到篇數時照空的排（先放「還沒有題目？」）。
 //   排在哪裡在第一次讀到文獻庫時定下，停留期間不換位置；在第二步加入或移出之後，這一區的篇數與最近加入重讀（審查 O-H1）。
 // - 資料現況：資料日期列（EXPERIENCE「資料日期列」：首頁的日期不是連結）；收錄、有摘要、本週新增三個讀數。
+//   只有第一個快照（本週新增的篇數等於收錄、而且收錄大於 0）時不畫本週新增：桌機那一格的位置空著、手機少一列（Kevin 2026-12-10）。
 //   收錄不是連結；有摘要連到 /search?has_abstract=true、本週新增連到 /search?this_week=true；0 篇不是連結（決定第 5、6 點）。
 //   篇數用計數方塊（/cube，和資料涵蓋範圍同一份）與「本週新增」的清單總篇數，不另開首頁專用的端點。
 // - 每個區塊各自載入、各自出錯：載入中是那一區自己的骨架，錯誤只有那一區顯示「沒有載入成功」＋「重新整理」。
@@ -46,9 +50,12 @@ export const HOME_TOPICS = ["erp", "supply_chain", "e_commerce", "it_project_man
 /** 第二步最多幾篇（EXPERIENCE.md 畫面 11）。 */
 export const HOME_TOPIC_ROWS = 5;
 
-/** 每個區塊外框：桌機左欄是標題（捲動時停在上方）、右欄是內容；1231px 以下左欄 200、間距 40；899px 以下上下排（設計稿）。 */
+/**
+ * 每個區塊外框：桌機左欄是標題（捲動時停在上方）、右欄是內容；900px 以上左欄一律 220、間距 40；899px 以下上下排（設計稿）。
+ * 220 不是 200：左欄的「資料截至 2026-11-12 · #12」不換行要 207px（#123 要 216px）；原本 1232px 以上的 300／64 拿掉（Kevin 2026-12-10）。
+ */
 const SECTION_CLASS =
-  "border-t border-hairline pt-[30px] split:grid split:grid-cols-[200px_minmax(0,1fr)] split:items-start split:gap-x-[40px] split:pt-[44px] wide:grid-cols-[300px_minmax(0,1fr)] wide:gap-x-16";
+  "border-t border-hairline pt-[30px] split:grid split:grid-cols-[220px_minmax(0,1fr)] split:items-start split:gap-x-[40px] split:pt-[44px]";
 const HEADING_CLASS = "font-title-zh text-section-title-zh leading-150 text-text-primary max-split:text-s21";
 const BAR_CLASS = "max-w-full bg-hairline";
 /** 「找論文」那一區只給螢幕報讀器的 h2 的 id（區塊用它當名稱）。 */
@@ -168,13 +175,16 @@ export function HomePage({ memberId, paused = false, onSearch, onSignedOut, onMe
   );
 }
 
-/** 區塊外框與左欄的標題（桌機左欄捲動時停在上方）。`aside` 是標題下面那一行（文獻庫的篇數、資料日期列）。 */
+/**
+ * 區塊外框與左欄的標題（桌機左欄捲動時停在上方）。`aside` 是標題下面那一行（文獻庫的篇數、資料日期列）：
+ * 900px 以上不換行（資料日期列在 220 的左欄裡放得下一行；Kevin 2026-12-10。DataDateBar 元件本身不改）。
+ */
 function Block({ name, title, aside, children }: { name: string; title: ReactNode; aside?: ReactNode; children: ReactNode }) {
   return (
     <section data-home-block={name} className={SECTION_CLASS}>
       <div className="split:sticky split:top-8">
         <h2 className={HEADING_CLASS}>{title}</h2>
-        {aside === undefined ? null : <div className="mt-[10px] split:mt-[14px]">{aside}</div>}
+        {aside === undefined ? null : <div className="mt-[10px] split:mt-[14px] split:whitespace-nowrap">{aside}</div>}
       </div>
       <div className="mt-[18px] min-w-[0px] split:mt-[0px]">{children}</div>
     </section>
@@ -382,8 +392,11 @@ function TopicRows({
 }
 
 /**
- * 第二步的一篇（設計稿 .prow）：標題、期刊全名 · 年份、「AI 整理」＋研究問題（有才畫）；右邊「加入我的文獻庫」「開啟全文」。
- * 1200px 以上兩欄（文字最寬 760、右側 248）；以下動作移到文字下面（設計稿在 1059px 換，那不是斷點代幣，用最近的 1200：決定紀錄）。
+ * 第二步的一篇（設計稿 .prow）：標題、期刊全名 · 年份、「AI 整理」＋研究問題（有才畫）；「加入我的文獻庫」「開啟全文」。
+ * 1200px 以上兩欄（設計稿 2026-12-10 版；Kevin 同一天定案）：文字最寬 600、右邊動作欄寬 168、間距 48；兩個動作上下疊放、靠右，
+ * 「加入」在上、「開啟全文」在下，看得到的框之間 10px、頂端對齊標題。兩個可點範圍各 44px 高（ADR-0037；負外距各抵掉 5px），
+ * 間距 10 時剛好相鄰、不重疊。沒有 DOI 的只有一顆；按了加入是「● 已加入＋移出」（LibraryToggle 不改，跟著靠右）。
+ * 1199px 以下維持原樣：動作在文字下面一行、靠左（設計稿也在 1199／1200 換排法，和 desktop 斷點一致）。
  */
 function TopicRow({ row, names, first }: { row: PaperRow; names: DisplayNames; first: boolean }) {
   const doiUrl = externalUrl(row.doi_url);
@@ -391,12 +404,12 @@ function TopicRow({ row, names, first }: { row: PaperRow; names: DisplayNames; f
   return (
     <li
       data-paper-row={row.id}
-      className={`group py-[22px] split:py-6 desktop:flex desktop:items-start desktop:justify-between desktop:gap-6 wide:gap-12 ${first ? "" : "border-t border-hairline"}`}
+      className={`group py-[22px] split:py-6 desktop:flex desktop:items-start desktop:justify-between desktop:gap-12 ${first ? "" : "border-t border-hairline"}`}
     >
-      <div className="min-w-[0px] desktop:max-w-reading-width desktop:flex-1">
+      <div className="min-w-[0px] desktop:max-w-[600px] desktop:flex-1">
         <RowTitle id={row.id} title={row.title} />
-        {/* 期刊全名不平均換行：一行放得下就一行，「·」或年份放不下才換到下一行（設計稿；審查 O-L2）。 */}
-        <Meta row={row} names={names} noAbstract={false} wrap="items" />
+        {/* 期刊 · 年份和找論文、我的文獻庫同一種排法（Meta 預設：各行長度平均、「· 年份」綁在一起；Kevin 2026-12-10）。 */}
+        <Meta row={row} names={names} noAbstract={false} />
         {typeof question !== "string" || question.trim() === "" ? null : (
           // 手機上下排時「AI 整理」不拉成整列寬（設計稿；審查 O-L2）；很長的英文字或網址在任何地方都可以斷，不撐出橫向捲動（審查 O-L1）。
           <div
@@ -408,7 +421,7 @@ function TopicRow({ row, names, first }: { row: PaperRow; names: DisplayNames; f
           </div>
         )}
       </div>
-      <div className="mt-[14px] flex items-center gap-[20px] split:mt-3 split:w-rail-width split:shrink-0 split:pt-px desktop:mt-[0px]">
+      <div className="mt-[14px] flex items-center gap-[20px] split:mt-3 split:w-rail-width split:shrink-0 split:pt-px desktop:mt-[0px] desktop:w-[168px] desktop:flex-col desktop:items-end desktop:gap-[10px]">
         <LibraryToggle row={row} />
         {doiUrl === null ? null : <OpenFullText href={doiUrl} />}
       </div>
@@ -509,6 +522,13 @@ function RecentRow({ row }: { row: PaperRow }) {
 
 // --- 資料現況 ---------------------------------------------------------------------------------------
 
+/** 一個讀數（設計稿：桌機三格並排、第二格起左邊一條髮線；手機一列一個、上方髮線）。`at` 是第幾格（從 0 起）。 */
+function readingClass(at: number): string {
+  return `flex items-baseline justify-between gap-4 border-t border-hairline py-[14px] split:block split:min-w-[160px] split:flex-1 split:border-t-0 split:pt-[2px] split:pb-2 ${
+    at > 0 ? "split:border-l split:pl-[28px]" : ""
+  }`;
+}
+
 function DataBlock({
   cube,
   thisWeek,
@@ -557,23 +577,20 @@ function DataBlock({
       </div>
     );
   } else {
+    // 只有第一個快照（Kevin 2026-12-10）：本週新增的篇數等於收錄、而且收錄大於 0 → 不畫本週新增。只用這兩個已經讀到的數字判斷。
+    // 本週新增是 0（收錄大於 0）照舊畫「0」、不是連結（決定第 5 點）。
+    const firstSnapshot = totals.total > 0 && weekData.total === totals.total;
     const readings: { key: string; label: string; value: number; link?: "has_abstract" | "this_week" }[] = [
       { key: "total", label: t("home.data.total"), value: totals.total },
       { key: "withAbstract", label: t("home.data.withAbstract"), value: totals.withAbstract, link: "has_abstract" },
-      { key: "thisWeek", label: t("home.data.thisWeek"), value: weekData.total, link: "this_week" },
+      ...(firstSnapshot ? [] : [{ key: "thisWeek", label: t("home.data.thisWeek"), value: weekData.total, link: "this_week" as const }]),
     ];
     body = (
       <dl data-readings className="border-b border-hairline split:flex split:flex-wrap split:gap-y-4 split:border-b-0">
         {readings.map(({ key, label, value, link }, at) => {
           const number = <span data-reading-number>{formatCount(value)}</span>;
           return (
-            <div
-              key={key}
-              data-reading={key}
-              className={`flex items-baseline justify-between gap-4 border-t border-hairline py-[14px] split:block split:min-w-[160px] split:flex-1 split:border-t-0 split:pt-[2px] split:pb-2 ${
-                at > 0 ? "split:border-l split:pl-[28px]" : ""
-              }`}
-            >
+            <div key={key} data-reading={key} className={readingClass(at)}>
               <dt className="text-s15 tracking-004 text-text-reading split:text-s14 split:tracking-006 split:text-text-secondary">{label}</dt>
               <dd className="font-mono text-s24 leading-100 text-text-primary split:mt-[14px] split:text-s36 split:tracking-n001">
                 {link === undefined || value === 0 ? (
@@ -588,6 +605,9 @@ function DataBlock({
             </div>
           );
         })}
+        {/* 只有第一個快照：桌機第三格的位置空著（另外兩格的位置與寬度和三格都在時一樣），看不到、沒有髮線、不在無障礙樹裡；
+            手機不佔位置、只有兩列。裡面沒有任何東西。 */}
+        {firstSnapshot ? <div aria-hidden="true" data-reading-slot className={`${readingClass(2)} invisible max-split:hidden`} /> : null}
       </dl>
     );
   }
