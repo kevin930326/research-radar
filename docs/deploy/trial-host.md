@@ -766,13 +766,13 @@ rm -rf incoming && mkdir -p incoming/db-init incoming/db-init-trial && ok=1; for
 換版前確認 `.env.radar` 的 `RADAR_ENVIRONMENT`（只印檢查結果，不印任何設定的值）：
 
 ```sh
-cd /opt/research-radar && [ -r .env.radar ] && awk '!/^[ \t]*#/ && index($0, "RADAR_ENVIRONMENT") {n++; if ($0 == "RADAR_ENVIRONMENT=" || $0 == "RADAR_ENVIRONMENT=trial" || $0 == "RADAR_ENVIRONMENT=production") ok++} END {if (n == 0) print "沒有 RADAR_ENVIRONMENT 這一行：可以"; else if (n == 1 && ok == 1) print "RADAR_ENVIRONMENT 的寫法：可以"; else print "RADAR_ENVIRONMENT 的寫法不對（有 " n " 行提到它）：要改"}' .env.radar
+cd /opt/research-radar && [ -r .env.radar ] && out=$(awk '/^[ \t]*RADAR_ENVIRONMENT[ \t]*(=|$)/ {n++; if ($0 == "RADAR_ENVIRONMENT=" || $0 == "RADAR_ENVIRONMENT=trial" || $0 == "RADAR_ENVIRONMENT=production") ok++} END {if (n == 0) print "沒有 RADAR_ENVIRONMENT 這一行：可以"; else if (n == 1 && ok == 1) print "RADAR_ENVIRONMENT 的寫法：可以"; else print "RADAR_ENVIRONMENT 的寫法不對（有 " n " 行設定它）：要改"}' .env.radar) && echo "$out"
 ```
 
 - 預期看到：`沒有 RADAR_ENVIRONMENT 這一行：可以` 或 `RADAR_ENVIRONMENT 的寫法：可以`（可以的寫法只有
   `RADAR_ENVIRONMENT=`、`RADAR_ENVIRONMENT=trial`、`RADAR_ENVIRONMENT=production` 三種：沒有引號、等號前後
-  沒有空格、只有一行；`#` 開頭的註解行不算）。
-- 沒有任何輸出：讀不到 `.env.radar`，先停下。
+  沒有空格、只有一行；`#` 開頭的註解行與名稱只是開頭相同的別的設定不算）。
+- 沒有任何輸出：讀不到 `.env.radar`（或讀到一半出錯），先停下。
 - 看到「寫法不對」：先用 `nano .env.radar` 改成 `RADAR_ENVIRONMENT=trial`（或刪掉那一行）再往下。值認不得時 worker
   與所有 `radar` 指令（含排程的 `radar enqueue`）都會失敗（ADR-0079）。
 
@@ -813,7 +813,7 @@ crontab -l | grep --invert-match -e '^#' -e '^[[:space:]]*$' | cut -d ' ' -f 1-5
 預期看到四行（順序照檔案）：`5-59/15 * * * *`（sweep）、`0 19 * * 0`（weekly-update）、`10-59/15 * * * *`
 （poll-batches）、`0 18 * * *`（backup）。看到 `*/15` 時先確認部署目錄裡的檔是新版：
 `grep -c -e '^5-59/15 ' -e '^10-59/15 ' /opt/research-radar/crontab` 應該印 `2`；是 `2` 就再貼一次上面那一條；
-是 `0` 表示換進來的還是舊版的 `crontab`（下載的 SHA 不對），不要重裝，先找顧問。
+是 `0` 或 `1` 表示換進來的 `crontab` 不是這一版（下載的 SHA 不對或檔被改過），不要重裝，先找顧問。
 
 ```sh
 ./smoke.sh https://<公開的主機名稱>
