@@ -232,19 +232,51 @@ def _expand_cron_field(field: str, low: int, high: int) -> set[int]:
             start = end = int(match["start"])
         step = int(match["step"]) if match["step"] is not None else 1
         assert step >= 1, f"間隔不能是 0：{field}"
-        assert low <= start <= end <= high, f"超出範圍 {low}–{high}：{field}"
+        assert low <= start <= end <= high, (
+            f"範圍不對（要在 {low}–{high}、前面不大於後面）：{field}"
+        )
         values.update(range(start, end + 1, step))
     return values
 
 
 def _cron_minutes_in_a_week(when: str) -> set[tuple[int, int, int]]:
     """把一行的時間欄展開成一週內會啟動的每一個（星期, 時, 分）；星期 0 與 7 都是週日。"""
-    minute, hour, day, month, weekday = when.split()
+    fields = when.split()
+    assert len(fields) == 5, f"時間欄要有五個欄位：{when}"
+    minute, hour, day, month, weekday = fields
     assert (day, month) == ("*", "*"), f"這條測試還不會算日、月：{when}"
     weekdays = {0 if value == 7 else value for value in _expand_cron_field(weekday, 0, 7)}
     hours = _expand_cron_field(hour, 0, 23)
     minutes = _expand_cron_field(minute, 0, 59)
     return {(d, h, m) for d in weekdays for h in hours for m in minutes}
+
+
+def _cron_clashes(entries: list[tuple[str, str]]) -> list[str]:
+    """entries 是（排程名稱, 時間欄）。回傳每一組在同一個（星期, 時, 分）啟動的兩行；
+    沒有時是空清單。"""
+    expanded = [(name, when, _cron_minutes_in_a_week(when)) for name, when in entries]
+    return [
+        f"{first}（{first_when}）和 {second}（{second_when}）"
+        f"在（星期, 時, 分）{sorted(times & other)[:3]} 同時啟動"
+        for (first, first_when, times), (second, second_when, other) in itertools.combinations(
+            expanded, 2
+        )
+        if times & other
+    ]
+
+
+def _crontab_entries() -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    for line in CRONTAB.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = CRON_LINE.fullmatch(stripped)
+        assert match, f"不是排程行：{line}"
+        command = ENQUEUE_COMMAND.fullmatch(match["command"])
+        assert command, f"crontab 只能呼叫 radar enqueue：{line}"
+        entries.append((command["schedule"], match["when"]))
+    return entries
 
 
 @pytest.mark.parametrize(
@@ -256,8 +288,15 @@ def _cron_minutes_in_a_week(when: str) -> set[tuple[int, int, int]]:
         ),
         ("*/20 3 * * *", {(d, 3, m) for d in range(7) for m in (0, 20, 40)}),
         ("0 18 * * *", {(d, 18, 0) for d in range(7)}),
+        ("0 19 * * 0", {(0, 19, 0)}),
         ("0 19 * * 7", {(0, 19, 0)}),
+        ("0 19 * * 0,7", {(0, 19, 0)}),
+        ("0 19 * * 6-7", {(6, 19, 0), (0, 19, 0)}),
         ("1,2 4-5 * * 1-2", {(d, h, m) for d in (1, 2) for h in (4, 5) for m in (1, 2)}),
+        (
+            "1,5-9/2 * * * *",
+            {(d, h, m) for d in range(7) for h in range(24) for m in (1, 5, 7, 9)},
+        ),
     ],
 )
 def test_cron_time_expansion_reads_the_forms_used_in_the_crontab(
@@ -267,33 +306,69 @@ def test_cron_time_expansion_reads_the_forms_used_in_the_crontab(
 
 
 @pytest.mark.parametrize(
-    "when", ["0 0 1 * *", "0 0 * 1 *", "5/15 * * * *", "*/0 * * * *", "60 * * * *"]
+    ("when", "reason"),
+    [
+        ("0 0 1 * *", "不會算日、月"),
+        ("0 0 * 1 *", "不會算日、月"),
+        ("5/15 * * * *", "認不得"),
+        ("1, * * * *", "認不得"),
+        ("*/0 * * * *", "間隔不能是 0"),
+        ("60 * * * *", "範圍不對"),
+        ("10-5 * * * *", "範圍不對"),
+        ("0 24 * * *", "範圍不對"),
+        ("0 0 * * 8", "範圍不對"),
+        ("0 0 * * 5-1", "範圍不對"),
+        ("0 0 * *", "五個欄位"),
+    ],
 )
-def test_cron_time_expansion_refuses_what_it_cannot_count(when: str) -> None:
-    with pytest.raises(AssertionError):
+def test_cron_time_expansion_refuses_what_it_cannot_count(when: str, reason: str) -> None:
+    with pytest.raises(AssertionError, match=reason):
         _cron_minutes_in_a_week(when)
+
+
+@pytest.mark.parametrize(
+    ("entries", "pair"),
+    [
+        ([("sweep", "*/15 * * * *"), ("poll-batches", "*/15 * * * *")], ("sweep", "poll-batches")),
+        ([("sweep", "5-59/15 * * * *"), ("backup", "5 18 * * *")], ("sweep", "backup")),
+        (
+            [("poll-batches", "10-59/15 * * * *"), ("weekly-update", "10 19 * * 0")],
+            ("poll-batches", "weekly-update"),
+        ),
+        ([("weekly-update", "0 19 * * 0"), ("other", "0 19 * * 7")], ("weekly-update", "other")),
+        ([("a", "1,5-9/2 * * * *"), ("b", "7 3 * * 2")], ("a", "b")),
+    ],
+)
+def test_clash_check_catches_two_lines_in_the_same_minute(
+    entries: list[tuple[str, str]], pair: tuple[str, str]
+) -> None:
+    # 守門本身要抓得到重疊：用假的排程（不讀 deploy/crontab）。
+    clashes = _cron_clashes(entries)
+
+    assert len(clashes) == 1
+    assert clashes[0].startswith(f"{pair[0]}（")
+    assert f"和 {pair[1]}（" in clashes[0]
+
+
+def test_clash_check_passes_the_staggered_schedules() -> None:
+    entries = [
+        ("sweep", "5-59/15 * * * *"),
+        ("weekly-update", "0 19 * * 0"),
+        ("poll-batches", "10-59/15 * * * *"),
+        ("backup", "0 18 * * *"),
+    ]
+
+    assert _cron_clashes(entries) == []
 
 
 def test_no_two_cron_lines_start_in_the_same_minute() -> None:
     # 2026-12-10 在量測環境量到同時兩個 `radar enqueue` 讓 worker 容器到約 290 MB（上限 400），
     # Kevin 決定錯開（ADR-0004「2026-12-10 更新：排程錯開」）：
     # 任兩行在一週內不能有同一個（星期, 時, 分）。
-    expanded: list[tuple[str, set[tuple[int, int, int]]]] = []
-    for line in CRONTAB.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        match = CRON_LINE.fullmatch(stripped)
-        assert match, f"不是排程行：{line}"
-        expanded.append((match["when"], _cron_minutes_in_a_week(match["when"])))
+    entries = _crontab_entries()
 
-    assert len(expanded) == len(scheduled_jobs())
-    clashes = [
-        f"{first} 和 {second} 在（星期, 時, 分）{sorted(times & other)[:3]} 同時啟動"
-        for (first, times), (second, other) in itertools.combinations(expanded, 2)
-        if times & other
-    ]
-    assert clashes == []
+    assert len(entries) == len(scheduled_jobs())
+    assert _cron_clashes(entries) == []
 
 
 def test_every_schedule_has_its_own_heartbeat_setting() -> None:
