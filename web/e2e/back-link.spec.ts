@@ -473,7 +473,9 @@ test.describe("back link: layout", () => {
           expect(Math.abs(geometry.aside!.top - geometry.headerBottom - 96)).toBeLessThanOrEqual(0.5);
         }
         // 字和導覽列一樣：14px、0.04em、第二層文字色、沒有底線。
-        expect(geometry.font).toEqual({ size: "14px", spacing: "0.56px", color: TEXT_SECONDARY, decoration: "none" });
+        // 字距 0.04em＝0.56px；firefox 的版面以 1/60px 為單位，可能回 0.566667px，所以比數字、容許 0.02。
+        expect({ ...geometry.font, spacing: undefined }).toEqual({ size: "14px", spacing: undefined, color: TEXT_SECONDARY, decoration: "none" });
+        expect(Math.abs(parseFloat(geometry.font.spacing) - 0.56)).toBeLessThanOrEqual(0.02);
         expect(await noSideScroll(page)).toBe(true);
       });
     }
@@ -489,15 +491,15 @@ test.describe("back link: layout", () => {
 
 // --- 11. 鍵盤 ---------------------------------------------------------------------------------------------------------
 
-/** 從頁面最上面按 Tab，第一個停在主內容裡的元素。 */
-async function firstTabStopInMain(page: Page): Promise<string | null> {
+/** 從頁面最上面按 Tab，第一個停在主內容裡的元素。webkit 的 Tab 預設只走表單元件，Alt+Tab 才走全部（同 a11y-floor.spec.ts）。 */
+async function firstTabStopInMain(page: Page, browserName: string): Promise<string | null> {
   await page.evaluate(() => {
     (document.activeElement as HTMLElement | null)?.blur();
     window.scrollTo(0, 0);
   });
   await page.locator("body").focus();
   for (let index = 0; index < 30; index += 1) {
-    await page.keyboard.press("Tab");
+    await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
     const where = await page.evaluate(() => {
       const active = document.activeElement;
       if (active === null || active === document.body) return null;
@@ -510,10 +512,10 @@ async function firstTabStopInMain(page: Page): Promise<string | null> {
 
 test.describe("back link: keyboard", () => {
   for (const key of ["Enter", " "] as const) {
-    test(`the first tab stop in the main content; ${key === " " ? "Space" : key} goes back; the gold focus ring shows`, async ({ page }) => {
+    test(`the first tab stop in the main content; ${key === " " ? "Space" : key} goes back; the gold focus ring shows`, async ({ page, browserName }) => {
       const { from } = await intoPaperFromSearch(page);
       await expect(back(page)).toBeVisible();
-      expect(await firstTabStopInMain(page)).toBe("back");
+      expect(await firstTabStopInMain(page, browserName)).toBe("back");
       await expect(back(page)).toBeFocused();
       const ring = await back(page).evaluate((element) => {
         const style = getComputedStyle(element);
