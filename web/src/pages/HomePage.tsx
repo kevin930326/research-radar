@@ -52,7 +52,7 @@ export const HOME_TOPIC_ROWS = 5;
 
 /**
  * 每個區塊外框：桌機左欄是標題（捲動時停在上方）、右欄是內容；900px 以上左欄一律 220、間距 40；899px 以下上下排（設計稿）。
- * 220 不是 200：左欄的「資料截至 2026-11-12 · #12」不換行要 207px（#123 要 216px）；原本 1232px 以上的 300／64 拿掉（Kevin 2026-12-10）。
+ * 220 是當初為了快照編號（「資料截至 2026-11-12 · #12」不換行要 207px）留的寬度；編號 2026-12-10 拿掉，寬度照設計稿維持。原本 1232px 以上的 300／64 拿掉（Kevin 2026-12-10）。
  */
 const SECTION_CLASS =
   "border-t border-hairline pt-[30px] split:grid split:grid-cols-[220px_minmax(0,1fr)] split:items-start split:gap-x-[40px] split:pt-[44px]";
@@ -60,12 +60,18 @@ const HEADING_CLASS = "font-title-zh text-section-title-zh leading-150 text-text
 const BAR_CLASS = "max-w-full bg-hairline";
 /** 「找論文」那一區只給螢幕報讀器的 h2 的 id（區塊用它當名稱）。 */
 const SEARCH_HEADING_ID = "home-search-heading";
-/** 數字的連結（設計稿 a.num：字色不變、滑過才有底線）。看得到的是數字，可點範圍至少 44×44（ADR-0037），負外距抵掉。 */
+/**
+ * 數字的連結（設計稿 a.num：字色不變；常駐 1px 細底線，平常是主要文字色的 38%，滑過或鍵盤聚焦變成主要文字色，
+ * 0.2 秒過場；Kevin 2026-12-10 全站規則）。看得到的是數字，可點範圍至少 44×44（ADR-0037），負外距抵掉。
+ */
 const NUMBER_LINK_CLASS =
-  "-mx-[12px] -my-[4px] inline-block min-w-tap-target px-[12px] py-[4px] text-text-primary no-underline decoration-1 underline-offset-[6px] hover:underline max-split:-my-[10px] max-split:py-[10px]";
-/** 文獻庫的篇數（設計稿 a.num：DM Mono 15px、暖白；滑過才有底線）。可點範圍至少 44×44（ADR-0037），負外距抵掉。 */
+  "-mx-[12px] -my-[4px] inline-block min-w-tap-target px-[12px] py-[4px] text-text-primary underline decoration-text-primary/38 decoration-1 underline-offset-[6px] transition-[text-decoration-color] duration-200 hover:decoration-text-primary focus-visible:decoration-text-primary max-split:-my-[10px] max-split:py-[10px]";
+/**
+ * 文獻庫的篇數（設計稿 a.num：DM Mono 15px、暖白；底線同 NUMBER_LINK_CLASS）。可點範圍至少 44×44（ADR-0037），負外距抵掉。
+ * 高度明寫最小 44（min-h-tap-target）：DM Mono 載入後 12＋行高＋12 本來就是 44，字型還沒載完時只有 41，不能靠行高撐。
+ */
 const COUNT_LINK_CLASS =
-  "-mx-[14px] -my-[12px] inline-block min-w-tap-target px-[14px] py-[12px] font-mono text-s15 leading-normal tracking-002 text-text-primary no-underline decoration-1 underline-offset-[6px] hover:underline";
+  "-mx-[14px] -my-[12px] inline-block min-h-tap-target min-w-tap-target px-[14px] py-[12px] font-mono text-s15 leading-normal tracking-002 text-text-primary underline decoration-text-primary/38 decoration-1 underline-offset-[6px] transition-[text-decoration-color] duration-200 hover:decoration-text-primary focus-visible:decoration-text-primary";
 /** 金色的文字連結（設計稿 .pp a：金色、滑過有底線）。可點範圍至少 44px 高（ADR-0037），負外距抵掉。 */
 const GOLD_LINK_CLASS = "text-accent-gold no-underline decoration-1 underline-offset-4 hover:underline";
 

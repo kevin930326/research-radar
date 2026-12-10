@@ -1148,7 +1148,7 @@ test.describe("home page layout (2026-12-10)", () => {
       const bar = block(page, "data").locator("[data-data-date]");
       await expect(bar).toBeVisible();
       await page.evaluate(() => document.fonts.ready);
-      const { lines, dateTop, numberTop, whiteSpace } = await bar.evaluate(
+      const { lines, whiteSpace, buttons } = await bar.evaluate(
         (element) => {
           // 一段文字實際佔了哪幾行：用文字範圍量，上緣差 4px 以內算同一行（各瀏覽器的字型度量不同）。
           const lineTops = (node: Element) => {
@@ -1161,14 +1161,14 @@ test.describe("home page layout (2026-12-10)", () => {
             return tops.sort((a, b) => a - b);
           };
           const date = Array.from(element.children).find((child) => child.tagName === "SPAN" && child.getAttribute("aria-hidden") !== "true")!;
-          const number = element.querySelector("button span")!;
-          return { lines: lineTops(date).length, dateTop: lineTops(date)[0]!, numberTop: lineTops(number)[0]!, whiteSpace: getComputedStyle(element).whiteSpace };
+          return { lines: lineTops(date).length, whiteSpace: getComputedStyle(element).whiteSpace, buttons: element.querySelectorAll("button").length };
         },
       );
       // 不換行是排法定的（不是剛好放得下）。
       expect(whiteSpace).toBe("nowrap");
       expect(lines, "the date is one line").toBe(1);
-      expect(Math.abs(dateTop - numberTop), "the date and #N on the same line").toBeLessThanOrEqual(4);
+      // 快照編號（「· #N」與說明框的按鈕）2026-12-10 拿掉：日期列裡沒有按鈕。
+      expect(buttons, "no button in the data date bar").toBe(0);
     });
   }
 

@@ -33,7 +33,6 @@ interface CubeFile {
   snapshot: { number: number };
   rows: { journal: string; year: number; dim: string; n: number }[];
 }
-const MEMBER_CUBE = JSON.parse(readFileSync(fileURLToPath(new URL("./fixtures/cube.json", import.meta.url)), "utf-8")) as CubeFile;
 const DEMO_FIXTURE = fileURLToPath(new URL("./fixtures/demo-preview/", import.meta.url));
 const DEMO_EXPORT = (JSON.parse(readFileSync(`${DEMO_FIXTURE}manifest.json`, "utf-8")) as { export_id: string }).export_id;
 const DEMO_CUBE = JSON.parse(readFileSync(`${DEMO_FIXTURE}${DEMO_EXPORT}/cube.json`, "utf-8")) as CubeFile;
@@ -46,15 +45,10 @@ async function open(page: Page, base: string, viewport = DESKTOP): Promise<void>
   await page.goto(`${base}/coverage`);
 }
 
-/** 名詞說明的詞與解釋（「追蹤範圍外」「快照編號」兩列）。 */
-async function expectTerms(page: Page, snapshot = 12): Promise<void> {
-  await expect(page.locator("[data-coverage-terms] dt")).toHaveText(
-    ["outside", "snapshot"].map((key) => text(`coverage:coverage.terms.${key}`)),
-  );
-  await expect(page.locator("[data-coverage-terms] dd")).toHaveText([
-    text("coverage:coverage.terms.outsideText"),
-    fill(text("coverage:coverage.terms.snapshotText"), { number: snapshot }),
-  ]);
+/** 名詞說明的詞與解釋（只有「追蹤範圍外」一列；「快照編號」那一列 2026-12-10 拿掉）。 */
+async function expectTerms(page: Page): Promise<void> {
+  await expect(page.locator("[data-coverage-terms] dt")).toHaveText([text("coverage:coverage.terms.outside")]);
+  await expect(page.locator("[data-coverage-terms] dd")).toHaveText([text("coverage:coverage.terms.outsideText")]);
 }
 
 /** 說明與 Elsevier 的兩句（設計稿的字；期刊縮寫和表格同一份對照表）。 */
@@ -164,7 +158,7 @@ test.describe("member coverage page", () => {
     // 期刊縮寫照設計稿：I&M、I&O（和 Elsevier 那段一樣），不是代號轉大寫。
     await expect(page.locator("tr[data-journal='im'] abbr")).toHaveText("I&M");
     await expect(page.locator("tr[data-journal='io'] abbr")).toHaveText("I&O");
-    await expectTerms(page, MEMBER_CUBE.snapshot.number);
+    await expectTerms(page);
   });
 
   test("no grounds: a year without papers is a dash, not 0%, and never gold", async ({ page }) => {
@@ -172,17 +166,19 @@ test.describe("member coverage page", () => {
     // fixtures/cube.json 沒有 io 2026 的列。
     await expect(cell(page, "io", 2026)).toHaveText("—");
     await expect(cell(page, "io", 2026)).toHaveAttribute("data-state", "empty");
-    // 有論文的格子：misq 2024 是 48/52（92.3% → 92%）；Elsevier 的 dss 2016 是 8/34（23.5% → 24%，未滿 50% 金色）。
+    // 有論文的格子：misq 2024 是 48/52（92.3% → 92%）；Elsevier 的 dss 2016 是 8/34（23.5% → 24%，未滿 50% 是次要文字色）。
     await expect(cell(page, "misq", 2024)).toHaveText("92%");
     await expect(cell(page, "misq", 2024)).toHaveAttribute("data-state", "ok");
     await expect(cell(page, "dss", 2016)).toHaveText("24%");
     await expect(cell(page, "dss", 2016)).toHaveAttribute("data-state", "low");
-    // 樣子：100% 以上門檻是實心點、未滿是金色空心點、空格沒有點（EXPERIENCE.md 畫面 9）。
+    // 樣子：100% 以上門檻是實心點、未滿是次要文字色的空心點、空格沒有點（EXPERIENCE.md 畫面 9）。
     await expect(cell(page, "misq", 2024).locator("span[aria-hidden]")).toHaveClass(/\bbg-text-reading\b/);
     await expect(cell(page, "misq", 2024)).toHaveClass(/\btext-text-reading\b/);
-    await expect(cell(page, "dss", 2016).locator("span[aria-hidden]")).toHaveClass(/\bborder-accent-gold\b/);
+    await expect(cell(page, "dss", 2016).locator("span[aria-hidden]")).toHaveClass(/\bborder-text-secondary\b/);
     await expect(cell(page, "dss", 2016).locator("span[aria-hidden]")).not.toHaveClass(/\bbg-text-reading\b/);
-    await expect(cell(page, "dss", 2016)).toHaveClass(/\btext-accent-gold\b/);
+    await expect(cell(page, "dss", 2016).locator("span[aria-hidden]")).not.toHaveClass(/accent-gold/);
+    await expect(cell(page, "dss", 2016)).toHaveClass(/\btext-text-secondary\b/);
+    await expect(cell(page, "dss", 2016)).not.toHaveClass(/accent-gold/);
     await expect(cell(page, "io", 2026)).toHaveClass(/\btext-text-tertiary\b/);
     await expect(cell(page, "io", 2026).locator(".rounded-full")).toHaveCount(0);
     // 指到一格，右上顯示篇數；指到空格顯示「這一年沒有論文」。
@@ -330,7 +326,7 @@ test.describe("demo coverage page", () => {
     await expect(readings(page)).toHaveText(["60", "51", "34"]);
     await expect(page.locator("[data-reading-percent]")).toHaveText("85%");
     await expectIntroAndElsevier(page);
-    await expectTerms(page, DEMO_CUBE.snapshot.number);
+    await expectTerms(page);
     await expect(page.locator("[data-reading] a")).toHaveCount(3);
     const hrefs = await page.locator("[data-reading] a").evaluateAll((links) => links.map((link) => link.getAttribute("href")));
     expect(hrefs).toEqual(["/papers", "/papers?abstract=true", "/papers?full=true"]);
@@ -384,7 +380,7 @@ test.describe("demo coverage page", () => {
     const error = page.locator("[role='alert'][data-state='error']");
     await expect(error).toContainText(text("common:states.loadFailed.message"));
     // 日期列的快照（manifest 已經讀到）就是範例的快照。
-    await expectTerms(page, DEMO_CUBE.snapshot.number);
+    await expectTerms(page);
     fail = false;
     await error.getByRole("button", { name: text("common:states.loadFailed.action") }).click();
     await expect(readings(page)).toHaveText(["60", "51", "34"]);
