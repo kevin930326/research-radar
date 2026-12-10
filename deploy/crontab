@@ -10,18 +10,25 @@
 #   （`journalctl -t radar-cron` 看；ADR-0073）。接了 logger 之後 cron 看到的是 logger 的退出碼，
 #   排程指令本身失敗 cron 不會知道：失敗靠心跳沒到（Healthchecks.io 通知）發現，logger 只留下原因。
 #   新加的排程也要接（架構測試擋）。
+# - 任兩行不在同一分鐘啟動（架構測試擋：把每一行展開成一週內的星期、時、分，不能有交集）。
+#   新增排程時挑一個沒有別人用的分鐘。原因：2026-12-10 在量測環境（這台 Mac，不是正式主機；ADR-0003、
+#   ADR-0013 的實測紀錄）量到一個 `radar enqueue` 約佔 95 MB，兩個同時時 worker 容器的峰值約 290 MB（上限 400）；
+#   原本 sweep 與 poll-batches 每 15 分鐘在同一分鐘啟動，備份與每週更新那一分鐘是三個。Kevin 2026-12-10 決定錯開
+#   （ADR-0004「2026-12-10 更新：排程錯開」）。
 # - 有固定時刻的排程要寫明時區。cron 用主機的時區解讀時間欄位。
 # - 試用主機的部署目錄是 /opt/research-radar（compose 檔放成 /opt/research-radar/compose.yaml；
 #   Story 3.19、ADR-0070）。安裝方式見 docs/deploy/trial-host.md 第 10 步；路徑改了整份一起改。
 #
 # 分 時 日 月 週  指令
-*/15 * * * * docker compose --project-directory /opt/research-radar exec -T worker radar enqueue sweep 2>&1 | logger -t radar-cron
+# sweep：每 15 分鐘，從每小時的第 5 分開始（5、20、35、50 分；2026-12-10 從 0 分改成 5 分，和其他排程錯開）。
+5-59/15 * * * * docker compose --project-directory /opt/research-radar exec -T worker radar enqueue sweep 2>&1 | logger -t radar-cron
 # 每週更新（weekly-update）：主機時區是 UTC 時＝台北時間每週一 03:00（UTC 週日 19:00）。
 # 試用主機的時區是 UTC（Story 3.19 盤點；裝之前照 docs/deploy/trial-host.md 第 1 步確認）。
 # 不是 UTC 就先不要裝，改這一行再裝（不改主機的時區）。時間與每週的行為由 Story 1.11 驗收。
 0 19 * * 0 docker compose --project-directory /opt/research-radar exec -T worker radar enqueue weekly-update 2>&1 | logger -t radar-cron
 # Batch 結果（poll-batches，Story 2.11）：每 15 分鐘查一次供應商的批次、匯入已結束的。
-*/15 * * * * docker compose --project-directory /opt/research-radar exec -T worker radar enqueue poll-batches 2>&1 | logger -t radar-cron
+# 從每小時的第 10 分開始（10、25、40、55 分；2026-12-10 從 0 分改成 10 分，和 sweep 錯開）。
+10-59/15 * * * * docker compose --project-directory /opt/research-radar exec -T worker radar enqueue poll-batches 2>&1 | logger -t radar-cron
 # 每晚備份（backup，ADR-0073）：主機時區是 UTC 時＝台北時間每天 02:00（UTC 前一天 18:00）。
 # 和每週更新（台北週一 03:00）錯開一小時。做的是 radar backup 的預設模式（含成員資料）。
 0 18 * * * docker compose --project-directory /opt/research-radar exec -T worker radar enqueue backup 2>&1 | logger -t radar-cron

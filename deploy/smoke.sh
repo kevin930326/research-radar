@@ -242,7 +242,7 @@ sweep=$(latest_sweep) || sweep="worker 容器裡的查詢沒有跑完（docker c
 if [[ "${sweep}" == "succeeded recent" ]]; then
   pass "最近一次 sweep 是 succeeded，在 ${SWEEP_MAX_AGE_MINUTES} 分鐘內"
 else
-  fail "最近一次 sweep：${sweep}（要 succeeded 而且在 ${SWEEP_MAX_AGE_MINUTES} 分鐘內；剛裝 crontab 的話等下一個 15 分鐘整點過後再跑）"
+  fail "最近一次 sweep：${sweep}（要 succeeded 而且在 ${SWEEP_MAX_AGE_MINUTES} 分鐘內；剛裝 crontab 的話等下一次 sweep（每小時的 5、20、35、50 分）過後再跑）"
 fi
 
 echo "== 6. 實際記憶體（抄進 PR 說明與 ADR-0003）"

@@ -305,6 +305,8 @@ nano .env.radar
 （Kevin 自己的 email，小寫；和第 6 步 Access 政策裡填的是同一個）、OpenAlex、Anthropic、Workers AI、age 公鑰
 （和 Mac 的 `.env.radar` 同一組）。
 Access 的兩個值、`RADAR_SITE_ORIGIN`、R2 的五個值，等第 6 步拿到再補。`.env.cloudflared` 也等第 6 步。
+`RADAR_ENVIRONMENT` 不用寫（api 的 compose 已經設成 `trial`）；要寫的話值只能是空的、`trial` 或 `production`，
+不加引號。值認不得時 worker 與所有 `radar` 指令（含排程的 `radar enqueue`）都會失敗（ADR-0079）。
 
 ### 另一種寫法（選填）：不經畫面產生密碼
 
@@ -527,7 +529,7 @@ crontab /opt/research-radar/crontab && crontab -l | grep --invert-match -e '^#' 
 - 要退回：`crontab -r`（只有這四行，刪掉就回到沒有排程）。
 - 每一行的輸出都接到系統日誌（`logger -t radar-cron`），看法見下面「設定心跳監看」的「排程的紀錄」。
 
-等到**下一個 15 分鐘整點過後**（例如 10:15 過了），在瀏覽器打開 `https://<公開的主機名稱>`，登入
+等到**下一次 sweep 跑過之後**（sweep 在每小時的 5、20、35、50 分啟動；例如 10:20 過了一兩分鐘），在瀏覽器打開 `https://<公開的主機名稱>`，登入
 Access，然後在開發者工具 → Application（或「儲存空間」）→ Cookies 找到 `CF_Authorization`，複製它的值。
 
 ```sh
@@ -661,6 +663,11 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
    | `weekly-update` | 7 天 | 6 小時 | `RADAR_HEARTBEAT_URL_WEEKLY_UPDATE` |
 
    - `poll-batches` 在有批次卡在「需要處理」時也不報到（ADR-0004），收到通知時先看 `radar batches` 的狀態。
+   - 2026-12-10 起 sweep 在每小時的 5、20、35、50 分、poll-batches 在 10、25、40、55 分啟動（原本都在 0、15、
+     30、45 分；ADR-0004「2026-12-10 更新：排程錯開」）。兩個仍是每 15 分鐘一次、間隔沒變，所以週期與寬限
+     不用改。裝新排程表的那一次，前後兩次**預定啟動**最多隔約 25 分鐘（poll-batches：舊的 45 分啟動過、新的
+     下一個 10 分才啟動；sweep 最多約 20 分鐘），在「週期＋寬限」30 分鐘內；指令拖很久或失敗時，實際報到
+     會再晚，那就和平常一樣照通知處理。
    - 通知有時間窗：超過「週期＋寬限」沒報到才寄信。sweep、poll-batches 漏一次、下一次成功不會通知（漏一次
      沒有關係），只要下一次在上一次報到後 30 分鐘內報到，就不會通知；backup 漏一晚，大約在那天台北 04:00
      （上一次報到再過 1 天又 2 小時）通知。
@@ -684,7 +691,8 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
    journalctl -t radar-cron --since "1 hour ago" --no-pager | tail -20
    ```
 
-   - 預期看到：每 15 分鐘 sweep、poll-batches 各一兩行（`radar enqueue` 印的「已排入」之類）。
+   - 預期看到：sweep 在每小時的 5、20、35、50 分，poll-batches 在 10、25、40、55 分，各一兩行（`radar enqueue`
+     印的「已排入」之類）。兩個預定在不同的分鐘啟動；紀錄的時間是指令印出那一刻，可能比啟動晚幾秒。
    - 接了 logger 之後，cron 看到的是 logger 的結果：**排程指令本身失敗，cron 不會知道**。失敗要靠「心跳沒到」
      （Healthchecks.io 寄信）來發現；這裡的紀錄只是讓你回頭看失敗的原因（例如 worker 沒在跑時，
      `docker compose exec` 會印 `service "worker" is not running`）。
@@ -755,6 +763,19 @@ rm -rf incoming && mkdir -p incoming/db-init incoming/db-init-trial && ok=1; for
 - 預期看到：`已換成新版的部署檔`。
 - 沒有任何輸出：還沒有 `previous/`，先貼上一條。
 
+換版前確認 `.env.radar` 的 `RADAR_ENVIRONMENT`（只印檢查結果，不印任何設定的值）：
+
+```sh
+cd /opt/research-radar && [ -r .env.radar ] && out=$(awk '/^[ \t]*RADAR_ENVIRONMENT[ \t]*(=|$)/ {n++; if ($0 == "RADAR_ENVIRONMENT=" || $0 == "RADAR_ENVIRONMENT=trial" || $0 == "RADAR_ENVIRONMENT=production") ok++} END {if (n == 0) print "沒有 RADAR_ENVIRONMENT 這一行：可以"; else if (n == 1 && ok == 1) print "RADAR_ENVIRONMENT 的寫法：可以"; else print "RADAR_ENVIRONMENT 的寫法不對（有 " n " 行設定它）：要改"}' .env.radar) && echo "$out"
+```
+
+- 預期看到：`沒有 RADAR_ENVIRONMENT 這一行：可以` 或 `RADAR_ENVIRONMENT 的寫法：可以`（可以的寫法只有
+  `RADAR_ENVIRONMENT=`、`RADAR_ENVIRONMENT=trial`、`RADAR_ENVIRONMENT=production` 三種：沒有引號、等號前後
+  沒有空格、只有一行；`#` 開頭的註解行與名稱只是開頭相同的別的設定不算）。
+- 沒有任何輸出：讀不到 `.env.radar`（或讀到一半出錯），先停下。
+- 看到「寫法不對」：先用 `nano .env.radar` 改成 `RADAR_ENVIRONMENT=trial`（或刪掉那一行）再往下。值認不得時 worker
+  與所有 `radar` 指令（含排程的 `radar enqueue`）都會失敗（ADR-0079）。
+
 ```sh
 ./release.sh "$SHA"
 ```
@@ -781,6 +802,18 @@ crontab /opt/research-radar/crontab
 ```
 
 預期看到：沒有輸出。退回：`crontab previous/crontab.installed`。
+
+**排程表有變的版本**（例如 2026-12-10 把 sweep、poll-batches 錯開的那一版）：換版後一定要照上面那一條（或第 10 步）
+重裝一次排程表，不然主機還是照舊的時間跑。裝完確認（只印每一行的時間欄）：
+
+```sh
+crontab -l | grep --invert-match -e '^#' -e '^[[:space:]]*$' | cut -d ' ' -f 1-5
+```
+
+預期看到四行（順序照檔案）：`5-59/15 * * * *`（sweep）、`0 19 * * 0`（weekly-update）、`10-59/15 * * * *`
+（poll-batches）、`0 18 * * *`（backup）。看到 `*/15` 時先確認部署目錄裡的檔是新版：
+`grep -c -e '^5-59/15 ' -e '^10-59/15 ' /opt/research-radar/crontab` 應該印 `2`；是 `2` 就再貼一次上面那一條；
+是 `0` 或 `1` 表示換進來的 `crontab` 不是這一版（下載的 SHA 不對或檔被改過），不要重裝，先找顧問。
 
 ```sh
 ./smoke.sh https://<公開的主機名稱>
