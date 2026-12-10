@@ -196,6 +196,11 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
 - 證明不了的一段：主機上 `/opt/research-radar/compose.yaml` 是不是真的是 `compose.trial.yaml`，是安裝步驟
   （`docs/deploy/trial-host.md`），repo 的測試看不到主機。
 
+### Kevin 2026-12-10 的決定
+
+- **`RADAR_ENVIRONMENT` 認不得時所有 `radar` 指令都不跑**（上面「所有 `radar` 指令共用」那一條）：接受。部署前要確認主機 `.env.radar` 裡那一行的寫法（沒有這一行，或值是空的、`trial`、`production`）。
+- **`radar/repo/db.py` 的 `Database.url_target`**（上面「兩種解析器要一致」那一條；是任務清單以外的改動，只加不改）：接受。
+
 ## 理由
 
 - 三道保護放在 api、worker 自己的啟動流程裡，而不是只放在量測腳本：設定寫錯時，連「起來」都不會，不會有任何寫入。
