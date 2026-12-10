@@ -784,7 +784,13 @@ function FollowMemberChange({ result }: { result: object }) {
     handled.current = result;
     void follow();
   }, [result, follow]);
-  return <PageLoading />;
+  // 等待期間也是論文頁的載入中，和 PaperPending 一樣放「返回」（審查 Opus 中 3）。
+  return (
+    <>
+      <BackButton />
+      <PageLoading />
+    </>
+  );
 }
 
 const appTree = appRoute.addChildren([indexRoute, noticeRoute, coverageRoute, searchRoute, libraryRoute, paperRoute]);

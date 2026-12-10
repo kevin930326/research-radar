@@ -1420,6 +1420,24 @@ test.describe("home page: remove lines up with open full text (2026-12-10)", () 
     expect(Math.abs(geometry.box.right - 9 - geometry.wordsRight)).toBeLessThanOrEqual(0.5);
   });
 
+  test("1440: pressing add on a row turns it into the lined-up remove in place", async ({ page, apiMock }) => {
+    // 不先放進文獻庫，真的按「加入我的文獻庫」再量（審查 Codex）。
+    const expected = withQuestions(apiMock, QUESTIONS.design);
+    const target = expected.find((entry) => entry.row.doi_url && !apiMock.libraryIds.includes(entry.row.id))!.row;
+    await openHome(page, { width: 1440, height: 900 });
+    await chip(page, "erp").click();
+    const row = page.locator(`[data-paper-row='${target.id}']`);
+    await row.locator("[data-library='add']").click();
+    await expect(row.locator("[data-library='remove']")).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const geometry = await removeGeometry(row);
+    const right = geometry.row.right;
+    expect(Math.abs(geometry.box.right - right)).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.wordsRight - right)).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.open!.right - right)).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.wordsLeft - geometry.addedRight! - 18)).toBeLessThanOrEqual(1.5);
+  });
+
   test("home added row: screenshot at 1440", async ({ page, apiMock, browserName }) => {
     const row = await openAddedRow(page, apiMock, 1440);
     if (browserName === "chromium") {

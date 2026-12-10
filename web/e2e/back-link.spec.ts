@@ -88,9 +88,9 @@ async function backGeometry(page: Page) {
     const header = Array.from(document.querySelectorAll("header")).find((element) => element.getBoundingClientRect().height > 0)!;
     const main = document.querySelector("main")!;
     const mainStyle = getComputedStyle(main);
-    // 會擋到的可點範圍：資料日期的連結、標題裡的連結、頁首所有的連結與按鈕。
+    // 會擋到的可點範圍：資料日期的連結與「· #N」說明按鈕（往上伸 14；審查 Opus 低 5）、標題裡的連結、頁首所有的連結與按鈕。
     const others = [
-      ...Array.from(document.querySelectorAll("[data-data-date-link], main h1 a")),
+      ...Array.from(document.querySelectorAll("[data-data-date-link], [data-data-date] button, main h1 a")),
       ...Array.from(header.querySelectorAll("a[href], button")),
     ]
       .filter((element) => element.getBoundingClientRect().width > 0)
@@ -184,7 +184,8 @@ test.describe("back link: from another page of the site", () => {
     await expect(page).toHaveURL(`${member.baseURL}/papers/${id}`);
     await back(page).click();
     await expect(page).toHaveURL(`${member.baseURL}/search?q=paper`);
-    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(before);
+    // 各瀏覽器還原捲動可能差 1px 以內的小數（審查 Codex、agy），容許 2px。
+    await expect.poll(() => page.evaluate((y) => Math.abs(window.scrollY - y), before)).toBeLessThanOrEqual(2);
   });
 
   test("library → paper → back: back on my library", async ({ page }) => {
@@ -274,6 +275,21 @@ test.describe("back link: from another page of the site", () => {
     await expect(page.locator("[data-page='paper']")).toBeVisible();
     await expect(back(page)).toBeVisible();
   });
+
+  test("a double click goes back one page only, never past the list to the site before", async ({ page }) => {
+    // 前一頁是站外（示範站，另一個來源），再從找論文點進論文頁：連按兩下只能回到找論文（審查 Opus 中 1、agy）。
+    await page.goto(`${demo.baseURL}/papers`);
+    await expect(page.locator("main h1")).toBeVisible();
+    const { from } = await intoPaperFromSearch(page);
+    await expect(back(page)).toBeVisible();
+    await back(page).dblclick();
+    await expect(page).toHaveURL(from);
+    await expect(searchRows(page).first()).toBeVisible();
+    // 等兩個畫格，讓第二下如果送出了上一頁也已經走完，再確認還在找論文。
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await expect(page).toHaveURL(from);
+    await expect(searchRows(page).first()).toBeVisible();
+  });
 });
 
 // --- 7. 新分頁、從站外進來：沒有 -------------------------------------------------------------------------------------
@@ -302,6 +318,16 @@ test.describe("back link: a new tab or arriving from another site", () => {
       expect(await backCount(page)).toBe(0);
     });
   }
+
+  test("a paper page that fails to load, opened directly: the message is there without the button", async ({ page }) => {
+    // 每一種狀態同一條規則（審查 Codex）：直接開的錯誤畫面也沒有「返回」。
+    await page.route(`**/api/v1/papers/${paperId("normal")}`, (route: Route) =>
+      route.fulfill({ status: 500, contentType: "application/problem+json", body: JSON.stringify({ code: "internal_error" }) }),
+    );
+    await page.goto(`${member.baseURL}${NORMAL_PAPER}`);
+    await expect(page.locator("main h1")).toHaveText(text("common:states.loadFailed.message"));
+    expect(await backCount(page)).toBe(0);
+  });
 });
 
 // --- 8. 登入的兩種情況 ----------------------------------------------------------------------------------------------
@@ -415,6 +441,26 @@ test.describe("back link: loading, error and not found", () => {
     await expect(back(page)).toBeVisible();
     release();
     await expect(page.locator("[data-page='coverage'][data-state='error']")).toBeVisible();
+    await expect(back(page)).toBeVisible();
+    await back(page).click();
+    await expect(page).toHaveURL(`${demo.baseURL}/papers`);
+  });
+
+  test("demo paper not found: the message has the button and it goes back", async ({ page }) => {
+    // 示範站的論文頁找不到（審查 Opus 低 4、agy、Codex）。示範站只有「ID 不在索引裡」才是找不到，而清單和論文頁用同一份
+    // 索引，站內點不到這種論文；用瀏覽器的上一頁、下一頁走到一筆指向不存在論文的歷史紀錄（序號＝清單＋1），路由照樣載入那一頁。
+    const missing = "01a256be-0000-7000-8000-000000000000";
+    await page.goto(`${demo.baseURL}/papers`);
+    await expect(searchRows(page).first()).toBeVisible();
+    await page.evaluate((url) => {
+      const state = history.state as { __TSR_index?: number } | null;
+      history.pushState({ ...state, __TSR_index: (state?.__TSR_index ?? 0) + 1, key: "missing", __TSR_key: "missing" }, "", url);
+    }, `/papers/${missing}`);
+    await page.goBack();
+    await expect(page).toHaveURL(`${demo.baseURL}/papers`);
+    await page.goForward();
+    await expect(page).toHaveURL(`${demo.baseURL}/papers/${missing}`);
+    await expect(page.locator("main h1")).toHaveText(text("common:states.notFound.message"));
     await expect(back(page)).toBeVisible();
     await back(page).click();
     await expect(page).toHaveURL(`${demo.baseURL}/papers`);
@@ -573,6 +619,118 @@ test.describe("back link: accessibility with the button shown", () => {
   }
 });
 
+// 全站那組最低標準的整頁版（審查 Opus 中 2、Codex）：a11y-floor.spec.ts 都是直接開頁（沒有「返回」），這裡在「有返回」的狀態
+// 照同樣的量法再跑一次焦點外框（Tab 走完整頁）、每個看得到的按鈕與連結 44×44、200% 放大整頁文字不重疊。
+// 邏輯照抄 a11y-floor.spec.ts（那個檔與它的函式都沒有動）。
+const INTERACTIVE = "a[href], button, [role=button], summary, input, select, textarea";
+
+/** Tab 走完一圈：每個走到的元素都要是金色 1px、外擴 4px 的焦點外框，而且每個可以走到的都走到。 */
+async function walkFocus(page: Page, browserName: string): Promise<{ expected: number; visited: string[]; problems: string[] }> {
+  const expected = await page.evaluate((selector) => {
+    const elements = [...document.querySelectorAll<HTMLElement>(`${selector}, [tabindex]`)].filter((element) => {
+      if (element.matches(":disabled") || element.tabIndex < 0) return false;
+      const rect = element.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility !== "hidden";
+    });
+    elements.forEach((element, index) => element.setAttribute("data-tabbable", String(index)));
+    return elements.length;
+  }, INTERACTIVE);
+  const key = browserName === "webkit" ? "Alt+Tab" : "Tab";
+  const visited: string[] = [];
+  const problems: string[] = [];
+  for (let presses = 0; presses < 230; presses += 1) {
+    await page.keyboard.press(key);
+    const focused = await page.evaluate(() => {
+      const element = document.activeElement as HTMLElement | null;
+      if (element === null || element === document.body) return null;
+      const style = getComputedStyle(element);
+      return {
+        id: element.getAttribute("data-tabbable") ?? element.outerHTML.slice(0, 80),
+        focusVisible: element.matches(":focus-visible"),
+        outline: `${style.outlineStyle} ${style.outlineWidth} ${style.outlineColor}`,
+        offset: style.outlineOffset,
+      };
+    });
+    if (focused === null) {
+      if (visited.length > 0 || expected === 0) break;
+      continue;
+    }
+    if (visited.includes(focused.id)) break;
+    visited.push(focused.id);
+    if (!focused.focusVisible || focused.outline !== `solid 1px ${GOLD}` || focused.offset !== "4px") {
+      problems.push(`${focused.id}: focus-visible=${focused.focusVisible} outline=${focused.outline} offset=${focused.offset}`);
+    }
+  }
+  return { expected, visited, problems };
+}
+
+/** 看得到的按鈕與連結裡比 44×44 小的。 */
+function smallTargets(page: Page): Promise<string[]> {
+  return page.evaluate((selector) => {
+    return [...document.querySelectorAll<HTMLElement>(selector)]
+      .filter((element) => getComputedStyle(element).visibility !== "hidden")
+      .map((element) => ({ element, rect: element.getBoundingClientRect() }))
+      .filter(({ rect }) => rect.width > 0 && rect.height > 0)
+      .filter(({ rect }) => rect.width < 44 - 0.5 || rect.height < 44 - 0.5)
+      .map(({ element, rect }) => `${element.outerHTML.slice(0, 80)} ${rect.width}×${rect.height}`);
+  }, INTERACTIVE);
+}
+
+/** 整頁直接含有文字的元素互相重疊的（論文頁手機版底部的固定列照 a11y-floor 的放寬）。 */
+function overlappingText(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const pinned = (element: HTMLElement) => element.closest("[data-full-text='bar']") !== null;
+    const elements = [...document.querySelectorAll<HTMLElement>("body *")].filter((element) => {
+      const hasText = [...element.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && (node.textContent ?? "").trim() !== "");
+      if (!hasText) return false;
+      const rect = element.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility !== "hidden";
+    });
+    const found: string[] = [];
+    for (let i = 0; i < elements.length; i += 1) {
+      for (let j = i + 1; j < elements.length; j += 1) {
+        const a = elements[i]!;
+        const b = elements[j]!;
+        if (a.contains(b) || b.contains(a)) continue;
+        if (pinned(a) !== pinned(b)) continue;
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        const width = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
+        const height = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+        if (width > 1 && height > 1) found.push(`${a.textContent?.slice(0, 30)} × ${b.textContent?.slice(0, 30)}`);
+      }
+    }
+    return found;
+  });
+}
+
+test.describe("back link: the site's accessibility floor with the button shown", () => {
+  for (const entry of INTO_ALL) {
+    test(`${entry.name}: every focusable element shows the gold ring; every button and link is at least 44×44`, async ({ page, browserName }) => {
+      await entry.open(page);
+      await expect(back(page)).toBeVisible();
+      // 點進來之後瀏覽器的 Tab 起點停在剛才點的地方；重新整理（「返回」還在）讓焦點從頁面最上面開始，和 a11y-floor 一樣。
+      await page.reload();
+      await expect(back(page)).toBeVisible();
+      await expect(page.locator("[data-state='loading']")).toHaveCount(0);
+      expect(await smallTargets(page)).toEqual([]);
+      const walk = await walkFocus(page, browserName);
+      expect(walk.problems).toEqual([]);
+      expect([...walk.visited].sort()).toEqual(Array.from({ length: walk.expected }, (_, index) => String(index)).sort());
+    });
+
+    test(`${entry.name}: 200% zoom (720×450) has no overlapping text anywhere on the page`, async ({ page }) => {
+      await page.setViewportSize({ width: 720, height: 450 });
+      await entry.open(page);
+      await expect(back(page)).toBeVisible();
+      await expect(page.locator("[data-state='loading']")).toHaveCount(0);
+      await page.evaluate(() => document.fonts.ready);
+      expect(await noSideScroll(page)).toBe(true);
+      expect(await overlappingText(page)).toEqual([]);
+    });
+  }
+});
+
 // --- 13. 示範站 -------------------------------------------------------------------------------------------------------
 
 test.describe("back link: demo site", () => {
@@ -604,10 +762,16 @@ test.describe("back link: screenshots", () => {
         await page.setViewportSize({ width, height: 900 });
         await entry.open(page);
         await expect(back(page)).toBeVisible();
+        // 點頁尾的連結進來後滑鼠還停在原地；資料涵蓋範圍的表格滑過一格就會選定那一格（移開不會取消），
+        // 選不選得到看瀏覽器有沒有補送滑鼠移動。先移開滑鼠再重新整理，從乾淨的狀態拍（序號重新整理後還在，按鈕照樣顯示）。
+        await page.mouse.move(0, 0);
+        await page.reload();
+        await expect(back(page)).toBeVisible();
+        await expect(page.locator("main h1")).toBeVisible();
+        if (entry.name === "coverage") await expect(page.locator("[data-page='coverage'][data-state='ready']")).toBeVisible();
+        if (entry.name === "paper") await expect(page.locator("[data-page='paper']")).toBeVisible();
         await page.evaluate(() => document.fonts.ready);
         await page.evaluate(() => window.scrollTo(0, 0));
-        // 點頁尾的連結進來後滑鼠還停在原地，會變成表格某一格的「滑過」樣子；拍之前移開。
-        await page.mouse.move(0, 0);
         expect(await noSideScroll(page)).toBe(true);
         if (browserName === "chromium") {
           await page.screenshot({ path: `${SCREENSHOT_DIR}back-${entry.name}-${width}.png`, fullPage: true, animations: "disabled" });

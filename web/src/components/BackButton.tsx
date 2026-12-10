@@ -1,5 +1,5 @@
-import { useCanGoBack, useRouter } from "@tanstack/react-router";
-import { createContext, useContext, type ReactNode } from "react";
+import { useCanGoBack, useLocation, useRouter } from "@tanstack/react-router";
+import { createContext, useContext, useEffect, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 // 「← 返回」（Kevin 2026-12-10 決定；EXPERIENCE.md「Interaction Primitives」的「返回」、畫面 8、9、17）：
@@ -23,6 +23,11 @@ import { useTranslation } from "react-i18next";
 // 可點範圍至少 44×44（ADR-0037）：寬度本來就超過 44；高度只往上補 16（透明的內距＋負外距抵掉），不往下補——
 // 下面的資料日期是連結，它的可點範圍已經往上加了 24（DataDateBar.tsx），往下補會疊在一起。
 // 箭頭是 aria-hidden 的圖示，按鈕的名稱只有「返回」兩個字。
+// 連按兩下（或按住 Enter）只退一頁：按下之後到位置換了之前，後面的按壓都不理（審查 Opus 中 1、agy：第二下會再退一頁，
+// 前一頁是站外時會離開網站）。
+// 前提（審查 Opus 低 6）：useCanGoBack 讀的位置在換頁「開始」時就換了，舊頁面會用新的序號多畫一次；現在三種頁面連出去的
+// 頁面都沒有要等很久的讀取，畫面上看不到。以後若從這三種頁面連到要讀很久的頁面（例如論文頁連到另一篇），讀取期間舊頁面
+// 會多出或少掉這一列（約 52px），那時要改讀換頁完成後的位置。
 
 const BackAvailable = createContext(false);
 
@@ -45,13 +50,23 @@ export function BackButton() {
 function BackRow() {
   const router = useRouter();
   const { t } = useTranslation("nav");
+  // 這一筆歷史紀錄（網址＋序號）；換了就表示上一頁走完了，可以再按。
+  const entry = useLocation({ select: (location) => `${location.href}#${String(location.state.__TSR_index)}` });
+  const sent = useRef(false);
+  useEffect(() => {
+    sent.current = false;
+  }, [entry]);
   return (
     <div data-back-row className="-mt-2 mb-6 flex">
       <button
         type="button"
         data-back
-        onClick={() => router.history.back()}
-        className="-mt-4 inline-flex min-h-tap-target cursor-pointer items-center gap-2 bg-transparent px-[0px] pt-4 pb-[0px] text-nav leading-normal text-text-secondary transition-[color] duration-200 hover:text-text-primary focus-visible:text-text-primary"
+        onClick={() => {
+          if (sent.current) return;
+          sent.current = true;
+          router.history.back();
+        }}
+        className="-mt-4 inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center gap-2 bg-transparent px-[0px] pt-4 pb-[0px] text-nav leading-normal text-text-secondary transition-[color] duration-200 hover:text-text-primary focus-visible:text-text-primary"
       >
         <svg width="16" height="8" viewBox="0 0 16 8" fill="none" aria-hidden="true" className="shrink-0">
           <path d="M16 4H2M5 1L2 4l3 3" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" />
