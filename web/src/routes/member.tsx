@@ -3,6 +3,7 @@ import { Link, Outlet, createRoute, lazyRouteComponent, redirect, useLocation, u
 import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 
+import { BackButton, BackProvider } from "../components/BackButton";
 import { SiteFooter } from "../components/SiteFooter";
 import { SiteHeader } from "../components/SiteHeader";
 import type { ClassificationFixControl } from "../components/paper/ClassificationFix";
@@ -82,7 +83,10 @@ function AppLayout() {
       {/* main 也是直排的 flex：頁面可以撐滿剩下的高度（我的文獻庫的底部選取列在清單很短時也貼在頁尾上面；審查 R9）。 */}
       <main className="flex flex-1 flex-col px-gutter-mobile pt-[40px] pb-[64px] tablet:px-gutter-tablet split:pt-[72px] split:pb-24 wide:px-gutter-desktop">
         <Offline />
-        <Outlet />
+        {/* 站內有沒有上一頁（「返回」，components/BackButton.tsx）：論文頁、資料涵蓋範圍、使用須知讀它。 */}
+        <BackProvider>
+          <Outlet />
+        </BackProvider>
       </main>
       {/* 全站頁尾（Story 3.15）：和導覽列、內容同一個外框（ADR-0054）。 */}
       <SiteFooter site="member" />
@@ -733,10 +737,32 @@ const paperRoute = createRoute({
     // 記下這份資料是用誰的身分讀的（結果的 readAs；不是 context：快取裡同一篇可能是別次讀的）。
     return { kind: "found" as const, page: result.page, readAs: result.readAs };
   },
+  // 載入中、載入失敗、找不到也有「返回」（Kevin 2026-12-10：每一種狀態同一條規則）；站內沒有上一頁時和全站共用的一樣。
+  pendingComponent: function PaperPending() {
+    return (
+      <>
+        <BackButton />
+        <PageLoading />
+      </>
+    );
+  },
+  errorComponent: function PaperLoadFailed() {
+    return (
+      <>
+        <BackButton />
+        <LoadFailed />
+      </>
+    );
+  },
   component: function PaperRoute() {
     const data = paperRoute.useLoaderData();
     if (data.kind === "notFound") {
-      return <NotFound />;
+      return (
+        <>
+          <BackButton />
+          <NotFound />
+        </>
+      );
     }
     if (data.kind === "memberChanged") {
       return <FollowMemberChange result={data} />;

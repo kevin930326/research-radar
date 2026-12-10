@@ -395,7 +395,8 @@ function TopicRows({
  * 第二步的一篇（設計稿 .prow）：標題、期刊全名 · 年份、「AI 整理」＋研究問題（有才畫）；「加入我的文獻庫」「開啟全文」。
  * 1200px 以上兩欄（設計稿 2026-12-10 版；Kevin 同一天定案）：文字最寬 600、右邊動作欄寬 168、間距 48；兩個動作上下疊放、靠右，
  * 「加入」在上、「開啟全文」在下，看得到的框之間 10px、頂端對齊標題。兩個可點範圍各 44px 高（ADR-0037；負外距各抵掉 5px），
- * 間距 10 時剛好相鄰、不重疊。沒有 DOI 的只有一顆；按了加入是「● 已加入＋移出」（LibraryToggle 不改，跟著靠右）。
+ * 間距 10 時剛好相鄰、不重疊。沒有 DOI 的只有一顆；按了加入是「● 已加入＋移出」，整塊靠右，「移出」的框右緣與字的右緣
+ * 都對齊「開啟全文」的右緣（LibraryToggle 的 homeStack；Kevin 2026-12-10）。
  * 1199px 以下維持原樣：動作在文字下面一行、靠左（設計稿也在 1199／1200 換排法，和 desktop 斷點一致）。
  */
 function TopicRow({ row, names, first }: { row: PaperRow; names: DisplayNames; first: boolean }) {
@@ -422,7 +423,7 @@ function TopicRow({ row, names, first }: { row: PaperRow; names: DisplayNames; f
         )}
       </div>
       <div className="mt-[14px] flex items-center gap-[20px] split:mt-3 split:w-rail-width split:shrink-0 split:pt-px desktop:mt-[0px] desktop:w-[168px] desktop:flex-col desktop:items-end desktop:gap-[10px]">
-        <LibraryToggle row={row} />
+        <LibraryToggle row={row} homeStack />
         {doiUrl === null ? null : <OpenFullText href={doiUrl} />}
       </div>
     </li>

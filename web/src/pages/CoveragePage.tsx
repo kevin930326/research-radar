@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
+import { BackButton } from "../components/BackButton";
 import { DataDateBar } from "../components/DataDateBar";
 import { ErrorBar } from "../components/search/ListParts";
 import type { DisplayNames, SiteKind } from "../datasource/types";
@@ -27,6 +28,7 @@ import { formatCount } from "./paper-format";
 // ErrorBar），下面接名詞說明。「空的」不會發生（有資料才會產生快照；成員版上線前已完成第一次匯入）：
 // 沒有任何列時照樣畫表格，每一格都是「—」。
 // 說明與名詞說明裡的「14 本」「2016 年」照設計稿寫在 i18n（coverage-text.test.ts 檢查和設定一致）。
+// 最上面的「← 返回」（Kevin 2026-12-10；components/BackButton.tsx）：站內有上一頁才有，三種狀態都一樣。
 
 /**
  * 期刊的縮寫（設計稿 coverage.html 與 EXPERIENCE.md 畫面 9 的寫法；I&M、I&O 不是代號轉大寫）。
@@ -106,6 +108,7 @@ export function CoveragePage({ site, state, snapshot, data, links, onRetry }: Co
   const ready = shown === "ready" && data !== null;
   return (
     <div data-page="coverage" data-state={shown} className="text-s14 leading-normal tracking-0 text-text-primary">
+      <BackButton />
       <DataDateBar snapshot={snapshot} />
       <h1 className="mt-[14px] font-title-zh text-page-title-zh text-balance text-text-primary split:mt-[18px]">
         {t("coverage.page.title")}

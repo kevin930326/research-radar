@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 
+import { BackButton, useBackShown } from "../BackButton";
 import { NewTabNote } from "../ExternalArrow";
 import { AbstractSection, NoAbstractSection } from "./AbstractSection";
 import { citationSource, citationWaiting } from "./citation";
@@ -25,6 +26,8 @@ import { externalUrl } from "../../pages/paper-format";
 // 說明在手機版放在「取得全文」上面（設計稿 paper-demo.html「只有書目」的手機版）。
 // 頁面最外層把字級、行高、字距設成設計稿 .pp 的樣子（14px、瀏覽器預設行高、沒有字距、主要文字色），
 // 區塊只寫和它不一樣的地方。
+// 「← 返回」（Kevin 2026-12-10；components/BackButton.tsx）：站內有上一頁時放在主要欄最上面。這一列用負外距把主內容上方的
+// 留白從 72 變 64，輔助欄沒有跟著那一列，所以上外距從 32 改 24，位置和設計稿一樣（64＋32）。
 
 type Badged = { state: string; provenance: Provenance | null };
 
@@ -104,12 +107,14 @@ export function PaperLayout({ page, names, onRetryNames, member, limited }: Pape
   const fullTextMobile = <FullTextMobile links={links} />;
   const citation = citationSource(page, names);
   const citationWait = citationWaiting(page, names);
+  const back = useBackShown();
   return (
     <article
       data-page="paper"
       className="text-s14 leading-normal tracking-0 text-text-primary split:flex split:items-start split:justify-between split:gap-12"
     >
       <div className="min-w-[0px] split:max-w-reading-width split:flex-1">
+        <BackButton />
         <PaperBiblio
           page={page}
           names={names}
@@ -143,7 +148,7 @@ export function PaperLayout({ page, names, onRetryNames, member, limited }: Pape
         <FullTextBar links={links} extra={member?.bar} />
       </div>
       {/* 輔助欄：內容寬 248、左邊內距 32、髮線（設計稿的寬度不含內距）。 */}
-      <aside className="sticky top-8 mt-8 hidden box-content w-rail-width shrink-0 self-start border-l border-hairline pl-8 split:block">
+      <aside className={`sticky top-8 ${back ? "mt-6" : "mt-8"} hidden box-content w-rail-width shrink-0 self-start border-l border-hairline pl-8 split:block`}>
         <FullTextRail links={links} />
         {member?.rail}
         <CiteBlock source={citation} waiting={citationWait} />

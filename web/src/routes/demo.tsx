@@ -2,10 +2,13 @@ import { queryOptions, useQuery } from "@tanstack/react-query";
 import { Link, Outlet, createRoute } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 
+import { BackButton, BackProvider } from "../components/BackButton";
 import { DemoHeader } from "../components/DemoHeader";
 import { SiteFooter } from "../components/SiteFooter";
+import { LoadFailed } from "../components/states/LoadFailed";
 import { NotFound } from "../components/states/NotFound";
 import { Offline } from "../components/states/Offline";
+import { PageLoading } from "../components/states/PageLoading";
 import { datasource } from "../datasource";
 import type { DemoManifest, DemoPaperIndex } from "../datasource/types";
 import { CoveragePage, NUMBER_LINK_CLASS } from "../pages/CoveragePage";
@@ -35,7 +38,10 @@ const demoLayout = createRoute({
         {/* 標題離導覽列：900px 以上 72px、899px 以下 40px（設計稿）。下內距是內容到頁尾的距離：899px 以下 64px、900px 以上 96px。 */}
         <main className="flex flex-1 flex-col px-gutter-mobile pt-[40px] pb-[64px] tablet:px-gutter-tablet split:pt-[72px] split:pb-24 wide:px-gutter-desktop">
           <Offline />
-          <Outlet />
+          {/* 站內有沒有上一頁（「返回」，components/BackButton.tsx）：論文頁、資料涵蓋範圍讀它。 */}
+          <BackProvider>
+            <Outlet />
+          </BackProvider>
         </main>
         {/* 全站頁尾（Story 3.15）：示範站首頁（Epic 13）以外的每一頁都有，和導覽列、內容同一個外框（ADR-0054）。 */}
         <SiteFooter site="demo" />
@@ -105,10 +111,32 @@ const paperRoute = createRoute({
     }
     return { kind: "found" as const, paper, names: index.names };
   },
+  // 載入中、載入失敗、找不到也有「返回」（同成員版的論文頁）；站內沒有上一頁時和全站共用的一樣。
+  pendingComponent: function DemoPaperPending() {
+    return (
+      <>
+        <BackButton />
+        <PageLoading />
+      </>
+    );
+  },
+  errorComponent: function DemoPaperLoadFailed() {
+    return (
+      <>
+        <BackButton />
+        <LoadFailed />
+      </>
+    );
+  },
   component: function DemoPaperRoute() {
     const data = paperRoute.useLoaderData();
     if (data.kind === "notFound") {
-      return <NotFound />;
+      return (
+        <>
+          <BackButton />
+          <NotFound />
+        </>
+      );
     }
     return <DemoPaperPage key={data.paper.page.paper.id} paper={data.paper} names={data.names} />;
   },

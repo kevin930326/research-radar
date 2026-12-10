@@ -25,7 +25,7 @@ import { journalName } from "./filters";
 // - 沒有摘要的標「沒有摘要」（EXPERIENCE.md 第 4 點；900px 以上接在期刊 · 年份那一行後面，899px 以下自己一行、前面沒有「·」，設計稿同）。
 // - 可點範圍至少 44px（ADR-0037）：用透明的內距補，負外距讓版面和設計稿一樣（設計稿用 ::after 外擴，效果相同）。
 // - 「開啟全文」照專案的站外連結慣例：名稱是看得到的字，「（開新分頁）」用 aria-describedby，不用設計稿的 aria-label。
-// - 期刊 · 年份那一行的行高照現狀（瀏覽器預設 normal）：設計稿的 1.55 不在代幣與尺度裡，列給 Kevin 決定。
+// - 期刊 · 年份那一行的行高 1.55（設計稿 .meta；Kevin 2026-11-21 決定加代幣），系統首頁第二步 2026-12-10 起用同一種排法（Meta）。
 
 /** 分隔點（設計稿 .meta 的「·」：第三層字色、右邊 9px；左邊是一個空白）。 */
 const SEPARATOR_CLASS = "pr-[9px] text-text-tertiary";
@@ -163,6 +163,15 @@ export function RemoveText({
 let lastPress: object | null = null;
 
 /**
+ * 系統首頁第二步 1200px 以上（Kevin 2026-12-10）：「● 已加入＋移出」整塊靠右，「移出」最小寬 44、字靠右、右邊沒有內距與負外距，
+ * 按鈕的框右緣＝那一列的右緣＝下面「開啟全文」的右緣。框寬 44 比「移出」兩個字加左內距寬，多出來的在字的左邊，
+ * 所以左外距從 9 改 1：「已加入」到「移出」的字仍然約 18（和找論文一樣；字寬跟著字體差 1px 左右）。
+ * 找論文、我的文獻庫、首頁 1199px 以下不用（排法不變）。
+ */
+const HOME_STACK_ADDED_CLASS = "desktop:justify-end";
+const HOME_STACK_REMOVE_CLASS = "desktop:mr-[0px] desktop:ml-[1px] desktop:min-w-tap-target desktop:justify-end desktop:pr-[0px]";
+
+/**
  * 找論文每列的加入／移出（設計稿第二版 search-no-box.html；決定第 87 項）：
  * - 還沒加入：「加入我的文獻庫」（.add：34px 高、最小寬 146、13px、外框；按鈕本身 44px，負外距抵掉）。
  * - 已加入：「● 已加入」＋淡色「移出」（.added：34px 高、最小寬 146、左內距 15；手機最小寬 0、右內距 4；「移出」離「已加入」
@@ -174,7 +183,7 @@ let lastPress: object | null = null;
  * 使用者已經移到別處就不拉回來（審查 R5）。
  * 同一個畫格連按兩下只送一次（sending 同步擋）。換人、登出、登入過期的情況由 sendLibraryChange 的世代號處理（回應是上一位的就不改快取）。
  */
-export function LibraryToggle({ row }: { row: PaperRow }) {
+export function LibraryToggle({ row, homeStack = false }: { row: PaperRow; homeStack?: boolean }) {
   const { t } = useTranslation("search");
   // 寫入帶「這幾列是用誰的身分讀的」（找論文放進 RowsReadAs；ADR-0055）。
   const change = useLibraryChange(useContext(RowsReadAs));
@@ -237,13 +246,15 @@ export function LibraryToggle({ row }: { row: PaperRow }) {
     return (
       <span
         ref={addedRef}
-        className="inline-flex h-[34px] min-w-[146px] shrink-0 items-center pl-[15px] max-split:min-w-[0px] max-split:pr-1 max-split:pl-[0px]"
+        className={`inline-flex h-[34px] min-w-[146px] shrink-0 items-center pl-[15px] max-split:min-w-[0px] max-split:pr-1 max-split:pl-[0px] ${homeStack ? HOME_STACK_ADDED_CLASS : ""}`}
       >
         <span data-library="added" className="inline-flex items-center gap-2 text-s13 tracking-004 whitespace-nowrap text-text-secondary">
           <span aria-hidden="true" className="size-[6px] shrink-0 rounded-full bg-text-primary" />
           {t("search.row.added")}
         </span>
-        <RemoveText title={row.title} label={t("search.row.remove")} busy={false} onRemove={() => send("remove")} className="ml-[9px] max-split:ml-[11px]" />
+        <RemoveText title={row.title} label={t("search.row.remove")} busy={false} onRemove={() => send("remove")}
+          className={`ml-[9px] max-split:ml-[11px] ${homeStack ? HOME_STACK_REMOVE_CLASS : ""}`}
+        />
       </span>
     );
   }
