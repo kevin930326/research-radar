@@ -162,6 +162,7 @@
     "search:search.mobile.filter": "篩選",
     "search:search.mobile.apply": "看 {{count}} 篇",
     "nav:nav.links.library": "我的文獻庫",
+    "nav:nav.back.label": "返回",
     "paper:paper.library.heading": "我的文獻庫",
     "paper:paper.library.add": "加入我的文獻庫",
     "paper:paper.library.added": "已加入",

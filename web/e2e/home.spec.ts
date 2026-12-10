@@ -1313,3 +1313,135 @@ test.describe("home page layout (2026-12-10)", () => {
     }
   });
 });
+
+// --- 2026-12-10「移出」對齊（back-link-1210；Kevin 同一天決定第 8 點） ----------------------------------------------------
+// 系統首頁第二步 1200px 以上，加入之後「● 已加入＋移出」整塊靠右；「移出」最小寬 44、字靠右、右邊沒有內距與負外距：
+// 按鈕的框右緣＝那一列的右緣＝下面「開啟全文」的右緣，字也貼齊。找論文、我的文獻庫、首頁 1199px 以下排法不變。
+// 既有的測試、SHOTS、shootAll、上面幾段的函式都沒有動；這一段是另外寫的。
+
+/** 一列裡「移出」的框、字（文字節點）、內距、外距，和「開啟全文」的框、「已加入」的字、整列的框。 */
+async function removeGeometry(row: ReturnType<Page["locator"]>) {
+  return row.evaluate((element) => {
+    const rect = (target: Element) => {
+      const { left, right, top, bottom, width, height } = target.getBoundingClientRect();
+      return { left, right, top, bottom, width, height };
+    };
+    // 我的文獻庫每列有桌機與手機兩顆，只量看得到的那一顆。
+    const remove = Array.from(element.querySelectorAll<HTMLElement>("[data-library='remove']")).find((button) => button.getBoundingClientRect().width > 0)!;
+    const range = document.createRange();
+    range.selectNodeContents(remove);
+    const words = range.getBoundingClientRect();
+    const style = getComputedStyle(remove);
+    const added = element.querySelector("[data-library='added']");
+    const open = element.querySelector("[data-open-full-text]");
+    return {
+      row: rect(element),
+      box: rect(remove),
+      wordsLeft: words.left,
+      wordsRight: words.right,
+      paddingRight: style.paddingRight,
+      marginRight: style.marginRight,
+      groupJustify: added === null ? null : getComputedStyle(added.parentElement!).justifyContent,
+      addedRight: added === null ? null : added.getBoundingClientRect().right,
+      open: open === null ? null : rect(open),
+    };
+  });
+}
+
+/** 首頁第二步：把一篇有 DOI 的 ERP 論文放進文獻庫、點 ERP，回傳那一列。 */
+async function openAddedRow(page: Page, apiMock: ApiMockState, width: number) {
+  const expected = withQuestions(apiMock, QUESTIONS.design);
+  const target = expected.find((entry) => entry.row.doi_url)!.row;
+  apiMock.libraryIds = [target.id, ...apiMock.libraryIds.filter((id) => id !== target.id)];
+  await openHome(page, { width, height: 900 });
+  await chip(page, "erp").click();
+  const row = page.locator(`[data-paper-row='${target.id}']`);
+  await expect(row.locator("[data-library='remove']")).toBeVisible();
+  await expect(row.locator("[data-open-full-text]")).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  return row;
+}
+
+test.describe("home page: remove lines up with open full text (2026-12-10)", () => {
+  for (const width of [1440, 1200]) {
+    test(`${width}: the remove button's box, its words and open full text all end at the row's right edge`, async ({ page, apiMock }) => {
+      const row = await openAddedRow(page, apiMock, width);
+      const geometry = await removeGeometry(row);
+      const right = geometry.row.right;
+      expect(Math.abs(geometry.box.right - right)).toBeLessThanOrEqual(1);
+      expect(Math.abs(geometry.wordsRight - right)).toBeLessThanOrEqual(1);
+      expect(Math.abs(geometry.open!.right - right)).toBeLessThanOrEqual(1);
+      expect(geometry.paddingRight).toBe("0px");
+      expect(geometry.marginRight).toBe("0px");
+      expect(geometry.box.width).toBeGreaterThanOrEqual(44);
+      expect(geometry.box.height).toBeGreaterThanOrEqual(44);
+      // 「已加入」到「移出」的字仍然約 18（和找論文一樣；框寬 44 跟著字寬，差 1.5px 以內）。
+      expect(Math.abs(geometry.wordsLeft - geometry.addedRight! - 18)).toBeLessThanOrEqual(1.5);
+      const open = geometry.open!;
+      const apart = Math.min(geometry.box.bottom, open.bottom) - Math.max(geometry.box.top, open.top) <= 0.5;
+      expect(apart).toBe(true);
+      expect(await noSideScroll(page)).toBe(true);
+    });
+  }
+
+  test("1199: the added row keeps the old arrangement (9 inside and -9 outside on the right, words 18 after added)", async ({ page, apiMock }) => {
+    const row = await openAddedRow(page, apiMock, 1199);
+    const geometry = await removeGeometry(row);
+    expect(geometry.paddingRight).toBe("9px");
+    expect(geometry.marginRight).toBe("-9px");
+    expect(Math.abs(geometry.box.right - 9 - geometry.wordsRight)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(geometry.wordsLeft - geometry.addedRight! - 18)).toBeLessThanOrEqual(0.5);
+    expect(geometry.groupJustify).toBe("normal");
+  });
+
+  test("search: an added row keeps the old arrangement", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${member.baseURL}/search?q=paper`);
+    const row = page.locator("[data-paper-row]").filter({ has: page.locator("[data-library='remove']") }).first();
+    await expect(row).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const geometry = await removeGeometry(row);
+    expect(geometry.paddingRight).toBe("9px");
+    expect(geometry.marginRight).toBe("-9px");
+    expect(Math.abs(geometry.box.right - 9 - geometry.wordsRight)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(geometry.wordsLeft - geometry.addedRight! - 18)).toBeLessThanOrEqual(0.5);
+    expect(geometry.groupJustify).toBe("normal");
+  });
+
+  test("my library: the remove button keeps the old arrangement", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${member.baseURL}/library`);
+    const row = page.locator("[data-library-rows] > li").first();
+    await expect(row.locator("[data-library='remove']:visible")).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const geometry = await removeGeometry(row);
+    expect(geometry.paddingRight).toBe("9px");
+    expect(geometry.marginRight).toBe("-9px");
+    expect(Math.abs(geometry.box.right - 9 - geometry.wordsRight)).toBeLessThanOrEqual(0.5);
+  });
+
+  test("1440: pressing add on a row turns it into the lined-up remove in place", async ({ page, apiMock }) => {
+    // 不先放進文獻庫，真的按「加入我的文獻庫」再量（審查 Codex）。
+    const expected = withQuestions(apiMock, QUESTIONS.design);
+    const target = expected.find((entry) => entry.row.doi_url && !apiMock.libraryIds.includes(entry.row.id))!.row;
+    await openHome(page, { width: 1440, height: 900 });
+    await chip(page, "erp").click();
+    const row = page.locator(`[data-paper-row='${target.id}']`);
+    await row.locator("[data-library='add']").click();
+    await expect(row.locator("[data-library='remove']")).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const geometry = await removeGeometry(row);
+    const right = geometry.row.right;
+    expect(Math.abs(geometry.box.right - right)).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.wordsRight - right)).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.open!.right - right)).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.wordsLeft - geometry.addedRight! - 18)).toBeLessThanOrEqual(1.5);
+  });
+
+  test("home added row: screenshot at 1440", async ({ page, apiMock, browserName }) => {
+    const row = await openAddedRow(page, apiMock, 1440);
+    if (browserName === "chromium") {
+      await row.screenshot({ path: `${SCREENSHOT_DIR}home-added-row-1440.png`, animations: "disabled" });
+    }
+  });
+});

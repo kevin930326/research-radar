@@ -1,6 +1,8 @@
 import { Link } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 
+import { BackButton } from "../components/BackButton";
+
 // 畫面 17「使用須知」：一頁靜態文字。Story 3.1 只有第 3、4 段；第 1 段（問答）在 Epic 5、
 // 第 2 段（PDF）在 Epic 6 才出現（AR-67）。第 4 段最後一行在 3.15 才變成連結。
 // 載入中與錯誤用全站共用的狀態（路由的 defaultPendingComponent／defaultErrorComponent）。
@@ -11,6 +13,7 @@ import { useTranslation } from "react-i18next";
 // 字級、行高、字距、段落之間的距離照設計稿（docs/ux/reference/screens/login-account.html 的「使用須知（已登入）」），
 // 用 DESIGN.md 的尺度組出來（ADR-0038）；900px 以上是桌機的值，899px 以下是手機的值。
 // 頁面標題用 page-title-zh（40px，手機 28px）；設計稿是 44／34px，Kevin 2026-11-15 決定頁面標題統一 40px。
+// 標題上面的「← 返回」（Kevin 2026-12-10；components/BackButton.tsx）：站內有上一頁才有。
 
 const CAVEATS = ["rare", "supported", "evidenceMap", "trendLag"] as const;
 
@@ -38,6 +41,7 @@ export function NoticePage() {
   const { t } = useTranslation(["notice", "caveat"]);
   return (
     <article>
+      <BackButton />
       <h1 className="font-title-zh text-page-title-zh text-text-primary">{t("notice:notice.page.title")}</h1>
 
       <div className="mt-8 flex flex-col gap-[36px] split:mt-12 split:gap-[52px]">
