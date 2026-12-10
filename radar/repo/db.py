@@ -130,6 +130,21 @@ class SessionLock:
 class Database:
     """包一個 SQLAlchemy Engine，連線池最多 `pool_size` 條、不另外多開（`max_overflow=0`）。"""
 
+    @staticmethod
+    def url_target(url: str) -> tuple[str, str] | None:
+        """建連線池時同一個解析器（SQLAlchemy 的 `make_url`）讀到的（主機, 資料庫名稱）；解析不了、
+        缺任何一項回 None。不連線；例外不往外丟（訊息可能帶整段連線字串）。
+
+        量測環境（ADR-0079）拿它和第一道保護自己讀到的比對，兩邊要一樣才啟動。
+        """
+        try:
+            parsed = make_url(url)
+        except Exception:
+            return None
+        if not parsed.host or not parsed.database:
+            return None
+        return parsed.host, parsed.database
+
     def __init__(self, url: str, *, connect_timeout: int, pool_size: int = 1) -> None:
         """`connect_timeout`（秒）是 ping 各段期限的基準，見 `ping()`；
         也是池子滿了時等空出連線的上限（`pool_timeout`）。

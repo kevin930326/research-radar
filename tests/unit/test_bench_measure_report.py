@@ -1,0 +1,1320 @@
+"""量測腳本的判讀、報表與入口（Story 6.3、ADR-0079）：讀固定的假結果、用替身換掉 Docker 與 HTTP。
+
+守的是：剩餘用 `memory.max − max(memory.peak, 取樣最大值)`；`memory.max` 不對就停（負載開始之前就
+核對）；OOM 用重啟之後的絕對值（`oom`、`oom_kill` 分開、都要是 0）；重啟要是新的一次啟動、量完容器
+沒有重啟；讀檔結果從同一個項目讀（日誌有讀不了的紀錄就不算成功）、失敗不進餘裕表；重疊項目三個區間
+要有共同區間；兩個 enqueue 逐行程判斷、排入的工作 ID 恰好一筆；入口有失敗、中途停下、登出失敗都回
+1、報告照寫；`--scale` 不是 1 時標「試跑」。
+
+第三輪（Codex 複查 N8～N13）：重疊只用 worker 容器裡 watcher 看到的行程區間判定（單獨兩個 enqueue
+那一項也要兩者同時存活）；每一項開始前佇列要清空、子行程恰好一個而且是這次辨認工作的；重啟的身分在
+等就緒之前就固定；(b) 的事件順序要完整；本機暫存列舉失敗判失敗；登出只看狀態碼、任何例外都照寫報告。
+"""
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+MIB = 1024 * 1024
+CID = "c" * 64
+ITEM = "0193f6a0-0000-7000-8000-000000000001"
+
+
+def _load_script() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "bench_measure_under_test", ROOT / "deploy" / "bench_measure.py"
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclass 要從 sys.modules 找到模組
+    spec.loader.exec_module(module)
+    return module
+
+
+bench = _load_script()
+
+
+def _snapshot(*, current: int, peak: int, limit: int, oom: int = 0, oom_kill: int = 0) -> Any:
+    return {
+        "current": current * MIB,
+        "peak": peak * MIB,
+        "limit": limit * MIB,
+        "events": {"oom": oom, "oom_kill": oom_kill},
+    }
+
+
+def _sample(
+    *,
+    max_current: int,
+    peak: int,
+    limit: int = 400,
+    start_events: tuple[int, int] = (0, 0),
+    end_events: tuple[int, int] = (0, 0),
+) -> Any:
+    return bench.Sample(
+        samples=10,
+        containers={
+            CID: {
+                "start": _snapshot(
+                    current=100,
+                    peak=150,
+                    limit=limit,
+                    oom=start_events[0],
+                    oom_kill=start_events[1],
+                ),
+                "end": _snapshot(
+                    current=120,
+                    peak=peak,
+                    limit=limit,
+                    oom=end_events[0],
+                    oom_kill=end_events[1],
+                ),
+                "max_current": max_current * MIB,
+            }
+        },
+    )
+
+
+# --- 剩餘與上限 -------------------------------------------------------------------------------
+
+
+def test_remaining_uses_the_kernel_peak_when_it_is_higher() -> None:
+    # Codex H6 的例子：取樣最大值 250、核心峰值 395、上限 400 → 只剩 5，不是 150。
+    result = bench.container_result(_sample(max_current=250, peak=395), CID, "worker")
+
+    assert result["remaining_mib"] == 5.0
+    assert result["limit_mib"] == 400.0
+    assert result["max_current_mib"] == 250.0
+    assert result["peak_since_restart_mib"] == 395.0
+
+
+def test_remaining_uses_the_sample_when_it_is_higher() -> None:
+    result = bench.container_result(_sample(max_current=300, peak=290), CID, "worker")
+
+    assert result["remaining_mib"] == 100.0
+
+
+@pytest.mark.parametrize(("service", "limit"), [("worker", 350), ("api", 400), ("worker", 1024)])
+def test_wrong_memory_max_stops(service: str, limit: int) -> None:
+    with pytest.raises(bench.BenchError, match=r"memory\.max"):
+        bench.container_result(_sample(max_current=100, peak=100, limit=limit), CID, service)
+
+
+def test_unlimited_memory_max_stops() -> None:
+    sample = _sample(max_current=100, peak=100)
+    sample.containers[CID]["end"]["limit"] = None  # cgroup 的 "max"
+
+    with pytest.raises(bench.BenchError):
+        bench.container_result(sample, CID, "worker")
+
+
+def _ready_line(limit: int | None) -> str:
+    start = {"current": MIB, "peak": MIB, "limit": limit, "events": {"oom": 0, "oom_kill": 0}}
+    return "ready " + json.dumps({CID: start}) + "\n"
+
+
+def test_memory_max_is_checked_before_the_load_starts() -> None:
+    # 取樣容器一開始印的那一行就核對上限（sampling 在進區塊、開始負載之前呼叫它）。
+    assert bench.start_snapshot(_ready_line(400 * MIB), CID, "worker")["limit"] == 400 * MIB
+    with pytest.raises(bench.BenchError, match=r"memory\.max"):
+        bench.start_snapshot(_ready_line(None), CID, "worker")
+    with pytest.raises(bench.BenchError, match=r"memory\.max"):
+        bench.start_snapshot(_ready_line(400 * MIB), CID, "api")
+    with pytest.raises(bench.BenchError):
+        bench.start_snapshot("", CID, "worker")
+    with pytest.raises(bench.BenchError):
+        bench.start_snapshot("ready {}\n", CID, "worker")
+
+
+# --- OOM：重啟之後的絕對值 --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("start_events", "end_events", "expected"),
+    [
+        ((0, 0), (0, 1), ["oom_kill 是 1"]),
+        ((0, 0), (1, 0), ["oom 是 1"]),
+        # Codex N2：起訖都是 1（就緒前、取樣開始前就發生過）也要判失敗。
+        ((1, 1), (1, 1), ["oom 是 1", "oom_kill 是 1"]),
+        ((0, 1), (0, 1), ["oom_kill 是 1"]),
+    ],
+)
+def test_any_oom_since_the_restart_fails_the_run(
+    start_events: tuple[int, int], end_events: tuple[int, int], expected: list[str]
+) -> None:
+    memory = bench.container_result(
+        _sample(max_current=100, peak=300, start_events=start_events, end_events=end_events),
+        CID,
+        "worker",
+    )
+
+    run = bench.finish_run(memory, [])
+
+    assert (memory["oom"], memory["oom_kill"]) == end_events
+    assert (memory["oom_at_start"], memory["oom_kill_at_start"]) == start_events
+    assert run["status"] == "failed"
+    for text in expected:
+        assert text in run["problem"]
+
+
+def test_no_oom_is_ok() -> None:
+    memory = bench.container_result(_sample(max_current=100, peak=300), CID, "worker")
+
+    assert bench.finish_run(memory, [])["status"] == "ok"
+
+
+# --- 重啟：新的一次啟動、量完沒有再重啟 ---------------------------------------------------------
+
+
+def _info(
+    started_at: str = "2026-12-10T01:00:00.1Z", count: int = 0, status: str = "running"
+) -> Any:
+    return bench.ContainerInfo("radar-bench", "/clone", status, started_at, count)
+
+
+def test_container_info_parses_the_fixed_format() -> None:
+    text = "radar-bench|/a/b|running|2026-12-10T01:00:00.123456789Z|2\n"
+
+    assert bench.parse_container_info(text) == bench.ContainerInfo(
+        "radar-bench", "/a/b", "running", "2026-12-10T01:00:00.123456789Z", 2
+    )
+
+
+def test_restart_must_be_a_new_start() -> None:
+    before = _info("2026-12-10T01:00:00.1Z")
+
+    assert bench.new_start_problems(before, _info("2026-12-10T01:05:00.1Z")) == []
+    assert bench.new_start_problems(before, _info("2026-12-10T01:00:00.1Z"))
+    assert bench.new_start_problems(before, _info("2026-12-10T01:05:00.1Z", status="exited"))
+
+
+@pytest.mark.parametrize(
+    ("cid", "info", "expected"),
+    [
+        (CID, _info("2026-12-10T01:09:00.1Z"), "重啟"),  # 量測中重啟（StartedAt 變了）
+        (CID, _info(count=1), "RestartCount"),
+        (CID, _info(status="exited"), "exited"),
+        ("d" * 64, _info(), "換了容器"),
+        (None, None, "沒在跑"),
+    ],
+)
+def test_restart_during_measurement_is_caught(cid: str | None, info: Any, expected: str) -> None:
+    instance = bench.Instance("worker", CID, "2026-12-10T01:00:00.1Z", 0)
+
+    problems = bench.instance_problems(instance, cid, info)
+
+    assert any(expected in problem for problem in problems)
+
+
+def test_same_start_has_no_problems() -> None:
+    instance = bench.Instance("worker", CID, "2026-12-10T01:00:00.1Z", 0)
+
+    assert bench.instance_problems(instance, CID, _info()) == []
+
+
+def test_restart_count_must_follow_a_controlled_restart() -> None:
+    # Codex N10：受控重啟不增加 RestartCount（2026-12-10 實測）；多出來的是容器自己又重啟過。
+    before = _info("2026-12-10T01:00:00.1Z", count=2)
+
+    assert bench.CONTROLLED_RESTART_COUNT_STEP == 0
+    assert bench.new_start_problems(before, _info("2026-12-10T01:05:00.1Z", count=2)) == []
+    problems = bench.new_start_problems(before, _info("2026-12-10T01:05:00.1Z", count=3))
+    assert any("RestartCount" in problem for problem in problems)
+
+
+S0, S1, S2 = "2026-12-10T01:00:00.1Z", "2026-12-10T01:05:00.1Z", "2026-12-10T01:05:09.1Z"
+
+
+@pytest.fixture
+def restart_stub(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """`restart("api")` 跑得起來的替身：`infos` 是 `container_info` 依序回的值（最後一個一直回），
+    `health` 是 api 的健康狀態依序回的值；`calls` 記下 compose 與讀狀態的順序。"""
+    state: dict[str, Any] = {"infos": [], "health": [], "calls": []}
+
+    def container_info(_cid: str) -> Any:
+        state["calls"].append("inspect")
+        infos = state["infos"]
+        return infos.pop(0) if len(infos) > 1 else infos[0]
+
+    def services() -> Any:
+        health = state["health"]
+        return {"api": {"Health": health.pop(0) if len(health) > 1 else health[0]}}
+
+    monkeypatch.setattr(bench, "container_id", lambda _service: CID)
+    monkeypatch.setattr(bench, "container_info", container_info)
+    monkeypatch.setattr(bench, "compose", lambda *args, **_kw: state["calls"].append(args[0]))
+    monkeypatch.setattr(bench, "services", services)
+    monkeypatch.setattr(bench, "POLL_SECONDS", 0)
+    return state
+
+
+def test_restart_fixes_the_identity_before_waiting_for_ready(restart_stub: dict[str, Any]) -> None:
+    restart_stub["infos"] = [_info(S0), _info(S1)]
+    restart_stub["health"] = ["starting", "healthy"]
+
+    instance = bench.restart("api")
+
+    assert instance == bench.Instance("api", CID, S1, 0)
+    calls = restart_stub["calls"]
+    # 重啟前讀一次；restart 一回來、等就緒之前就讀；等就緒的那一輪、就緒時各再讀一次。
+    assert calls[:3] == ["inspect", "restart", "inspect"]
+    assert calls.count("inspect") >= 4
+
+
+@pytest.mark.parametrize(
+    ("infos", "health", "expected"),
+    [
+        # Codex N10：等就緒的時候又重啟了（StartedAt 從 S1 變成 S2）：不能把第二次當起點。
+        ([_info(S0), _info(S1), _info(S2)], ["starting", "healthy"], "StartedAt"),
+        # 就緒前被 OOM 砍掉、重啟策略又把它拉起來：restart 一回來時 RestartCount 就多了。
+        ([_info(S0), _info(S1, count=1)], ["healthy"], "RestartCount"),
+        # 等就緒期間 RestartCount 增加。
+        ([_info(S0), _info(S1), _info(S1, count=1)], ["starting", "healthy"], "RestartCount"),
+        # 一就緒就變了（最後一輪等待之後、回傳之前）。
+        ([_info(S0), _info(S1), _info(S2)], ["healthy"], "StartedAt"),
+        # 重啟後 StartedAt 沒變、不在跑。
+        ([_info(S0), _info(S0)], ["healthy"], "StartedAt 沒變"),
+        ([_info(S0), _info(S1, status="restarting")], ["healthy"], "restarting"),
+    ],
+)
+def test_restart_before_ready_is_caught(
+    restart_stub: dict[str, Any], infos: list[Any], health: list[str], expected: str
+) -> None:
+    restart_stub["infos"] = infos
+    restart_stub["health"] = health
+
+    with pytest.raises(bench.BenchError, match=expected):
+        bench.restart("api")
+
+
+# --- 讀檔的判定 -------------------------------------------------------------------------------
+
+GOOD_READ = {
+    "job": "succeeded",
+    "item_status": "identifying",
+    "page_count": 3,
+    "has_doi": True,
+    "has_title": True,
+    "tmp_deleted": True,
+    "read_logged": "ok",
+    "failure": None,
+    "local_work_files": 0,
+}
+
+MEMORY_LIMIT_READ = {
+    **GOOD_READ,
+    "item_status": "failed",
+    "page_count": None,
+    "has_doi": False,
+    "has_title": False,
+    "tmp_deleted": False,
+    "read_logged": "failed",
+    "failure": {"reason": "memory_limit", "detail": "sampled", "status": "failed"},
+}
+
+
+def test_good_read_is_ok() -> None:
+    assert bench.judge_read(GOOD_READ, expected_pages=3) == ("ok", None)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"job": "failed"},
+        {"item_status": "failed", "failure": {"reason": "timeout"}},
+        {"page_count": 2},
+        {"page_count": None},
+        {"has_title": False},
+        {"tmp_deleted": False},
+        {"failure": {"reason": "unreadable"}},
+        {"read_logged": None},
+        {"read_logged": "both"},
+        {"local_work_files": 1},
+    ],
+)
+def test_any_wrong_outcome_fails(change: dict[str, Any]) -> None:
+    status, problem = bench.judge_read({**GOOD_READ, **change}, expected_pages=3)
+
+    assert status == "failed"
+    assert problem
+
+
+def test_memory_limit_is_expected_only_when_allowed() -> None:
+    assert bench.judge_read(MEMORY_LIMIT_READ, expected_pages=3, allow_memory_limit=True) == (
+        "expected",
+        "讀不了：memory_limit",
+    )
+    assert bench.judge_read(MEMORY_LIMIT_READ, expected_pages=3)[0] == "failed"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"job": "failed"},  # 工作本身失敗
+        {"item_status": "identifying"},
+        {"failure": {"reason": "memory_limit", "detail": None, "status": None}},
+        {"read_logged": "both"},
+        {"page_count": 3},
+        {"tmp_deleted": True},  # 讀不了的暫存應該留給重試
+        {"local_work_files": 2},
+    ],
+)
+def test_memory_limit_needs_every_other_condition(change: dict[str, Any]) -> None:
+    # Codex N4：memory_limit 只在工作狀態、暫存清理等其餘條件都成立時才算「讀不了、照實記」。
+    status, problem = bench.judge_read(
+        {**MEMORY_LIMIT_READ, **change}, expected_pages=3, allow_memory_limit=True
+    )
+
+    assert status == "failed"
+    assert problem is not None
+    assert problem.startswith("讀不了：memory_limit；")
+
+
+def test_other_failure_is_not_excused_by_allow_memory_limit() -> None:
+    outcome = {**MEMORY_LIMIT_READ, "failure": {"reason": "timeout", "status": "failed"}}
+
+    assert bench.judge_read(outcome, expected_pages=3, allow_memory_limit=True)[0] == "failed"
+
+
+def _log(event: str, item: str = ITEM, **fields: Any) -> str:
+    return json.dumps({"event": event, "upload_item_id": item, **fields}, ensure_ascii=False)
+
+
+def test_read_events_come_from_this_item_only() -> None:
+    other = "0193f6a0-0000-7000-8000-0000000000ff"
+    text = "\n".join(
+        [
+            "not json " + ITEM,
+            _log("辨認：讀不了", other, reason="timeout", status="failed"),
+            _log("辨認：讀好了", page_count=3),
+        ]
+    )
+
+    assert bench.read_events(text, ITEM) == {"read_logged": "ok", "failure": None}
+    failed = bench.read_events(
+        _log("辨認：讀不了", reason="memory_limit", detail="sampled", status="failed"), ITEM
+    )
+    assert failed == {
+        "read_logged": "failed",
+        "failure": {"reason": "memory_limit", "detail": "sampled", "status": "failed"},
+    }
+    both = _log("辨認：讀好了") + "\n" + _log("辨認：讀不了", reason="unreadable")
+    assert bench.read_events(both, ITEM)["read_logged"] == "both"
+    assert bench.read_events("", ITEM) == {"read_logged": None, "failure": None}
+
+
+def test_failure_record_is_read_even_when_the_database_looks_successful(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codex N4：成功路徑也從日誌讀這個項目的讀檔紀錄，不直接當成沒有失敗。
+    database = {key: GOOD_READ[key] for key in ("job", "item_status", "page_count", "has_doi")}
+    database |= {"has_title": True, "tmp_deleted": True}
+    record = {
+        "read_logged": "failed",
+        "failure": {"reason": "unreadable", "detail": None, "status": "failed"},
+    }
+    monkeypatch.setattr(bench, "read_record", lambda _item, _since: record)
+    monkeypatch.setattr(bench, "local_work_files", lambda: 0)
+
+    outcome = bench.collect_read_outcome(ITEM, "2026-12-10T01:00:00Z", database)
+
+    assert outcome["failure"] == record["failure"]
+    assert bench.judge_read(outcome, expected_pages=3)[0] == "failed"
+
+
+# --- 兩個 enqueue 與重疊 -----------------------------------------------------------------------
+
+
+def _enqueue_output(kind: str, job_id: int = 41) -> str:
+    if kind == "queued":
+        return _log_line("已排入工作", job_name="sweep", queued_job_id=job_id) + "\n已排入 sweep"
+    return (
+        _log_line("工作已經在排隊，沒有再排", job_name="sweep") + "\nsweep 已經在排隊，沒有再排一筆"
+    )
+
+
+def _log_line(event: str, **fields: Any) -> str:
+    return json.dumps({"event": event, **fields}, ensure_ascii=False)
+
+
+Span = tuple[int | None, int | None]
+
+
+def _value(value: int | None) -> str:
+    return "-" if value is None else str(value)
+
+
+def _report_text(
+    *,
+    mode: str = "child",
+    child: Span | None = (1_000, 9_000),
+    child_bounds: Span = (1_500, 9_500),
+    extra_children: int = 0,
+    proc1: Span = (2_000, 6_000),
+    proc2: Span = (2_100, 7_000),
+    run1: tuple[int, int, int] = (1_900, 6_100, 0),
+    run2: tuple[int, int, int] = (1_900, 7_100, 0),
+    out1: str | None = None,
+    out2: str | None = None,
+    watch: bool = True,
+) -> str:
+    """watcher（`WATCH_SH`）印的樣子：兩個 enqueue 與子行程的區間（watcher 看到的）、外層 shell 的
+    時間與結束碼（參考）、各自的輸出。"""
+    lines = ["ready"]
+    if watch:
+        lines.append(f"watch {mode} 0 10000000 5000 1266625")
+    lines += [
+        f"proc enqueue 1 201 5000 {_value(proc1[0])} {_value(proc1[1])}",
+        f"proc enqueue 2 202 5000 {_value(proc2[0])} {_value(proc2[1])}",
+    ]
+    if child is not None:
+        spans = [child] + [(1_200, 8_000)] * extra_children
+        for index, (first, last) in enumerate(spans):
+            lines.append(
+                f"proc child {123 + index} 4000 {_value(first)} {_value(last)}"
+                f" {_value(child_bounds[0])} {_value(child_bounds[1])}"
+            )
+    lines += [
+        f"enqueue 1 {run1[0]} {run1[1]} {run1[2]}",
+        f"enqueue 2 {run2[0]} {run2[1]} {run2[2]}",
+    ]
+    lines += ["@@ output 1", out1 if out1 is not None else _enqueue_output("queued")]
+    lines += ["@@ output 2", out2 if out2 is not None else _enqueue_output("already")]
+    lines += ["@@ end"]
+    return "\n".join(lines) + "\n"
+
+
+def test_report_parses_watcher_spans_codes_and_outputs() -> None:
+    report = bench.parse_enqueue_report("deadline\n" + _report_text())
+
+    assert report.watch == {
+        "mode": "child",
+        "begin_ns": 0,
+        "end_ns": 10_000_000,
+        "rounds": 5000,
+        "max_gap_ns": 1_266_625,
+    }
+    assert report.enqueue_procs == {
+        "1": bench.ProcSpan(201, "5000", 2_000, 6_000),
+        "2": bench.ProcSpan(202, "5000", 2_100, 7_000),
+    }
+    assert report.children == [bench.ProcSpan(123, "4000", 1_000, 9_000, 1_500, 9_500)]
+    assert report.runs == {"1": (1_900, 6_100, 0), "2": (1_900, 7_100, 0)}
+    assert "已排入 sweep" in report.outputs["1"]
+    assert "sweep 已經在排隊" in report.outputs["2"]
+    assert report.notes == ["deadline"]
+
+
+def test_report_keeps_unknown_lines_as_notes_and_dashes_as_missing() -> None:
+    text = "deadline\nproc enqueue 1 - - - -\nproc child 9 gone - - 100 -\nenqueue 1 x 2 0\n"
+
+    report = bench.parse_enqueue_report(text)
+
+    assert report.notes == ["deadline", "enqueue 1 x 2 0"]
+    assert report.enqueue_procs["1"] == bench.ProcSpan(None, "-", None, None)
+    assert report.children == [bench.ProcSpan(9, "gone", None, None, 100, None)]
+    assert report.watch is None
+
+
+# 開始之後的 sweep 工作：（id、狀態、排入的時間 µs、離開 todo 的時間 µs）。
+ONE_SWEEP = [(41, "succeeded", 1_000, 1_500)]
+# 兩個都排入：42 在 41 離開 todo（1_500）之後才排入（1_600）。
+TWO_SWEEPS_AFTER = [(41, "succeeded", 1_000, 1_500), (42, "succeeded", 1_600, 1_700)]
+BOTH_QUEUED = _report_text(out2=_enqueue_output("queued", 42))
+
+
+def test_one_queued_one_already_is_ok() -> None:
+    problems, outcome = bench.judge_enqueues(bench.parse_enqueue_report(_report_text()), ONE_SWEEP)
+
+    assert problems == []
+    assert outcome["kind"] == bench.ONE_QUEUED_ONE_ALREADY
+    assert outcome["jobs"] == [
+        {"id": 41, "status": "succeeded", "deferred_us": 1_000, "left_todo_us": 1_500}
+    ]
+
+
+def test_both_queued_after_the_first_left_todo_is_ok() -> None:
+    # 主對話選岔路 1 的 (b)：第二筆是在第一筆離開 todo 之後才排入的（排隊鎖本來就不擋）。
+    problems, outcome = bench.judge_enqueues(
+        bench.parse_enqueue_report(BOTH_QUEUED), TWO_SWEEPS_AFTER
+    )
+
+    assert problems == []
+    assert outcome["kind"] == bench.BOTH_QUEUED_AFTER_FIRST_LEFT_TODO
+    assert [job["deferred_us"] for job in outcome["jobs"]] == [1_000, 1_600]
+    assert [job["left_todo_us"] for job in outcome["jobs"]] == [1_500, 1_700]
+
+
+@pytest.mark.parametrize(
+    "sweeps",
+    [
+        # 第二筆在第一筆還是 todo 時就排入（去重沒擋住）。
+        [(41, "succeeded", 1_000, 1_500), (42, "succeeded", 1_200, 1_700)],
+        # 同一刻：證明不了是之後。
+        [(41, "succeeded", 1_000, 1_500), (42, "succeeded", 1_500, 1_700)],
+        # 第一筆沒有離開 todo 的紀錄、第二筆沒有排入時間。
+        [(41, "succeeded", 1_000, None), (42, "succeeded", 1_600, 1_700)],
+        [(41, "succeeded", 1_000, 1_500), (42, "succeeded", None, 1_700)],
+        # 時間對，但有一筆沒成功。
+        [(41, "succeeded", 1_000, 1_500), (42, "failed", 1_600, 1_700)],
+        # 資料庫只有一筆、或多一筆。
+        [(41, "succeeded", 1_000, 1_500)],
+        [*TWO_SWEEPS_AFTER, (43, "succeeded", 1_800, 1_900)],
+    ],
+)
+def test_both_queued_without_proof_fails(sweeps: list[Any]) -> None:
+    problems, outcome = bench.judge_enqueues(bench.parse_enqueue_report(BOTH_QUEUED), sweeps)
+
+    assert problems
+    assert outcome["kind"] is None
+
+
+@pytest.mark.parametrize(
+    "sweeps",
+    [
+        # Codex N11 的例子：兩筆都在 100 µs 排入、第一筆卻在 90 µs 離開 todo（事件倒置＋同一刻）。
+        [(41, "succeeded", 100, 90), (42, "succeeded", 100, 150)],
+        # 第一筆自己的事件倒置：離開 todo（900）早於排入（1_000）。
+        [(41, "succeeded", 1_000, 900), (42, "succeeded", 1_600, 1_700)],
+        # 第二筆自己的事件倒置。
+        [(41, "succeeded", 1_000, 1_500), (42, "succeeded", 1_600, 1_550)],
+        # 兩筆同時排入（各自順序都對）。
+        [(41, "succeeded", 1_000, 1_500), (42, "succeeded", 1_000, 1_700)],
+        [(41, "succeeded", 1_000, 1_000), (42, "succeeded", 1_000, 1_700)],
+    ],
+)
+def test_inverted_or_simultaneous_sweep_events_fail(sweeps: list[Any]) -> None:
+    # Codex N11：要「第一筆 deferred ≤ 第一筆離開 todo < 第二筆 deferred」。
+    problems, outcome = bench.judge_enqueues(bench.parse_enqueue_report(BOTH_QUEUED), sweeps)
+
+    assert problems
+    assert outcome["kind"] is None
+
+
+@pytest.mark.parametrize(
+    ("text", "sweeps"),
+    [
+        # 兩個都說排入，但輸出的工作 ID 一樣（或其中一個沒有）。
+        (_report_text(out2=_enqueue_output("queued", 41)), TWO_SWEEPS_AFTER),
+        (_report_text(out2="已排入 sweep"), TWO_SWEEPS_AFTER),
+        (_report_text(out1=_enqueue_output("already")), ONE_SWEEP),
+        # 兩種訊息都在第一個、第二個沒有輸出。
+        (
+            _report_text(
+                out1=_enqueue_output("queued") + "\n" + _enqueue_output("already"), out2=""
+            ),
+            ONE_SWEEP,
+        ),
+        (_report_text(run2=(1_900, 7_100, 1)), ONE_SWEEP),
+        (
+            _report_text(out2=_enqueue_output("queued", 42), run2=(1_900, 7_100, 1)),
+            TWO_SWEEPS_AFTER,
+        ),
+        # 排入了，但輸出裡沒有工作 ID。
+        (_report_text(out1="已排入 sweep"), ONE_SWEEP),
+        # 一個排入一個已經在排隊，但資料庫多一筆、或那一筆沒成功。
+        (_report_text(), TWO_SWEEPS_AFTER),
+        (_report_text(), [(41, "failed", 1_000, 1_500)]),
+        ("", []),
+    ],
+)
+def test_two_enqueues_problems(text: str, sweeps: list[Any]) -> None:
+    problems, outcome = bench.judge_enqueues(bench.parse_enqueue_report(text), sweeps)
+
+    assert problems
+    assert outcome["kind"] is None
+
+
+def test_overlap_needs_all_three_alive_together_by_the_watcher() -> None:
+    problems, detail = bench.judge_overlap(
+        bench.parse_enqueue_report(_report_text()), with_child=True
+    )
+
+    assert problems == []
+    # 共同區間：max(1000, 2000, 2100)＝2100 到 min(9000, 6000, 7000)＝6000。
+    assert detail["common_ns"] == 3_900
+    assert detail["intervals_ns"] == {
+        "enqueue_1": [2_000, 6_000],
+        "enqueue_2": [2_100, 7_000],
+        "child": [1_000, 9_000],
+    }
+    assert detail["pids"] == {"enqueue_1": 201, "enqueue_2": 202, "child": 123}
+    # watcher 的取樣間隔寫進結果（最長 1.27 ms、平均 10 ms／5000 輪＝0.002 ms）。
+    assert detail["watcher"] == {"rounds": 5000, "max_gap_ms": 1.27, "mean_gap_ms": 0.002}
+    # 外層 shell 的時間只是參考。
+    assert detail["shell_reference_ns"] == {"1": [1_900, 6_100, 0], "2": [1_900, 7_100, 0]}
+
+
+def test_two_enqueues_alone_need_both_alive_together() -> None:
+    # Codex N8：單獨的「兩個 enqueue」那一項也要兩者同時存活。
+    text = _report_text(mode="none", child=None)
+
+    problems, detail = bench.judge_overlap(bench.parse_enqueue_report(text), with_child=False)
+
+    assert problems == []
+    assert detail["common_ns"] == 3_900
+    assert set(detail["intervals_ns"]) == {"enqueue_1", "enqueue_2"}
+
+
+@pytest.mark.parametrize("with_child", [True, False])
+@pytest.mark.parametrize(
+    "change",
+    [
+        # Codex N8：外層 shell 的時間重疊（預設的 run1、run2），但 watcher 看到兩個 enqueue 錯開。
+        {"proc1": (2_000, 3_000), "proc2": (3_500, 7_000)},
+        # 只碰到一個點，沒有長度。
+        {"proc1": (2_000, 3_500), "proc2": (3_500, 7_000)},
+        # 只看到一輪（第一次看到不早於最後一次看到）、或完全沒看到（exec 之前就結束）。
+        {"proc1": (3_000, 3_000)},
+        {"proc2": (3_000, 2_900)},
+        {"proc1": (None, None)},
+        # 沒有 watcher 的紀錄。
+        {"watch": False},
+    ],
+)
+def test_enqueues_not_seen_alive_together_fail(with_child: bool, change: dict[str, Any]) -> None:
+    text = _report_text(**change) if with_child else _report_text(mode="none", child=None, **change)
+
+    problems, detail = bench.judge_overlap(bench.parse_enqueue_report(text), with_child=with_child)
+
+    assert problems
+    assert detail["common_ns"] is None or detail["common_ns"] <= 0
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        # 子行程在兩個 enqueue 開始前就結束了（錯開）。
+        {"child": (1_000, 1_900)},
+        # 只碰到一個點。
+        {"child": (1_000, 2_100)},
+        # 沒看到子行程、看到兩個、子行程只看到一輪。
+        {"child": None},
+        {"extra_children": 1},
+        {"child": (5_000, 4_000)},
+    ],
+)
+def test_child_not_alive_with_both_enqueues_fails(change: dict[str, Any]) -> None:
+    problems, _ = bench.judge_overlap(
+        bench.parse_enqueue_report(_report_text(**change)), with_child=True
+    )
+
+    assert problems
+
+
+def test_only_this_item_was_read_during_the_window() -> None:
+    assert bench.judge_binding([(7, "succeeded", ITEM)], ITEM) == []
+    assert bench.judge_binding([], ITEM)
+    assert bench.judge_binding([(7, "succeeded", ITEM), (8, "todo", "x")], ITEM)
+    assert bench.judge_binding([(7, "succeeded", "x")], ITEM)
+
+
+# 這次上傳的辨認工作：id 7、started 一次在 1 µs、結束一次在 10 µs（＝1_000～10_000 ns）。
+IDENTIFY_JOB = [(7, 1, 1, 1, 10)]
+
+
+def _child(*, after: int | None = 1_500, gone: int | None = 9_500, pid: int = 123) -> Any:
+    return bench.ProcSpan(pid, "4000", 2_000, 9_000, after, gone)
+
+
+def test_child_of_this_job_is_accepted() -> None:
+    assert bench.judge_child([_child()], IDENTIFY_JOB) == []
+    # 剛好等於工作的開始、結束也算（資料庫的時間是交易開始的時間，不晚於真的開始／結束）。
+    assert bench.judge_child([_child(after=1_000, gone=10_000)], IDENTIFY_JOB) == []
+
+
+@pytest.mark.parametrize(
+    ("children", "jobs", "expected"),
+    [
+        # Codex N9：舊工作的子行程（在這筆工作開始之前就出現了）。
+        ([_child(after=500)], IDENTIFY_JOB, "開始之後才出現"),
+        # watcher 第一輪就看到它：不知道它什麼時候出現的。
+        ([_child(after=None)], IDENTIFY_JOB, "開始之後才出現"),
+        # 工作結束時它還在、或沒看到它消失。
+        ([_child(gone=12_000)], IDENTIFY_JOB, "已經消失"),
+        ([_child(gone=None)], IDENTIFY_JOB, "已經消失"),
+        # 看到兩個以上、或一個都沒有。
+        ([_child(), _child(pid=124)], IDENTIFY_JOB, "恰好一個"),
+        ([], IDENTIFY_JOB, "恰好一個"),
+        # 辨認工作對不上：沒有、兩筆、開始兩次（重試過）、沒有結束。
+        ([_child()], [], "恰好一筆"),
+        ([_child()], [*IDENTIFY_JOB, (8, 1, 1, 1, 10)], "恰好一筆"),
+        ([_child()], [(7, 2, 1, 1, 10)], "開始 2 次"),
+        ([_child()], [(7, 1, 1, 0, None)], "結束 0 次"),
+    ],
+)
+def test_child_that_is_not_this_jobs_fails(
+    children: list[Any], jobs: list[Any], expected: str
+) -> None:
+    problems = bench.judge_child(children, jobs)
+
+    assert any(expected in problem for problem in problems), problems
+
+
+# --- 佇列：每一項開始前沒有 todo／doing 的工作 ---------------------------------------------------
+
+
+def test_queue_idle_waits_for_busy_jobs_to_finish(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers = [[(5, "doing", "identify_upload")], [(5, "doing", "identify_upload")], []]
+    monkeypatch.setattr(bench, "busy_jobs", lambda: answers.pop(0))
+    monkeypatch.setattr(bench, "POLL_SECONDS", 0)
+
+    bench.wait_queue_idle()
+
+    assert answers == []
+
+
+def test_queue_that_never_empties_fails_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bench, "busy_jobs", lambda: [(5, "todo", "identify_upload")])
+    monkeypatch.setattr(bench, "POLL_SECONDS", 0)
+
+    with pytest.raises(bench.BenchError, match="identify_upload"):
+        bench.wait_queue_idle(timeout=0)
+
+
+def test_every_measurement_waits_for_an_idle_queue_first() -> None:
+    # 每一項的第一句就是 wait_queue_idle()（在重啟、上傳、排工作之前）。
+    import ast
+    import inspect
+
+    for name in MEASURES:
+        tree = ast.parse(inspect.getsource(getattr(bench, name)))
+        function = tree.body[0]
+        assert isinstance(function, ast.FunctionDef)
+        body = [
+            node
+            for node in function.body
+            if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant))
+        ]
+        assert ast.unparse(body[0]) == "wait_queue_idle()", name
+
+
+def test_measurement_sql_never_changes_jobs_or_the_queue() -> None:
+    source = (ROOT / "deploy" / "bench_measure.py").read_text(encoding="utf-8")
+
+    for word in ("DELETE", "UPDATE", "INSERT", "TRUNCATE", "procrastinate_retry", "cancel_job"):
+        assert word not in source, word
+
+
+# --- worker 本機暫存資料夾的列舉 ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("output", "code", "expected"),
+    [
+        ("count 0\n", 0, 0),
+        ("count 3\n", 0, 3),
+        # Codex N12：列舉失敗、不是資料夾、結束碼不是 0（就算印了 count 0）、舊格式、多一行。
+        ("list-failed\n", 4, None),
+        ("not-a-directory\n", 4, None),
+        ("count 0\n", 1, None),
+        ("0\n", 0, None),
+        ("", 0, None),
+        ("count 0\ncount 0\n", 0, None),
+        ("count -1\n", 0, None),
+    ],
+)
+def test_local_work_listing_must_succeed(output: str, code: int, expected: int | None) -> None:
+    assert bench.parse_local_work(output, code) == expected
+
+
+def _local_work(
+    tmp_path: Path, *, fake_ls: bool = False, entries: int = 0, kind: str = "dir"
+) -> Any:
+    """在本機的 sh 跑 `LOCAL_WORK_SH`（TMPDIR 指到 tmp_path）；`fake_ls` 時 PATH 前面放一個會失敗的
+    `ls`（先印一點東西再結束碼 2），模擬列舉失敗。"""
+    tmp = tmp_path / "tmp"
+    tmp.mkdir(parents=True)
+    target = tmp / "radar-upload"
+    if kind == "dir":
+        target.mkdir()
+        for index in range(entries):
+            (target / f"part-{index}").write_bytes(b"x")
+    elif kind == "file":
+        target.write_bytes(b"x")
+    path = os.environ.get("PATH", "")
+    if fake_ls:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        ls = bin_dir / "ls"
+        ls.write_text("#!/bin/sh\necho partial\nexit 2\n", encoding="utf-8")
+        ls.chmod(0o755)
+        path = f"{bin_dir}:{path}"
+    result = subprocess.run(
+        ["sh", "-c", bench.LOCAL_WORK_SH],
+        env={"TMPDIR": str(tmp), "PATH": path},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return bench.parse_local_work(result.stdout, result.returncode)
+
+
+def test_local_work_script_counts_entries(tmp_path: Path) -> None:
+    assert _local_work(tmp_path / "a") == 0
+    assert _local_work(tmp_path / "b", entries=2) == 2
+    assert _local_work(tmp_path / "c", kind="missing") == 0
+
+
+def test_local_work_script_reports_listing_failure(tmp_path: Path) -> None:
+    # Codex N12：列舉失敗不能靠管線最後一個指令（`wc`）的結束碼，被當成已清空。
+    assert _local_work(tmp_path / "a", fake_ls=True) is None
+    assert _local_work(tmp_path / "b", kind="file") is None
+
+
+def test_listing_failure_fails_the_read() -> None:
+    status, problem = bench.judge_read({**GOOD_READ, "local_work_files": None}, expected_pages=3)
+
+    assert status == "failed"
+    assert problem is not None
+    assert "列舉失敗" in problem
+
+
+# --- 登出：只看狀態碼 ---------------------------------------------------------------------------
+
+
+class _FakeResponse:
+    def __init__(self, status: int, body: bytes) -> None:
+        self.status = status
+        self._body = body
+
+    def __enter__(self) -> _FakeResponse:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._body
+
+
+class _FakeOpener:
+    def __init__(self, result: Any) -> None:
+        self.result = result
+        self.requests: list[Any] = []
+
+    def open(self, request: Any, timeout: float) -> Any:
+        self.requests.append(request)
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
+
+
+REAL_LOGOUT = bench.logout
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (_FakeResponse(204, b""), True),
+        # Codex N13：2xx 但內容不是 JSON：不解析，照樣算登出成功。
+        (_FakeResponse(200, b"<html>not json"), True),
+        (_FakeResponse(500, b""), False),
+        # 任何例外都記成登出失敗，不往外丟。
+        (ValueError("bad body"), False),
+        (RuntimeError("boom"), False),
+        (OSError("refused"), False),
+    ],
+)
+def test_logout_looks_only_at_the_status(
+    monkeypatch: pytest.MonkeyPatch, result: Any, expected: bool
+) -> None:
+    opener = _FakeOpener(result)
+    monkeypatch.setattr(bench, "_OPENER", opener)
+
+    assert REAL_LOGOUT("test-token") is expected
+    (request,) = opener.requests
+    assert request.get_method() == "POST"
+    assert request.full_url == bench.API_BASE + "/api/v1/auth/logout"
+
+
+# --- 報表 -------------------------------------------------------------------------------------
+
+
+def _run(
+    status: str,
+    *,
+    max_current: float,
+    peak: float,
+    problem: str | None = None,
+    oom: int = 0,
+    common_ms: float | None = None,
+    max_gap_ms: float | None = None,
+    enqueue_kind: str | None = None,
+) -> Any:
+    run: dict[str, Any] = {
+        "status": status,
+        "problem": problem,
+        "max_current_mib": max_current,
+        "peak_since_restart_mib": peak,
+        "limit_mib": 400.0,
+        "remaining_mib": round(400 - max(max_current, peak), 1),
+        "oom": oom,
+        "oom_kill": oom,
+    }
+    if common_ms is not None:
+        run["overlap"] = {"common_ms": common_ms, "watcher": {"max_gap_ms": max_gap_ms}}
+    if enqueue_kind is not None:
+        run["enqueue_outcome"] = {"kind": enqueue_kind}
+    return run
+
+
+def _report(results: dict[str, Any], *, scale: float = 1.0, **extra: Any) -> Any:
+    return {"scale": scale, "runs": 3, "sample_interval_ms": 50, "results": results, **extra}
+
+
+def _row(table: str, item: str) -> list[str]:
+    line = next(line for line in table.splitlines() if line.startswith(f"| {item} |"))
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def test_failed_run_stays_out_of_the_table_and_is_listed() -> None:
+    # 失敗的那一次剩餘最少（1.0），而且有 OOM：它若進了彙總，剩餘欄會變 1.0、OOM 欄不是 0。
+    results = {
+        "worker-read-50mib": [
+            _run(
+                "ok",
+                max_current=250.0,
+                peak=300.0,
+                common_ms=12.5,
+                max_gap_ms=1.27,
+                enqueue_kind=bench.ONE_QUEUED_ONE_ALREADY,
+            ),
+            _run("failed", max_current=395.0, peak=399.0, problem="工作是 failed", oom=1),
+            _run(
+                "ok",
+                max_current=260.0,
+                peak=310.0,
+                common_ms=8.0,
+                max_gap_ms=5.18,
+                enqueue_kind=bench.BOTH_QUEUED_AFTER_FIRST_LEFT_TODO,
+            ),
+        ]
+    }
+
+    table = bench.summarize(_report(results))
+
+    assert _row(table, "worker-read-50mib") == [
+        "worker-read-50mib",
+        "2／3",
+        "250.0、260.0",
+        "300.0、310.0",
+        "400.0",
+        "90.0",
+        "0／0",
+        "12.5、8.0",
+        "1.27、5.18",
+        f"{bench.ONE_QUEUED_ONE_ALREADY}、{bench.BOTH_QUEUED_AFTER_FIRST_LEFT_TODO}",
+    ]
+    assert "- worker-read-50mib 第 2 次：工作是 failed" in table.splitlines()
+    assert bench.has_failures(results)
+    assert bench.exit_code(_report(results)) == 1
+
+
+def test_expected_memory_limit_is_listed_separately_and_is_not_a_failure() -> None:
+    results = {
+        "worker-read-text-heavy": [
+            _run("expected", max_current=380.0, peak=390.0, problem="讀不了：memory_limit")
+        ]
+    }
+
+    table = bench.summarize(_report(results))
+
+    assert _row(table, "worker-read-text-heavy") == [
+        "worker-read-text-heavy",
+        "0／1",
+        *["—"] * 8,
+    ]
+    assert (
+        "- worker-read-text-heavy 第 1 次：讀不了：memory_limit（peak 390.0 MiB、剩餘 10.0 MiB）"
+        in table.splitlines()
+    )
+    assert not bench.has_failures(results)
+    assert bench.exit_code(_report(results)) == 0
+
+
+def test_stopped_and_logout_failure_are_reported_and_fail() -> None:
+    ok = {"api-idle": [_run("ok", max_current=100.0, peak=110.0)]}
+
+    stopped = _report(ok, stopped="worker-idle 第 1 次：worker 沒在跑")
+    logout = _report(ok, logout_failed=True)
+
+    assert "worker-idle 第 1 次：worker 沒在跑" in bench.summarize(stopped)
+    assert "## 登出失敗" in bench.summarize(logout)
+    assert bench.exit_code(stopped) == 1
+    assert bench.exit_code(logout) == 1
+    assert bench.exit_code(_report(ok)) == 0
+
+
+def test_trial_report_is_marked() -> None:
+    table = bench.summarize(_report({}, scale=0.02))
+
+    assert table.startswith("**試跑")
+    assert bench.item_name("worker-read-50mib", 0.02) == "試跑-worker-read-50mib"
+    assert bench.item_name("worker-read-50mib", 1.0) == "worker-read-50mib"
+    assert not bench.summarize(_report({})).startswith("**試跑")
+
+
+# --- 入口：用替身換掉 Docker、HTTP 與量測項目 ----------------------------------------------------
+
+MEASURES = (
+    "measure_idle",
+    "measure_api_receive",
+    "measure_worker_read",
+    "measure_two_enqueues",
+    "measure_read_with_two_enqueues",
+)
+
+
+@pytest.fixture
+def entry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+    """`main()` 跑得起來的替身：保護檢查與 session 直接過、PDF 只寫幾個 bytes、每一項回成功；
+    `state` 可以改成某一項回失敗、丟錯，或登出失敗。"""
+    state: dict[str, Any] = {"fail": None, "raise": None, "logout": True, "calls": []}
+
+    def fake_measure(name: str) -> Any:
+        def measure(*_args: Any, **_kwargs: Any) -> Any:
+            state["calls"].append(name)
+            if state["raise"] == len(state["calls"]):
+                raise bench.BenchError("worker 沒在跑（量測中結束了）")
+            if state["fail"] == len(state["calls"]):
+                return _run("failed", max_current=399.0, peak=399.0, problem="工作是 failed")
+            return _run("ok", max_current=100.0, peak=120.0)
+
+        return measure
+
+    monkeypatch.setattr(bench, "preflight", lambda: None)
+    monkeypatch.setattr(bench, "bench_session", lambda: "test-token")
+    monkeypatch.setattr(bench, "write_pdf", lambda path, _kind: path.write_bytes(b"%PDF-"))
+    monkeypatch.setattr(bench, "logout", lambda _token: state["logout"])
+    for name in MEASURES:
+        monkeypatch.setattr(bench, name, fake_measure(name))
+    state["out"] = tmp_path / "out"
+    return state
+
+
+def _main(entry: dict[str, Any]) -> int:
+    return int(
+        bench.main(
+            ["--out", str(entry["out"]), "--runs", "2", "--scale", "0.01", "--idle-seconds", "1"]
+        )
+    )
+
+
+def _written(entry: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    (json_file,) = entry["out"].glob("trial-bench-*.json")
+    (md_file,) = entry["out"].glob("trial-bench-*.md")
+    return json.loads(json_file.read_text(encoding="utf-8")), md_file.read_text(encoding="utf-8")
+
+
+def test_entry_all_ok_returns_zero(
+    entry: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _main(entry) == 0
+
+    report, table = _written(entry)
+    assert len(entry["calls"]) == 10 * 2  # 十項、每項兩次
+    assert report["stopped"] is None
+    assert report["logout_failed"] is False
+    assert all(len(runs) == 2 for runs in report["results"].values())
+    assert "試跑-worker-read-text-heavy-with-two-enqueues" in report["results"]
+    assert table in capsys.readouterr().out
+
+
+def test_entry_with_a_failed_run_returns_one(entry: dict[str, Any]) -> None:
+    entry["fail"] = 3
+
+    assert _main(entry) == 1
+
+    _, table = _written(entry)
+    assert len(entry["calls"]) == 20  # 失敗不中止
+    assert "試跑-api-receive-50mib 第 1 次：工作是 failed" in table
+
+
+def test_entry_writes_what_was_measured_when_a_run_breaks(entry: dict[str, Any]) -> None:
+    # Opus L6：量測中途出錯（例如 worker 被砍、容器結束）：已經量好的照寫，那一次記失敗，結束碼 1。
+    entry["raise"] = 6
+
+    assert _main(entry) == 1
+
+    report, table = _written(entry)
+    assert len(entry["calls"]) == 6  # 之後的不量
+    assert [run["status"] for run in report["results"]["試跑-worker-idle"]] == ["ok", "failed"]
+    assert len(report["results"]["試跑-api-idle"]) == 2
+    assert "試跑-worker-read-50mib" not in report["results"]
+    assert "worker 沒在跑" in report["stopped"]
+    assert "## 中途停下" in table
+
+
+def test_entry_logout_failure_returns_one_and_still_writes(entry: dict[str, Any]) -> None:
+    entry["logout"] = False
+
+    assert _main(entry) == 1
+
+    report, table = _written(entry)
+    assert report["logout_failed"] is True
+    assert "## 登出失敗" in table
+    assert not bench.has_failures(report["results"])
+
+
+@pytest.mark.parametrize(
+    ("result", "logout_failed", "code"),
+    [
+        # Codex N13：登出回 2xx、內容不是 JSON：不解析，報告照寫、算登出成功。
+        (_FakeResponse(200, b"<html>ok</html>"), False, 0),
+        # 登出時丟任何例外：記 logout_failed、報告照寫、結束碼非 0。
+        (ValueError("bad body"), True, 1),
+        (RuntimeError("boom"), True, 1),
+    ],
+)
+def test_entry_logout_never_skips_the_report(
+    entry: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    result: Any,
+    logout_failed: bool,
+    code: int,
+) -> None:
+    monkeypatch.setattr(bench, "logout", REAL_LOGOUT)
+    monkeypatch.setattr(bench, "_OPENER", _FakeOpener(result))
+
+    assert _main(entry) == code
+
+    report, table = _written(entry)
+    assert report["logout_failed"] is logout_failed
+    assert ("## 登出失敗" in table) is logout_failed
+
+
+# --- 重疊項目：用替身從量測函式本身看判定有接上 -------------------------------------------------
+
+
+GOOD_DATABASE = {
+    key: GOOD_READ[key]
+    for key in ("job", "item_status", "page_count", "has_doi", "has_title", "tmp_deleted")
+}
+
+
+@pytest.fixture
+def worker_measure(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """`measure_two_enqueues`、`measure_read_with_two_enqueues` 跑得起來的替身：watcher 的輸出、
+    資料庫裡的 sweep 與辨認工作都從 `state` 來；`calls` 記下佇列檢查與重啟的順序。"""
+    state: dict[str, Any] = {
+        "watch": _report_text(),
+        "sweeps": ONE_SWEEP,
+        "identify": IDENTIFY_JOB,
+        "calls": [],
+    }
+
+    @contextmanager
+    def fake_sampling(_instance: Any) -> Any:
+        result: list[Any] = []
+        yield result
+        result.append(_sample(max_current=200, peak=250))
+
+    class FakeWatcher:
+        returncode = 0
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            return state["watch"], ""
+
+        def kill(self) -> None:
+            return None
+
+    def fake_restart(service: str) -> Any:
+        state["calls"].append("restart")
+        return bench.Instance(service, CID, S1, 0)
+
+    def fake_start_watcher(mode: str) -> Any:
+        state["mode"] = mode
+        return FakeWatcher()
+
+    monkeypatch.setattr(bench, "wait_queue_idle", lambda: state["calls"].append("idle"))
+    monkeypatch.setattr(bench, "restart", fake_restart)
+    monkeypatch.setattr(bench, "max_job_id", lambda: 40)
+    monkeypatch.setattr(bench, "sampling", fake_sampling)
+    monkeypatch.setattr(bench, "_start_watcher", fake_start_watcher)
+    monkeypatch.setattr(bench, "_read_watch_ready", lambda _watcher: None)
+    monkeypatch.setattr(bench, "sweep_jobs_after", lambda _before: state["sweeps"])
+    monkeypatch.setattr(bench, "check_instance", lambda _instance: [])
+    monkeypatch.setattr(bench, "upload", lambda _token, _pdf: ITEM)
+    monkeypatch.setattr(bench, "wait_identify", lambda _item, abort=None: dict(GOOD_DATABASE))
+    monkeypatch.setattr(bench, "jobs_after", lambda _task, _before: [(7, "succeeded", ITEM)])
+    monkeypatch.setattr(bench, "identify_jobs_of", lambda _item: state["identify"])
+    monkeypatch.setattr(
+        bench, "collect_read_outcome", lambda _item, _since, database: {**GOOD_READ, **database}
+    )
+    return state
+
+
+KIND = bench.PdfKind("large-50mib", 3, 4, 64 * 1024)
+
+
+def test_two_enqueues_measurement_passes_when_both_are_seen_together(
+    worker_measure: dict[str, Any],
+) -> None:
+    worker_measure["watch"] = _report_text(mode="none", child=None)
+
+    run = bench.measure_two_enqueues()
+
+    assert run["status"] == "ok", run["problem"]
+    assert run["overlap"]["common_ns"] == 3_900
+    assert run["overlap"]["watcher"]["max_gap_ms"] == 1.27
+    assert worker_measure["mode"] == "none"
+    assert worker_measure["calls"][:2] == ["idle", "restart"]
+
+
+def test_two_enqueues_measurement_fails_when_they_are_not_seen_together(
+    worker_measure: dict[str, Any],
+) -> None:
+    # Codex N8：外層 shell 的時間重疊，但 watcher 看到兩個 enqueue 錯開。
+    worker_measure["watch"] = _report_text(
+        mode="none", child=None, proc1=(2_000, 3_000), proc2=(3_500, 7_000)
+    )
+
+    run = bench.measure_two_enqueues()
+
+    assert run["status"] == "failed"
+    assert "同時存活" in run["problem"]
+
+
+def test_read_with_enqueues_passes_when_all_three_are_seen_together(
+    worker_measure: dict[str, Any],
+) -> None:
+    run = bench.measure_read_with_two_enqueues("test-token", Path("x.pdf"), KIND)
+
+    assert run["status"] == "ok", run["problem"]
+    assert run["overlap"]["common_ns"] == 3_900
+    assert run["identify_jobs"] == [list(job) for job in IDENTIFY_JOB]
+    assert worker_measure["mode"] == "child"
+    assert worker_measure["calls"][:2] == ["idle", "restart"]
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        # Codex N8：兩個 enqueue 都和子行程重疊，但兩個 enqueue 彼此沒有同時存活。
+        ({"proc1": (2_000, 3_000), "proc2": (3_500, 7_000)}, "同時存活"),
+        # Codex N9：子行程是舊工作的（在這次的辨認工作開始之前就出現了）、或看到兩個。
+        ({"child_bounds": (500, 9_500)}, "開始之後才出現"),
+        ({"extra_children": 1}, "恰好一個"),
+    ],
+)
+def test_read_with_enqueues_fails_on_watcher_problems(
+    worker_measure: dict[str, Any], change: dict[str, Any], expected: str
+) -> None:
+    # 辨認工作在 1 µs＝1_000 ns 開始：子行程「出現在 500 之後」證明不了是這次的。
+    worker_measure["watch"] = _report_text(**change)
+
+    run = bench.measure_read_with_two_enqueues("test-token", Path("x.pdf"), KIND)
+
+    assert run["status"] == "failed"
+    assert expected in run["problem"]

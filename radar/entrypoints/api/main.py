@@ -73,6 +73,7 @@ from radar.entrypoints.bootstrap import (
     object_store_configured,
 )
 from radar.entrypoints.logging_config import configure_logging
+from radar.entrypoints.startup import bench_startup_problems
 from radar.services.health import check_readiness
 from radar.services.paper_page import PaperPageSetup
 from radar.services.qa import QaSetup
@@ -146,6 +147,11 @@ def main() -> int:
         # 登入設定的組合不合法（正式環境開假登入、假登入與 Google 登入同時開、試用環境缺 Access
         # 設定等）也不啟動（ADR-0046）。
         auth_settings = load_auth_settings()
+        # 量測環境（RADAR_ENVIRONMENT=bench，Story 6.3、ADR-0079）的三道保護：資料庫名稱、
+        # 資料庫是空的、沒有模型與向量服務的金鑰。任何一道沒過就不啟動（名稱不對時不連資料庫）。
+        bench_problems = bench_startup_problems(settings, auth_settings.environment)
+        if bench_problems:
+            raise ConfigError(bench_problems)
         # 計數方塊的 params（Story 3.15、ADR-0062）：分界日、每組幾年、低覆蓋率門檻等。
         trend_config = load_trend_config()
         # 搜尋與找相似論文（Story 4.1 PR B）：檢索的數字、查詢向量的模型、額度與時限。查詢向量

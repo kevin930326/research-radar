@@ -125,6 +125,7 @@ from radar.entrypoints.bootstrap import (
     code_version,
 )
 from radar.entrypoints.cli.backup import backup, restore
+from radar.entrypoints.cli.bench import bench_app, bench_cli_problems
 from radar.entrypoints.cli.classification import classification_app
 from radar.entrypoints.cli.demo_export import export_demo
 from radar.entrypoints.cli.evaluation import eval_app
@@ -219,6 +220,8 @@ annotations_app = typer.Typer(help="人工標註金標準的試算表。", no_ar
 app.add_typer(annotations_app, name="annotations")
 # 搜尋的評估題組（Story 4.4）。
 app.add_typer(eval_app, name="eval")
+# 量測環境（Story 6.3、ADR-0079）：只在 RADAR_ENVIRONMENT=bench 時能用。
+app.add_typer(bench_app, name="bench")
 # Ctrl-C 中斷時的退出碼（128 + SIGINT）。
 INTERRUPTED_EXIT_CODE = 130
 
@@ -237,6 +240,15 @@ def _root() -> None:
         check_ai_config()
     except ConfigError as exc:
         _fail("AI 設定錯誤，沒有執行：", exc.problems)
+    # 量測環境（RADAR_ENVIRONMENT=bench，ADR-0079）：每個指令（`radar migrate` 也是）先過不連線的
+    # 那幾道保護（資料庫名稱、金鑰、物件儲存的前綴與 bucket；遷移的連線字串設了也要是量測資料庫）。
+    # `RADAR_ENVIRONMENT` 認不得、量測環境的設定讀不進來是設定錯誤，不說成「保護沒過」（Opus L7）。
+    try:
+        problems = bench_cli_problems()
+    except ConfigError as exc:
+        _fail("設定錯誤，沒有執行：", exc.problems)
+    if problems:
+        _fail("量測環境的保護沒過，沒有執行：", problems)
 
 
 @app.command()

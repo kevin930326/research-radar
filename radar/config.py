@@ -9,7 +9,13 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, SecretStr, ValidationError
 
-from radar.domain.auth_settings import AuthSettings, auth_settings_problems
+from radar.domain.auth_settings import (
+    AuthSettings,
+    Environment,
+    EnvironmentSettings,
+    auth_settings_problems,
+)
+from radar.domain.bench import LIBPQ_TARGET_OVERRIDES
 from radar.domain.budget import BudgetConfig
 from radar.domain.context_values import ContextValues, context_values_registry_problems
 from radar.domain.domain_config import (
@@ -538,3 +544,28 @@ def load_auth_settings(environ: Mapping[str, str] | None = None) -> AuthSettings
     if problems:
         raise ConfigError(problems)
     return settings
+
+
+def load_environment(environ: Mapping[str, str] | None = None) -> Environment:
+    """這個行程跑在哪一種環境（`RADAR_ENVIRONMENT`；沒設是 production）。worker 與 CLI 用：api 從
+    `load_auth_settings` 拿同一個值。量測環境（bench）要檢查三道保護（Story 6.3、ADR-0079）。
+
+    Raises:
+        ConfigError: 值不是認得的環境；訊息不含值。
+    """
+    return _load(EnvironmentSettings, environ).environment
+
+
+def libpq_target_overrides(environ: Mapping[str, str] | None = None) -> list[str]:
+    """有設定（非空）的 libpq 換連線目標的環境變數名稱（`PGHOSTADDR`、`PGSERVICE`、
+    `PGSERVICEFILE`）。量測環境設了就不啟動（ADR-0079）：網址寫了主機與資料庫，這幾個仍然能把連線導到別處。只回名稱。"""
+    env = os.environ if environ is None else environ
+    return [name for name in LIBPQ_TARGET_OVERRIDES if env.get(name, "") != ""]
+
+
+def migration_database_url(environ: Mapping[str, str] | None = None) -> str | None:
+    """`RADAR_MIGRATION_DATABASE_URL`（沒設或空字串回 None）。量測環境的 CLI 共用檢查用：設了就要
+    也指到量測資料庫（`radar migrate` 用它連線）。呼叫端不准印出或記錄這個值。"""
+    env = os.environ if environ is None else environ
+    value = env.get(env_name("migration_database_url"), "")
+    return value or None

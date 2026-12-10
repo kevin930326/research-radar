@@ -6,6 +6,7 @@
   非同步的工作）；Docker 在 `stop_grace_period` 後強制結束時，那個工作由 sweep 重試。
 - 起不來（資料庫連不上、還沒遷移）或佇列中斷：記警告，隔 `worker_restart_interval` 秒重開；
   等待期間一樣可以被訊號停下。工作本身失敗由 Procrastinate 記成 failed，不會讓迴圈結束。
+- 量測環境（`RADAR_ENVIRONMENT=bench`）先過三道保護才啟動（ADR-0079）。
 - 服務啟動時不遷移、不排任何工作（AD-15）。開始接工作之前清一次讀 PDF 的本機暫存資料夾
   （ADR-0078 §6：上次被強制結束時留下的，不等下一次有人上傳才清）。
 """
@@ -25,6 +26,7 @@ from radar.config import (
     WorkerConnections,
     heartbeat_urls,
     load_domain_config,
+    load_environment,
     load_settings,
     load_uploads_config,
     worker_connection_split,
@@ -33,7 +35,7 @@ from radar.domain.jobs import WORKER_HEARTBEAT_SECONDS, Queue
 from radar.domain.settings import Settings
 from radar.entrypoints.bootstrap import build_worker, clear_pdf_work_dir
 from radar.entrypoints.logging_config import configure_logging
-from radar.entrypoints.startup import check_ai_config
+from radar.entrypoints.startup import bench_startup_problems, check_ai_config
 from radar.entrypoints.worker.tasks import register_tasks
 
 log = structlog.get_logger(__name__)
@@ -170,6 +172,11 @@ def main() -> int:
         load_uploads_config()
         settings = load_settings()
         connections = worker_connection_split(settings)
+        # 量測環境（RADAR_ENVIRONMENT=bench，Story 6.3、ADR-0079）的三道保護，和 api 同一套：
+        # 任何一道沒過就不啟動（名稱不對時不連資料庫）。
+        bench_problems = bench_startup_problems(settings, load_environment())
+        if bench_problems:
+            raise ConfigError(bench_problems)
     except ConfigError as exc:
         log.error("設定錯誤，無法啟動", service="worker", problems=exc.problems)
         return 1
