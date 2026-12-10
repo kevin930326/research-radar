@@ -46,23 +46,11 @@ export function RowTitle({ id, title }: { id: string; title: string }) {
 }
 
 /**
- * 期刊 · 年份（· 沒有摘要）。我的文獻庫的列不標「沒有摘要」（`noAbstract` 給 false；設計稿 library.html 沒有）。
- * `wrap`：預設 "balance"（找論文、我的文獻庫的設計稿）：一般的行內文字，期刊全名換行時各行長度平均、「· 年份」綁在一起。
- * 系統首頁第二步給 "items"（設計稿 home-member-two-step.html 的 flex-wrap，上下間距 4px；epic-4h PR D 審查 O-L2）：期刊全名、
- * 「·」、年份各是一塊，期刊全名一行放得下就一行，放不下的那一塊才換到下一行；期刊全名本身要換行時佔滿一整行。行高照那張設計稿是 normal
- * （1.55 是找論文設計稿 .meta 的，Kevin 2026-11-21 決定的代幣只用在預設的排法）。
+ * 期刊 · 年份（· 沒有摘要）。我的文獻庫、系統首頁第二步的列不標「沒有摘要」（`noAbstract` 給 false；設計稿 library.html、
+ * home-member-two-step.html 沒有）。排法只有一種（找論文、我的文獻庫、系統首頁第二步都用；首頁 Kevin 2026-12-10 定案）：
+ * 一般的行內文字，期刊全名換行時各行長度平均、「· 年份」綁在一起。
  */
-export function Meta({
-  row,
-  names,
-  noAbstract = true,
-  wrap = "balance",
-}: {
-  row: PaperRow;
-  names: DisplayNames | null;
-  noAbstract?: boolean;
-  wrap?: "balance" | "items";
-}) {
+export function Meta({ row, names, noAbstract = true }: { row: PaperRow; names: DisplayNames | null; noAbstract?: boolean }) {
   const { t } = useTranslation("paper");
   const parts: { key: string; node: ReactNode }[] = [];
   if (row.journal !== null) {
@@ -84,19 +72,6 @@ export function Meta({
     });
   }
   if (parts.length === 0) return null;
-  if (wrap === "items") {
-    return (
-      <div className="mt-2 flex flex-wrap items-center gap-y-[4px] font-mono text-s13 leading-normal tracking-004 text-text-secondary">
-        {parts.map(({ key, node }, index) => (
-          <Fragment key={key}>
-            {/* 一塊一塊排，中間沒有空白：分隔點左右各 9px（設計稿 padding: 0 9px）。 */}
-            {index === 0 ? null : <span className={`pl-[9px] ${SEPARATOR_CLASS}`}>·</span>}
-            {node}
-          </Fragment>
-        ))}
-      </div>
-    );
-  }
   return (
     // 一般的行內文字（不是 flex）：期刊全名太長時在字之間換行（換行時各行長度平均，設計稿 text-wrap: balance），
     // 「· 年份」接在一個空白後面、和分隔點綁在一起不拆開（設計稿 .meta .nw）。行高 1.55 是設計稿的 .meta（Kevin 2026-11-21 決定加代幣）。
