@@ -4,6 +4,7 @@
 - worker 登記的每個工作都在 `JOBS`、佇列一致、參數只有 `*_id: UUID`；壞簽名登記不進去。
 - worker 沒有任何 Procrastinate 週期任務。
 - `deploy/crontab` 只呼叫 `radar enqueue`，和 `JOBS` 的排程一一對應。
+- `deploy/crontab` 任兩行不在同一分鐘啟動（2026-12-10 錯開排程）。
 - 有 `status` 欄的表，不是在 sweep 的登記清單裡，就是在例外清單裡寫明理由。
 """
 
@@ -11,6 +12,7 @@ import ast
 import importlib.metadata
 import importlib.resources
 import inspect
+import itertools
 import re
 import uuid
 from pathlib import Path
@@ -207,7 +209,91 @@ def test_sweep_runs_every_15_minutes() -> None:
         if line.endswith(" sweep 2>&1 | logger -t radar-cron")
     ]
     assert len(lines) == 1
-    assert lines[0].startswith("*/15 * * * * ")
+    # 起點從 0 分改成 5 分（5、20、35、50 分），仍是每 15 分鐘一次（Kevin 2026-12-10 決定錯開）。
+    assert lines[0].startswith("5-59/15 * * * * ")
+
+
+# 一個欄位裡逗號分開的每一項：`*`、`*/n`、`a`、`a-b`、`a-b/n`
+# （`a/n` 這種寫法各家 cron 不一樣，不認）。
+CRON_ITEM = re.compile(r"(?P<span>\*|(?P<start>\d+)(?:-(?P<end>\d+))?)(?:/(?P<step>\d+))?")
+
+
+def _expand_cron_field(field: str, low: int, high: int) -> set[int]:
+    values: set[int] = set()
+    for item in field.split(","):
+        match = CRON_ITEM.fullmatch(item)
+        assert match, f"這條測試認不得這種寫法：{field}"
+        if match["span"] == "*":
+            start, end = low, high
+        elif match["end"] is not None:
+            start, end = int(match["start"]), int(match["end"])
+        else:
+            assert match["step"] is None, f"這條測試認不得這種寫法：{field}"
+            start = end = int(match["start"])
+        step = int(match["step"]) if match["step"] is not None else 1
+        assert step >= 1, f"間隔不能是 0：{field}"
+        assert low <= start <= end <= high, f"超出範圍 {low}–{high}：{field}"
+        values.update(range(start, end + 1, step))
+    return values
+
+
+def _cron_minutes_in_a_week(when: str) -> set[tuple[int, int, int]]:
+    """把一行的時間欄展開成一週內會啟動的每一個（星期, 時, 分）；星期 0 與 7 都是週日。"""
+    minute, hour, day, month, weekday = when.split()
+    assert (day, month) == ("*", "*"), f"這條測試還不會算日、月：{when}"
+    weekdays = {0 if value == 7 else value for value in _expand_cron_field(weekday, 0, 7)}
+    hours = _expand_cron_field(hour, 0, 23)
+    minutes = _expand_cron_field(minute, 0, 59)
+    return {(d, h, m) for d in weekdays for h in hours for m in minutes}
+
+
+@pytest.mark.parametrize(
+    ("when", "expected"),
+    [
+        (
+            "5-59/15 * * * *",
+            {(d, h, m) for d in range(7) for h in range(24) for m in (5, 20, 35, 50)},
+        ),
+        ("*/20 3 * * *", {(d, 3, m) for d in range(7) for m in (0, 20, 40)}),
+        ("0 18 * * *", {(d, 18, 0) for d in range(7)}),
+        ("0 19 * * 7", {(0, 19, 0)}),
+        ("1,2 4-5 * * 1-2", {(d, h, m) for d in (1, 2) for h in (4, 5) for m in (1, 2)}),
+    ],
+)
+def test_cron_time_expansion_reads_the_forms_used_in_the_crontab(
+    when: str, expected: set[tuple[int, int, int]]
+) -> None:
+    assert _cron_minutes_in_a_week(when) == expected
+
+
+@pytest.mark.parametrize(
+    "when", ["0 0 1 * *", "0 0 * 1 *", "5/15 * * * *", "*/0 * * * *", "60 * * * *"]
+)
+def test_cron_time_expansion_refuses_what_it_cannot_count(when: str) -> None:
+    with pytest.raises(AssertionError):
+        _cron_minutes_in_a_week(when)
+
+
+def test_no_two_cron_lines_start_in_the_same_minute() -> None:
+    # 2026-12-10 在量測環境量到同時兩個 `radar enqueue` 讓 worker 容器到約 290 MB（上限 400），
+    # Kevin 決定錯開（ADR-0004「2026-12-10 更新：排程錯開」）：
+    # 任兩行在一週內不能有同一個（星期, 時, 分）。
+    expanded: list[tuple[str, set[tuple[int, int, int]]]] = []
+    for line in CRONTAB.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = CRON_LINE.fullmatch(stripped)
+        assert match, f"不是排程行：{line}"
+        expanded.append((match["when"], _cron_minutes_in_a_week(match["when"])))
+
+    assert len(expanded) == len(scheduled_jobs())
+    clashes = [
+        f"{first} 和 {second} 在（星期, 時, 分）{sorted(times & other)[:3]} 同時啟動"
+        for (first, times), (second, other) in itertools.combinations(expanded, 2)
+        if times & other
+    ]
+    assert clashes == []
 
 
 def test_every_schedule_has_its_own_heartbeat_setting() -> None:
