@@ -10,7 +10,7 @@
 
 ADR-0062 的計數方塊端點（成員版 `GET /api/v1/cube`）與示範站 `cube.json` 只有 `total`、`with_abstract`
 兩種列；ADR-0011 定的六種列裡，`topic`、`method` 的查詢 Story 3.13 已經寫好（`list_cube_key_counts`）但沒有
-放進回應，`topic_pair`、`pending_classification` 還沒有任何程式產生。Story 9.3 起的趨勢圖、主題交叉都要用
+放進回應，`topic_pair`、`pending_classification` 還沒有任何程式產生。Story 9.3 起的趨勢圖、主題交叉（2026-12-10 起畫面上叫「主題交集」，見 ADR-0080）都要用
 這些列，所以這一輪要補。
 
 補的時候有五件事 ADR-0011 沒寫清楚、或和示範站的白名單衝突，Kevin 2026-12-09 凌晨決定（下面「決定」1～5）。
@@ -47,7 +47,7 @@ ADR-0061、AD-20），`papers-index.json` 不帶它們的分類標籤。如果 `
 ### 四、主題組合含不含 `unclassified`
 
 正常流程裡 `unclassified` 只會單獨出現（AI 輸出的驗證、人工修正都擋），所以含不含只影響不正常的資料。
-**選不含**（兩個主題都不是 `unclassified`、`key_a < key_b`，"C" 定序）：主題交叉圖不會出現「某主題 × 未分類」這種
+**選不含**（兩個主題都不是 `unclassified`、`key_a < key_b`，"C" 定序）：主題交叉（2026-12-10 起畫面上叫「主題交集」）圖不會出現「某主題 × 未分類」這種
 沒有意義的組合；一篇有三個主題就算進三格。
 
 ### 五、「還沒分類」那一格要不要點回論文清單
