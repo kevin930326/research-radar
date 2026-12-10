@@ -978,7 +978,7 @@ async function shootAll(page: Page, shot: (typeof SHOTS)[number], browserName: s
 
 type Rect = { left: number; right: number; top: number; bottom: number; width: number; height: number };
 
-/** 第二步每一篇的文字欄、動作欄、各個動作（可點範圍的框）。 */
+/** 第二步每一篇的文字欄、動作欄、各個可以點的東西（按鈕與連結的框＝可點範圍）。 */
 async function rowGeometry(page: Page) {
   return rows(page).evaluateAll((elements) =>
     elements.map((row) => {
@@ -988,11 +988,14 @@ async function rowGeometry(page: Page) {
       };
       const [text, rail] = Array.from(row.children);
       return {
-        id: row.getAttribute("data-paper-row"),
+        id: row.getAttribute("data-paper-row")!,
         row: rect(row),
         text: rect(text!),
+        textMaxWidth: getComputedStyle(text!).maxWidth,
         rail: rect(rail!),
-        actions: Array.from(rail!.children).map(rect),
+        actions: Array.from(rail!.querySelectorAll("a[href], button"))
+          .map(rect)
+          .sort((a, b) => a.top - b.top || a.left - b.left),
       };
     }),
   );
@@ -1000,8 +1003,44 @@ async function rowGeometry(page: Page) {
 
 const overlaps = (a: Rect, b: Rect) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.5;
 
-/** 收錄等於本週新增（只有第一個快照）的計數方塊：一格收錄＝本週新增的篇數，快照編號 1。 */
-function firstSnapshotCube(state: ApiMockState): number {
+/** 畫面沒有橫向捲動（用不含捲軸的寬度比；審查 Codex）。 */
+const noSideScroll = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
+
+/** 第二步每一篇應該有幾個動作：有 DOI 的兩個（加入、開啟全文），沒有的一個。 */
+const actionCount = (state: ApiMockState) => new Map(state.listRows.map((entry) => [entry.row.id, entry.row.doi_url ? 2 : 1]));
+
+/** 1200px 以上：動作欄 168、在文字右邊至少 48、頂端對齊；每個可點範圍至少 44 高、右緣對齊列的右緣、上下相鄰不重疊（看得到的框距 10）。 */
+async function expectStackedRows(page: Page, counts: Map<string, number>, width: number) {
+  const geometry = await rowGeometry(page);
+  expect(geometry.length).toBeGreaterThan(0);
+  for (const row of geometry) {
+    const label = `${width} ${row.id}`;
+    expect(row.textMaxWidth, `${label}: text max 600`).toBe("600px");
+    expect(row.text.width, `${label}: text at most 600`).toBeLessThanOrEqual(600.5);
+    const gap = row.rail.left - row.text.right;
+    expect(gap, `${label}: at least 48 between text and actions`).toBeGreaterThanOrEqual(47.5);
+    if (row.text.width < 599.5) expect(Math.abs(gap - 48), `${label}: 48 between text and actions`).toBeLessThanOrEqual(0.5);
+    expect(row.rail.width, `${label}: actions column 168`).toBeCloseTo(168, 0);
+    expect(Math.abs(row.rail.right - row.row.right), `${label}: actions column on the right`).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(row.rail.top - row.text.top), `${label}: actions start level with the title`).toBeLessThanOrEqual(1);
+    expect(row.actions.length, `${label}: actions`).toBe(counts.get(row.id));
+    for (const action of row.actions) {
+      expect(action.height, `${label}: tap area`).toBeGreaterThanOrEqual(44);
+      expect(Math.abs(action.right - row.row.right), `${label}: right edges line up`).toBeLessThanOrEqual(1);
+    }
+    for (let index = 1; index < row.actions.length; index += 1) {
+      const [upper, lower] = [row.actions[index - 1]!, row.actions[index]!];
+      expect(overlaps(upper, lower), `${label}: tap areas do not overlap`).toBe(false);
+      // 可點範圍各往外伸 5（負外距）：剛好相鄰＝看得到的框距 10。
+      expect(Math.abs(lower.top - upper.bottom), `${label}: tap areas touch (10 between the visible boxes)`).toBeLessThanOrEqual(0.5);
+    }
+  }
+  expect(await noSideScroll(page)).toBe(true);
+  return geometry;
+}
+
+/** 收錄等於本週新增的計數方塊：一格收錄＝本週新增的篇數，快照編號照參數（只有第一個快照是 1）。 */
+function firstSnapshotCube(state: ApiMockState, number = 1): number {
   const week = expectedRows(state.listRows, "this_week=true").length;
   expect(week).toBeGreaterThan(1);
   const cell = { journal: CUBE_FIXTURE.rows[0]!.journal, year: CUBE_FIXTURE.rows[0]!.year, key_a: null, key_b: null };
@@ -1011,7 +1050,7 @@ function firstSnapshotCube(state: ApiMockState): number {
       { ...cell, dim: "total", n: week },
       { ...cell, dim: "with_abstract", n: week - 1 },
     ],
-    snapshot: { ...CUBE_FIXTURE.snapshot!, number: 1 },
+    snapshot: { ...CUBE_FIXTURE.snapshot!, number },
   } as typeof CUBE_FIXTURE;
   return week;
 }
@@ -1027,88 +1066,114 @@ async function readingBoxes(page: Page) {
 }
 
 test.describe("home page layout (2026-12-10)", () => {
-  test("1440: step 2 rows keep text at most 600 wide and stack the two actions on the right without overlapping tap areas", async ({ page, apiMock }) => {
-    const expected = withQuestions(apiMock, QUESTIONS.design);
-    await openHome(page, { width: 1440, height: 900 });
-    await chip(page, "erp").click();
-    await expect(rows(page)).toHaveCount(Math.min(expected.length, 5));
-    const geometry = await rowGeometry(page);
-    let stacked = 0;
-    for (const row of geometry) {
-      expect(row.rail.left, `${row.id}: actions right of the text`).toBeGreaterThanOrEqual(row.text.right - 0.5);
-      expect(row.text.width, `${row.id}: text at most 600`).toBeLessThanOrEqual(600.5);
-      expect(Math.abs(row.rail.left - row.text.right - 48) <= 0.5 || row.text.width >= 599.5, `${row.id}: 48 between text and actions`).toBe(true);
-      expect(row.rail.width, `${row.id}: actions column 168`).toBeCloseTo(168, 0);
-      for (const action of row.actions) {
-        expect(Math.abs(action.right - row.row.right), `${row.id}: right edges line up`).toBeLessThanOrEqual(1);
-      }
-      if (row.actions.length === 2) {
-        stacked += 1;
-        const [first, second] = row.actions as [Rect, Rect];
-        expect(second.top, `${row.id}: stacked`).toBeGreaterThanOrEqual(first.bottom - 0.5);
-        expect(first.height, `${row.id}: add tap area`).toBeGreaterThanOrEqual(44);
-        expect(second.height, `${row.id}: open tap area`).toBeGreaterThanOrEqual(44);
-        expect(overlaps(first, second), `${row.id}: tap areas do not overlap`).toBe(false);
-      }
-    }
-    // 假資料裡 ERP 有一篇沒有 DOI（只有一顆）、其他都有兩顆。
-    expect(stacked).toBeGreaterThan(0);
-    expect(geometry.some((row) => row.actions.length === 1)).toBe(true);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-  });
+  for (const width of [1440, 1231, 1200]) {
+    test(`${width}: step 2 rows keep text at most 600 wide and stack the actions on the right without overlapping tap areas`, async ({ page, apiMock }) => {
+      const expected = withQuestions(apiMock, QUESTIONS.design);
+      await openHome(page, { width, height: 900 });
+      await chip(page, "erp").click();
+      await expect(rows(page)).toHaveCount(Math.min(expected.length, 5));
+      const geometry = await expectStackedRows(page, actionCount(apiMock), width);
+      // 假資料裡 ERP 有一篇沒有 DOI（只有一顆）、其他都有兩顆。
+      expect(geometry.some((row) => row.actions.length === 2)).toBe(true);
+      expect(geometry.some((row) => row.actions.length === 1)).toBe(true);
+      // 1231：整頁外框在 1232 以下沒有 1088 的上限（ADR-0054），文字欄會碰到 600 的上限。
+      if (width === 1231) expect(geometry.every((row) => Math.abs(row.text.width - 600) <= 0.5)).toBe(true);
+    });
+  }
 
-  test("1000: step 2 rows put the actions under the text, side by side", async ({ page, apiMock }) => {
-    withQuestions(apiMock, QUESTIONS.design);
-    await openHome(page, { width: 1000, height: 900 });
-    await chip(page, "erp").click();
-    await expect(rows(page).first()).toBeVisible();
-    for (const row of await rowGeometry(page)) {
-      expect(row.rail.top, `${row.id}: actions under the text`).toBeGreaterThanOrEqual(row.text.bottom - 0.5);
-      if (row.actions.length === 2) {
-        const [first, second] = row.actions as [Rect, Rect];
-        expect(Math.abs(first.top - second.top), `${row.id}: one line`).toBeLessThanOrEqual(1);
-        expect(second.left, `${row.id}: side by side`).toBeGreaterThanOrEqual(first.right - 0.5);
+  for (const width of [1440, 1200]) {
+    test(`${width}: an added paper ("added" + remove) keeps its tap areas apart and inside the row`, async ({ page, apiMock }) => {
+      const expected = withQuestions(apiMock, QUESTIONS.design);
+      const target = expected.find((entry) => entry.row.doi_url)!.row;
+      apiMock.libraryIds = [target.id, ...apiMock.libraryIds.filter((id) => id !== target.id)];
+      await openHome(page, { width, height: 900 });
+      await chip(page, "erp").click();
+      const row = page.locator(`[data-paper-row='${target.id}']`);
+      await expect(row.locator("[data-library='add']")).toHaveCount(0);
+      await expect(row.locator("[data-open-full-text]")).toBeVisible();
+      const geometry = (await rowGeometry(page)).find((entry) => entry.id === target.id)!;
+      expect(geometry.actions.length).toBe(2);
+      const [upper, lower] = geometry.actions as [Rect, Rect];
+      expect(upper.height).toBeGreaterThanOrEqual(44);
+      expect(lower.height).toBeGreaterThanOrEqual(44);
+      expect(overlaps(upper, lower)).toBe(false);
+      for (const action of geometry.actions) expect(action.right).toBeLessThanOrEqual(geometry.row.right + 0.5);
+      expect(await noSideScroll(page)).toBe(true);
+    });
+  }
+
+  for (const width of [1199, 1000]) {
+    test(`${width}: step 2 rows put the actions under the text, side by side`, async ({ page, apiMock }) => {
+      withQuestions(apiMock, QUESTIONS.design);
+      const counts = actionCount(apiMock);
+      await openHome(page, { width, height: 900 });
+      await chip(page, "erp").click();
+      await expect(rows(page).first()).toBeVisible();
+      for (const row of await rowGeometry(page)) {
+        expect(row.rail.top, `${row.id}: actions under the text`).toBeGreaterThanOrEqual(row.text.bottom - 0.5);
+        expect(row.actions.length, `${row.id}: actions`).toBe(counts.get(row.id));
+        if (row.actions.length === 2) {
+          const [first, second] = row.actions as [Rect, Rect];
+          expect(Math.abs(first.top - second.top), `${row.id}: one line`).toBeLessThanOrEqual(1);
+          expect(second.left, `${row.id}: side by side`).toBeGreaterThanOrEqual(first.right - 0.5);
+        }
       }
-    }
-  });
+      expect(await noSideScroll(page)).toBe(true);
+    });
+  }
 
   for (const width of [1440, 1000]) {
-    test(`${width}: the three two-column blocks start their right column 260 after the left one (220 + 40)`, async ({ page }) => {
+    test(`${width}: the three two-column blocks have a 220 left column and a 40 gap`, async ({ page }) => {
       await openHome(page, { width, height: 900 });
       await expect(readings(page)).toHaveCount(3);
       for (const name of ["start", "library", "data"] as const) {
         const [left, right] = await block(page, name).evaluate((section) =>
-          Array.from(section.children).map((child) => child.getBoundingClientRect().left),
+          Array.from(section.children).map((child) => {
+            const { left: x, right: end, width: w } = child.getBoundingClientRect();
+            return { x, end, w };
+          }),
         );
-        expect(right! - left!, name).toBeCloseTo(260, 0);
+        expect(left!.w, `${name}: left column`).toBeCloseTo(220, 0);
+        expect(right!.x - left!.end, `${name}: gap`).toBeCloseTo(40, 0);
       }
+      // 資料現況左欄的日期整條在左欄裡（沒有溢出到右欄）。
+      const data = block(page, "data");
+      const leftEnd = await data.evaluate((section) => section.children[0]!.getBoundingClientRect().right);
+      const barEnd = await data.locator("[data-data-date]").evaluate((element) => element.getBoundingClientRect().right);
+      expect(barEnd).toBeLessThanOrEqual(leftEnd + 0.5);
     });
 
     test(`${width}: the data date in the left column stays on one line`, async ({ page }) => {
       await openHome(page, { width, height: 900 });
       const bar = block(page, "data").locator("[data-data-date]");
       await expect(bar).toBeVisible();
-      const { dateTop, dateHeight, lineHeight, numberTop } = await bar.evaluate((element) => {
-        const date = Array.from(element.children).find((child) => child.tagName === "SPAN" && child.getAttribute("aria-hidden") !== "true")!;
-        const number = element.querySelector("button span")!;
-        const range = document.createRange();
-        range.selectNodeContents(date);
-        const lines = new Set(Array.from(range.getClientRects()).map((rect) => Math.round(rect.top)));
-        return {
-          dateTop: date.getBoundingClientRect().top,
-          dateHeight: lines.size,
-          lineHeight: number.getBoundingClientRect().height,
-          numberTop: number.getBoundingClientRect().top,
-        };
-      });
-      expect(lineHeight).toBeGreaterThan(0);
-      expect(dateHeight, "the date is one line").toBe(1);
-      expect(Math.abs(dateTop - numberTop), "the date and #N start on the same line").toBeLessThanOrEqual(2);
+      await page.evaluate(() => document.fonts.ready);
+      const { lines, dateTop, numberTop, whiteSpace } = await bar.evaluate(
+        (element) => {
+          // 一段文字實際佔了哪幾行：用文字範圍量，上緣差 4px 以內算同一行（各瀏覽器的字型度量不同）。
+          const lineTops = (node: Element) => {
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const tops: number[] = [];
+            for (const rect of Array.from(range.getClientRects())) {
+              if (rect.width > 0 && !tops.some((top) => Math.abs(top - rect.top) <= 4)) tops.push(rect.top);
+            }
+            return tops.sort((a, b) => a - b);
+          };
+          const date = Array.from(element.children).find((child) => child.tagName === "SPAN" && child.getAttribute("aria-hidden") !== "true")!;
+          const number = element.querySelector("button span")!;
+          return { lines: lineTops(date).length, dateTop: lineTops(date)[0]!, numberTop: lineTops(number)[0]!, whiteSpace: getComputedStyle(element).whiteSpace };
+        },
+      );
+      // 不換行是排法定的（不是剛好放得下）。
+      expect(whiteSpace).toBe("nowrap");
+      expect(lines, "the date is one line").toBe(1);
+      expect(Math.abs(dateTop - numberTop), "the date and #N on the same line").toBeLessThanOrEqual(4);
     });
   }
 
   for (const width of [500, 1440]) {
-    test(`${width}: a very long journal name keeps the year on its last line (the default Meta layout)`, async ({ page, apiMock }) => {
+    test(`${width}: a very long journal name keeps "· year" on its last line (the default Meta layout)`, async ({ page, apiMock }) => {
       withQuestions(apiMock, QUESTIONS.design);
       const first = expectedRows(apiMock.listRows, "topic=erp&has_abstract=true")[0]!.row;
       const long = "Journal of Management Information Systems and Organizational Information Technology Research Studies";
@@ -1125,22 +1190,43 @@ test.describe("home page layout (2026-12-10)", () => {
       await chip(page, "erp").click();
       const row = rows(page).filter({ hasText: long }).first();
       await expect(row).toBeVisible();
-      const { journalLines, journalLastTop, yearTop } = await row.evaluate(
+      await page.evaluate(() => document.fonts.ready);
+      const measured = await row.evaluate(
         (element, { journal, year }) => {
+          // 一段文字實際佔了哪幾行：用文字範圍量，上緣差 4px 以內算同一行（各瀏覽器的字型度量不同）。
+          const lineTops = (node: Element) => {
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const tops: number[] = [];
+            for (const rect of Array.from(range.getClientRects())) {
+              if (rect.width > 0 && !tops.some((top) => Math.abs(top - rect.top) <= 4)) tops.push(rect.top);
+            }
+            return tops.sort((a, b) => a - b);
+          };
           const spans = Array.from(element.querySelectorAll("span"));
           const journalSpan = spans.find((span) => span.textContent === journal)!;
           const yearSpan = spans.find((span) => span.textContent === year)!;
-          // 用文字範圍量每一行（期刊名是行內文字或一整塊都量得到）。
-          const range = document.createRange();
-          range.selectNodeContents(journalSpan);
-          const rects = Array.from(range.getClientRects()).filter((rect) => rect.width > 0);
-          const tops = [...new Set(rects.map((rect) => Math.round(rect.top)))].sort((a, b) => a - b);
-          return { journalLines: tops.length, journalLastTop: tops[tops.length - 1]!, yearTop: yearSpan.getBoundingClientRect().top };
+          const separator = yearSpan.previousElementSibling!;
+          const meta = journalSpan.parentElement!;
+          return {
+            journal: lineTops(journalSpan),
+            year: lineTops(yearSpan),
+            separator: lineTops(separator),
+            separatorText: separator.textContent,
+            lineHeight: parseFloat(getComputedStyle(meta).lineHeight),
+            fontSize: parseFloat(getComputedStyle(meta).fontSize),
+          };
         },
         { journal: long, year: String(first.publication_year) },
       );
-      expect(journalLines, "the long journal name wraps").toBeGreaterThan(1);
-      expect(Math.abs(yearTop - journalLastTop), "the year sits on the journal's last line").toBeLessThanOrEqual(2);
+      expect(measured.journal.length, "the long journal name wraps").toBeGreaterThan(1);
+      expect(measured.year.length).toBe(1);
+      expect(measured.separatorText).toBe("·");
+      const last = measured.journal[measured.journal.length - 1]!;
+      expect(Math.abs(measured.year[0]! - last), "the year sits on the journal's last line").toBeLessThanOrEqual(4);
+      expect(Math.abs(measured.separator[0]! - measured.year[0]!), "the · stays with the year").toBeLessThanOrEqual(4);
+      // Meta 預設那一支的行高 1.55。
+      expect(measured.lineHeight / measured.fontSize).toBeCloseTo(1.55, 2);
     });
   }
 
@@ -1160,15 +1246,16 @@ test.describe("home page layout (2026-12-10)", () => {
       expect(await readingBoxes(page)).toEqual(normal[width]);
       await expect(block(page, "data")).not.toContainText(text("home:home.data.thisWeek"));
       await expect(block(page, "data").locator("a[href*='this_week=true']")).toHaveCount(0);
-      // 空著的那一格：看不到、裡面沒有東西、不在無障礙樹裡（dl 的報讀只有兩組）。
-      const slot = block(page, "data").locator("[data-reading-slot]");
-      await expect(slot).toHaveCount(1);
-      await expect(slot).toBeHidden();
-      expect(await slot.evaluate((element) => ({ children: element.childNodes.length, visibility: getComputedStyle(element).visibility }))).toEqual({
-        children: 0,
-        visibility: "hidden",
-      });
-      const tree = await block(page, "data").locator("[data-readings]").ariaSnapshot();
+      // 空著的那一格是 dl 的偽元素：dl 底下只有兩組 dt／dd（沒有多放元素），偽元素看不到、沒有內容；報讀只有兩組。
+      const list = block(page, "data").locator("[data-readings]");
+      expect(await list.evaluate((element) => element.children.length)).toBe(2);
+      expect(
+        await list.evaluate((element) => {
+          const after = getComputedStyle(element, "::after");
+          return { content: after.content, visibility: after.visibility, display: after.display };
+        }),
+      ).toEqual({ content: '""', visibility: "hidden", display: "block" });
+      const tree = await list.ariaSnapshot();
       expect(tree.match(/- term:/g)?.length ?? 0).toBe(2);
       const axe = await new AxeBuilder({ page, axeSource: axeSourceFor(page) }).include("[data-home-block='data']").withTags(AXE_TAGS).analyze();
       expect(axe.violations).toEqual([]);
@@ -1178,9 +1265,14 @@ test.describe("home page layout (2026-12-10)", () => {
     await expect(readings(page)).toHaveCount(2);
     const tops = await readings(page).evaluateAll((elements) => elements.map((element) => Math.round(element.getBoundingClientRect().top)));
     expect(new Set(tops).size).toBe(2);
-    expect(await block(page, "data").locator("[data-reading-slot]").evaluate((element) => getComputedStyle(element).display)).toBe("none");
-    // Tab 走過整頁，不會停在資料現況的讀數以外的地方（空格裡沒有可以聚焦的東西）。
-    await expect(block(page, "data").locator("[data-reading-slot] a, [data-reading-slot] button, [data-reading-slot] [tabindex]")).toHaveCount(0);
+    expect(await block(page, "data").locator("[data-readings]").evaluate((element) => getComputedStyle(element, "::after").content)).toBe("none");
+  });
+
+  test("equal counts on a later snapshot are also hidden: the rule only compares the two numbers", async ({ page, apiMock }) => {
+    firstSnapshotCube(apiMock, 12);
+    await openHome(page, { width: 1440, height: 900 });
+    await expect(readings(page)).toHaveCount(2);
+    await expect(reading(page, "thisWeek")).toHaveCount(0);
   });
 
   test("this week 0 with a total above 0 is not the first snapshot: all three readings stay, the 0 is plain text", async ({ page, apiMock }) => {
@@ -1190,7 +1282,17 @@ test.describe("home page layout (2026-12-10)", () => {
     await expect(readings(page)).toHaveCount(3);
     await expect(reading(page, "thisWeek").locator("[data-reading-number]")).toHaveText("0");
     await expect(reading(page, "thisWeek").getByRole("link")).toHaveCount(0);
-    await expect(block(page, "data").locator("[data-reading-slot]")).toHaveCount(0);
+    expect(await block(page, "data").locator("[data-readings]").evaluate((element) => getComputedStyle(element, "::after").content)).toBe("none");
+  });
+
+  test("total 0 and this week 0 is not the first snapshot either: all three readings stay at 0", async ({ page, apiMock }) => {
+    apiMock.listRows = apiMock.listRows.map((entry) => ({ ...entry, this_week: false }));
+    apiMock.cubeBody = { ...CUBE_FIXTURE, rows: [] } as typeof CUBE_FIXTURE;
+    await openHome(page, { width: 1440, height: 900 });
+    await expect(readings(page)).toHaveCount(3);
+    for (const key of ["total", "withAbstract", "thisWeek"] as const) {
+      await expect(reading(page, key).locator("[data-reading-number]")).toHaveText("0");
+    }
   });
 
   test("home first-snapshot: screenshots at 1440, 1000 and 500 without horizontal scrolling", async ({ page, apiMock, browserName }) => {
@@ -1201,9 +1303,10 @@ test.describe("home page layout (2026-12-10)", () => {
       await expect(readings(page)).toHaveCount(2);
       await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(2);
       await expect(chip(page, "erp")).toBeVisible();
+      await page.evaluate(() => document.fonts.ready);
       const tops = await readings(page).evaluateAll((elements) => elements.map((element) => Math.round(element.getBoundingClientRect().top)));
       expect(new Set(tops).size).toBe(width >= 900 ? 1 : 2);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+      expect(await noSideScroll(page)).toBe(true);
       if (browserName === "chromium") {
         await page.screenshot({ path: `${SCREENSHOT_DIR}home-first-snapshot-${width}.png`, fullPage: true, animations: "disabled" });
       }

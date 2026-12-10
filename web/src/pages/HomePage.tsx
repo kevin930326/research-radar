@@ -522,12 +522,14 @@ function RecentRow({ row }: { row: PaperRow }) {
 
 // --- 資料現況 ---------------------------------------------------------------------------------------
 
-/** 一個讀數（設計稿：桌機三格並排、第二格起左邊一條髮線；手機一列一個、上方髮線）。`at` 是第幾格（從 0 起）。 */
-function readingClass(at: number): string {
-  return `flex items-baseline justify-between gap-4 border-t border-hairline py-[14px] split:block split:min-w-[160px] split:flex-1 split:border-t-0 split:pt-[2px] split:pb-2 ${
-    at > 0 ? "split:border-l split:pl-[28px]" : ""
-  }`;
-}
+/**
+ * 只有第一個快照時，桌機第三格的位置空著：用 dl 的 ::after 佔位（盒子和第三個讀數格在 900px 以上的那幾個 class 一樣：
+ * 最小寬 160、平分剩下的寬度、左邊 1px 框線＋28 內距），所以另外兩格的位置與寬度和三格都在時一樣。偽元素沒有內容、看不到
+ * （invisible），不在無障礙樹裡、Tab 也停不到；dl 底下只有兩組 dt／dd，不另外放空的 div（HTML 規範；審查 Codex、agy、Opus 都提）。
+ * 899px 以下沒有這個偽元素，只有兩列。改讀數格在 900px 以上的盒子時，這裡要一起改（e2e 比對兩格的位置與寬度）。
+ */
+const EMPTY_THIRD_READING_CLASS =
+  "split:after:block split:after:min-w-[160px] split:after:flex-1 split:after:border-l split:after:pt-[2px] split:after:pb-2 split:after:pl-[28px] split:after:invisible";
 
 function DataBlock({
   cube,
@@ -586,11 +588,20 @@ function DataBlock({
       ...(firstSnapshot ? [] : [{ key: "thisWeek", label: t("home.data.thisWeek"), value: weekData.total, link: "this_week" as const }]),
     ];
     body = (
-      <dl data-readings className="border-b border-hairline split:flex split:flex-wrap split:gap-y-4 split:border-b-0">
+      <dl
+        data-readings
+        className={`border-b border-hairline split:flex split:flex-wrap split:gap-y-4 split:border-b-0 ${firstSnapshot ? EMPTY_THIRD_READING_CLASS : ""}`}
+      >
         {readings.map(({ key, label, value, link }, at) => {
           const number = <span data-reading-number>{formatCount(value)}</span>;
           return (
-            <div key={key} data-reading={key} className={readingClass(at)}>
+            <div
+              key={key}
+              data-reading={key}
+              className={`flex items-baseline justify-between gap-4 border-t border-hairline py-[14px] split:block split:min-w-[160px] split:flex-1 split:border-t-0 split:pt-[2px] split:pb-2 ${
+                at > 0 ? "split:border-l split:pl-[28px]" : ""
+              }`}
+            >
               <dt className="text-s15 tracking-004 text-text-reading split:text-s14 split:tracking-006 split:text-text-secondary">{label}</dt>
               <dd className="font-mono text-s24 leading-100 text-text-primary split:mt-[14px] split:text-s36 split:tracking-n001">
                 {link === undefined || value === 0 ? (
@@ -605,9 +616,6 @@ function DataBlock({
             </div>
           );
         })}
-        {/* 只有第一個快照：桌機第三格的位置空著（另外兩格的位置與寬度和三格都在時一樣），看不到、沒有髮線、不在無障礙樹裡；
-            手機不佔位置、只有兩列。裡面沒有任何東西。 */}
-        {firstSnapshot ? <div aria-hidden="true" data-reading-slot className={`${readingClass(2)} invisible max-split:hidden`} /> : null}
       </dl>
     );
   }
