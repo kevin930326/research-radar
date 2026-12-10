@@ -19,6 +19,7 @@ interface V5Case {
   as_of?: string;
   journals?: string[];
   rows?: CubeRow[];
+  params?: TrendParams;
   keys?: [string, string];
   pairs?: [string, string][];
   input?: number | null;
@@ -39,19 +40,20 @@ function need<T>(value: T | undefined, what: string): T {
   return value;
 }
 
-/** 照案例的 `call` 叫對應的函式；案例的 `journals`、`rows` 蓋掉檔案那一層的。 */
+/** 照案例的 `call` 叫對應的函式；案例的 `journals`、`rows`、`params` 蓋掉檔案那一層的。 */
 function run(file: V5File, item: V5Case): unknown {
   const rows = item.rows ?? file.rows;
   const journals = item.journals ?? file.journals;
+  const params = item.params ?? file.params;
   switch (item.call) {
     case "pair_share":
-      return pairShareOfTopics(need(rows, "rows"), need(file.params, "params"), need(journals, "journals"), need(item.as_of, "as_of"), need(item.keys, "keys"));
+      return pairShareOfTopics(need(rows, "rows"), need(params, "params"), need(journals, "journals"), need(item.as_of, "as_of"), need(item.keys, "keys"));
     case "pair_ranking":
-      return pairRanking(need(rows, "rows"), need(file.params, "params"), need(journals, "journals"), need(item.as_of, "as_of"), need(item.pairs, "pairs"));
+      return pairRanking(need(rows, "rows"), need(params, "params"), need(journals, "journals"), need(item.as_of, "as_of"), need(item.pairs, "pairs"));
     case "coverage_by_year":
-      return coverageByYear(need(rows, "rows"), need(file.params, "params"), need(journals, "journals"), need(item.as_of, "as_of"));
+      return coverageByYear(need(rows, "rows"), need(params, "params"), need(journals, "journals"), need(item.as_of, "as_of"));
     case "axis_totals":
-      return axisTotals(need(rows, "rows"), need(file.params, "params"), need(journals, "journals"), need(item.as_of, "as_of"));
+      return axisTotals(need(rows, "rows"), need(params, "params"), need(journals, "journals"), need(item.as_of, "as_of"));
     case "percent1":
       return formatPercent1(need(item.input, "input"));
     case "points":
@@ -86,5 +88,21 @@ describe("v5 stats scenarios (tests/golden/stats/v5-*.json)", () => {
         }
       });
     }
+  }
+});
+
+// NaN、±Infinity 寫不進 JSON，直接呼叫。
+describe("v5 format functions reject non-finite numbers", () => {
+  for (const [label, value] of [
+    ["NaN", Number.NaN],
+    ["Infinity", Number.POSITIVE_INFINITY],
+    ["-Infinity", Number.NEGATIVE_INFINITY],
+  ] as const) {
+    it(`formatPercent1(${label}) throws RangeError`, () => {
+      expect(() => formatPercent1(value)).toThrow(RangeError);
+    });
+    it(`formatPoints(${label}) throws RangeError`, () => {
+      expect(() => formatPoints(value)).toThrow(RangeError);
+    });
   }
 });

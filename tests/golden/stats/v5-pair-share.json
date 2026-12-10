@@ -1,5 +1,5 @@
 {
-  "description": "主題交集占各自主題幾成（pairShareOfTopics）。tracking_start_year 2022；as_of 2024-12-31T16:30:00Z 是台北 2025-01-01 00:30，所以當年度是 2025（UTC 日期還是 2024），年份軸 2022～2025。預設選 misq、isr；jmis 沒選，它的列都不能算。2021（早於追蹤起始年）與 2026（比當年度晚）的 misq 列不在年份軸上，不算。各年加總（misq+isr）：2022 total 10+10=20、ai 4+2=6、erp 5+3=8、ai×erp 2+1=3、scm 2、ai×scm 1；2023 total 10+5=15、ai 5+1=6、erp 0、ai×erp 0；2024 misq、isr 都沒有列 → total 0 空年（jmis 的 8 篇不算）；2025 total 12（isr 沒有論文；jmis 的 10 篇不算）、ai 6、erp 4、ai×erp 3。比例＝組合篇數 ÷ 那個主題的篇數（一次除法）：2022 ai 3/6=0.5、erp 3/8=0.375；2023 ai 0/6=0、erp 0 篇 → null＋topic_empty_year；2024 total 0 → 兩邊 null＋empty_year（count、pairCount 照實寫 0）；2025 ai 3/6=0.5、erp 3/4=0.75。只選 isr：2022 total 10、ai 2、erp 3、組合 1 → 1/2=0.5、1/3=0.3333333333333333；2023 total 5、ai 1 → 0/1=0、erp topic_empty_year；2024、2025 isr 沒有論文 → empty_year。keys [scm, ai]：組合列的 key_a 是字母在前的 ai、key_b 是 scm；sides 照 keys 的順序 scm 在前；2022 組合 1、scm 2 → 0.5、ai 6 → 1/6=0.16666666666666666；其他年 scm 0 篇 → topic_empty_year、ai 照算 0。keys [erp, scm]：沒有任何 erp×scm 列 → 組合 0；2022 erp 0/8=0、scm 0/2=0；2023 兩個都 0 篇 → 兩邊 topic_empty_year；2025 erp 0/4=0、scm topic_empty_year。丟錯：keys 兩個一樣；組合 3 篇比 ai 2 篇多；ai 4 篇比 total 3 篇多（C-contract 補的規則）。",
+  "description": "主題交集占各自主題幾成（pairShareOfTopics）。tracking_start_year 2022；as_of 2024-12-31T16:30:00Z 是台北 2025-01-01 00:30，所以當年度是 2025（UTC 日期還是 2024），年份軸 2022～2025。預設選 misq、isr；jmis 沒選，它的列都不能算。2021（早於追蹤起始年）與 2026（比當年度晚）的 misq 列不在年份軸上，不算。各年加總（misq+isr）：2022 total 10+10=20、ai 4+2=6、erp 5+3=8、ai×erp 2+1=3、scm 2、ai×scm 1；2023 total 10+5=15、ai 5+1=6、erp 0、ai×erp 0；2024 misq、isr 都沒有列 → total 0 空年（jmis 的 8 篇不算）；2025 total 12（isr 沒有論文；jmis 的 10 篇不算）、ai 6、erp 4、ai×erp 3。比例＝組合篇數 ÷ 那個主題的篇數（一次除法）：2022 ai 3/6=0.5、erp 3/8=0.375；2023 ai 0/6=0、erp 0 篇 → null＋topic_empty_year；2024 total 0 → 兩邊 null＋empty_year（count、pairCount 照實寫 0）；2025 ai 3/6=0.5、erp 3/4=0.75。只選 isr：2022 total 10、ai 2、erp 3、組合 1 → 1/2=0.5、1/3=0.3333333333333333；2023 total 5、ai 1 → 0/1=0、erp topic_empty_year；2024、2025 isr 沒有論文 → empty_year。keys [scm, ai]：組合列的 key_a 是字母在前的 ai、key_b 是 scm；sides 照 keys 的順序 scm 在前；2022 組合 1、scm 2 → 0.5、ai 6 → 1/6=0.16666666666666666；2023、2025 有論文但 scm 0 篇 → scm topic_empty_year、ai 照算 0（0/6）；2024 選的期刊整年 0 篇 → 兩邊都是 null＋empty_year。keys [erp, scm]：沒有任何 erp×scm 列 → 組合 0；2022 erp 0/8=0、scm 0/2=0；2023 兩個都 0 篇 → 兩邊 topic_empty_year；2025 erp 0/4=0、scm topic_empty_year。丟錯：keys 兩個一樣；組合 3 篇比 ai 2 篇多；ai 4 篇比 total 3 篇多（C-contract 補的規則）。 審查後補的案例（一次除法）：只選 misq、as_of 2022-12-01，2022 total 10、ai 5、erp 4、ai×erp 3 → ai 3/5=0.6、erp 3/4=0.75（乘倒數會是 0.6000000000000001）。",
   "params": {
     "timezone": "Asia/Taipei",
     "tracking_start_year": 2022,
@@ -914,6 +914,73 @@
         }
       ],
       "error": "RangeError"
+    },
+    {
+      "name": "一次除法：3 ÷ 5 與 3 ÷ 4",
+      "as_of": "2022-12-01T00:00:00Z",
+      "journals": [
+        "misq"
+      ],
+      "call": "pair_share",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 10
+        },
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "topic",
+          "key_a": "ai",
+          "key_b": null,
+          "n": 5
+        },
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "topic",
+          "key_a": "erp",
+          "key_b": null,
+          "n": 4
+        },
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "topic_pair",
+          "key_a": "ai",
+          "key_b": "erp",
+          "n": 3
+        }
+      ],
+      "keys": [
+        "ai",
+        "erp"
+      ],
+      "expected": [
+        {
+          "year": 2022,
+          "total": 10,
+          "pairCount": 3,
+          "sides": [
+            {
+              "key": "ai",
+              "count": 5,
+              "share": 0.6,
+              "reason": null
+            },
+            {
+              "key": "erp",
+              "count": 4,
+              "share": 0.75,
+              "reason": null
+            }
+          ]
+        }
+      ]
     }
   ]
 }

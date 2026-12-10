@@ -27,7 +27,7 @@
   才不會被 `trend-NN-`、`coverage-` 的找法撈到。型別在 `trend-types.ts`（`CoverageYear` 在 `coverage.ts`）。
   - `v5-pair-share.json`、`v5-pair-ranking.json`、`v5-coverage-by-year.json`、`v5-axis-totals.json`：和 `trend-NN-*.json` 同一種寫法
     （`description` 寫情境與手算的算式、`params`、`journals`、`rows`、`cases`）。案例有 `name`、`as_of`、`call`，
-    以及 `expected` 或 `error`（只會有一個）；可以另外給 `journals` 或 `rows` 蓋掉檔案那一層的（丟錯的案例用）。
+    以及 `expected` 或 `error`（只會有一個）；可以另外給 `journals`、`rows` 或 `params` 蓋掉檔案那一層的（`params` 用來測不同的設定值，例如 `growth_window_years`）。
     `call` 是下面其中一個：
     - `pair_share` → `pairShareOfTopics(rows, params, journals, as_of, keys)`，案例另外給 `keys`（兩個主題代號），
       預期是年份軸上每一年一筆的 `PairShareYear[]`（`sides` 照 `keys` 的順序）。

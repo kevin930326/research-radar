@@ -1,8 +1,9 @@
 // 趨勢的計算（AD-19：比例只在 web/src/stats/ 算；ADR-0011「趨勢的年度規則」第 1～8 點；Story 9.1）。
 // 吃計數方塊的列、規則的設定值（params）、選的期刊與快照的截止時間；成員版與示範站用同一份。
 // 回傳不四捨五入（顯示位數由 format.ts 決定）；算不出來的是 null 加原因代碼，不回 0；沒有給人看的字。
-// 設定值只從 params 讀，時區只看 params.timezone。運算順序寫在 trend-types.ts 檔頭（答案檔要逐位元相等）。
-// 驗收情境在 tests/golden/stats/trend-*.json（trend.test.ts 讀）。
+// 設定值只從 params 讀，時區只看 params.timezone。運算順序寫在 trend-types.ts 檔頭（答案檔要逐位元相等）；
+// 第五版畫面用的 pairShareOfTopics、pairRanking、axisTotals 的運算順序寫在各自的 JSDoc。
+// 驗收情境在 tests/golden/stats/trend-*.json（trend.test.ts 讀）；第五版的在 v5-*.json（v5.test.ts 讀）。
 
 import type {
   AxisTotals,
@@ -397,9 +398,11 @@ export function pairShareOfTopics(
 /**
  * 兩個主題的組合照最近幾年的篇數排（第五版畫面的組合清單）。
  *
- * 年份＝`trendYears` 的 `lastYear` 往前數共 `params.growth_window_years` 年，遞增（和 `growthRanking` 後一組的 `years` 相同；
- * 固定這幾年，不因為空年移動；早於追蹤起始年的年份算 0 篇，就算有列也不算）。每個組合的 `count`＝這幾年、選的期刊的
- * `topic_pair` 列加總（照年份遞增、期刊照 `journals` 的順序從 0 開始相加；都是整數，順序不影響結果）。`keys` 照傳進來的樣子回。
+ * 年份＝`trendYears` 的 `lastYear` 往前數共 `params.growth_window_years` 年，遞增（和 `growthRanking` 後一組的 `years` 相同）。
+ * `lastYear` 本身照 `trendYears` 的規則決定（還沒到分界日、或當年度選的期刊沒有論文時是前一年）；定了 `lastYear` 之後，
+ * 這幾年裡就算有空年也不跳過、不往前多補一年。早於追蹤起始年的年份算 0 篇，就算有列也不算。每個組合的 `count`＝這幾年、
+ * 選的期刊的 `topic_pair` 列加總（照年份遞增、期刊照 `journals` 的順序從 0 開始相加；都是整數，順序不影響結果）。
+ * `keys` 照傳進來的樣子回。`pairs` 裡同一組出現不只一次（含兩個代號順序反過來的）時不合併，各算一筆。
  *
  * 排序：`count` 由多到少；一樣多照 `pairs` 傳進來的順序（穩定排序）。0 篇的自然排最後。
  *
@@ -434,15 +437,30 @@ export function pairRanking(
 /**
  * 年份軸上的合計：年份軸的第一年（`params.tracking_start_year`）與最後一年（當年度，不是 `TrendYears.lastYear`），
  * 以及選的期刊在這段年份的 `total` 列、`topic` 列裡 `key_a` 是 `unclassified` 的、`pending_classification` 列各自的加總。
- * 出版年比當年度晚、或早於追蹤起始年的列不算；不在選的期刊裡的不算。
+ * 出版年比當年度晚、或早於追蹤起始年的列不算；不在選的期刊裡的不算。`asOf` 早於追蹤起始年時 `toYear` 比 `fromYear` 小
+ * （和 `trendYears` 的年份軸一致，那時軸是空的），三個數都是 0。
  *
- * 示範站的主題類計數不含分類標籤不公開的論文（ADR-0074），所以示範站這三個數不保證
- * 「全部 − 有主題的 − 不屬於任何主題的」對得起來；這個函式只照給的列加總，不做推算。
+ * 運算順序（寫死）：照 `rows` 的順序走一遍，三個數各從 0 開始累加自己那一種列（都是整數）。
  *
- * 丟 RangeError：計數壞掉（和其他趨勢函式同一套檢查；篇數是負的就會在這裡丟，所以加總不會是負的）。
+ * 示範站的主題類計數不含分類標籤不公開的論文（ADR-0074）：那些論文算在 `total` 裡，卻不在任何 `topic` 列裡，
+ * 所以在示範站用「`total` − 有主題的 − `unclassified`」推還沒分類的篇數會偏大，對不上 `pendingClassification`。
+ * 這個函式不做這種推算：`total`、`unclassified`、`pendingClassification` 各自只加自己那一種列。
+ *
+ * 丟 RangeError：計數壞掉（和其他趨勢函式同一套檢查；篇數是負的就會在這裡丟，所以加總不會是負的）；任何一個
+ * （期刊, 年份）格子（不限選的期刊與年份軸；同一格的列先加總）`pending_classification` 比 `total` 多。
  */
 export function axisTotals(rows: readonly CubeRow[], params: TrendParams, journals: readonly string[], asOf: string): AxisTotals {
   const index = indexRows(rows);
+  const pending = new Map<string, number>();
+  for (const row of rows) {
+    if (row.dim !== "pending_classification") continue;
+    const key = cellKey(row.journal, row.year);
+    pending.set(key, (pending.get(key) ?? 0) + row.n);
+  }
+  for (const [key, n] of pending) {
+    const total = index.totals.get(key) ?? 0;
+    if (n > total) throw new RangeError(`bad pending_classification for ${key.replace(SEP, " ")}: ${n}/${total}`);
+  }
   const selected = selection(journals);
   const axis = yearsOf(index, params, selected, asOf);
   const fromYear = params.tracking_start_year;

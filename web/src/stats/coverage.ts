@@ -1,9 +1,10 @@
 // 摘要覆蓋率（AD-19：比例只在 web/src/stats/ 算；ADR-0011；EXPERIENCE.md 畫面 9、State Patterns「9. 資料涵蓋範圍」）。
 // 吃計數方塊的列（只用 total 與 with_abstract）、規則的設定值（params）與快照的截止時間，回每本期刊每一年的格子。
 // 回傳的比例不四捨五入（顯示位數由 format.ts 決定）；算不出來的是 null 加原因代碼，不回 0。
-// 驗收情境在 tests/golden/stats/coverage-*.json（coverage.test.ts 讀）。
+// 驗收情境在 tests/golden/stats/coverage-*.json（coverage.test.ts 讀）；`coverageByYear` 的在 v5-coverage-by-year.json（v5.test.ts 讀）。
 
 import type { CubeRow, TrendParams } from "../generated/model";
+import { dateIn } from "./trend";
 
 /** 算不出來的原因（ADR-0011 規則 8 的代碼）：這一年這本期刊沒有論文。 */
 export type CoverageReason = "empty_year";
@@ -122,19 +123,21 @@ export interface CoverageYear {
  * 只算 `journals` 裡的期刊（去掉重複）；`coverageTable` 的全部合計含不在清單裡的期刊，這個不含。出版年比當年度晚的不算。
  * 不套偏低的門檻（沒有 `low`）。
  *
+ * 當年度＝`asOf` 在 `params.timezone` 的那一年，用 `trend.ts` 的 `dateIn` 算（和趨勢函式同一套：沒寫時區的 `asOf` 丟 RangeError）。
+ *
  * 運算順序（寫死）：每一年 `total`、`withAbstract` 各自把選的期刊那一格的篇數照 `journals` 的順序從 0 開始相加（整數）；
  * `ratio = withAbstract / total`（一次除法）；`total === 0` → `ratio: null`、`reason: "empty_year"`。
  *
- * 丟 RangeError：選的期刊裡任何一個（期刊, 年份）格子（同一格的列先加總；不限年份軸）的篇數是負的、或有摘要的比總數多。
- * 不在選的期刊裡的格子不檢查。
+ * 丟 RangeError（和 `coverageTable` 一樣，不限期刊、不限年份）：任何一個 `total` 或 `with_abstract` 列的篇數不是整數或是負的；
+ * 任何一個（期刊, 年份）格子（同一格的列先加總）有摘要的比總數多。
  */
 export function coverageByYear(rows: readonly CubeRow[], params: TrendParams, journals: readonly string[], asOf: string): CoverageYear[] {
-  const currentYear = yearIn(asOf, params.timezone);
+  const currentYear = Number(dateIn(asOf, params.timezone).slice(0, 4));
   const selected = [...new Set(journals)];
-  const chosen = new Set(selected);
   const counts = new Map<string, { total: number; withAbstract: number }>();
   for (const row of rows) {
-    if ((row.dim !== "total" && row.dim !== "with_abstract") || !chosen.has(row.journal)) continue;
+    if (row.dim !== "total" && row.dim !== "with_abstract") continue;
+    if (!Number.isInteger(row.n) || row.n < 0) throw new RangeError(`bad count for ${row.journal} ${row.year}: ${row.n}`);
     const key = `${row.journal}\u0000${row.year}`;
     const cell = counts.get(key) ?? { total: 0, withAbstract: 0 };
     if (row.dim === "total") cell.total += row.n;
@@ -142,7 +145,7 @@ export function coverageByYear(rows: readonly CubeRow[], params: TrendParams, jo
     counts.set(key, cell);
   }
   for (const [key, cell] of counts) {
-    if (cell.total < 0 || cell.withAbstract < 0 || cell.withAbstract > cell.total) {
+    if (cell.withAbstract > cell.total) {
       throw new RangeError(`bad counts for ${key.replace("\u0000", " ")}: ${cell.withAbstract}/${cell.total}`);
     }
   }

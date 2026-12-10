@@ -17,8 +17,10 @@ import type { CubeRow, TrendParams } from "../generated/model";
 
 export type { CubeRow, TrendParams };
 
-/** 算不出來的原因（ADR-0011 規則 8 的表；一個代碼只有一個意思）。 */
-/** `topic_empty_year`：那一年選的期刊有論文、但這個主題 0 篇，算不出「兩個主題都有的占這個主題幾成」（只有這個意思）。 */
+/**
+ * 算不出來的原因（ADR-0011 規則 8 的表；一個代碼只有一個意思）。
+ * `topic_empty_year`：那一年選的期刊有論文、但這個主題 0 篇，算不出「兩個主題都有的占這個主題幾成」（只有這個意思）。
+ */
 export type TrendReason = "empty_year" | "group_all_empty" | "baseline_all_empty" | "no_papers" | "topic_empty_year";
 
 /** 當年度有沒有納入「成長最快」（規則 3；先看分界日）。 */
@@ -142,7 +144,7 @@ export interface PairShareSide {
   /** pairCount ÷ count，一次除法，不四捨五入。算不出來時 null。 */
   share: number | null;
   /** 那一年選的期刊沒有論文是 `empty_year`；有論文但這個主題 0 篇是 `topic_empty_year`；算得出來是 null。 */
-  reason: "empty_year" | "topic_empty_year" | null;
+  reason: Extract<TrendReason, "empty_year" | "topic_empty_year"> | null;
 }
 
 /** `pairShareOfTopics` 的一年。 */
