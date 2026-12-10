@@ -57,10 +57,6 @@ STATUS_TABLE_EXCEPTIONS: dict[str, str] = {
     "zh_summary": "AI 表頭表（ADR-0015）：status 是結果的版本狀態，沒有會卡住的中間狀態",
     "classification": "AI 表頭表（ADR-0015）：status 是結果的版本狀態，沒有會卡住的中間狀態",
     "research_model": "AI 表頭表（ADR-0015）：status 是結果的版本狀態，沒有會卡住的中間狀態",
-    "upload_item": (
-        "Story 6.1 只建表；負責重新排入的辨認工作在 Story 6.2 才有，6.2 在 radar/domain/sweep.py"
-        " 登記 sweep 時刪掉這一行"
-    ),
 }
 
 SETTINGS = Settings.model_validate({"database_url": "postgresql://radar_app@db:5432/radar"})

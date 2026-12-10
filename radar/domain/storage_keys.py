@@ -1,7 +1,8 @@
 """物件儲存的鍵（ADR-0014）：原始資料存在 `raw/<來源>/<內容的 SHA-256>.json.gz`。
 
 上傳的 PDF（Story 6.1、ADR-0075）：`<前綴>tmp/<項目 ID>.pdf` 與
-`<前綴>pdf/<上傳者 ID>/<項目 ID>.pdf` 只由這裡產生（架構測試守著）。
+`<前綴>pdf/<上傳者 ID>/<項目 ID>.pdf` 只由這裡產生（架構測試守著）。`is_upload_tmp_key` 認暫存區的鍵
+（Story 6.2：物件儲存刪暫存檔前的守門）。
 """
 
 import re
@@ -87,3 +88,26 @@ def stored_pdf_key(owner_id: uuid.UUID, upload_item_id: uuid.UUID, *, prefix: st
     owner = _checked_uuid(owner_id, "上傳者 ID ")
     item = _checked_uuid(upload_item_id, "upload_item ID ")
     return f"{check_object_prefix(prefix)}pdf/{owner}/{item}{_UPLOAD_SUFFIX}"
+
+
+# 暫存區的鍵（不管前綴是什麼）：`<前綴>tmp/<小寫標準寫法的 UUID>.pdf`。給 `ObjectStore.discard_tmp`
+# 守門用（Story 6.2、ADR-0078）：只收這個形狀，其他鍵（含 `pdf/` 底下保存的 PDF）一律不刪。
+_UPLOAD_TMP_KEY = re.compile(
+    r"(?P<prefix>(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/)?)tmp/"
+    r"(?P<item>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+    + re.escape(_UPLOAD_SUFFIX)
+)
+
+
+def is_upload_tmp_key(key: str) -> bool:
+    """`key` 是不是 `upload_tmp_key` 產生的那種鍵（前綴合規、ID 是小寫標準寫法的 UUID）。"""
+    if not isinstance(key, str):
+        return False
+    match = _UPLOAD_TMP_KEY.fullmatch(key)
+    if match is None:
+        return False
+    try:
+        check_object_prefix(match["prefix"])
+    except ValueError:
+        return False
+    return str(uuid.UUID(match["item"])) == match["item"]

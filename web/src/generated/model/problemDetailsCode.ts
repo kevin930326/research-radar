@@ -25,4 +25,9 @@ export const ProblemDetailsCode = {
   search_embedding_unavailable: 'search_embedding_unavailable',
   search_quota_exhausted: 'search_quota_exhausted',
   summary_changed: 'summary_changed',
+  upload_not_configured: 'upload_not_configured',
+  upload_not_pdf: 'upload_not_pdf',
+  upload_quota_exceeded: 'upload_quota_exceeded',
+  upload_too_large: 'upload_too_large',
+  upload_too_many_files: 'upload_too_many_files',
 } as const;

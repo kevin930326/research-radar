@@ -17,7 +17,13 @@ import re
 from dataclasses import dataclass
 from datetime import timedelta
 
-from radar.domain.jobs import RUN_DEMO_EXPORT, RUN_WEEKLY_UPDATE, SUBMIT_LLM_BATCH, JobSpec
+from radar.domain.jobs import (
+    IDENTIFY_UPLOAD,
+    RUN_DEMO_EXPORT,
+    RUN_WEEKLY_UPDATE,
+    SUBMIT_LLM_BATCH,
+    JobSpec,
+)
 from radar.domain.llm_batches import QUEUED_STUCK_AFTER, SUBMITTING_STALE_AFTER
 
 # 表名與欄名直接組進 SQL，所以只收小寫識別字（PostgreSQL 的名稱上限 63 個字元）；
@@ -27,6 +33,9 @@ _IDENTIFIER = re.compile(r"[a-z][a-z0-9_]{0,62}")
 # 示範站匯出停在排隊中、執行中多久算卡住（Story 3.7）。
 DEMO_EXPORT_QUEUED_STUCK = timedelta(hours=1)
 DEMO_EXPORT_RUNNING_STUCK = timedelta(hours=6)
+
+# 上傳的項目停在 `received` 多久算卡住（Story 6.2、ADR-0078）。
+UPLOAD_RECEIVED_STUCK = timedelta(minutes=30)
 
 # 一張表一次最多重新排入幾列；剩下的下一輪（15 分鐘後）再排。
 SWEEP_BATCH_LIMIT = 500
@@ -67,7 +76,7 @@ class SweepEntry:
         return f"{self.table}_id"
 
 
-# `upload_item` 等之後的狀態表由各自的 Story 加進來。
+# 之後的狀態表由各自的 Story 加進來。
 SWEEP_REGISTRY: tuple[SweepEntry, ...] = (
     # 每週更新（Story 1.8、ADR-0025）：`updated_at` 每抓完一頁、額度停下、失敗時都更新，活著的
     # 工作通常不會被當成卡住（一頁平常幾秒）。最壞時（物件存取每次都照 `Retry-After` 等到上限、
@@ -110,5 +119,25 @@ SWEEP_REGISTRY: tuple[SweepEntry, ...] = (
     ),
     SweepEntry(
         "demo_export", "status", "running", "updated_at", RUN_DEMO_EXPORT, DEMO_EXPORT_RUNNING_STUCK
+    ),
+    # 上傳的項目（Story 6.2、ADR-0013「傳到一半的檔案」第 4 點、ADR-0078）：api 寫好紀錄、還沒排入
+    # 就當掉的，停在 `received`。`status_changed_at` 每次改狀態都更新、NOT NULL（遷移 0028）。
+    # 辨認工作一開始就把項目改成 `identifying`（移出起始狀態），所以「執行中被再排一次」只會發生在
+    # 工作剛開始、還在補搬的那一小段。工作最長：補搬的複製、刪暫存，加上把 PDF 下載到本機（50 MB）
+    # 再交給子行程讀（30 秒）；物件儲存每個請求最多重試 3 次、每次連線與讀取各有逾時、照
+    # `Retry-After` 最多等 30 秒，所以一次約 3～4 分鐘；工作層重試 3 次、等 30＋60＋90 秒，合計約
+    # 15～20 分鐘，30 分鐘比它長。收檔那一側（api）寫好紀錄之後的複製、記 `stored_at`、刪暫存、排入
+    # 都在同一個請求裡做完（幾秒到一分鐘），不會被當成卡住。`pdf` 佇列排隊中的同一項由排隊鎖擋住，
+    # 不會多排；執行中的再排一次，工作開頭會看狀態，已經不是 `received` 的不做。
+    # 補排的工作找不到暫存檔（勾了聲明而 `stored_at` 空的、或沒勾聲明的）會把項目標成 `expired`，
+    # 移出 `received`。限制：物件儲存一直連不上時同一項每 30 分鐘被補排一次，直到 6.6 的清理。
+    # `identifying` 卡住的補排留給 6.4（那時工作才有終點；現在登記會讓讀好的項目每一輪都被重讀）。
+    SweepEntry(
+        "upload_item",
+        "status",
+        "received",
+        "status_changed_at",
+        IDENTIFY_UPLOAD,
+        UPLOAD_RECEIVED_STUCK,
     ),
 )

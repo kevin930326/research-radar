@@ -236,3 +236,11 @@ class ErrorCode(StrEnum):
     # 回報中文重點錯誤帶了畫面上看到的那一筆中文重點（Story 3.12、ADR-0064）：api 回應的代碼
     # 送出前中文重點已經換成新的一筆（重新產生），不寫（409）；和換了人的 `member_changed` 分開
     SUMMARY_CHANGED = "summary_changed"
+
+    # 上傳 PDF 的收檔（Story 6.2、ADR-0013「上傳」、ADR-0078）：api 回應的代碼（照字母順序）。
+    # 不接受的檔案不建紀錄、暫存的部分刪掉
+    UPLOAD_NOT_CONFIGURED = "upload_not_configured"  # 上傳路由沒有組進 api（503）
+    UPLOAD_NOT_PDF = "upload_not_pdf"  # 內容開頭不是 `%PDF-`（含空的；422）
+    UPLOAD_QUOTA_EXCEEDED = "upload_quota_exceeded"  # 勾了聲明：超過「配額＋寬限」（409）
+    UPLOAD_TOO_LARGE = "upload_too_large"  # 超過單檔上限，收到一半就中斷（413）
+    UPLOAD_TOO_MANY_FILES = "upload_too_many_files"  # 一批的份數超過上限（422）

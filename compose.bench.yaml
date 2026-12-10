@@ -1,0 +1,127 @@
+# 量測環境（Story 6.3、ADR-0079）：另一個 Compose 專案 radar-bench，只放自己產生的測試資料。
+# 用 deploy/bench.sh up／down 開關，不要直接 docker compose up（建資料庫、遷移、建 bucket 在 bench.sh）。
+# 說明在 docs/bench.md。
+#
+# 規則（tests/arch/test_bench_env.py 守）：
+# - 自己的 db、RustFS、volume（名字和開發的不同）；不讀任何 env_file（不讀 .env、.env.radar），
+#   也不做變數替換。量測不需要秘密：資料庫用 trust、只在 radar-bench 自己的網路裡（db 不對主機開埠），
+#   RustFS 的帳密是固定的本機測試值（低熵、不像金鑰）。
+# - 不傳任何模型或向量服務的金鑰（第三道保護：設了 api、worker 都不啟動）。
+# - 資料庫名稱以 _bench 結尾（第一道保護）。deploy/db-init/10-roles.sql 寫死資料庫 radar，所以這個
+#   容器第一次初始化時仍然先建一個空的 radar 讓它跑得完；radar_bench 由 bench.sh up 建，api、worker
+#   只連 radar_bench。
+# - api 只綁 127.0.0.1，埠和開發（8000、5432、9000、9001）、測試（55432）都不同。
+# - mem_limit 和正式一樣（api 350m、worker 400m），量的才是真的。
+# - sampler 只給量測腳本用（profile measure，up 不會起它）：不是特權容器（cgroup: host、唯讀掛
+#   /sys/fs/cgroup、沒有 capability），讀 radar-bench 的 api、worker 容器的記憶體（ADR-0003
+#   2026-11-14 的量法）；沒有網路。
+name: radar-bench
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  db:
+    image: pgvector/pgvector:0.8.7-pg18-trixie
+    environment:
+      POSTGRES_DB: radar
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - bench-db-data:/var/lib/postgresql
+      - ./deploy/db-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "postgres", "--dbname", "radar"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    logging: *logging
+
+  rustfs:
+    image: rustfs/rustfs:1.0.5
+    environment:
+      RUSTFS_OBS_LOG_DIRECTORY: ""
+      RUSTFS_ACCESS_KEY: bench-local
+      RUSTFS_SECRET_KEY: bench-local-only
+    volumes:
+      - bench-rustfs-data:/data
+    logging: *logging
+
+  api:
+    build: .
+    command: ["python", "-m", "radar.entrypoints.api"]
+    environment:
+      DATABASE_URL: postgresql://radar_app@db:5432/radar_bench
+      RADAR_ENVIRONMENT: bench
+      RADAR_API_SHUTDOWN_GRACEFUL_TIMEOUT: "10"
+      # 量測腳本經 127.0.0.1 呼叫 api：會改資料的請求要帶這個 Origin。
+      RADAR_SITE_ORIGIN: http://127.0.0.1:18000
+      RADAR_OBJECT_STORE_ENDPOINT_URL: http://rustfs:9000
+      RADAR_OBJECT_STORE_REGION: us-east-1
+      RADAR_OBJECT_STORE_BUCKET: radar-bench
+      RADAR_OBJECT_STORE_ACCESS_KEY_ID: bench-local
+      RADAR_OBJECT_STORE_SECRET_ACCESS_KEY: bench-local-only
+      RADAR_OBJECT_STORE_PREFIX: bench/
+    ports:
+      - "127.0.0.1:18000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      rustfs:
+        condition: service_started
+    healthcheck:
+      # /readyz：資料庫連得上、遷移到最新才算好（量測腳本與 bench.sh 等它，不等固定秒數）。
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=2)"
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    mem_limit: 350m
+    stop_grace_period: 20s
+    logging: *logging
+
+  worker:
+    build: .
+    command: ["python", "-m", "radar.entrypoints.worker"]
+    environment:
+      DATABASE_URL: postgresql://radar_app@db:5432/radar_bench
+      RADAR_ENVIRONMENT: bench
+      RADAR_WORKER_SHUTDOWN_GRACEFUL_TIMEOUT: "30"
+      RADAR_OBJECT_STORE_ENDPOINT_URL: http://rustfs:9000
+      RADAR_OBJECT_STORE_REGION: us-east-1
+      RADAR_OBJECT_STORE_BUCKET: radar-bench
+      RADAR_OBJECT_STORE_ACCESS_KEY_ID: bench-local
+      RADAR_OBJECT_STORE_SECRET_ACCESS_KEY: bench-local-only
+      RADAR_OBJECT_STORE_PREFIX: bench/
+    depends_on:
+      db:
+        condition: service_healthy
+      rustfs:
+        condition: service_started
+    mem_limit: 400m
+    stop_grace_period: 45s
+    logging: *logging
+
+  sampler:
+    build: .
+    profiles: ["measure"]
+    command: ["python", "-I", "-"]
+    # 不是特權容器（ADR-0079 §3，2026-12-10 在 Docker Desktop 實測讀得到）：只靠 cgroup: host 與唯讀
+    # 掛 /sys/fs/cgroup 看得到別的容器的記憶體數字；拿掉全部 capability、不准提權、根目錄唯讀、沒有網路。
+    cgroup: host
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:ro
+    logging: *logging
+
+volumes:
+  bench-db-data:
+  bench-rustfs-data:

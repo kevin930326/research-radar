@@ -289,8 +289,8 @@ development_status:
 
   epic-6: in-progress
   6-1-上傳的資料表與狀態函式: review  # 2026-12-09 PR 開著等合併；三張表、狀態函式、放掉 PDF 的唯一入口（ADR-0075）
-  6-2-收檔: backlog
-  6-3-讀-pdf-的子行程與記憶體量測-含量測環境: backlog
+  6-2-收檔: review
+  6-3-讀-pdf-的子行程與記憶體量測-含量測環境: in-progress  # 程式在第一個 PR；量測環境與量測在第二個 PR（環境、三道保護、量測腳本見 ADR-0079；數字由主對話量完寫回 ADR-0003、0013）
   6-4-對到論文-加入文獻庫: backlog
   6-5-使用者確認-手填-不加入-取代: backlog
   6-6-定時清理: backlog

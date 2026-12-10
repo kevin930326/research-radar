@@ -123,6 +123,12 @@ BACKUP_DATABASE = JobSpec(
     retry_when_stalled=False,
 )
 
+# 辨認上傳的 PDF（Story 6.2、6.3、ADR-0013「傳到一半的檔案」第 4 點、ADR-0078）：api 收好一份、
+# 寫好紀錄（勾了聲明的另外搬好）之後排入 `identify_upload(upload_item_id)`；停在 `received` 太久的
+# 由 sweep 補排。`pdf` 佇列，一律帶 `PDF_LOCK`（同時只讀一份）。這一輪做到「讀前幾頁、存 DOI／
+# 標題／頁數」，狀態留在 `identifying`；拿 DOI 對論文是 Story 6.4，接在同一個工作後面。
+IDENTIFY_UPLOAD = JobSpec("identify_upload", Queue.PDF)
+
 JOBS: tuple[JobSpec, ...] = (
     SWEEP,
     WEEKLY_UPDATE,
@@ -133,6 +139,7 @@ JOBS: tuple[JobSpec, ...] = (
     POLL_BATCHES,
     RUN_DEMO_EXPORT,
     BACKUP_DATABASE,
+    IDENTIFY_UPLOAD,
 )
 
 
