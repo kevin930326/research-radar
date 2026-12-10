@@ -278,15 +278,105 @@ test.describe("back link: from another page of the site", () => {
 
   test("a double click goes back one page only, never past the list to the site before", async ({ page }) => {
     // 前一頁是站外（示範站，另一個來源），再從找論文點進論文頁：連按兩下只能回到找論文（審查 Opus 中 1、agy）。
+    // 兩下在同一段程式裡送出，一定都落在按鈕上（審查 Opus 複查中 3：分開送時第二下可能點到找論文同一位置的連結）。
+    const me = await holdWhoAmI(page);
     await page.goto(`${demo.baseURL}/papers`);
     await expect(page.locator("main h1")).toBeVisible();
     const { from } = await intoPaperFromSearch(page);
     await expect(back(page)).toBeVisible();
-    await back(page).dblclick();
+    await back(page).evaluate((button) => {
+      (button as HTMLElement).click();
+      (button as HTMLElement).click();
+    });
     await expect(page).toHaveURL(from);
     await expect(searchRows(page).first()).toBeVisible();
-    // 等兩個畫格，讓第二下如果送出了上一頁也已經走完，再確認還在找論文。
-    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(await me.backCalls()).toBe(1);
+  });
+
+  // 正式環境每次換頁都要先等一趟「我是誰」（/me）才畫新的頁面；本機的假後端立刻回，所以擋住它來模擬（審查 Opus 複查中 1、中 2）。
+  // 記下瀏覽器的上一頁被叫了幾次（存在 sessionStorage，換頁也還在）。
+  async function holdWhoAmI(page: Page) {
+    await page.addInitScript(() => {
+      const original = History.prototype.back;
+      History.prototype.back = function back(this: History) {
+        sessionStorage.setItem("back-calls", String(Number(sessionStorage.getItem("back-calls") ?? "0") + 1));
+        original.call(this);
+      };
+    });
+    let held: [Promise<void>, () => void] | null = null;
+    await page.route("**/api/v1/me", async (route: Route) => {
+      if (held !== null) await held[0];
+      await route.fallback();
+    });
+    return {
+      hold: () => {
+        held = gate();
+      },
+      release: () => held?.[1](),
+      backCalls: () => page.evaluate(() => Number(sessionStorage.getItem("back-calls") ?? "0")),
+    };
+  }
+
+  test("while the way back waits on who-am-I, the old page keeps the button in place and a second press does nothing", async ({ page }) => {
+    const me = await holdWhoAmI(page);
+    // 找論文是直接開的（序號 0）：目的地沒有「返回」，舊頁面也不能在等待期間先把那一列拿掉。
+    const { from } = await intoPaperFromSearch(page);
+    await expect(page.locator("[data-page='paper']")).toBeVisible();
+    const before = (await back(page).boundingBox())!;
+    me.hold();
+    await back(page).click();
+    await expect(page).toHaveURL(from);
+    await expect(page.locator("[data-page='paper']")).toBeVisible();
+    await expect(back(page)).toBeVisible();
+    expect((await back(page).boundingBox())!.y).toBeCloseTo(before.y, 0);
+    await back(page).click();
+    me.release();
+    await expect(searchRows(page).first()).toBeVisible();
+    await expect(page).toHaveURL(from);
+    expect(await me.backCalls()).toBe(1);
+  });
+
+  test("while the way back waits on who-am-I, pressing twice still goes back one page only", async ({ page }) => {
+    const me = await holdWhoAmI(page);
+    // 我的文獻庫（0）→ 論文頁（1）→ 資料日期進資料涵蓋範圍（2）：目的地論文頁也有「返回」，第二下不能再退到我的文獻庫。
+    await page.goto(`${member.baseURL}/library`);
+    const first = page.locator("[data-library-rows] > li").first();
+    await expect(first).toBeVisible();
+    await first.locator("h3").getByRole("link").click();
+    await expect(page.locator("[data-page='paper']")).toBeVisible();
+    const paperUrl = page.url();
+    await page.locator("[data-data-date-link]").click();
+    await expect(page).toHaveURL(`${member.baseURL}/coverage`);
+    await expect(page.locator("[data-page='coverage'][data-state='ready']")).toBeVisible();
+    me.hold();
+    await back(page).click();
+    await expect(page).toHaveURL(paperUrl);
+    await back(page).click();
+    me.release();
+    await expect(page.locator("[data-page='paper']")).toBeVisible();
+    await expect(page).toHaveURL(paperUrl);
+    expect(await me.backCalls()).toBe(1);
+  });
+
+  test("pressing back while a link from this page is still waiting comes back to this page, and the button works again after", async ({ page }) => {
+    // 論文頁點資料日期、/me 還沒回時按「返回」：回到同一筆紀錄；之後再按要照常退回找論文（審查 Opus 複查第二輪中 1）。
+    const me = await holdWhoAmI(page);
+    const { from, id } = await intoPaperFromSearch(page);
+    await expect(page.locator("[data-page='paper']")).toBeVisible();
+    me.hold();
+    await page.locator("[data-data-date-link]").click();
+    await expect(page).toHaveURL(`${member.baseURL}/coverage`);
+    await back(page).click();
+    await expect(page).toHaveURL(`${member.baseURL}/papers/${id}`);
+    me.release();
+    await expect(page.locator("[data-page='paper']")).toBeVisible();
+    await expect(back(page)).toBeVisible();
+    // 放行後論文頁本來就在畫面上，換頁做完之前按會被擋（這是對的）；所以重按到上一頁被叫第 2 次為止（審查 Opus 複查第三輪）。
+    // 擋法永遠不解除時一直是 1 次，會紅。
+    await expect(async () => {
+      await back(page).click();
+      expect(await me.backCalls()).toBe(2);
+    }).toPass();
     await expect(page).toHaveURL(from);
     await expect(searchRows(page).first()).toBeVisible();
   });

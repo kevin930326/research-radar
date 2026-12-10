@@ -1,5 +1,5 @@
-import { useCanGoBack, useLocation, useRouter } from "@tanstack/react-router";
-import { createContext, useContext, useEffect, useRef, type ReactNode } from "react";
+import { useCanGoBack, useRouter, useRouterState } from "@tanstack/react-router";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 // 「← 返回」（Kevin 2026-12-10 決定；EXPERIENCE.md「Interaction Primitives」的「返回」、畫面 8、9、17）：
@@ -23,23 +23,41 @@ import { useTranslation } from "react-i18next";
 // 可點範圍至少 44×44（ADR-0037）：寬度本來就超過 44；高度只往上補 16（透明的內距＋負外距抵掉），不往下補——
 // 下面的資料日期是連結，它的可點範圍已經往上加了 24（DataDateBar.tsx），往下補會疊在一起。
 // 箭頭是 aria-hidden 的圖示，按鈕的名稱只有「返回」兩個字。
-// 連按兩下（或按住 Enter）只退一頁：按下之後到位置換了之前，後面的按壓都不理（審查 Opus 中 1、agy：第二下會再退一頁，
-// 前一頁是站外時會離開網站）。
-// 前提（審查 Opus 低 6）：useCanGoBack 讀的位置在換頁「開始」時就換了，舊頁面會用新的序號多畫一次；現在三種頁面連出去的
-// 頁面都沒有要等很久的讀取，畫面上看不到。以後若從這三種頁面連到要讀很久的頁面（例如論文頁連到另一篇），讀取期間舊頁面
-// 會多出或少掉這一列（約 52px），那時要改讀換頁完成後的位置。
+// 換頁中途的寫法（審查 Opus 複查中 1、中 2）：路由套件在換頁「開始」就把位置換成目的地，成員版每次換頁都要先等一趟
+// 「我是誰」（/me）才畫新的頁面。如果舊頁面直接讀目前的位置，等待期間它會用目的地的序號：目的地序號是 0 時「返回」那一列
+// 消失、整頁往上跳約 52px，第二下點到下面的資料日期；連按兩下的擋法也會提早解除、退兩頁。所以每個頁面在「出現的那一刻」
+// 記住有沒有（那一刻的位置就是它自己的，包括目的地自己的載入中畫面），換頁進行中不跟著變，換頁完成才更新
+// （同一個元件換到另一筆紀錄時，例如論文頁換一篇）。
+// 連按兩下（或按住 Enter）只退一頁：按下之後到換頁做完之前，後面的按壓都不理
+// （審查 Opus 中 1、agy：第二下會再退一頁，前一頁是站外時會離開網站）。
 
-const BackAvailable = createContext(false);
+type BackState = { live: boolean; idle: boolean; settled: string };
 
-/** 算一次「站內有沒有上一頁」，給底下的頁面用（只放在路由的外框裡）。 */
+const BackAvailable = createContext<BackState | null>(null);
+
+/** 算一次「站內有沒有上一頁」與換頁狀態，給底下的頁面用（只放在路由的外框裡）。 */
 export function BackProvider({ children }: { children: ReactNode }) {
-  const canGoBack = useCanGoBack();
-  return <BackAvailable.Provider value={canGoBack}>{children}</BackAvailable.Provider>;
+  const live = useCanGoBack();
+  const idle = useRouterState({ select: (state) => state.status === "idle" });
+  // 已完成的那一筆（網址＋序號）；換頁完成才換。
+  const settled = useRouterState({
+    select: (state) => {
+      const location = state.resolvedLocation ?? state.location;
+      return `${location.href}#${String(location.state.__TSR_index)}`;
+    },
+  });
+  const value = useMemo(() => ({ live, idle, settled }), [live, idle, settled]);
+  return <BackAvailable.Provider value={value}>{children}</BackAvailable.Provider>;
 }
 
-/** 這一頁有沒有「返回」（沒有 BackProvider 時是 false）。 */
+/** 這一頁有沒有「返回」（沒有 BackProvider 時是 false）。出現時記住，換頁進行中不變、換頁完成才更新。 */
 export function useBackShown(): boolean {
-  return useContext(BackAvailable);
+  const back = useContext(BackAvailable);
+  const live = back?.live ?? false;
+  const idle = back?.idle ?? true;
+  const [kept, setKept] = useState(live);
+  if (idle && kept !== live) setKept(live);
+  return idle ? live : kept;
 }
 
 /** 「← 返回」那一列：站內有上一頁才畫。 */
@@ -50,12 +68,15 @@ export function BackButton() {
 function BackRow() {
   const router = useRouter();
   const { t } = useTranslation("nav");
-  // 這一筆歷史紀錄（網址＋序號）；換了就表示上一頁走完了，可以再按。
-  const entry = useLocation({ select: (location) => `${location.href}#${String(location.state.__TSR_index)}` });
+  // 換頁做完（idle 變回 true，或已完成的那一筆換了）就可以再按。只看「已完成的那一筆」不夠：在這一頁點了站內連結、
+  // 還在等的時候按「返回」，會回到同一筆紀錄，那一筆沒變、按鈕就永遠沒反應（審查 Opus 複查第二輪中 1）。
+  const back = useContext(BackAvailable);
+  const idle = back?.idle ?? true;
+  const settled = back?.settled;
   const sent = useRef(false);
   useEffect(() => {
-    sent.current = false;
-  }, [entry]);
+    if (idle) sent.current = false;
+  }, [idle, settled]);
   return (
     <div data-back-row className="-mt-2 mb-6 flex">
       <button
