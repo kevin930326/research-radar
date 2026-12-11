@@ -676,6 +676,11 @@ function atRightEnd(element: HTMLElement): boolean {
   return element.scrollWidth - element.clientWidth - element.scrollLeft <= 1;
 }
 
+/** 程式捲完（或量完）時框的寬與捲動位置：晚一個畫面才到的 scroll 事件拿來比，分出是不是程式自己那一下（確認審查 D1）。 */
+function placeOf(element: HTMLElement): { width: number; left: number } {
+  return { width: element.clientWidth, left: element.scrollLeft };
+}
+
 /**
  * 展開各期刊（設計稿 journalsTable()）：每本選的期刊一列（縮寫與全名），每一年一格。占比時兩行（上面占比、下面篇數連結），
  * 原始篇數一行篇數連結；那本期刊那一年有論文但這個主題 0 篇寫暗一階的「0」，那一年沒有論文寫「–」；
@@ -725,26 +730,28 @@ function JournalsTable({
   // 主題交集的桌機：框現在停在最右嗎（差 ≤1px；放得下時沒得捲，也算在最右）。讀者捲動（滑鼠、鍵盤、焦點捲動）時更新；
   // 框的寬度變了（改視窗大小）時，改之前停在最右就留在最右（看得到當年度），讀者自己捲離最右的不動（審查 C1：用拖的改窄，
   // 寬度一格一格變，只在「放得下 → 放不下」那一刻捲的話，之後每一格都停在原位、右邊越切越多）。
-  // 捲動事件要到下一個畫面才送出：程式自己捲到最右（measure）之後，下一個畫面框的寬可能已經又變了（拖視窗時每個畫面都是新的寬），
-  // 那時用新的寬算會以為「離開最右」，之後就不跟了、右邊越切越多（確認審查 D1）。所以 measure 記下量的那時框的寬（measured），
-  // scroll 事件看到框的寬和記下的不同（ResizeObserver 還沒跑到）就不更新 atEnd，等 ResizeObserver 照改寬之前的 atEnd 處理。
+  // 捲動事件要到下一個畫面才送出：程式自己捲到最右之後，下一個畫面框的寬可能已經又變了（拖視窗時每個畫面都是新的寬），
+  // 那時用新的寬算會以為「離開最右」，之後就不跟了、右邊越切越多（確認審查 D1）。所以程式每次捲完（與量完）記下那時框的寬與
+  // 捲動位置（placed）：scroll 事件到的時候框的寬和記下的不同、位置卻和記下的一樣，是程式自己那一下的事件（讀者沒動），
+  // 不更新 atEnd，等 ResizeObserver 照改寬之前的 atEnd 處理。位置不一樣就是讀者捲過（或改寬時瀏覽器把位置夾到最右），照常更新：
+  // 讀者捲完馬上改視窗大小，事件晚到時寬已經變了，也要算讀者捲走（fix1 那一條測試就是這樣）。
   // 不用「自己捲時記一個旗標、跳過下一個 scroll 事件」：已經在最右時再捲不會有 scroll 事件，旗標會留著、吃掉讀者下一次捲動。
-  // 留下的邊界：讀者在框的寬剛變的那一個畫面裡捲動，那一次不算（人手拖視窗和捲動是分開的動作）。
   const atEnd = useRef(true);
+  const placed = useRef({ width: -1, left: -1 });
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (element === null) return undefined;
     const follow = swipe && !phone;
-    let measured = element.clientWidth;
     const measure = () => {
-      measured = element.clientWidth;
-      setOverflow(need > measured);
+      setOverflow(need > element.clientWidth);
       if (!follow) return;
       if (atEnd.current) element.scrollLeft = element.scrollWidth;
       atEnd.current = atRightEnd(element);
+      placed.current = placeOf(element);
     };
     const onScroll = () => {
-      if (element.clientWidth !== measured) return;
+      const mark = placed.current;
+      if (element.clientWidth !== mark.width && element.scrollLeft === mark.left) return;
       atEnd.current = atRightEnd(element);
     };
     measure();
@@ -765,6 +772,7 @@ function JournalsTable({
     if (element === null) return;
     element.scrollLeft = element.scrollWidth;
     atEnd.current = true;
+    placed.current = placeOf(element);
   }, [phone, swipe, key]);
   // 主題交集的桌機從放得下變成放不下（例如把視窗改窄）的那一刻，也捲到最右（審查 T2）。改寬度時的「留在最右」（atEnd）
   // 在重畫之前就捲了，但變成放不下之後第一個年份欄才多 SWIPE_FIRST_YEAR_ROOM，要在重畫後再捲一次。放得下時一定算在最右，
@@ -774,6 +782,7 @@ function JournalsTable({
     if (element === null || !overflow || !swipe || phone) return;
     element.scrollLeft = element.scrollWidth;
     atEnd.current = true;
+    placed.current = placeOf(element);
   }, [overflow, swipe, phone]);
   if (rows === null) return null;
   // 桌機的框真的要滑時才能聚焦（Tab 停一下、左右鍵捲；axe scrollable-region-focusable、WCAG 2.1.1）。
