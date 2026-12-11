@@ -752,7 +752,14 @@ function JournalsTable({
       {swipe ? (
         <>
           <p className="mb-[8px] text-s12 leading-160 text-text-tertiary">{t("trend.table.swipe")}</p>
-          <div ref={scrollRef} data-trend-scroll className="overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          {/* 桌機（主題交集）：firefox 會把能捲動的框放進 Tab 順序，夾在「展開各期刊」和第一個篇數連結中間；裡面的連結本來就能
+              用 Tab 走到、走到時框會自己捲過去，所以框本身不進 Tab 順序。手機照 PR 1 不動。 */}
+          <div
+            ref={scrollRef}
+            data-trend-scroll
+            tabIndex={phone ? undefined : -1}
+            className="overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          >
             {table}
           </div>
         </>
