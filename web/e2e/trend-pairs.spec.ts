@@ -408,8 +408,9 @@ test("topic_empty_year in the fixture: with MISQ only, the readout's third line 
 for (const mode of ["count", "pooled"] as const) {
   test(`by journal on the pair tab (${mode}): one journal picked, every readout year = the journal row = the zoomed table; cells from trendSeries of that journal; 0 is not a link`, async ({ page, apiMock }) => {
     const journal = "misq";
-    // trend-cube.json 的 misq 每一年都有論文：拿掉它 2019 年的列，「那一年沒有論文」那一格才驗得到（tests4 U2）。
-    const body = { ...TREND_CUBE_FIXTURE, rows: TREND_CUBE_FIXTURE.rows.filter((row) => !(row.journal === journal && row.year === 2019)) } as CubeResponse;
+    // trend-cube.json 的 misq 每一年都有論文：拿掉它 2017 年的列，「那一年沒有論文」那一格才驗得到（tests4 U2）。
+    // 不拿 2019：那是這個組合唯一一個 topic_empty_year 的年，讀數第三行要留著驗。
+    const body = { ...TREND_CUBE_FIXTURE, rows: TREND_CUBE_FIXTURE.rows.filter((row) => !(row.journal === journal && row.year === 2017)) } as CubeResponse;
     apiMock.cubeBody = body;
     const view = pairView(body, [journal]);
     // 第一名（misq 那一份）：有「有論文、這個組合 0 篇」的年。
@@ -425,6 +426,7 @@ for (const mode of ["count", "pooled"] as const) {
     // 下面兩個分支都真的跑得到：這一本有「那一年沒有論文」與「有論文、這個組合 0 篇」的年（tests4 U2）。
     expect(series.points.some((point) => point.total === 0)).toBe(true);
     expect(series.points.some((point) => point.total > 0 && point.count === 0)).toBe(true);
+    expect(view.shares.some((year) => year.sides.some((side) => side.reason === "topic_empty_year"))).toBe(true);
     cells.forEach((cell, index) => {
       const point = series.points[index]!;
       const year = view.model.years.years[index]!;
