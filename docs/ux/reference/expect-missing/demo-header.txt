@@ -1,0 +1,16 @@
+# 示範站其他頁面的導覽列（EXPERIENCE「導覽」的「示範站其他頁面」；設計稿 papers-demo.html 的頁首）：設計稿上有、還不做的連結。
+# 給 design-compare.mjs 的 --expect-missing 用，配 --within header：示範站自己沒有設計稿的頁面（趨勢頁、資料涵蓋範圍）比頁首時用
+# （例：--ref ../docs/ux/reference/screens/papers-demo.html --within header --url <示範站>/trend）。內文另外和那一頁的設計稿比。
+# 品牌、範圍標示「示範站」、「論文」（Story 3.14）、「趨勢」（Story 9.6，2026-12-12 epic-9e）做好了。
+# 下面這幾個的目的地還沒做（AR-67），各自做好時接上；papers-demo.txt 開頭的導覽列那一組和這裡相同，改一邊要跟著改另一邊。
+# 一行一段，要和整段文字完全相同（空白不算）。
+
+# 「關係排行表」：Epic 10（Story 10.8 接上示範站 preview/ 導覽列的「關係排行表」，AR-67）
+關係排行表
+# 「展示問答」「架構與評估」：Epic 13（Story 13.3 做畫面，示範站 preview/ 導覽列接上，AR-67）
+展示問答
+架構與評估
+# 「成員登入」：要連到成員版的網址（ADR-0007、0010：兩站互連的網址是建置變數），示範站的建置還沒有這個設定。
+# AR-67 的表沒有這一項；epics.md 只有 Epic 13 的 Story 13.4（示範站首頁的鎖定導覽列）寫到它，示範站其他頁面由哪個 Story 接上
+# 沒寫（DemoHeader.tsx 的註解列給 Kevin）。先記 Epic 13。
+成員登入
