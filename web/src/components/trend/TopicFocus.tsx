@@ -643,10 +643,26 @@ function DetailTable({ view, subject }: { view: TrendView; subject: FocusSubject
 }
 
 /**
+ * 展開各期刊左右滑時的欄寬（版面像素，不是字級；DESIGN.md 的尺度沒有這幾個值）。期刊欄 108、當年度那一欄 64：設計稿手機的寬度，
+ * 手機與桌機一樣（固定的期刊欄寬也是捲動留白 `scroll-pl-[108px]`）。
+ */
+const SWIPE_JOURNAL_COLUMN = 108;
+const SWIPE_CURRENT_COLUMN = 64;
+/** 手機的年份欄：設計稿手機的 58（扣掉右內距 8 還有 50，44 寬的篇數連結和隔壁隔 6）。 */
+const SWIPE_YEAR_COLUMN_PHONE = 58;
+/**
+ * 主題交集桌機的年份欄（epic-9d 決定 8 D，Kevin 2026-12-12）：右欄 1280 寬以上是 704，108＋10×53＋64＝702 放得下、不用滑。
+ * 53 是放得下 704 的最大整數（54 要 712）；扣掉右內距 8 還有 45，44 寬的篇數連結和隔壁隔 9，不重疊（ADR-0037）。
+ * 1232～1279（右欄 656）與 1231 以下照樣放不下、左右滑。
+ */
+const SWIPE_YEAR_COLUMN_DESKTOP = 53;
+
+/**
  * 展開各期刊（設計稿 journalsTable()）：每本選的期刊一列（縮寫與全名），每一年一格。占比時兩行（上面占比、下面篇數連結），
  * 原始篇數一行篇數連結；那本期刊那一年有論文但這個主題 0 篇寫暗一階的「0」，那一年沒有論文寫「–」；
  * 有摘要不到一半的格子前面一個空心小圈（次要文字色）。手機（與主題交集的桌機，`swipe`）：期刊固定在左邊、年份欄固定寬、
- * 左右滑；手機一打開捲到最右邊，主題交集的桌機停在最左。
+ * 左右滑；一打開捲到最右邊（看得到當年度；主題交集的桌機也是，epic-9d 決定 8 D）。主題交集的桌機年份欄比手機窄
+ * （SWIPE_YEAR_COLUMN_DESKTOP），1280 寬以上放得下、不用滑。
  * 桌機的左右滑只在真的放不下時才有：「左右滑看其他年份」、捲軸、框本身可以用鍵盤聚焦（Tab 停一下、左右鍵捲；
  * 名稱同表格）；放得下時都沒有（審查 Q3）。手機照 PR 1：一定有那一行字、不顯示捲軸、框不另外聚焦。
  * 捲動留白左邊等於期刊欄寬：用 Tab 走到左邊的格子時，瀏覽器把它捲到期刊欄右邊，不會被固定的期刊欄蓋住（審查 Q4）。
@@ -670,6 +686,7 @@ function JournalsTable({
   const wide = useWide();
   const years = model.years.years;
   const { current } = lastIndexes(view);
+  const yearColumn = phone ? SWIPE_YEAR_COLUMN_PHONE : SWIPE_YEAR_COLUMN_DESKTOP;
   // 讀數換年份時不重算（審查 P16）。選的期刊、對象的主題每次重畫是新的陣列，用接起來的字當依據。
   const picked = view.journals.join(",");
   const key = subject.key;
@@ -695,20 +712,21 @@ function JournalsTable({
     if (element.firstElementChild !== null) observer.observe(element.firstElementChild);
     return () => observer.disconnect();
   }, [swipe, key]);
-  // 手機一打開（換主題或組合、換成左右滑的版面）時捲到最右邊；之後重畫（例如讀數換年份）不動（審查 P6）。
-  // 主題交集的桌機停在最左（設計稿桌機沒有捲動；捲到最右時固定的期刊欄蓋住捲出去的格子。fix5 決定選項二）。
+  // 一打開（換主題或組合、換成左右滑的版面）時捲到最右邊（看得到當年度）；之後重畫（例如讀數換年份）不動（審查 P6）。
+  // 主題交集的桌機也是（epic-9d 決定 8 D；原本停在最左）。捲出去的格子在固定的期刊欄下面：期刊欄有底色、疊在上面（z-[2]），
+  // 點不到；用 Tab 走到那裡時，捲動留白（期刊欄寬）讓瀏覽器把它捲到期刊欄右邊（審查 Q4）。放得下時沒有可以捲的，停在 0。
   useLayoutEffect(() => {
     const element = scrollRef.current;
-    if (element !== null) element.scrollLeft = phone ? element.scrollWidth : 0;
+    if (element !== null) element.scrollLeft = element.scrollWidth;
   }, [phone, swipe, key]);
   if (rows === null) return null;
   const anyLow = rows.some((row) => row.coverage.cells.some((cell) => cell.low));
   const grid: CSSProperties = {
     // 900–1199（審查 P13）：期刊欄 160（全名照樣一行、太長截斷）、當年度那一欄 1.2 倍寬，「100.0」加小圈與「到 11/12」
     // 不壓到隔壁、不超出表格；1200 以上照設計稿。
-    // 左右滑：設計稿手機的 108／58／64（年份欄 58 扣掉右內距 8 還有 50，44 寬的篇數連結和隔壁隔 6）。
+    // 左右滑：期刊欄 108、年份欄（手機 58、主題交集的桌機 53）、當年度那一欄 64（常數的註解）。
     gridTemplateColumns: swipe
-      ? `108px ${years.length > 1 ? `repeat(${years.length - 1}, 58px) ` : ""}64px`
+      ? `${SWIPE_JOURNAL_COLUMN}px ${years.length > 1 ? `repeat(${years.length - 1}, ${yearColumn}px) ` : ""}${SWIPE_CURRENT_COLUMN}px`
       : wide
         ? `300px repeat(${years.length}, minmax(0, 1fr))`
         : `160px ${years.length > 1 ? `repeat(${years.length - 1}, minmax(0, 1fr)) ` : ""}minmax(0, 1.2fr)`,
@@ -716,16 +734,29 @@ function JournalsTable({
   const gap = swipe ? "" : "gap-x-[8px]";
   // 桌機的框真的要滑時才能聚焦（Tab 停一下、左右鍵捲；axe scrollable-region-focusable、WCAG 2.1.1）。
   const focusable = swipe && !phone && overflow;
-  // 框本身聚焦時左右鍵一次捲一個年份欄（58）、Home／End 捲到頭尾：WebKit 不會用方向鍵捲聚焦的框（fix6 實測），自己捲，
+  // 框本身聚焦時左右鍵一次捲一個年份欄（yearColumn）、Home／End 捲到頭尾：WebKit 不會用方向鍵捲聚焦的框（fix6 實測），自己捲，
   // 三種引擎一樣。焦點在框裡的連結上、或按著修飾鍵時不處理。
   const onScrollKey = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.target !== event.currentTarget || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
     const element = event.currentTarget;
     const left =
-      event.key === "ArrowRight" ? element.scrollLeft + 58 : event.key === "ArrowLeft" ? element.scrollLeft - 58 : event.key === "Home" ? 0 : event.key === "End" ? element.scrollWidth : null;
+      event.key === "ArrowRight" ? element.scrollLeft + yearColumn : event.key === "ArrowLeft" ? element.scrollLeft - yearColumn : event.key === "Home" ? 0 : event.key === "End" ? element.scrollWidth : null;
     if (left === null) return;
     event.preventDefault();
     element.scrollLeft = left;
+  };
+  // 用鍵盤走到框裡的篇數連結時，整個連結（含焦點框）捲到固定的期刊欄右邊、框的右緣左邊。捲動留白只管整個被蓋住的：
+  // 一半被蓋住的格子瀏覽器當成看得到、不捲（打開捲到最右之後，左邊那一格常常這樣；epic-9e 在 chromium 實測）。
+  // 只管鍵盤（:focus-visible）：滑鼠按下去就捲的話，放開時指標下面換了別的東西，點不到。
+  const onCellFocus = (event: FocusEvent<HTMLDivElement>) => {
+    const element = event.currentTarget;
+    const target = event.target;
+    if (target === element || !target.matches(":focus-visible")) return;
+    const frame = element.getBoundingClientRect();
+    const box = target.getBoundingClientRect();
+    const hidden = frame.left + SWIPE_JOURNAL_COLUMN - box.left;
+    if (hidden > 0) element.scrollLeft -= hidden;
+    else if (box.right > frame.left + element.clientWidth) element.scrollLeft += box.right - frame.left - element.clientWidth;
   };
   const stick = swipe ? "sticky left-[0px] z-[2] self-stretch border-r border-hairline bg-background" : "";
   const pad = swipe ? "pr-[8px]" : "";
@@ -783,7 +814,7 @@ function JournalsTable({
         <>
           {phone || overflow ? <p className="mb-[8px] text-s12 leading-160 text-text-tertiary">{t("trend.table.swipe")}</p> : null}
           {/* 桌機要滑時：框可以聚焦（名稱同表格：標題與「展開各期刊」）、顯示捲軸。手機照 PR 1（捲軸藏起來、框不另外聚焦）。
-              捲動留白左邊 108 是期刊欄寬（gridTemplateColumns 的第一欄）。 */}
+              捲動留白左邊 108 是期刊欄寬（SWIPE_JOURNAL_COLUMN，gridTemplateColumns 的第一欄；Tailwind 的類別要寫死）。 */}
           <div
             ref={scrollRef}
             data-trend-scroll
@@ -791,6 +822,7 @@ function JournalsTable({
             role={focusable ? "region" : undefined}
             aria-labelledby={focusable ? labelledBy : undefined}
             onKeyDown={focusable ? onScrollKey : undefined}
+            onFocus={onCellFocus}
             className={`overflow-x-auto scroll-pl-[108px] ${phone ? "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : ""}`}
           >
             {table}
