@@ -130,8 +130,9 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
         />
         <div className="mt-[36px] split:mt-[48px]">
           {shown === "error" ? (
-            // 設計稿的訊息條在這一塊裡再往下 48px（手機也是）；ErrorBar 手機是 36，補 12。
-            <div className="mt-[12px] split:mt-[0px]">
+            // 設計稿的訊息條離篩選列 48px（手機也是：這一塊的 36 和訊息條的 48 上下外距合併成 48）。ErrorBar 手機是 36，
+            // 這一層和外面那一塊、ErrorBar 的上外距一樣會合併（取最大的那個），所以手機這一層直接寫 48。
+            <div className="mt-[48px] split:mt-[0px]">
               <ErrorBar message={tc("states.loadFailed.message")} action={tc("states.loadFailed.action")} onRetry={onRetry} />
             </div>
           ) : noJournals ? (

@@ -68,11 +68,17 @@ function SortLine({ view }: { view: TrendView }) {
     earlierFrom: earlier.years[0],
     earlierTo: earlier.years[earlier.years.length - 1],
   };
+  // 說明圖示和句子的最後一個字綁在一起，不會單獨掉到下一行（例：500px 寬的原始篇數，句子剛好排滿一行）。
+  const chars = Array.from(view.count ? t("trend.overview.sortCount", years) : t("trend.overview.sortShare", years));
+  const last = chars.pop() ?? "";
   return (
     <p className="mt-[6px] text-s13 leading-170 tracking-002 text-text-secondary">
-      {view.count ? t("trend.overview.sortCount", years) : t("trend.overview.sortShare", years)}
-      <span className="-mt-[4px] -mb-[2px] ml-[6px] inline-flex align-middle">
-        <GrowthTip view={view} />
+      {chars.join("")}
+      <span className="whitespace-nowrap">
+        {last}
+        <span className="-mt-[4px] -mb-[2px] ml-[6px] inline-flex align-middle">
+          <GrowthTip view={view} />
+        </span>
       </span>
     </p>
   );
