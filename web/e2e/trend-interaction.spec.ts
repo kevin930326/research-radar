@@ -1,6 +1,6 @@
 // 趨勢頁「主題趨勢」（Story 9.3、9.4）的互動：只用鍵盤走一遍、主圖換年份（鍵盤、滑鼠、手機點與拖）、篇數連結的落點、
 // 常駐底線、可點範圍、網址（返回、重新整理、亂寫的值）、各寬度沒有橫向捲軸與小圖的欄數、導覽列入口、各狀態的 axe、
-// 示範站沒有這一頁（epic-9d TASK「新增的測試」第 3～5、7～10 點）。
+// 示範站的 /trend 改成趨勢頁、測試在 demo-trend.spec.ts（epic-9d TASK「新增的測試」第 3～5、7～10 點；示範站是 Story 9.6、epic-9e）。
 // WebKit 預設 Tab 不走連結，用 Alt+Tab（同 a11y-floor.spec.ts、site-wide-1210.spec.ts）。
 import AxeBuilder from "@axe-core/playwright";
 import type { Locator, Page } from "@playwright/test";
@@ -14,7 +14,6 @@ import {
   AIS_JOURNALS,
   ALL_JOURNALS,
   AXE_TAGS,
-  DEMO,
   DESKTOP,
   FOCUS,
   MEMBER,
@@ -635,12 +634,6 @@ test("nav: the phone menu has the trend link; it goes to /trend and is marked as
   await trendReady(page);
   await open.click();
   await expect(dialog.getByRole("link", { name: tr("nav.links.trend", {}, "nav"), exact: true })).toHaveAttribute("aria-current", "page");
-});
-
-test("demo site: /trend is the not-found page (Story 9.6 adds it later)", async ({ page }) => {
-  await page.goto(`${DEMO.baseURL}/trend`);
-  await expect(page.getByText(tr("states.notFound.message", {}, "common"), { exact: true }).first()).toBeVisible();
-  await expect(page.locator("[data-page='trend']")).toHaveCount(0);
 });
 
 // ── axe（TASK 第 10 點） ─────────────────────────────────────────
