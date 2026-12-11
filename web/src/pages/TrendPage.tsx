@@ -29,7 +29,6 @@ import { focusTopic, journalParam, selectedJournals, type TrendSearch } from "./
 export interface TrendData {
   rows: readonly CubeRow[];
   params: TrendParams;
-  names: DisplayNames;
   snapshot: SnapshotRef;
 }
 
@@ -38,6 +37,8 @@ export interface TrendPageProps {
   /** 資料日期列用的快照（還不知道時是 null：整列不顯示）。 */
   snapshot: SnapshotRef | null;
   data: TrendData | null;
+  /** 主題、期刊的名稱（和計數方塊分開讀：計數方塊還沒到或沒讀成功時，篩選列照樣寫「全部 14 本期刊」）。 */
+  names: DisplayNames | null;
   params: TrendSearch;
   /** 換看的狀態（路由換掉網址，不多一筆瀏覽紀錄）。 */
   onUpdate: (next: TrendSearch) => void;
@@ -54,20 +55,20 @@ function monthDay(date: string): string {
   return `${Number(month)}/${Number(day)}`;
 }
 
-export function TrendPage({ state, snapshot, data, params, onUpdate, link, stateLink, onRetry }: TrendPageProps) {
+export function TrendPage({ state, snapshot, data, names, params, onUpdate, link, stateLink, onRetry }: TrendPageProps) {
   const { t } = useTranslation("trend");
   const { t: tc } = useTranslation("common");
   const phone = usePhone();
   const tabId = useId();
-  const allJournals = data?.names.journals ?? [];
+  const allJournals = names?.journals ?? [];
   const known = allJournals.map((journal) => journal.key);
   const journals = selectedJournals(params, known);
-  const topics = FOCUS_TOPICS.filter((key) => data === null || data.names.topics.some((topic) => topic.key === key));
+  const topics = FOCUS_TOPICS.filter((key) => names === null || names.topics.some((topic) => topic.key === key));
   const count = params.mode === "count";
   const equal = params.weight === "equal" && !count;
   const focus = focusTopic(params, topics);
   const model =
-    state === "ready" && data !== null && journals.length > 0
+    state === "ready" && data !== null && names !== null && journals.length > 0
       ? trendModel({ rows: data.rows, params: data.params, asOf: data.snapshot.as_of, journals, topics, weight: params.weight === "equal" ? "journal_equal" : "pooled" })
       : null;
   // 計數壞掉（stats 丟 RangeError）：整頁當成「沒有載入成功」。
@@ -76,11 +77,11 @@ export function TrendPage({ state, snapshot, data, params, onUpdate, link, state
   const table = focus === null ? params.view === "table" : params.topic_view === "table";
   const update = (change: Partial<TrendSearch>) => onUpdate({ ...params, ...change });
   const view: TrendView | null =
-    model === null || data === null
+    model === null || data === null || names === null
       ? null
       : {
           model,
-          topicName: (key) => data.names.topics.find((topic) => topic.key === key)?.name ?? key,
+          topicName: (key) => names.topics.find((topic) => topic.key === key)?.name ?? key,
           journals,
           allJournals,
           count,
@@ -93,7 +94,14 @@ export function TrendPage({ state, snapshot, data, params, onUpdate, link, state
         };
   return (
     <div data-page="trend" data-state={shown} className="text-s14 leading-normal tracking-0 text-text-primary">
-      <DataDateBar snapshot={snapshot} />
+      {snapshot === null ? (
+        // 還不知道資料日期（載入中、沒有載入成功）：留一行同高的空白，讀到之後下面的內容不會往下跳（設計稿這兩個狀態都有這一列）。
+        <div aria-hidden="true" className="font-mono text-s12 leading-normal">
+          {" "}
+        </div>
+      ) : (
+        <DataDateBar snapshot={snapshot} />
+      )}
       <h1 className="mt-[14px] font-title-zh text-page-title-zh text-balance text-text-primary split:mt-[18px]">{t("trend.page.title")}</h1>
       <div role="tablist" className="mt-[28px] flex gap-x-[24px] border-b border-hairline split:mt-[36px] split:gap-x-[40px]">
         <button
@@ -142,7 +150,7 @@ export function TrendPage({ state, snapshot, data, params, onUpdate, link, state
             />
           )}
         </div>
-        {view !== null && data !== null && !noJournals ? <TrendNotes view={view} topicCount={data.names.topics.length} /> : null}
+        {view !== null && names !== null && !noJournals ? <TrendNotes view={view} topicCount={names.topics.length} /> : null}
       </div>
     </div>
   );

@@ -288,6 +288,7 @@
     "trend:trend.growth.notAveraged": "{{years}} 年沒有論文，不算進平均",
     "trend:trend.growth.unit": "百分點",
     "trend:trend.card.zoom": "{{topic}}，放大看",
+    "trend:trend.card.zoomHint": "，放大看",
     "trend:trend.card.papers": "{{count}} 篇",
     "trend:trend.card.chartShare": "{{topic}} 逐年占比",
     "trend:trend.card.chartCount": "{{topic}} 逐年篇數",

@@ -6,6 +6,7 @@ import { journalAbbreviation } from "../../pages/CoveragePage";
 import { AIS_CORE_JOURNALS } from "../../pages/search-filters";
 import { Caret, FilterOption } from "../search/parts";
 import { SegButton, Separator, TipParagraph, TrendTip } from "./trend-ui";
+import { MISSING } from "./trend-view";
 
 // 趨勢頁的篩選列（EXPERIENCE 畫面 5「篩選列」；設計稿 trend.html 的 .fbar）。
 // 桌機一排：期刊按鈕｜占比、原始篇數｜全部論文一起算、各期刊平均＋說明圖示｜靠右 圖、表格。
@@ -151,8 +152,11 @@ function JournalMenu({ values, actions, anchor }: { values: FilterValues; action
   const selected = values.journals;
   const ais = isAis(selected, all);
   const aisCount = AIS_CORE_JOURNALS.filter((key) => all.includes(key)).length;
-  const label =
-    selected.length === total
+  // 還不知道有哪些期刊（名稱還沒讀到或沒讀成功）：本數寫「–」，選單先不能打開（算不出來的值不寫 0）。
+  const unknown = total === 0;
+  const label = unknown
+    ? t("trend.journal.all", { count: MISSING })
+    : selected.length === total
       ? t("trend.journal.all", { count: total })
       : ais
         ? t("trend.journal.ais", { count: aisCount })
@@ -160,7 +164,7 @@ function JournalMenu({ values, actions, anchor }: { values: FilterValues; action
   const toggle = (key: string) =>
     actions.setJournals(selected.includes(key) ? selected.filter((item) => item !== key) : all.filter((item) => item === key || selected.includes(item)));
   return (
-    <Menu label={label} filled={selected.length !== total} anchor={anchor} width={anchor === null ? 490 : 350}>
+    <Menu label={label} filled={!unknown && selected.length !== total} disabled={unknown} anchor={anchor} width={anchor === null ? 490 : 350}>
       {() => (
         <div className="py-2">
           <div className="mb-[4px] flex flex-wrap gap-[8px] border-b border-hairline px-4 pt-[4px] pb-[10px]">
@@ -212,12 +216,14 @@ function QuickChip({ on, onClick, children }: { on: boolean; onClick: () => void
 function Menu({
   label,
   filled,
+  disabled = false,
   anchor,
   width,
   children,
 }: {
   label: string;
   filled: boolean;
+  disabled?: boolean;
   anchor: RefObject<HTMLDivElement | null> | null;
   width: number;
   children: (close: () => void) => ReactNode;
@@ -226,7 +232,11 @@ function Menu({
   const labelId = useId();
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
-      <Popover.Trigger data-filter-chip className="group -my-[6px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px]">
+      <Popover.Trigger
+        data-filter-chip
+        disabled={disabled}
+        className="group -my-[6px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] disabled:cursor-default"
+      >
         <span
           className={`inline-flex h-8 items-center gap-2 rounded-full border px-[14px] text-s13 leading-normal tracking-004 whitespace-nowrap transition-[border-color,color,background-color] duration-200 ${
             filled

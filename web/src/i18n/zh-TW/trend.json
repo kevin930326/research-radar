@@ -44,6 +44,7 @@
     },
     "card": {
       "zoom": "{{topic}}，放大看",
+      "zoomHint": "，放大看",
       "papers": "{{count}} 篇",
       "chartShare": "{{topic}} 逐年占比",
       "chartCount": "{{topic}} 逐年篇數"

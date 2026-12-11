@@ -232,7 +232,10 @@ function Readout({ view, entry, index }: { view: TrendView; entry: TopicTrend; i
   } else {
     first = (
       <>
-        <span className={big}>{shareText(weighted.share)}</span>
+        {/* 外面多一層（設計稿 '<span>'+big+'</span>'）：大數字是行內字，高度和基線才和設計稿一樣。 */}
+        <span>
+          <span className={big}>{shareText(weighted.share)}</span>
+        </span>
         {equal && weighted.journalsAveraged !== null ? (
           <Mono className="text-s12 text-text-secondary">{t("trend.readout.journals", { count: weighted.journalsAveraged })}</Mono>
         ) : null}
@@ -362,8 +365,9 @@ function MainChart({
 /** 當年度的年份格：兩行「2026」「到 11/12」（桌機第二行接在右邊 10px、11px；手機在下一行）。 */
 function YearCell({ view, year, current }: { view: TrendView; year: number; current: boolean }) {
   const { t } = useTranslation("trend");
+  // 不多包一層（設計稿 partCell() 直接放在格子裡）。
   return (
-    <div>
+    <>
       <Mono className="text-s13 text-text-primary">{year}</Mono>
       {current ? (
         view.phone ? (
@@ -376,7 +380,7 @@ function YearCell({ view, year, current }: { view: TrendView; year: number; curr
           </span>
         )
       ) : null}
-    </div>
+    </>
   );
 }
 

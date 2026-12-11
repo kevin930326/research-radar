@@ -143,7 +143,6 @@ function SmallCard({
       <button
         type="button"
         data-zoom
-        aria-label={t("trend.card.zoom", { topic: name })}
         onClick={() => onZoom(entry.key)}
         className="peer block w-full cursor-pointer bg-transparent p-[0px] text-left"
       >
@@ -162,6 +161,8 @@ function SmallCard({
             <span className="pl-[5px] text-s12 text-text-tertiary">{t("trend.growth.unit")}</span>
           </span>
         </span>
+        {/* 按鈕的名稱用看得到的字（主題、成長），後面補「放大看」只給報讀器（axe label-content-name-mismatch）。 */}
+        <span className="sr-only">{t("trend.card.zoomHint")}</span>
       </button>
       <div className="mt-[4px] flex items-baseline gap-[8px] leading-normal">
         <Mono className="text-s12 text-text-tertiary">{year}</Mono>
