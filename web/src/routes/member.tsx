@@ -286,11 +286,12 @@ const trendRoute = createRoute({
             {children}
           </Link>
         )}
+        // 「重新整理」重讀沒讀到的；兩個都讀到了還是「沒有載入成功」（快照還沒發佈，或計數壞掉、stats 丟 RangeError）時重讀計數方塊
+        // （審查 P1：按了一定有作用）。
         onRetry={() => {
-          for (const query of [cube, names]) {
-            if (query.isError) void query.refetch({ cancelRefetch: false });
-          }
-          if (noSnapshot) void cube.refetch({ cancelRefetch: false });
+          const failed = [cube, names].filter((query) => query.isError);
+          for (const query of failed) void query.refetch({ cancelRefetch: false });
+          if (failed.length === 0) void cube.refetch({ cancelRefetch: false });
         }}
       />
     );

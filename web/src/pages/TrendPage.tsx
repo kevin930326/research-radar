@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { DataDateBar } from "../components/DataDateBar";
@@ -17,7 +17,7 @@ import { formatPercent } from "../stats/format";
 import { FOCUS_TOPICS } from "./focus-topics";
 import { TRACKING_START_YEAR, currentTaipeiYear } from "./search-filters";
 import { trendModel } from "./trend-model";
-import { focusTopic, journalParam, selectedJournals, type TrendSearch } from "./trend-params";
+import { canonicalTrendParams, focusTopic, journalParam, selectedJournals, type TrendSearch } from "./trend-params";
 
 // 趨勢頁（Story 9.3、9.4；EXPERIENCE 畫面 5、State Patterns「5. 趨勢」；設計稿 docs/ux/reference/screens/trend.html 第五版）。
 // 路由讀資料（計數方塊、顯示名稱），這裡只吃 props（routes/member.tsx；9.6 接示範站時同一個頁面）。
@@ -60,6 +60,8 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
   const { t: tc } = useTranslation("common");
   const phone = usePhone();
   const tabId = useId();
+  const panelId = useId();
+  const titleId = useId();
   const allJournals = names?.journals ?? [];
   const known = allJournals.map((journal) => journal.key);
   const journals = selectedJournals(params, known);
@@ -67,15 +69,28 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
   const count = params.mode === "count";
   const equal = params.weight === "equal" && !count;
   const focus = focusTopic(params, topics);
+  // 原始篇數時排序與成長一律用全部論文一起算（設計稿；審查 P8）：篩選列在原始篇數時沒有算法那一組，
+  // 看不到的 `weight=equal` 不能改變畫面。網址上的 `weight` 照樣留著，切回占比時還原。
   const model =
     state === "ready" && data !== null && names !== null && journals.length > 0
-      ? trendModel({ rows: data.rows, params: data.params, asOf: data.snapshot.as_of, journals, topics, weight: params.weight === "equal" ? "journal_equal" : "pooled" })
+      ? trendModel({ rows: data.rows, params: data.params, asOf: data.snapshot.as_of, journals, topics, weight: equal ? "journal_equal" : "pooled" })
       : null;
   // 計數壞掉（stats 丟 RangeError）：整頁當成「沒有載入成功」。
   const shown = state === "ready" && journals.length > 0 && model === null ? "error" : state;
   const noJournals = shown === "ready" && journals.length === 0;
   const table = focus === null ? params.view === "table" : params.topic_view === "table";
   const update = (change: Partial<TrendSearch>) => onUpdate({ ...params, ...change });
+  // 對過顯示名稱之後，網址上不認得的期刊與主題拿掉（審查 P5；換掉這一筆紀錄，不多一筆）。
+  const canonical = canonicalTrendParams(params, known, topics);
+  const stale = (Object.keys(canonical) as (keyof TrendSearch)[]).some((key) => canonical[key] !== params[key]);
+  const sent = useRef<string | null>(null);
+  useEffect(() => {
+    const wanted = JSON.stringify(canonical);
+    if (!stale || sent.current === wanted) return;
+    sent.current = wanted;
+    onUpdate(canonical);
+  });
+  useMoveFocus(focus, noJournals);
   const view: TrendView | null =
     model === null || data === null || names === null
       ? null
@@ -104,25 +119,32 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
       ) : (
         <DataDateBar snapshot={snapshot} />
       )}
-      <h1 className="mt-[14px] font-title-zh text-page-title-zh text-balance text-text-primary split:mt-[18px]">{t("trend.page.title")}</h1>
-      <div role="tablist" className="mt-[28px] flex gap-x-[24px] border-b border-hairline split:mt-[36px] split:gap-x-[40px]">
+      {/* tabIndex：按「選回全部」之後焦點移到這裡（useMoveFocus）。 */}
+      <h1 id={titleId} data-page-heading tabIndex={-1} className="mt-[14px] font-title-zh text-page-title-zh text-balance text-text-primary split:mt-[18px]">
+        {t("trend.page.title")}
+      </h1>
+      <div role="tablist" aria-labelledby={titleId} className="mt-[28px] flex gap-x-[24px] border-b border-hairline split:mt-[36px] split:gap-x-[40px]">
         {/* 分頁本身至少 44 高（ADR-0037）：字和金線（畫在裡面那一層）貼在下面，多出來的高度往上長（手機 38→44、桌機 42→44），負的上外距抵掉。 */}
         <button
           type="button"
           role="tab"
           id={tabId}
           aria-selected="true"
+          aria-controls={panelId}
           className="-mt-[6px] -mb-px flex min-h-tap-target cursor-default items-end bg-transparent p-[0px] font-title-zh text-section-title-zh text-s17 leading-normal tracking-004 text-text-primary split:-mt-[2px] split:text-s20 split:tracking-006"
         >
           <span className="block border-b border-accent-gold pb-[13px]">{t("trend.page.topicTab")}</span>
         </button>
       </div>
-      <div role="tabpanel" aria-labelledby={tabId}>
+      <div role="tabpanel" id={panelId} aria-labelledby={tabId}>
         <TrendFilters
           phone={phone}
           values={{ journals, allJournals, count, equal, table, showView: shown === "ready" && !noJournals }}
           actions={{
-            setJournals: (next) => update({ journal: journalParam(next, known) }),
+            // 還不知道有哪些期刊時不改（選單在這時候也打不開）。
+            setJournals: (next) => {
+              if (known.length > 0) update({ journal: journalParam(next, known) });
+            },
             setCount: (next) => update({ mode: next ? "count" : undefined }),
             setEqual: (next) => update({ weight: next ? "equal" : undefined }),
             setTable: (next) => update(focus === null ? { view: next ? "table" : undefined } : { topic_view: next ? "table" : undefined }),
@@ -162,6 +184,31 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
       </div>
     </div>
   );
+}
+
+/**
+ * 按了會讓自己不見的東西之後，焦點移到新畫面上一定在的地方（審查 P7；同找論文「焦點移到頁面標題」的做法）：
+ * 放大一個主題 → 主題標題；「← 六個主題」→ 原本那個主題的小圖按鈕（表格時是主題名稱）；「選回全部」→ 頁面標題「趨勢」。
+ * 只在焦點已經掉了（落在 body）時才移：頁面一打開、或焦點還在別的控制上（例如換主題的按鈕）時不動。
+ */
+function useMoveFocus(focus: string | null, noJournals: boolean) {
+  const previous = useRef({ focus, noJournals });
+  useEffect(() => {
+    const before = previous.current;
+    previous.current = { focus, noJournals };
+    const active = document.activeElement;
+    if (active !== null && active !== document.body) return;
+    let target: HTMLElement | null = null;
+    if (focus !== null && before.focus !== focus) {
+      target = document.querySelector<HTMLElement>("[data-trend-title]");
+    } else if (focus === null && before.focus !== null) {
+      const key = CSS.escape(before.focus);
+      target = document.querySelector<HTMLElement>(`[data-trend-card="${key}"] button[data-zoom], [data-trend-table="overview"] [data-topic="${key}"] button`);
+    } else if (!noJournals && before.noJournals) {
+      target = document.querySelector<HTMLElement>("h1[data-page-heading]");
+    }
+    target?.focus();
+  });
 }
 
 /**

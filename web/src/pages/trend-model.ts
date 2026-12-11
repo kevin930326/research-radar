@@ -15,7 +15,10 @@ export interface TrendInput {
   journals: readonly string[];
   /** 六個重點主題的代號（設定檔的順序：成長一樣時照這個順序）。 */
   topics: readonly string[];
-  /** 「全部論文一起算」或「各期刊平均」：占比的線與成長排序都用它（選原始篇數時排序不變，照占比的成長）。 */
+  /**
+   * 「全部論文一起算」或「各期刊平均」：占比的線與成長排序都用它。選原始篇數時頁面一律傳 `pooled`
+   * （排序照全部論文一起算的占比成長，設計稿；審查 P8）。
+   */
   weight: TrendMode;
 }
 
@@ -80,11 +83,13 @@ export function journalTrends(
   const { rows, params, asOf, journals } = input;
   try {
     const table = coverageTable(rows, params, journals, asOf);
-    return journals.map((journal, at) => ({
-      journal,
-      series: trendSeries(rows, params, [journal], asOf, { dim: "topic", key: topic }, "pooled"),
-      coverage: table.rows[at]!,
-    }));
+    // 用期刊代號配覆蓋率的列（不靠陣列位置；審查 P16）。配不到是計數方塊和期刊清單對不上，當成壞掉。
+    const byJournal = new Map(table.rows.map((row) => [row.journal, row]));
+    return [...new Set(journals)].map((journal) => {
+      const coverage = byJournal.get(journal);
+      if (coverage === undefined) throw new RangeError("coverage row missing for a picked journal");
+      return { journal, series: trendSeries(rows, params, [journal], asOf, { dim: "topic", key: topic }, "pooled"), coverage };
+    });
   } catch (error) {
     if (error instanceof RangeError) return null;
     throw error;
