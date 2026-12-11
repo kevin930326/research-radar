@@ -1405,15 +1405,19 @@ for (const [name, size] of [
       return best;
     });
     expect(at).toBeGreaterThan(0);
-    // 讀者往右滑到底，焦點在上一個連結；這時候要走到的連結在期刊欄底下或框外。
+    // 讀者往右滑了一點，焦點在上一個連結；要走到的連結還在框裡、但左邊一截被固定的期刊欄蓋住（框左緣右邊 20px，
+    // 瀏覽器自己看會當成「看得到」不捲）。
     const box = page.locator("[data-trend-scroll]");
     await links.nth(at - 1).focus();
-    await box.evaluate((element) => {
-      element.scrollLeft = element.scrollWidth;
+    await links.nth(at).evaluate((link) => {
+      const scroller = link.closest<HTMLElement>("[data-trend-scroll]")!;
+      scroller.scrollLeft += link.getBoundingClientRect().left - scroller.getBoundingClientRect().left - 20;
     });
     const covered = await links.nth(at).evaluate((link) => {
       const row = link.closest("[role=row]")!;
-      return link.getBoundingClientRect().left < row.querySelector("[role=rowheader]")!.getBoundingClientRect().right;
+      const left = link.getBoundingClientRect().left;
+      const scroller = link.closest("[data-trend-scroll]")!.getBoundingClientRect();
+      return left > scroller.left && left < row.querySelector("[role=rowheader]")!.getBoundingClientRect().right;
     });
     expect(covered).toBe(true);
     await tabNext(page, browserName, links.nth(at), "first link of the row");
