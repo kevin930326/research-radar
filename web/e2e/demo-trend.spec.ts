@@ -22,6 +22,7 @@ import {
   DEMO_JOURNALS,
   DEMO_MANIFEST,
   DEMO_NAMES,
+  DEMO_TAXONOMY,
   DEMO_TREND_URL,
   countRequests,
   demoTopicName,
@@ -171,12 +172,24 @@ async function listReady(page: Page): Promise<void> {
   await expect(page.locator("[data-result-count]")).toBeVisible();
 }
 
-/** 一個篇數連結的字（千分位拿掉）。 */
+/** 一個篇數連結的字（千分位拿掉）。字裡沒有數字（例如「–」或空的）時丟錯，不當成 0。 */
 function linkNumber(text: string): number {
   // 小圖的連結是「4 篇」：只取數字。
-  const value = Number((/[\d,]+/.exec(text)?.[0] ?? "").replace(/,/g, ""));
+  const found = /\d[\d,]*/.exec(text);
+  if (found === null) throw new Error(`not a count: ${text}`);
+  const value = Number(found[0].replace(/,/g, ""));
   if (!Number.isInteger(value)) throw new Error(`not a count: ${text}`);
   return value;
+}
+
+/** 示範站論文清單標題上的篇數：照「{{count}} 篇」的格式整段比，取出中間的數字（不是把所有數字黏起來）。 */
+const [COUNT_BEFORE, COUNT_AFTER] = tr("demo.papers.count", { count: "\u0000" }, "demo").split("\u0000") as [string, string];
+
+async function listTotal(page: Page): Promise<number> {
+  const text = ((await page.locator("[data-result-count]").textContent()) ?? "").trim();
+  const middle = text.startsWith(COUNT_BEFORE) && text.endsWith(COUNT_AFTER) ? text.slice(COUNT_BEFORE.length, text.length - COUNT_AFTER.length) : "";
+  expect(middle, `the list count "${text}" is written as the count text`).toMatch(/^\d{1,3}(,\d{3})*$/);
+  return Number(middle.replace(/,/g, ""));
 }
 
 interface Landing {
@@ -192,11 +205,13 @@ interface Landing {
 async function clickCount(page: Page, link: Locator, what: string): Promise<{ search: URLSearchParams; landing: Landing; number: number }> {
   const href = (await link.getAttribute("href"))!;
   const number = linkNumber((await link.textContent()) ?? "");
+  // 0 篇不是連結：點得到的篇數一定大於 0。
+  expect(number, `${what}: a count link is never 0`).toBeGreaterThan(0);
   expect(href.startsWith("/papers?") || href === "/papers", `${what}: ${href}`).toBe(true);
   await link.click();
   await expect(page).toHaveURL(`${DEMO.baseURL}${href}`);
   await listReady(page);
-  const total = linkNumber(((await page.locator("[data-result-count]").textContent()) ?? "").replace(/[^\d,]/g, ""));
+  const total = await listTotal(page);
   expect(total, `${what}: the list total equals the number clicked (${href})`).toBe(number);
   // 一次 50 篇（manifest 的 paper_list_page_size）；範例匯出沒有一格超過 50。
   await expect(listRows(page)).toHaveCount(Math.min(number, (DEMO_MANIFEST.client_config as { paper_list_page_size: number }).paper_list_page_size));
@@ -216,27 +231,36 @@ test("count links (example export): every count link on the zoomed raw-count tab
   for (const topic of ["erp", "e_commerce"]) {
     const query = `topic=${topic}&mode=count&topic_view=table&by_journal=true`;
     await openDemoTrend(page, query);
+    // 表裡的連結只連到示範站的論文清單（不會有成員版才有的 /search）。
+    await expect(page.locator("[data-page='trend'] a[href^='/search']")).toHaveCount(0);
     const links = page.locator("[data-page='trend'] a[href^='/papers']");
     const total = await links.count();
     expect(total, `${topic}: count links`).toBeGreaterThan(4);
     for (let at = 0; at < total; at += 1) {
       const link = links.nth(at);
-      const journalRow = await link.evaluate((element) => element.closest("[data-journal]")?.getAttribute("data-journal") ?? null);
-      const column = await link.evaluate((element) => {
+      // 這一格在哪：展開各期刊那一列的期刊、這一欄的欄名，以及這一格的年份（放大後的表格是那一列的列名，
+      // 展開各期刊是那一欄的欄名；寫「2026（到 M/D）」時取前四個字）。
+      const place = await link.evaluate((element) => {
         const cell = element.closest("[role=cell]");
         const row = cell?.closest("[role=row]");
         const table = row?.closest("[role=table]");
-        if (cell === null || cell === undefined || row === null || row === undefined || table === null || table === undefined) return null;
+        const journal = element.closest("[data-journal]")?.getAttribute("data-journal") ?? null;
+        if (cell === null || cell === undefined || row === null || row === undefined || table === null || table === undefined) return { journal, column: null, year: null };
         const index = [...row.querySelectorAll("[role=rowheader],[role=cell]")].indexOf(cell);
-        return table.querySelector("[role=row]")?.querySelectorAll("[role=columnheader]")[index]?.textContent?.trim() ?? null;
+        const column = table.querySelector("[role=row]")?.querySelectorAll("[role=columnheader]")[index]?.textContent?.trim() ?? null;
+        const yearText = journal !== null ? column : (row.querySelector("[role=rowheader]")?.textContent?.trim() ?? null);
+        return { journal, column, year: yearText === null ? null : yearText.slice(0, 4) };
       });
-      const what = `${topic} link ${at} (${journalRow ?? column})`;
+      const { journal: journalRow, column, year } = place;
+      const what = `${topic} link ${at} (${journalRow ?? column} ${year})`;
+      expect(year, `${what}: the cell's year`).toMatch(/^\d{4}$/);
       const { search, landing, number } = await clickCount(page, link, what);
       clicked += 1;
       // 期刊：全部期刊時不帶；展開各期刊那一列只帶那一本。
       expect(search.get("journal"), `${what}: journal`).toBe(journalRow);
-      // 那一年：from＝to。
-      expect(search.get("from"), `${what}: from`).toBe(search.get("to"));
+      // 那一年：from＝to＝這一格的年份（不是只比在年份範圍內：兩年篇數剛好一樣時連錯年也會過）。
+      expect(search.get("from"), `${what}: from`).toBe(year);
+      expect(search.get("to"), `${what}: to`).toBe(year);
       expect(DEMO_MODEL.years.years).toContain(Number(search.get("from")));
       // 主題：「全部論文」那一欄不帶主題，其他帶放大的那一個；一個主題沒有 topic_match。
       const allPapers = column === tr("detail.allPapers");
@@ -277,19 +301,22 @@ test("count links (example export): the card, the readout's two links and the ov
   await openDemoTrend(page, "topic=e_commerce&mode=count");
   await expectQuery(page.locator("[data-trend-readout] a").first(), { from: year, to: year, topic: "e_commerce" }, "readout topic");
   await expectQuery(page.locator("[data-trend-readout] a").last(), { from: year, to: year }, "readout total");
-  // 占比時讀數的兩個篇數。
+  // 占比時讀數的兩個篇數（這個主題的、全部論文的）。
   await openDemoTrend(page, "topic=erp");
+  await expect(page.locator("[data-trend-readout] a")).toHaveCount(2);
   await expectQuery(page.locator("[data-trend-readout] a").first(), { from: year, to: year, topic: "erp" }, "readout share: topic count");
+  await expectQuery(page.locator("[data-trend-readout] a").last(), { from: year, to: year }, "readout share: total");
   // 總覽表：主題的格子（原始篇數）與全部論文那一列，選了兩本期刊時帶期刊（照全部期刊的順序）。
   await openDemoTrend(page, "journal=misq,isr&mode=count&view=table");
   const overview = page.locator("[data-trend-table='overview']");
   const erp2024 = DEMO_MODEL.years.years.indexOf(2024);
   await expectQuery(overview.locator("[role=row][data-topic='erp'] [role=cell]").nth(erp2024).locator("a"), { journal: "misq,isr", from: "2024", to: "2024", topic: "erp" }, "overview topic cell");
   await expectQuery(overview.locator("[role=row]").last().locator("[role=cell]").nth(erp2024).locator("a"), { journal: "misq,isr", from: "2024", to: "2024" }, "overview total");
-  // 0 篇的格子都不是連結（整頁沒有字是 0 的連結）。
+  // 0 篇的格子都不是連結（整頁沒有字是「0」或「0 篇」的連結）。
+  const zeroTexts = ["0", tr("card.papers", { count: "0" })];
   for (const query of ["mode=count", "mode=count&view=table", "topic=supply_chain&mode=count&topic_view=table&by_journal=true", "topic=erp&topic_view=table"]) {
     await openDemoTrend(page, query);
-    const zeros = await page.locator("[data-page='trend'] a").evaluateAll((links) => links.filter((link) => (link.textContent ?? "").trim() === "0").length);
+    const zeros = await page.locator("[data-page='trend'] a").evaluateAll((links, texts) => links.filter((link) => texts.includes((link.textContent ?? "").trim())).length, zeroTexts);
     expect(zeros, query).toBe(0);
   }
   expect(api).toEqual([]);
@@ -319,6 +346,17 @@ test("pair count links: a cube.json with a pair paper — the link carries both 
   await expect(page.locator("[data-page='demo-papers'] h1")).toContainText("2023");
   await expect(page.locator("[data-page='demo-papers']")).toBeVisible();
   await expect(page.getByText(tr("states.notFound.message", {}, "common"), { exact: true })).toHaveCount(0);
+  // 清單真的照「同時符合」篩：範例清單 2023 有只有 ERP、只有電子商務的論文，但沒有兩個都有的，所以是 0 篇、0 列
+  // （把 all 當成 any 時會列出下面那幾篇）。
+  await listReady(page);
+  expect(await listTotal(page), "topic_match=all: no example paper has both topics").toBe(0);
+  await expect(listRows(page)).toHaveCount(0);
+  const pairUrl = page.url();
+  // 對照：同一組條件改成符合任一個，清單是 2023 年 ERP 與電子商務的篇數加起來（範例的組合列都是 0 篇，沒有重複算的）。
+  const either = DEMO_CUBE.rows
+    .filter((row) => row.dim === "topic" && row.year === 2023 && (row.key_a === "erp" || row.key_a === "e_commerce"))
+    .reduce((sum, row) => sum + row.n, 0);
+  expect(either).toBeGreaterThan(0);
   // 展開各期刊那一格：只帶那一本期刊。
   await page.goBack();
   await pairReady(page);
@@ -330,23 +368,32 @@ test("pair count links: a cube.json with a pair paper — the link carries both 
   await expect(page).toHaveURL(/\/papers\?/);
   expect(Object.fromEntries(new URL(page.url()).searchParams)).toEqual({ journal: "isr", from: "2023", to: "2023", topic: "erp,e_commerce", topic_match: "all" });
   await expect(page.locator("[data-page='demo-papers']")).toBeVisible();
+  await listReady(page);
+  expect(await listTotal(page), "topic_match=all with isr").toBe(0);
+  // 對照（符合任一個）：拿掉 topic_match 的同一個網址。
+  const anyUrl = new URL(pairUrl);
+  anyUrl.searchParams.delete("topic_match");
+  await page.goto(anyUrl.toString());
+  await listReady(page);
+  expect(await listTotal(page), "the same filters with either topic").toBe(either);
+  await expect(listRows(page)).toHaveCount(either);
   expect(api).toEqual([]);
 });
 
 // ── 返回（第 4 點） ───────────────────────────────────────────
 
-test("back: zoom a topic, switch to raw counts, click the readout count, go back — the same view; a reload keeps it; switching adds no history entries", async ({ page }) => {
+test("back: zoom a topic, switch to raw counts, click the readout count, go back — the same view; a reload keeps it; back to the overview keeps the journals and raw counts; switching adds no history entries", async ({ page }) => {
   const api = recordApiRequests(page);
   await page.setViewportSize(DESKTOP);
   await page.goto(`${DEMO.baseURL}/coverage`);
-  await page.goto(DEMO_TREND_URL);
+  await page.goto(`${DEMO_TREND_URL}?journal=misq,isr`);
   await trendReady(page);
   await page.locator("[data-trend-card='e_commerce'] button").click();
   await trendReady(page);
   await page.locator("[data-trend-filters]").getByRole("button", { name: tr("mode.count"), exact: true }).click();
   await expect(page.locator("[data-trend-main-chart] svg")).toHaveAttribute("data-trend-chart", "bars");
   const before = page.url();
-  expect(Object.fromEntries(new URL(before).searchParams)).toEqual({ topic: "e_commerce", mode: "count" });
+  expect(Object.fromEntries(new URL(before).searchParams)).toEqual({ journal: "misq,isr", topic: "e_commerce", mode: "count" });
   const shown = await readoutText(page);
   await page.locator("[data-trend-readout] a").first().click();
   await expect(page).toHaveURL(/\/papers\?/);
@@ -364,7 +411,14 @@ test("back: zoom a topic, switch to raw counts, click the readout count, go back
   expect(page.url()).toBe(before);
   await expect(page.locator("[data-trend-main-chart] svg")).toHaveAttribute("data-trend-chart", "bars");
   expect(await readoutText(page)).toBe(shown);
-  // 放大、換原始篇數都是換掉這一筆紀錄：再按返回回到資料涵蓋範圍。
+  // 「返回總覽」（data-trend-back）：回到總覽，期刊與原始篇數留著，放大的主題拿掉。
+  await page.locator("[data-trend-back]").click();
+  await expect.poll(() => Object.fromEntries(new URL(page.url()).searchParams)).toEqual({ journal: "misq,isr", mode: "count" });
+  await trendReady(page);
+  await expect(page.locator("[data-trend-focus]")).toHaveCount(0);
+  await expect(page.locator("[data-trend-filters]").getByRole("button", { name: tr("mode.count"), exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("[data-trend-card='e_commerce'] a")).toBeVisible();
+  // 放大、換原始篇數、返回總覽都是換掉這一筆紀錄：再按返回回到資料涵蓋範圍。
   await page.goBack();
   await expect(page).toHaveURL(`${DEMO.baseURL}/coverage`);
   expect(api).toEqual([]);
@@ -378,6 +432,9 @@ const TREND_LINK = tr("demo.header.trend", {}, "demo");
 const PAPERS_LINK = tr("demo.header.papers", {}, "demo");
 const SPLIT = 900;
 
+/** 資料涵蓋範圍與趨勢頁共用的三個檔（同一份快取）。 */
+const PREVIEW_FILES = ["manifest.json", `${DEMO_EXPORT}/cube.json`, `${DEMO_EXPORT}/taxonomy.json`];
+
 /** 桌機導覽列的連結（品牌不算）：字、網址、是不是目前頁。 */
 async function desktopLinks(page: Page): Promise<{ text: string; href: string | null; current: string | null; status: string | null }[]> {
   return page.locator("header nav a").evaluateAll((links) =>
@@ -390,8 +447,9 @@ async function desktopLinks(page: Page): Promise<{ text: string; href: string | 
   );
 }
 
-test("nav (desktop): trend comes before papers; the current page is marked on /trend and /papers (with filters too), not on a paper page or the coverage page", async ({ page }) => {
+test("nav (desktop): trend comes before papers; the current page is marked on /trend and /papers (with filters too), not on a paper page or the coverage page; from the coverage page the trend link reuses the same cache", async ({ page }) => {
   const api = recordApiRequests(page);
+  const counters = PREVIEW_FILES.map((file) => countRequests(page, file));
   await page.setViewportSize(DESKTOP);
   for (const [path, current] of [
     ["/trend", TREND_LINK],
@@ -415,10 +473,15 @@ test("nav (desktop): trend comes before papers; the current page is marked on /t
   }
   // 桌機看不到「選單」按鈕。
   await expect(page.getByRole("button", { name: MENU })).toBeHidden();
-  // 點「趨勢」到趨勢頁。
+  // 點「趨勢」到趨勢頁（站內換頁，不重新載入）：和資料涵蓋範圍同一份快取，manifest、cube.json、taxonomy.json 都不再讀一次。
+  await expect(page.locator("[data-page='coverage']")).toHaveAttribute("data-state", "ready");
+  const reads = () => counters.map((read) => read());
+  const before = reads();
+  expect(before.every((seen) => seen > 0), `the coverage page read ${PREVIEW_FILES.join(", ")}`).toBe(true);
   await page.locator("header nav").getByRole("link", { name: TREND_LINK, exact: true }).click();
   await expect(page).toHaveURL(DEMO_TREND_URL);
   await trendReady(page);
+  expect(reads(), `${PREVIEW_FILES.join(", ")} are not read again`).toEqual(before);
   expect(api).toEqual([]);
 });
 
@@ -428,6 +491,23 @@ async function openMenu(page: Page): Promise<Locator> {
   const dialog = page.getByRole("dialog", { name: MENU });
   await expect(dialog).toBeVisible();
   return dialog;
+}
+
+/**
+ * 選單裡現在有焦點的那一個：品牌寫 "brand"、選單本身寫 "menu"，其他用名字（aria-label）或字。
+ * 焦點還在 Base UI 的焦點守衛上（選單外面）時等它回到選單裡；一直回不來就逾時紅。
+ */
+async function focusedInMenu(dialog: Locator): Promise<string> {
+  const read = () =>
+    dialog.evaluate((element) => {
+      const active = document.activeElement;
+      if (active === null || !element.contains(active)) return null;
+      if (active === element) return "menu";
+      if (active.hasAttribute("data-brand")) return "brand";
+      return active.getAttribute("aria-label") ?? (active.textContent ?? "").trim();
+    });
+  await expect.poll(read, "focus is inside the menu").not.toBeNull();
+  return (await read())!;
 }
 
 for (const size of [PHONE, { width: 500, height: 900 }, { width: SPLIT - 1, height: 900 }]) {
@@ -455,11 +535,23 @@ for (const size of [PHONE, { width: 500, height: 900 }, { width: SPLIT - 1, heig
     await expect(dialog.getByRole("button", { name: CLOSE_MENU })).toBeVisible();
     const close = (await dialog.getByRole("button", { name: CLOSE_MENU }).boundingBox())!;
     expect([Math.round(close.x), Math.round(close.y), Math.round(close.width), Math.round(close.height)]).toEqual([Math.round(box.x), Math.round(box.y), 44, 44]);
-    // 焦點留在選單裡：Tab 走十次都回到選單裡（走到最後一個再按，Base UI 的焦點守衛把焦點送回選單的第一個）。
-    for (let step = 0; step < 10; step += 1) {
+    // 焦點留在選單裡，而且每一個都走得到：記下 Tab 實際走過的元素（品牌、「關閉選單」、「趨勢」、「論文」照畫面順序），
+    // 走兩圈（走到最後一個再按，Base UI 的焦點守衛把焦點送回第一個）；Shift+Tab 反過來走兩圈。
+    const cycle = ["brand", CLOSE_MENU, TREND_LINK, PAPERS_LINK];
+    const start = cycle.indexOf(await focusedInMenu(dialog));
+    const forward: string[] = [];
+    for (let step = 0; step < cycle.length * 2; step += 1) {
       await page.keyboard.press(tabKey(browserName));
-      await expect.poll(() => dialog.evaluate((element) => element.contains(document.activeElement)), `tab ${step}`).toBe(true);
+      forward.push(await focusedInMenu(dialog));
     }
+    expect(forward, "Tab walks every item in order and wraps").toEqual([...cycle, ...cycle, ...cycle].slice(start + 1, start + 1 + cycle.length * 2));
+    const backward: string[] = [];
+    for (let step = 0; step < cycle.length * 2; step += 1) {
+      await page.keyboard.press(tabKey(browserName, true));
+      backward.push(await focusedInMenu(dialog));
+    }
+    const last = cycle.indexOf(forward.at(-1)!);
+    expect(backward, "Shift+Tab walks back in reverse and wraps").toEqual(Array.from({ length: cycle.length * 2 }, (_, at) => cycle[(((last - 1 - at) % cycle.length) + cycle.length) % cycle.length]));
     // 「關閉選單」關上、焦點回「選單」按鈕、頁面回來。
     await dialog.getByRole("button", { name: CLOSE_MENU }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -475,7 +567,7 @@ for (const size of [PHONE, { width: 500, height: 900 }, { width: SPLIT - 1, heig
   });
 }
 
-test("phone menu: both links work — trend from the papers list, then papers from the trend page; each closes the menu, the current page is marked in the menu", async ({ page }) => {
+test("phone menu: both links work — trend from the papers list, trend again on the trend page (the current page), then papers; each closes the menu, the current page is marked in the menu", async ({ page }) => {
   const api = recordApiRequests(page);
   await page.setViewportSize(PHONE);
   await page.goto(`${DEMO.baseURL}/papers`);
@@ -488,6 +580,13 @@ test("phone menu: both links work — trend from the papers list, then papers fr
   await expect(page).toHaveURL(DEMO_TREND_URL);
   await trendReady(page);
   await expect(page.locator("main")).toBeVisible();
+  // 點目前這一頁的連結（在 /trend 點「趨勢」）：網址不變，選單一樣關上、頁面看得到。
+  dialog = await openMenu(page);
+  await dialog.getByRole("link", { name: TREND_LINK, exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page).toHaveURL(DEMO_TREND_URL);
+  await expect(page.locator("main")).toBeVisible();
+  await trendReady(page);
   dialog = await openMenu(page);
   await expect(dialog.getByRole("link", { name: TREND_LINK, exact: true })).toHaveAttribute("aria-current", "page");
   await expect(dialog.getByRole("link", { name: PAPERS_LINK, exact: true })).not.toHaveAttribute("aria-current", "page");
@@ -548,6 +647,17 @@ const BROKEN: { file: string; how: string; fulfill: (route: Route) => Promise<vo
   { file: `${DEMO_EXPORT}/cube.json`, how: "the wrong shape", fulfill: (route) => route.fulfill({ json: { ...DEMO_CUBE, rows: "nope" } }) },
   { file: `${DEMO_EXPORT}/cube.json`, how: "another export", fulfill: (route) => route.fulfill({ json: { ...DEMO_CUBE, export_id: "9-9" } }) },
   { file: `${DEMO_EXPORT}/taxonomy.json`, how: "a server error", fulfill: (route) => route.fulfill({ status: 500, body: "" }) },
+  { file: `${DEMO_EXPORT}/taxonomy.json`, how: "the wrong shape", fulfill: (route) => route.fulfill({ json: { ...DEMO_TAXONOMY, names: "nope" } }) },
+  // 三個檔都讀到、形狀也對（資料來源層的檢查照樣過），但計數壞掉：misq 2024 的 ERP 比那一年全部論文多，
+  // stats 丟 RangeError，頁面當成沒有載入成功；「重新整理」要重讀 cube.json（同成員版：按了一定有作用）。
+  {
+    file: `${DEMO_EXPORT}/cube.json`,
+    how: "read but with counts the stats refuse (a topic above its total)",
+    fulfill: (route) =>
+      route.fulfill({
+        json: { ...DEMO_CUBE, rows: DEMO_CUBE.rows.map((row) => (row.journal === "misq" && row.year === 2024 && row.dim === "topic" && row.key_a === "erp" ? { ...row, n: 99 } : row)) },
+      }),
+  },
 ];
 
 for (const broken of BROKEN) {
@@ -596,8 +706,11 @@ for (const width of [320, 390, 500, 768, 899, 900, 1000, 1231, 1232, 1280, 1440]
       }
     }
     if (width < SPLIT) {
-      await openMenu(page);
+      const dialog = await openMenu(page);
       expect(await page.evaluate(() => document.documentElement.scrollWidth), `${width}px menu open`).toBe(width);
+      // 滿版選單自己是一個固定定位、會捲動的框：選單裡面也不能橫向捲動（文件本身量不到）。
+      const box = await dialog.evaluate((element) => ({ scroll: element.scrollWidth, client: element.clientWidth }));
+      expect(box.scroll, `${width}px menu open: the menu itself`).toBeLessThanOrEqual(box.client);
     }
     expect(api).toEqual([]);
   });
@@ -671,6 +784,7 @@ for (const [name, query, size, served, menu] of [
 }
 
 test("axe (demo trend): loading and error", async ({ page }) => {
+  const api = recordApiRequests(page);
   const [wait, release] = gate();
   let fail = false;
   await page.route(`**/preview/${DEMO_EXPORT}/cube.json`, async (route: Route) => {
@@ -691,4 +805,5 @@ test("axe (demo trend): loading and error", async ({ page }) => {
   await page.goto(DEMO_TREND_URL);
   await expect(page.locator("[data-page='trend']")).toHaveAttribute("data-state", "error");
   expect(await axe(page)).toEqual([]);
+  expect(api).toEqual([]);
 });

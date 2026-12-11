@@ -103,16 +103,24 @@ function yearText(model: Expected, index: number): string {
   return index === model.current ? tr("readout.partialYear", { year, date: model.partial }) : String(year);
 }
 
-/** 讀數走過每一年（從第一年開始）的字。 */
-async function readoutsByYear(page: Page, model: Expected): Promise<string[]> {
+interface YearReadout {
+  /** 整段讀數的字。 */
+  text: string;
+  /** 每一行（[data-trend-readout] 底下每一個 div）的字：第一行年份＋大數字，第二行那一句，第三行占兩個主題的比例。 */
+  lines: string[];
+}
+
+/** 讀數走過每一年（從第一年開始）的字，連同每一行。 */
+async function readoutsByYear(page: Page, model: Expected): Promise<YearReadout[]> {
   const chart = page.locator("[data-trend-main-chart]");
   await chart.focus();
   for (let step = 0; step < model.lastFull; step += 1) await chart.press("ArrowLeft");
-  const found: string[] = [];
+  const found: YearReadout[] = [];
   for (let index = 0; index < model.years.years.length; index += 1) {
     if (index > 0) await chart.press("ArrowRight");
     await expect(page.locator("[data-trend-readout] > div").first()).toContainText(String(model.years.years[index]));
-    found.push(await readoutText(page));
+    const lines = await page.locator("[data-trend-readout] > div").evaluateAll((items) => items.map((item) => (item.textContent ?? "").trim()));
+    found.push({ text: await readoutText(page), lines });
   }
   return found;
 }
@@ -252,8 +260,9 @@ test("golden v5-pair-share on the demo site: every case that can be put on scree
       const readouts = await readoutsByYear(page, model);
       want.forEach((year, index) => {
         const sides = keys.map((key) => year.sides.find((side) => rename(side.key) === key)!);
+        const shown = readouts[index]!;
         if (sides.every((side) => side.reason === "empty_year")) {
-          expect(readouts[index], `case ${at} ${mode} ${year.year}: empty year`).toBe(`${yearText(model, index)}${tr("readout.emptyYear")}`);
+          expect(shown.text, `case ${at} ${mode} ${year.year}: empty year`).toBe(`${yearText(model, index)}${tr("readout.emptyYear")}`);
           return;
         }
         const [left, right] = sides.map((side) =>
@@ -261,10 +270,15 @@ test("golden v5-pair-share on the demo site: every case that can be put on scree
             ? tr("readout.pairSideEmpty", { topic: spacedName(rename(side.key)) })
             : tr("readout.pairSide", { topic: spacedName(rename(side.key)), share: share1(side.share) }),
         );
-        expect(readouts[index]!.endsWith(tr("readout.pairLine", { first: left!, second: right! })), `case ${at} ${mode} ${year.year}: ${readouts[index]}`).toBe(true);
-        // 第一行是那一年；篇數（原始篇數時是大數字）等於答案檔的 pairCount。
-        expect(readouts[index]!.startsWith(yearText(model, index)), `case ${at} ${mode} ${year.year}: year`).toBe(true);
-        expect(readouts[index], `case ${at} ${mode} ${year.year}: pair count`).toContain(count(year.pairCount));
+        expect(shown.text.endsWith(tr("readout.pairLine", { first: left!, second: right! })), `case ${at} ${mode} ${year.year}: ${shown.text}`).toBe(true);
+        // 第一行是那一年；篇數整段比（不用子字串：預期 0 篇時年份裡的 0 也會對上）。原始篇數時篇數是第一行的大數字
+        // （那一年＋篇數＋「篇」）；占比時是第二行「同時有兩個主題 N 篇，全部 M 篇」。
+        expect(shown.text.startsWith(yearText(model, index)), `case ${at} ${mode} ${year.year}: year`).toBe(true);
+        if (mode === "") {
+          expect(shown.lines[0], `case ${at} ${mode} ${year.year}: pair count`).toBe(`${yearText(model, index)}${count(year.pairCount)}${tr("readout.unit")}`);
+        } else {
+          expect(shown.lines[1], `case ${at} ${mode} ${year.year}: pair count`).toBe(tr("readout.pairShareLine", { count: count(year.pairCount), total: count(year.total) }));
+        }
       });
     }
   }

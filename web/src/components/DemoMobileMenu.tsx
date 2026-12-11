@@ -67,8 +67,9 @@ export function DemoMobileMenu({ brand, links, open, onOpenChange, desktopNavRef
           className="fixed inset-[0px] z-10 flex flex-col overflow-y-auto bg-background split:hidden"
           ref={popupRef}
           finalFocus={() => {
-            // 同成員版（MobileMenu.tsx 的 finalFocus，epic-3j 6-2）：焦點已經移到別處就留在那裡；
-            // 還在選單裡、或落在 body 才回到「選單」按鈕（回傳 true）。
+            // 「焦點已經移到別處就留在那裡；還在選單裡、或落在 body 才回到『選單』按鈕（回傳 true）」這個判斷同成員版
+            // （MobileMenu.tsx 的 finalFocus，epic-3j 6-2）。跨斷點關上時交給誰不同：成員版交給桌機版的「帳號」，
+            // 這裡交給桌機導覽列的目前頁連結（下面那一段）。
             const active = document.activeElement;
             const returnFocus = active === null || active === document.body || popupRef.current?.contains(active) === true;
             if (closedByBreakpoint.current) {
