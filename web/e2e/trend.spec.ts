@@ -4,6 +4,8 @@
 // - State Patterns 的情境（空年、未滿 6 個月、今年還沒有論文、沒有論文、對照算不出來、另有 N 篇…）用 tests/golden/stats/ 的情境檔
 //   換成小份的計數方塊（goldenCube），選的期刊寫進網址。
 // - 互動（鍵盤、篇數連結的落點、底線、網址、寬度、導覽、axe）在 trend-interaction.spec.ts。
+import { fileURLToPath } from "node:url";
+
 import type { Locator, Page } from "@playwright/test";
 
 import { gate } from "./api-mock.ts";
@@ -42,6 +44,8 @@ import {
   trendReady,
 } from "./trend-helpers.ts";
 import { formatBaselineCount } from "../src/stats/format.ts";
+
+const SCREENSHOT_DIR = fileURLToPath(new URL("./screenshots/", import.meta.url));
 
 const MODEL = expectedModel(TREND_CUBE_FIXTURE);
 const EQUAL = expectedModel(TREND_CUBE_FIXTURE, ALL_JOURNALS, "journal_equal");
@@ -1026,3 +1030,21 @@ test("state: equal weights with a journal missing in one year (golden scenario 1
   expect(rows[short]![tr("detail.equalShare")]).toBe(share1(entry.weighted.points[short]!.share));
 });
 
+// ── 截圖（Story 9.3、9.4「截圖寬度沿用既有的」：1440、1000、500；同 coverage.spec.ts、layout.spec.ts） ──
+// 等資料讀完（trendReady：小圖或主圖、表格都畫好）與字型載完才截。截圖只在 chromium 存檔（存進 repo 的是 chromium 的樣子）；
+// 其他引擎照樣打開同一個狀態、查沒有橫向捲動，不跳過。
+for (const [name, query] of [
+  ["overview", ""],
+  ["focus", "topic=ai_data_analytics"],
+  ["focus-count", "topic=ai_data_analytics&mode=count"],
+  ["overview-table", "view=table"],
+] as const) {
+  for (const width of [1440, 1000, 500]) {
+    test(`trend screenshot: ${name} at ${width}px`, async ({ page, browserName }) => {
+      await openTrend(page, query, { width, height: 900 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+      await page.evaluate(() => document.fonts.ready);
+      if (browserName === "chromium") await page.screenshot({ path: `${SCREENSHOT_DIR}trend-${name}-${width}.png`, fullPage: true });
+    });
+  }
+}
