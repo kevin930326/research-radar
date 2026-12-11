@@ -98,14 +98,20 @@ const DATASETS = [
 /** 看的狀態：總覽（圖、表格、原始篇數、各期刊平均、選幾本期刊）、放大（圖與讀數、表格、長條、展開各期刊）、主題交集。 */
 const STATE_GROUPS: Record<string, string[]> = {
   overview: ["", "view=table", "mode=count", "mode=count&view=table", "weight=equal", "weight=equal&view=table", "journal=misq,isr", "journal=misq,isr&view=table&mode=count"],
-  zoom: FOCUS.slice(0, 3).flatMap((topic) => [
-    `topic=${topic}`,
-    `topic=${topic}&topic_view=table`,
-    `topic=${topic}&mode=count`,
-    `topic=${topic}&mode=count&topic_view=table`,
-    `topic=${topic}&by_journal=true`,
-    `topic=${topic}&topic_view=table&by_journal=true&weight=equal`,
-  ]),
+  // 放大：前三個主題各一條測試（一條跑 18 個狀態在 firefox 忙的時候會超過 30 秒；不調高逾時，拆開）。
+  ...Object.fromEntries(
+    FOCUS.slice(0, 3).map((topic) => [
+      `zoom ${topic}`,
+      [
+        `topic=${topic}`,
+        `topic=${topic}&topic_view=table`,
+        `topic=${topic}&mode=count`,
+        `topic=${topic}&mode=count&topic_view=table`,
+        `topic=${topic}&by_journal=true`,
+        `topic=${topic}&topic_view=table&by_journal=true&weight=equal`,
+      ],
+    ]),
+  ),
   "zoom (the other three, journals picked)": FOCUS.slice(3).flatMap((topic) => [`topic=${topic}&journal=misq,isr,io`, `topic=${topic}&topic_view=table&mode=count`]),
   pair: [
     "tab=pair",
