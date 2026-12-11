@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 import { journalAbbreviation } from "../../pages/CoveragePage";
 import { formatCount } from "../../pages/paper-format";
 import { journalTrends, type JournalTrend, type TopicTrend } from "../../pages/trend-model";
-import { formatPercent } from "../../stats/format";
+import { formatBaselineCount, formatPercent } from "../../stats/format";
 import type { CubeRow, TrendParams } from "../../generated/model";
 import type { TrendPoint } from "../../stats/trend-types";
 import { Caret } from "../search/parts";
@@ -386,7 +386,8 @@ function YearCell({ view, year, current }: { view: TrendView; year: number; curr
 
 /**
  * 放大後的表格（設計稿 dataTable()）。占比：年份、占比（各期刊平均時「期刊平均占比」）、篇數、全部論文、全部論文有摘要；
- * 原始篇數：年份、篇數、占比、全部論文、全部論文有摘要（「對照篇數」欄等 Kevin 決定，見 impl1-decisions）。手機四欄。
+ * 原始篇數：年份、篇數、對照篇數、占比、全部論文、全部論文有摘要；手機是年份、篇數、對照、全部（設計稿手機有對照時拿掉占比）。
+ * 對照篇數用 formatBaselineCount，算不出來（含 baseline_all_empty）寫「–」；不是連結、沒有底線。
  * 篇數與全部論文是連結（0 篇寫「0」、不是連結）；空年的占比與有摘要寫「–」；有摘要未滿門檻的格子用次要文字色（Kevin 2026-12-11）。
  */
 function DetailTable({ view, entry }: { view: TrendView; entry: TopicTrend }) {
@@ -416,7 +417,14 @@ function DetailTable({ view, entry }: { view: TrendView; entry: TopicTrend }) {
       return mono(formatPercent(ratio) ?? MISSING, ratio < view.lowCoverage ? "text-text-secondary" : "text-text-reading");
     },
   };
-  const columns: Column[] = count ? (phone ? [papers, total] : [papers, share, total, abstracts]) : phone ? [share, papers, total] : [share, papers, total, abstracts];
+  const baseline: Column = {
+    head: phone ? t("trend.detail.baselineShort") : t("trend.detail.baseline"),
+    cell: (point) => {
+      const text = formatBaselineCount(point.baseline);
+      return text === null ? mono(MISSING, "text-text-tertiary") : mono(text, "text-text-secondary");
+    },
+  };
+  const columns: Column[] = count ? (phone ? [papers, baseline, total] : [papers, baseline, share, total, abstracts]) : phone ? [share, papers, total] : [share, papers, total, abstracts];
   const grid: CSSProperties = { gridTemplateColumns: `${phone ? "64px" : "132px"} repeat(${columns.length}, 1fr)` };
   const head = (text: string, left = false) => (
     <div role="columnheader" className={left ? "text-left" : "text-right"}>

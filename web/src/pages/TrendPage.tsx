@@ -8,7 +8,7 @@ import { TopicFocus } from "../components/trend/TopicFocus";
 import { TopicOverview } from "../components/trend/TopicOverview";
 import { TrendChart } from "../components/trend/TrendChart";
 import { TrendFilters } from "../components/trend/TrendFilters";
-import { TrendNotes } from "../components/trend/TrendNotes";
+import { TrendNotes, TrendNotesLoading } from "../components/trend/TrendNotes";
 import { everyIndex, sparseIndexes, type TrendView } from "../components/trend/trend-view";
 import { usePhone, useWidth, TrendMessage, type CountLink } from "../components/trend/trend-ui";
 import type { DisplayNames } from "../datasource/types";
@@ -92,6 +92,8 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
           baselineSpan: [data.params.tracking_start_year, data.params.tracking_start_year + data.params.baseline_years - 1],
           lowCoverage: data.params.low_coverage_threshold,
         };
+  // 顯示骨架（載入中）的條件，和下面主區塊那一串相同：頁尾只顯示警語列。
+  const skeleton = shown !== "error" && !noJournals && (shown === "loading" || view === null || data === null);
   return (
     <div data-page="trend" data-state={shown} className="text-s14 leading-normal tracking-0 text-text-primary">
       {snapshot === null ? (
@@ -150,7 +152,11 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
             />
           )}
         </div>
-        {view !== null && names !== null && !noJournals ? <TrendNotes view={view} topicCount={names.topics.length} /> : null}
+        {view !== null && names !== null && !noJournals ? (
+          <TrendNotes view={view} topicCount={names.topics.length} />
+        ) : skeleton ? (
+          <TrendNotesLoading />
+        ) : null}
       </div>
     </div>
   );
