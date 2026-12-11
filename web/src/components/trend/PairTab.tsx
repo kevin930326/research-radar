@@ -250,6 +250,7 @@ function PairFocus({
             byJournal={byJournal}
             onByJournal={onByJournal}
             titleId={titleId}
+            swipe
           />
         </>
       )}

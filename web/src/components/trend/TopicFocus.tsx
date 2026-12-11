@@ -191,6 +191,7 @@ export function FocusMain({
   byJournal,
   onByJournal,
   titleId,
+  swipe = false,
 }: {
   view: TrendView;
   data: FocusData;
@@ -202,6 +203,11 @@ export function FocusMain({
   onByJournal: (open: boolean) => void;
   /** 標題的 id（展開各期刊的表格名稱用標題與「展開各期刊」兩段字）。 */
   titleId: string;
+  /**
+   * 展開各期刊在桌機也用手機的排法（期刊欄固定、年份欄固定寬、左右滑）。主題交集的右欄太窄，照設計稿桌機的平分欄
+   * 每格只剩 24～39px，字互相壓到、可點範圍重疊（ADR-0037；B-P1）。
+   */
+  swipe?: boolean;
 }) {
   const { t } = useTranslation("trend");
   const expandId = useId();
@@ -246,7 +252,7 @@ export function FocusMain({
           </span>
         </button>
       </div>
-      {byJournal ? <JournalsTable view={view} data={data} subject={subject} labelledBy={`${titleId} ${expandId}`} /> : null}
+      {byJournal ? <JournalsTable view={view} data={data} subject={subject} labelledBy={`${titleId} ${expandId}`} swipe={swipe} /> : null}
     </>
   );
 }
@@ -638,11 +644,25 @@ function DetailTable({ view, subject }: { view: TrendView; subject: FocusSubject
 /**
  * 展開各期刊（設計稿 journalsTable()）：每本選的期刊一列（縮寫與全名），每一年一格。占比時兩行（上面占比、下面篇數連結），
  * 原始篇數一行篇數連結；那本期刊那一年有論文但這個主題 0 篇寫暗一階的「0」，那一年沒有論文寫「–」；
- * 有摘要不到一半的格子前面一個空心小圈（次要文字色）。手機：期刊固定在左邊、年份左右滑，一打開捲到最右邊。
+ * 有摘要不到一半的格子前面一個空心小圈（次要文字色）。手機（與主題交集的桌機，`swipe`）：期刊固定在左邊、年份欄固定寬、
+ * 左右滑，一打開捲到最右邊。
  */
-function JournalsTable({ view, data, subject, labelledBy }: { view: TrendView; data: FocusData; subject: FocusSubject; labelledBy: string }) {
+function JournalsTable({
+  view,
+  data,
+  subject,
+  labelledBy,
+  swipe: swipeWanted,
+}: {
+  view: TrendView;
+  data: FocusData;
+  subject: FocusSubject;
+  labelledBy: string;
+  swipe: boolean;
+}) {
   const { t } = useTranslation("trend");
   const { model, count, phone } = view;
+  const swipe = phone || swipeWanted;
   const wide = useWide();
   const years = model.years.years;
   const { current } = lastIndexes(view);
@@ -658,29 +678,30 @@ function JournalsTable({ view, data, subject, labelledBy }: { view: TrendView; d
     );
   }, [data.rows, data.params, data.asOf, picked, topics]);
   const scrollRef = useRef<HTMLDivElement>(null);
-  // 一打開（換主題、換成手機的版面）時捲到最右邊；之後重畫（例如讀數換年份）不動（審查 P6）。
+  // 一打開（換主題或組合、換成左右滑的版面）時捲到最右邊；之後重畫（例如讀數換年份）不動（審查 P6）。
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (element !== null) element.scrollLeft = element.scrollWidth;
-  }, [phone, key]);
+  }, [swipe, key]);
   if (rows === null) return null;
   const anyLow = rows.some((row) => row.coverage.cells.some((cell) => cell.low));
   const grid: CSSProperties = {
     // 900–1199（審查 P13）：期刊欄 160（全名照樣一行、太長截斷）、當年度那一欄 1.2 倍寬，「100.0」加小圈與「到 11/12」
     // 不壓到隔壁、不超出表格；1200 以上照設計稿。
-    gridTemplateColumns: phone
+    // 左右滑：設計稿手機的 108／58／64（年份欄 58 扣掉右內距 8 還有 50，44 寬的篇數連結和隔壁隔 6）。
+    gridTemplateColumns: swipe
       ? `108px ${years.length > 1 ? `repeat(${years.length - 1}, 58px) ` : ""}64px`
       : wide
         ? `300px repeat(${years.length}, minmax(0, 1fr))`
         : `160px ${years.length > 1 ? `repeat(${years.length - 1}, minmax(0, 1fr)) ` : ""}minmax(0, 1.2fr)`,
   };
-  const gap = phone ? "" : "gap-x-[8px]";
-  const stick = phone ? "sticky left-[0px] z-[2] self-stretch border-r border-hairline bg-background" : "";
-  const pad = phone ? "pr-[8px]" : "";
+  const gap = swipe ? "" : "gap-x-[8px]";
+  const stick = swipe ? "sticky left-[0px] z-[2] self-stretch border-r border-hairline bg-background" : "";
+  const pad = swipe ? "pr-[8px]" : "";
   const name = (key: string) => view.allJournals.find((journal) => journal.key === key)?.name ?? key;
   const table = (
     // 名稱用標題與「展開各期刊」兩段看得到的字（和放大後的表格分得出來；審查 P15）。
-    <div role="table" aria-labelledby={labelledBy} data-trend-table="journals" className={`border-b border-hairline ${phone ? "w-max" : ""}`}>
+    <div role="table" aria-labelledby={labelledBy} data-trend-table="journals" className={`border-b border-hairline ${swipe ? "w-max" : ""}`}>
       <div role="row" className={`grid items-end pb-[10px] ${gap}`} style={grid}>
         {/* 左上角看不到字，給報讀器的名稱「期刊」（審查 P15）。 */}
         <div role="columnheader" aria-label={t("trend.journals.head")} className={stick} />
@@ -701,7 +722,7 @@ function JournalsTable({ view, data, subject, labelledBy }: { view: TrendView; d
             <Mono className="text-s12 text-text-reading">{journalAbbreviation(row.journal)}</Mono>
             <div
               title={name(row.journal)}
-              className={`mt-[2px] text-s11 leading-140 text-text-tertiary ${phone ? "line-clamp-2 break-words" : "truncate"}`}
+              className={`mt-[2px] text-s11 leading-140 text-text-tertiary ${swipe ? "line-clamp-2 break-words" : "truncate"}`}
             >
               {name(row.journal)}
             </div>
@@ -727,7 +748,7 @@ function JournalsTable({ view, data, subject, labelledBy }: { view: TrendView; d
           </span>
         ) : null}
       </div>
-      {phone ? (
+      {swipe ? (
         <>
           <p className="mb-[8px] text-s12 leading-160 text-text-tertiary">{t("trend.table.swipe")}</p>
           <div ref={scrollRef} data-trend-scroll className="overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
