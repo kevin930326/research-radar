@@ -106,8 +106,10 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
   const noJournals = shown === "ready" && journals.length === 0;
   const table = pairTab || focus === null ? params.view === "table" : params.topic_view === "table";
   const update = (change: Partial<TrendSearch>) => onUpdate({ ...params, ...change });
-  // 對過顯示名稱之後，網址上不認得的期刊與主題拿掉（審查 P5；換掉這一筆紀錄，不多一筆）。
-  const canonical = canonicalTrendParams(params, known, topics);
+  // 主題交集清單的第一名（當下期刊篩選後；網址上寫它等於沒寫，審查 Q2）。還沒算出來時是 null。
+  const firstPair = pairs?.ranking.entries[0]?.keys ?? null;
+  // 對過顯示名稱之後，網址上不認得的期刊與主題、等於第一名的組合拿掉（審查 P5、Q2；換掉這一筆紀錄，不多一筆）。
+  const canonical = canonicalTrendParams(params, known, topics, firstPair);
   const stale = (Object.keys(canonical) as (keyof TrendSearch)[]).some((key) => canonical[key] !== params[key]);
   const sent = useRef<string | null>(null);
   useEffect(() => {
@@ -141,6 +143,8 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
   };
   // 分頁的鍵盤（WAI-ARIA 分頁的寫法）：只有選中的分頁在 Tab 的順序裡，左右鍵（與 Home、End）換分頁、焦點跟著過去。
   const onTabKey = (event: KeyboardEvent<HTMLButtonElement>) => {
+    // 按著修飾鍵（Alt／Cmd＋左右是瀏覽器的上一頁、下一頁）時不處理，交給瀏覽器（審查 Q6）。
+    if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
     // 只有兩個分頁：左右鍵都是換到另一個（到頭繞回來）；Home 第一個、End 最後一個。
     const other = pairTab ? 0 : 1;
     const target = event.key === "ArrowRight" || event.key === "ArrowLeft" ? other : event.key === "Home" ? 0 : event.key === "End" ? 1 : null;
@@ -228,7 +232,7 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
                 pairs={pairs}
                 table={table}
                 byJournal={params.by_journal === true}
-                onPair={(keys) => update({ pair: pairParam(keys) })}
+                onPair={(keys) => update({ pair: pairParam(keys, firstPair) })}
                 onByJournal={(open) => update({ by_journal: open ? true : undefined })}
               />
             )

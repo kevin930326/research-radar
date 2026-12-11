@@ -122,9 +122,12 @@ export function pairKeys(params: TrendSearch, topics: readonly string[]): [strin
   return [first!, second!];
 }
 
-/** 組合寫回網址（照設定的順序、逗號分隔）。 */
-export function pairParam(keys: readonly [string, string]): string {
-  return keys.join(",");
+/**
+ * 組合寫回網址（照設定的順序、逗號分隔）。是清單的第一名（`first`：當下期刊篩選後 pairRanking 的第一名）時是預設值，
+ * 不寫（決定 13；審查 Q2）。
+ */
+export function pairParam(keys: readonly [string, string], first: readonly [string, string] | null = null): string | undefined {
+  return first !== null && keys[0] === first[0] && keys[1] === first[1] ? undefined : keys.join(",");
 }
 
 /**
@@ -158,15 +161,21 @@ export function focusTopic(params: TrendSearch, topics: readonly string[]): stri
 /**
  * 對過顯示名稱之後的網址（審查 P5：不認得的值當成沒寫，也不留在網址上）：期刊只留認得的（照 `known` 的順序；
  * 一本都不認得是全部期刊），主題不是六個重點主題之一時拿掉（連同 `topic_view`、`by_journal`）。
- * 主題交集：組合不是兩個不同的重點主題時拿掉（選清單的第一名），寫反了的照設定的順序寫回去。
+ * 主題交集：組合不是兩個不同的重點主題時拿掉（選清單的第一名），寫反了的照設定的順序寫回去；是清單的第一名（`firstPair`，
+ * 還不知道時是 null）時也拿掉（預設值不寫，審查 Q2）。
  * `known` 是空的（顯示名稱還沒讀到）時原樣回傳。
  */
-export function canonicalTrendParams(params: TrendSearch, known: readonly string[], topics: readonly string[]): TrendSearch {
+export function canonicalTrendParams(
+  params: TrendSearch,
+  known: readonly string[],
+  topics: readonly string[],
+  firstPair: readonly [string, string] | null = null,
+): TrendSearch {
   if (known.length === 0) return params;
   const journal = params.journal === NO_JOURNALS ? NO_JOURNALS : journalParam(selectedJournals(params, known), known);
   if (params.tab === PAIR_TAB) {
     const keys = pairKeys(params, topics);
-    return { ...params, journal, pair: keys === null ? undefined : pairParam(keys) };
+    return { ...params, journal, pair: keys === null ? undefined : pairParam(keys, firstPair) };
   }
   const topic = focusTopic(params, topics) ?? undefined;
   return {
