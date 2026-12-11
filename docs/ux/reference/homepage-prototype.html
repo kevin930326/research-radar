@@ -16,10 +16,6 @@ a{color:#A8A294;text-decoration:none}a:hover{color:#EFEAE0}
 @keyframes rr-spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
 @keyframes rr-up{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:translateY(0)}}
 .rr-in{animation:rr-up 1s cubic-bezier(.2,.7,.2,1) both}
-.rr-snap{position:relative;cursor:help}
-.rr-snap:focus-visible{outline:1px solid #E3B466;outline-offset:4px}
-.rr-snap-tip{position:absolute;left:calc(100% + 14px);top:50%;margin-top:-16px;padding:7px 11px;background:rgba(5,6,9,0.92);border:1px solid rgba(239,234,224,0.26);font-family:'PingFang TC',sans-serif;font-size:13px;letter-spacing:0.04em;color:#EFEAE0;white-space:nowrap;opacity:0;transform:translateX(-3px);transition:opacity .2s ease,transform .2s ease;pointer-events:none}
-.rr-snap:hover .rr-snap-tip,.rr-snap:focus-visible .rr-snap-tip{opacity:1;transform:none}
 /* 讀數的數字是連結：外觀不變，滑鼠移上去才出現底線與手指游標 */
 a.rr-num{position:relative;color:#EFEAE0;cursor:pointer}
 .rr-num::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:1px;background:#EFEAE0;opacity:0;transition:opacity .2s ease}
@@ -70,7 +66,7 @@ button:focus-visible,a:focus-visible{outline:1px solid #E3B466;outline-offset:4p
 <div style="position: relative; flex-grow: 1; padding: 86px 96px 0; display: flex; flex-direction: column; align-items: flex-start">
 <div class="{{inCls}}" style="animation-delay: 0.1s; display: flex; align-items: center; gap: 12px; font-family: 'DM Mono', 'PingFang TC', monospace; font-size: 12px; letter-spacing: 0.1em; color: #A8A294">
 <span style="width: 5px; height: 5px; border-radius: 50%; background: {{accent}}"></span>
-<span>資料截至 {{fetched}}<span style="color: #8E887B"> · <span class="rr-snap" tabindex="0" aria-describedby="rr-snap-tip">#12<span id="rr-snap-tip" role="tooltip" class="rr-snap-tip">第 12 次整理</span></span></span></span>
+<span>資料截至 {{fetched}}</span>
 </div>
 <h1 class="{{inCls}}" style="animation-delay: 0.2s; margin: 30px 0 0; font-family: 'Songti TC', 'Noto Serif TC', 'PMingLiU', serif; font-size: 60px; line-height: 1.3; font-weight: 300; letter-spacing: 0.04em">資管論文的研究雷達</h1>
 <div class="{{inCls}}" style="animation-delay: 0.34s; font-family: 'Songti TC', 'Noto Serif TC', 'PMingLiU', serif; font-size: 60px; line-height: 1.3; font-weight: 300; letter-spacing: 0.04em; color: {{accent}}">每個數字都能點回原論文</div>

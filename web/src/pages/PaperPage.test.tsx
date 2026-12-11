@@ -91,9 +91,10 @@ describe("paper page: three AI blocks with content", () => {
     expect(html).toContain(TEXT["paper:paper.model.abstractOnly"]);
   });
 
-  it("has the data date bar with the snapshot number", () => {
-    expect(html).toContain("2026-11-12");
-    expect(html).toContain("#12");
+  it("has the data date bar with the date and no snapshot number", () => {
+    const bar = /<div data-data-date[^>]*>.*?<\/div>/s.exec(html)?.[0] ?? "";
+    expect(bar).toContain("2026-11-12");
+    expect(bar).not.toMatch(/#\d/);
   });
 
   it("opens the full text in a new tab and shows the open access link when there is one", () => {
@@ -435,9 +436,11 @@ describe("review fixes", () => {
     expect(block(journalHtml, "classification")).toContain(FAILED);
   });
 
-  it("the snapshot number's button is read as '#12', without the separator dot", () => {
+  it("the data date bar has no button (no explainer trigger)", () => {
     const html = render(fixture("normal"));
-    expect(html).toMatch(/<button[^>]*aria-label="#12"[^>]*data-info-popover-trigger/);
+    const bar = /<div data-data-date[^>]*>.*?<\/div>/s.exec(html)?.[0] ?? "";
+    expect(bar).toContain("2026-11-12");
+    expect(bar).not.toContain("<button");
   });
 });
 

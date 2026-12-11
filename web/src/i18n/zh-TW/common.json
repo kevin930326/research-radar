@@ -21,10 +21,7 @@
   },
   "dataDate": {
     "bar": {
-      "asOf": "資料截至 {{date}}",
-      "snapshot": "· #{{number}}",
-      "snapshotInfo": "第 {{number}} 次整理",
-      "number": "#{{number}}"
+      "asOf": "資料截至 {{date}}"
     }
   },
   "links": {

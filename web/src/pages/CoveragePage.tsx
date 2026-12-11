@@ -17,13 +17,14 @@ import { formatCount } from "./paper-format";
 //    數字是連結的照設計稿：成員版只有本週新增（到找論文並帶入「本週新增」；找論文沒有「有摘要」的條件），
 //    示範站三個都是（到論文清單帶入條件）。數字是 0 時不是連結（EXPERIENCE.md「讀數」）。
 // 3. 摘要覆蓋率表：期刊 × 追蹤起始年到當年度；比例由 web/src/stats/ 算（AD-19），顯示位數由 formatPercent 決定。
-//    低於門檻（params，預設 50%）的格子是金色空心點；那一年沒有論文的格子是「—」，不是 0%，也不套金色。
+//    低於門檻（params，預設 50%）的格子是次要文字色的空心點與數字（Kevin 2026-12-10 從金色改灰：金色只留給選中與可以點）；
+//    那一年沒有論文的格子是「—」（第三層文字色），不是 0%。
 //    當年度那一欄的欄名加註「未滿一年」。指到（手機是點、鍵盤是 Tab 到）一格，表格右上（手機在標題下）顯示那一格的
 //    篇數；報讀器只在點或 Tab 到時唸（指到不唸，免得滑過去一直唸）。格子可以聚焦，外框是全站的金色焦點外框（ADR-0037）。
 //    計數壞掉（有摘要比總數多）時算不出表格：整頁當成「沒有載入成功」，不讓整頁崩掉。
 //    899px 以下表格固定 866px 寬、左右捲動，第一欄（期刊）固定在左邊（Responsive & Platform）。
 // 4. Elsevier 四本的說明（設計稿的兩句，寫死）。
-// 5. 名詞說明：追蹤範圍外、快照編號（Kevin 2026-11-26 的文字精簡：刪了追蹤範圍、有摘要兩列）。
+// 5. 名詞說明：追蹤範圍外（Kevin 2026-11-26 的文字精簡：刪了追蹤範圍、有摘要兩列；快照編號那一列 2026-12-10 隨快照編號的顯示一起拿掉）。
 // 狀態：載入中是讀數與表格的骨架（沒有圖例與 Elsevier 的說明）；錯誤是全站共用的「沒有載入成功」（ListParts 的
 // ErrorBar），下面接名詞說明。「空的」不會發生（有資料才會產生快照；成員版上線前已完成第一次匯入）：
 // 沒有任何列時照樣畫表格，每一格都是「—」。
@@ -94,10 +95,12 @@ const READING_LABEL_CLASS = "text-s14 tracking-006 text-text-secondary";
 const UNIT_CLASS = "pl-[8px] font-body text-s14 tracking-004 text-text-secondary";
 const BAR_CLASS = "max-w-full bg-hairline";
 /**
- * 數字連結：平常和一般數字一樣，滑過或聚焦才出現底線（EXPERIENCE.md「讀數」）。可點範圍至少 44×44（ADR-0037）：
+ * 數字連結：字色和一般數字一樣；常駐 1px 細底線，平常是主要文字色的 38%，滑過或鍵盤聚焦變成主要文字色，0.2 秒過場
+ * （Kevin 2026-12-10 全站規則：點了會列出論文的篇數）。可點範圍至少 44×44（ADR-0037）：
  * 行內元素，上下內距不影響排版；左右內距用一樣大的負外距抵掉，數字位置不動（一位數的數字也夠寬）。
  */
-export const NUMBER_LINK_CLASS = "-mx-[12px] px-[12px] py-[4px] text-text-primary no-underline decoration-1 underline-offset-[6px] hover:underline";
+export const NUMBER_LINK_CLASS =
+  "-mx-[12px] px-[12px] py-[4px] text-text-primary underline decoration-text-primary/38 decoration-1 underline-offset-[6px] transition-[text-decoration-color] duration-200 hover:decoration-text-primary focus-visible:decoration-text-primary";
 
 export function CoveragePage({ site, state, snapshot, data, links, onRetry }: CoveragePageProps) {
   const { t } = useTranslation("coverage");
@@ -194,7 +197,7 @@ function CellMark({ cell }: { cell: CoverageCell }) {
   return (
     <span
       aria-hidden="true"
-      className={`mr-[8px] inline-block size-[7px] rounded-full ${cell.low ? "border border-accent-gold" : "bg-text-reading"}`}
+      className={`mr-[8px] inline-block size-[7px] rounded-full ${cell.low ? "border border-text-secondary" : "bg-text-reading"}`}
     />
   );
 }
@@ -318,7 +321,7 @@ function CoverageGrid({ table, names, params }: { table: CoverageTable; names: D
                         onClick={() => choose({ journal: row.journal, cell }, true)}
                         onFocus={() => choose({ journal: row.journal, cell }, true)}
                         className={`h-[44px] scroll-ml-[101px] border-t border-hairline py-[10px] focus-visible:relative focus-visible:z-[2] split:scroll-ml-[135px] pl-[14px] text-left font-mono text-s13 whitespace-nowrap transition-[background-color] duration-150 split:h-[46px] split:py-[0px] split:pl-[12px] split:text-s14 ${
-                          cell.ratio === null ? "text-text-tertiary" : cell.low ? "text-accent-gold" : "text-text-reading"
+                          cell.ratio === null ? "text-text-tertiary" : cell.low ? "text-text-secondary" : "text-text-reading"
                         } ${on ? "bg-menu-item-hover" : ""}`}
                       >
                         <CellMark cell={cell} />
@@ -339,8 +342,8 @@ function CoverageGrid({ table, names, params }: { table: CoverageTable; names: D
           {t("coverage.legend.full", { percent: threshold })}
         </span>
         <span className="inline-flex items-center gap-[8px] whitespace-nowrap">
-          <span aria-hidden="true" className="size-[7px] rounded-full border border-accent-gold" />
-          <span className="text-accent-gold">{t("coverage.legend.low", { percent: threshold })}</span>
+          <span aria-hidden="true" className="size-[7px] rounded-full border border-text-secondary" />
+          <span className="text-text-secondary">{t("coverage.legend.low", { percent: threshold })}</span>
         </span>
         <span className="inline-flex items-center gap-[8px] whitespace-nowrap">
           <span aria-hidden="true" className="text-text-tertiary">
@@ -394,7 +397,6 @@ function Terms() {
   const { t } = useTranslation("coverage");
   const items = [
     ["outside", "outsideText"],
-    ["snapshot", "snapshotText"],
   ] as const;
   return (
     <section aria-labelledby="coverage-terms-title">
