@@ -1,0 +1,1272 @@
+// 趨勢頁「主題交集」（Story 9.5；EXPERIENCE 畫面 5「主題交集」、State Patterns「5. 趨勢」）：畫面、互動、各種狀態。
+// - 預設資料是 fixtures/trend-cube.json（api-mock.ts 從 /trend 發出的計數方塊請求回它）；預期的數字一律在測試裡呼叫
+//   web/src/stats/ 的函式（pairRanking、pairShareOfTopics、trendSeries、…）對同一份資料算，不寫死。
+// - 15 個組合的順序在測試裡自己排（六個重點主題兩兩一組、照設定的順序），不用產品的 focusPairs：產品排錯時預期值不會跟著錯。
+// - ADR-0011 情境 15、v5-pair-share.json、v5-pair-ranking.json 換成小份的計數方塊餵進畫面（pairCube：主題代號換成六個重點主題）。
+// - 畫面上的字從 i18n（tr）套出來；ESLint 不准 e2e 字串裡有中文，所以測試標題寫英文。
+// WebKit 預設 Tab 不走連結，用 Alt+Tab（tabKey，同 trend-interaction.spec.ts）。
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+import AxeBuilder from "@axe-core/playwright";
+import type { Locator, Page } from "@playwright/test";
+
+import type { CubeResponse, CubeRow } from "../src/generated/model";
+import { pairRanking, pairShareOfTopics, trendSeries } from "../src/stats/trend.ts";
+import type { PairRanking, PairShareYear, TrendMode, TrendSeries } from "../src/stats/trend-types.ts";
+import { gate } from "./api-mock.ts";
+import { axeSourceFor } from "./axe-source.ts";
+import { expect, test } from "./fixtures.ts";
+import {
+  ALL_JOURNALS,
+  AXE_TAGS,
+  DASH,
+  DESKTOP,
+  FOCUS,
+  MEMBER,
+  PHONE,
+  TREND_CUBE_FIXTURE,
+  TREND_URL,
+  colorOf,
+  count,
+  detailColumns,
+  expectedModel,
+  fromTop,
+  goldenCube,
+  journalCells,
+  journalQuery,
+  percent,
+  readoutText,
+  sameRgb,
+  searchOf,
+  share1,
+  tabKey,
+  tabNext,
+  tabTo,
+  tokenColor,
+  topicName,
+  tr,
+  trendReady,
+  yearCenter,
+  type Expected,
+} from "./trend-helpers.ts";
+
+const SCREENSHOT_DIR = fileURLToPath(new URL("./screenshots/", import.meta.url));
+
+// ── 預期值 ─────────────────────────────────────────────────
+
+type Keys = [string, string];
+type Mode = "count" | "pooled" | "equal";
+
+/** 六個重點主題兩兩一組（15 組）：照設定的順序（EXPERIENCE：一樣多照設定檔的順序）。 */
+const PAIRS: Keys[] = FOCUS.flatMap((first, at) => FOCUS.slice(at + 1).map((second): Keys => [first, second]));
+
+interface PairView {
+  model: Expected;
+  ranking: PairRanking;
+  keys: Keys;
+  pooled: TrendSeries;
+  weighted: TrendSeries;
+  shares: PairShareYear[];
+  journals: readonly string[];
+}
+
+/** 一份計數方塊、選的期刊、選的組合（省略是清單第一名）：stats 的函式算出主題交集該有的數字。 */
+function pairView(body: CubeResponse, journals: readonly string[] = ALL_JOURNALS, weight: TrendMode = "pooled", keys?: Keys): PairView {
+  const asOf = body.snapshot!.as_of;
+  const ranking = pairRanking(body.rows, body.params, journals, asOf, PAIRS);
+  const chosen = keys ?? (ranking.entries[0]!.keys as Keys);
+  const subject = { dim: "topic_pair" as const, keys: chosen };
+  return {
+    model: expectedModel(body, journals, weight),
+    ranking,
+    keys: chosen,
+    pooled: trendSeries(body.rows, body.params, journals, asOf, subject, "pooled"),
+    weighted: trendSeries(body.rows, body.params, journals, asOf, subject, weight),
+    shares: pairShareOfTopics(body.rows, body.params, journals, asOf, chosen),
+    journals,
+  };
+}
+
+const VIEW = pairView(TREND_CUBE_FIXTURE);
+const pairKey = (keys: readonly string[]) => keys.join(",");
+/** 整段期間一篇都沒有的組合（這份資料有；清單上 0 篇、右邊寫那一句）。 */
+const ZERO = VIEW.ranking.entries.find((entry) => pairView(TREND_CUBE_FIXTURE, ALL_JOURNALS, "pooled", entry.keys as Keys).pooled.points.every((point) => point.count === 0))!.keys as Keys;
+
+/** 主題名稱放進中文句子時前後的空白（EXPERIENCE 的例句：「占 AI／資料分析論文的」「占電子商務論文的」）。 */
+function spacedName(key: string): string {
+  const name = topicName(key);
+  return `${/^[A-Za-z0-9]/.test(name) ? " " : ""}${name}${/[A-Za-z0-9]$/.test(name) ? " " : ""}`;
+}
+
+/** 讀數第三行（pairShareOfTopics；算不出來的那一半寫「那一年沒有X的論文」）。 */
+function thirdLine(view: PairView, index: number): string {
+  const [first, second] = view.shares[index]!.sides.map((side) =>
+    side.share === null ? tr("readout.pairSideEmpty", { topic: spacedName(side.key) }) : tr("readout.pairSide", { topic: spacedName(side.key), share: share1(side.share) }),
+  );
+  return tr("readout.pairLine", { first: first!, second: second! });
+}
+
+function yearText(model: Expected, index: number): string {
+  const year = model.years.years[index]!;
+  return index === model.current ? tr("readout.partialYear", { year, date: model.partial }) : String(year);
+}
+
+/** 讀數三行接起來的字（EXPERIENCE 畫面 5「主題交集」第 3 點）。 */
+function pairReadout(view: PairView, index: number, mode: Mode): string {
+  const pooled = view.pooled.points[index]!;
+  const weighted = view.weighted.points[index]!;
+  const head = yearText(view.model, index);
+  if (pooled.share === null) return `${head}${tr("readout.emptyYear")}`;
+  if (mode === "count") {
+    return `${head}${count(pooled.count)}${tr("readout.unit")}${tr("readout.countLine", { total: count(pooled.total), share: share1(pooled.share) })}${thirdLine(view, index)}`;
+  }
+  const big = `${share1(weighted.share)}${mode === "equal" ? tr("readout.journals", { count: weighted.journalsAveraged! }) : ""}`;
+  return `${head}${big}${tr("readout.pairShareLine", { count: count(pooled.count), total: count(pooled.total) })}${thirdLine(view, index)}`;
+}
+
+/** 組合的名稱（按鈕、報讀器）：「電子商務 與 AI／資料分析」。 */
+function plainName(keys: readonly string[]): string {
+  return tr("pairs.plain", { a: topicName(keys[0]!), b: topicName(keys[1]!) });
+}
+
+// ── 情境檔換成計數方塊 ─────────────────────────────────────
+
+interface GoldenPairFile {
+  params: CubeResponse["params"];
+  journals: string[];
+  rows: CubeRow[];
+  cases: { name: string; as_of: string; journals?: string[]; keys?: string[]; params?: unknown; rows?: unknown; expected: unknown }[];
+}
+
+/** 情境檔的主題代號換成頁面上的六個重點主題（顯示名稱只有這幾個代號）。 */
+const RENAME: Record<string, string> = { ai: "ai_data_analytics", scm: "supply_chain", sec: "e_commerce" };
+const rename = (key: string) => RENAME[key] ?? key;
+
+function readGolden(file: string): GoldenPairFile {
+  const path = fileURLToPath(new URL(`../../tests/golden/stats/${file}`, import.meta.url));
+  return JSON.parse(readFileSync(path, "utf-8")) as GoldenPairFile;
+}
+
+/**
+ * 情境檔換成計數方塊：主題代號照 RENAME 換（組合列的兩個代號換完重新照字母順序放 key_a、key_b）、params 照抄、
+ * 快照截至時間用第 `at` 個案例的 as_of；`topicRows` 時沒有主題列的格子補每個主題一列「篇數＝total」（v5-pair-ranking 只有組合列、
+ * 情境 15 的 isr 沒有主題列；頁面的讀數第三行要主題列，否則 pairShareOfTopics 丟錯、整頁是「沒有載入成功」。
+ * 同情境 15 檔 misq 的寫法：主題篇數等於全部篇數，不影響組合的篇數與排序）。
+ */
+function pairCube(file: string, at: number, topicRows = false): { body: CubeResponse; journals: string[]; golden: GoldenPairFile } {
+  const golden = readGolden(file);
+  const rows: CubeRow[] = golden.rows.map((row) => {
+    if (row.dim === "topic_pair") {
+      const [a, b] = [rename(row.key_a!), rename(row.key_b!)].sort();
+      return { ...row, key_a: a!, key_b: b! };
+    }
+    return row.dim === "topic" ? { ...row, key_a: rename(row.key_a!) } : row;
+  });
+  if (topicRows) {
+    const topics = [...new Set(rows.filter((row) => row.dim === "topic_pair").flatMap((row) => [row.key_a!, row.key_b!]))];
+    const has = new Set(rows.filter((row) => row.dim === "topic").map((row) => `${row.journal} ${row.year} ${row.key_a}`));
+    for (const total of rows.filter((row) => row.dim === "total")) {
+      for (const key of topics) if (!has.has(`${total.journal} ${total.year} ${key}`)) rows.push({ ...total, dim: "topic", key_a: key, key_b: null });
+    }
+  }
+  const chosen = golden.cases[at]!;
+  return {
+    body: { rows, params: golden.params, snapshot: { number: 1, as_of: chosen.as_of } } as CubeResponse,
+    journals: chosen.journals ?? golden.journals,
+    golden,
+  };
+}
+
+/** 情境檔的兩個代號換成頁面上的組合（照設定的順序）。 */
+function pagePair(keys: readonly string[]): Keys {
+  const mapped = keys.map(rename);
+  return FOCUS.filter((key) => mapped.includes(key)) as unknown as Keys;
+}
+
+// ── 開頁、等畫好 ───────────────────────────────────────────
+
+/** 主題交集讀到資料、右邊畫好（主圖、表格，或整段 0 篇那一句）。 */
+async function pairReady(page: Page): Promise<void> {
+  await expect(page.locator("[data-page='trend']")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("[data-trend-pairs]")).toBeVisible();
+  await expect(page.locator("[data-trend-pair] :is([data-trend-main-chart] svg, [data-trend-table='detail'], [data-trend-pair-zero])").first()).toBeVisible();
+}
+
+async function openPairs(page: Page, query = "", size: { width: number; height: number } = DESKTOP): Promise<void> {
+  await page.setViewportSize(size);
+  await page.goto(`${TREND_URL}?tab=pair${query === "" ? "" : `&${query}`}`);
+  await pairReady(page);
+}
+
+const listRows = (page: Page) => page.locator("[data-trend-pair-rows] [data-pair]");
+const rowOf = (page: Page, keys: readonly string[]) => page.locator(`[data-trend-pair-rows] [data-pair='${pairKey(keys)}']`);
+const readout = (page: Page) => page.locator("[data-trend-readout]");
+
+/** 清單每一列：組合、篇數的字、是不是連結。 */
+async function listText(page: Page): Promise<{ pair: string; count: string; link: boolean; pressed: string | null }[]> {
+  return listRows(page).evaluateAll((rows) =>
+    rows.map((row) => ({
+      pair: row.getAttribute("data-pair") ?? "",
+      count: (row.lastElementChild?.textContent ?? "").trim(),
+      link: row.querySelector("a") !== null,
+      pressed: row.querySelector("button")?.getAttribute("aria-pressed") ?? null,
+    })),
+  );
+}
+
+/** 主圖聚焦後按方向鍵，讓讀數從 `from` 走到 `index`。 */
+async function moveTo(page: Page, from: number, index: number): Promise<void> {
+  const chart = page.locator("[data-trend-main-chart]");
+  await chart.focus();
+  const key = index < from ? "ArrowLeft" : "ArrowRight";
+  for (let step = 0; step < Math.abs(index - from); step += 1) await chart.press(key);
+}
+
+/** 讀數走過每一年（從第一年開始），回傳每一年的讀數字與連結數。 */
+async function readoutsByYear(page: Page, model: Expected): Promise<{ text: string; links: number }[]> {
+  await moveTo(page, model.lastFull, 0);
+  const found: { text: string; links: number }[] = [];
+  for (let index = 0; index < model.years.years.length; index += 1) {
+    if (index > 0) await page.locator("[data-trend-main-chart]").press("ArrowRight");
+    await expect(readout(page).locator("> div").first()).toContainText(String(model.years.years[index]));
+    found.push({ text: await readoutText(page), links: await readout(page).locator("a").count() });
+  }
+  return found;
+}
+
+function modeQuery(mode: Mode): string {
+  return mode === "count" ? "" : mode === "equal" ? "mode=share&weight=equal" : "mode=share";
+}
+
+const join = (...parts: string[]) => parts.filter((part) => part !== "").join("&");
+
+// ── 打開主題交集（9.5 第一條） ────────────────────────────────
+
+test("pair tab: the tab bar opens it; the caption, raw counts by default, the 15-row list with its head (pairRanking years), the first one picked, the title with the joining word, the readout's three lines", async ({ page }) => {
+  await page.setViewportSize(DESKTOP);
+  await page.goto(TREND_URL);
+  await trendReady(page);
+  await page.getByRole("tab", { name: tr("page.pairTab") }).click();
+  await pairReady(page);
+  expect(searchOf(page).get("tab")).toBe("pair");
+  await expect(page.getByRole("tab", { name: tr("page.pairTab") })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: tr("page.topicTab") })).toHaveAttribute("aria-selected", "false");
+  const pairs = page.locator("[data-trend-pairs]");
+  await expect(pairs.locator("> p").first()).toHaveText(tr("pairs.caption"));
+  // 這個分頁預設原始篇數；網址不寫 mode。
+  await expect(page.getByRole("button", { name: tr("mode.count"), exact: true })).toHaveAttribute("aria-pressed", "true");
+  expect(searchOf(page).has("mode")).toBe(false);
+  // 清單：表頭「組合」「2024–2026 篇數」（pairRanking 的年份）、15 列，第一名選中。
+  const head = page.locator("[data-trend-pair-rows] > div").first();
+  const years = VIEW.ranking.years;
+  await expect(head).toHaveText(`${tr("pairs.head")}${tr("pairs.years", { from: years[0]!, to: years.at(-1)! })}`);
+  await expect(listRows(page)).toHaveCount(15);
+  const first = VIEW.ranking.entries[0]!.keys;
+  await expect(rowOf(page, first).locator("button")).toHaveAttribute("aria-pressed", "true");
+  await expect(listRows(page).locator("button[aria-pressed='true']")).toHaveCount(1);
+  await expect(page.locator(`[data-trend-pair='${pairKey(first)}']`)).toBeVisible();
+  // 標題「電子商務與AI／資料分析」：報讀器與 axe 讀到「電子商務 與 AI／資料分析」。
+  const title = page.locator("[data-trend-pair] h2");
+  await expect(title).toHaveAccessibleName(plainName(first));
+  expect(((await title.textContent()) ?? "").replace(/\s/g, "")).toBe(`${topicName(first[0])}${tr("pairs.and")}${topicName(first[1])}`.replace(/\s/g, ""));
+  // 讀數三行：最近一個完整年度。
+  await expect(readout(page).locator("> div")).toHaveCount(3);
+  expect(await readoutText(page)).toBe(pairReadout(VIEW, VIEW.model.lastFull, "count"));
+  // 右邊有主圖與「展開各期刊」。
+  await expect(page.locator("[data-trend-pair] [data-trend-main-chart] svg")).toHaveAttribute("data-trend-chart", "bars");
+  await expect(page.getByRole("button", { name: tr("journals.expand") })).toBeVisible();
+});
+
+test("pair title and list look: the joining word is smaller and secondary in the title, dim in the list; the picked row is primary with a 2px gold rule on the left, the others are the reading colour", async ({ page }) => {
+  await openPairs(page);
+  const secondary = await tokenColor(page, "--color-text-secondary");
+  const tertiary = await tokenColor(page, "--color-text-tertiary");
+  const primary = await tokenColor(page, "--color-text-primary");
+  const reading = await tokenColor(page, "--color-text-reading");
+  const gold = await tokenColor(page, "--color-accent-gold");
+  const title = page.locator("[data-trend-pair] h2");
+  const and = title.locator("span").filter({ hasText: tr("pairs.and") }).first();
+  expect(sameRgb(await colorOf(and, "color"), secondary)).toBe(true);
+  const size = (locator: Locator) => locator.evaluate((element) => Number.parseFloat(getComputedStyle(element).fontSize));
+  expect(await size(and)).toBeLessThan(await size(title));
+  const [picked, other] = [VIEW.ranking.entries[0]!.keys, VIEW.ranking.entries[1]!.keys];
+  const listAnd = rowOf(page, other).locator("button span").filter({ hasText: tr("pairs.and") }).first();
+  expect(sameRgb(await colorOf(listAnd, "color"), tertiary)).toBe(true);
+  expect(sameRgb(await colorOf(rowOf(page, picked).locator("button"), "color"), primary)).toBe(true);
+  expect(sameRgb(await colorOf(rowOf(page, other).locator("button"), "color"), reading)).toBe(true);
+  const rule = rowOf(page, picked).locator(":scope > span[aria-hidden='true']");
+  await expect(rule).toHaveCount(1);
+  expect(sameRgb(await colorOf(rule, "background-color"), gold)).toBe(true);
+  expect((await rule.boundingBox())!.width).toBeCloseTo(2, 1);
+  await expect(page.locator("[data-trend-pair-rows] [data-pair] > span[aria-hidden='true']")).toHaveCount(1);
+});
+
+test("pair list order is pairRanking (ties in the settings order, 0 last); counts are 'N papers' links, 0 is a dim 0 and not a link", async ({ page }) => {
+  await openPairs(page);
+  const rows = await listText(page);
+  const entries = VIEW.ranking.entries;
+  expect(rows.map((row) => row.pair)).toEqual(entries.map((entry) => pairKey(entry.keys)));
+  // 這份資料有一樣多的組合（照設定順序）與 0 篇的組合：順序才驗得到。
+  const counts = entries.map((entry) => entry.count);
+  expect(counts.some((value, at) => value > 0 && value === counts[at + 1])).toBe(true);
+  expect(counts.filter((value) => value === 0).length).toBeGreaterThan(1);
+  const order = (keys: readonly string[]) => PAIRS.findIndex((pair) => pairKey(pair) === pairKey(keys));
+  for (let at = 1; at < entries.length; at += 1) {
+    const [before, after] = [entries[at - 1]!, entries[at]!];
+    expect(before.count >= after.count, `${pairKey(after.keys)} sorted by count`).toBe(true);
+    if (before.count === after.count) expect(order(before.keys), `${pairKey(after.keys)} tie in settings order`).toBeLessThan(order(after.keys));
+  }
+  const tertiary = await tokenColor(page, "--color-text-tertiary");
+  for (const [at, entry] of entries.entries()) {
+    const row = rows[at]!;
+    if (entry.count === 0) {
+      expect(row, pairKey(entry.keys)).toMatchObject({ count: "0", link: false });
+      expect(sameRgb(await colorOf(rowOf(page, entry.keys).locator(":scope > :last-child"), "color"), tertiary)).toBe(true);
+    } else {
+      expect(row, pairKey(entry.keys)).toMatchObject({ count: tr("card.papers", { count: count(entry.count) }), link: true });
+    }
+    await expect(rowOf(page, entry.keys).locator("button")).toHaveAccessibleName(tr("pairs.pick", { a: topicName(entry.keys[0]), b: topicName(entry.keys[1]) }));
+  }
+});
+
+test("picking a row: the title, readout and chart switch to that pair, the row is marked, the url writes pair", async ({ page }) => {
+  await openPairs(page);
+  const other = VIEW.ranking.entries[3]!.keys as Keys;
+  await rowOf(page, other).locator("button").click();
+  await expect(page.locator(`[data-trend-pair='${pairKey(other)}']`)).toBeVisible();
+  await expect(rowOf(page, other).locator("button")).toHaveAttribute("aria-pressed", "true");
+  await expect(rowOf(page, VIEW.ranking.entries[0]!.keys).locator("button")).toHaveAttribute("aria-pressed", "false");
+  expect(searchOf(page).get("pair")).toBe(pairKey(other));
+  const view = pairView(TREND_CUBE_FIXTURE, ALL_JOURNALS, "pooled", other);
+  await expect(readout(page)).toHaveText(pairReadout(view, view.model.lastFull, "count"));
+  await expect(page.locator("[data-trend-pair] h2")).toHaveAccessibleName(plainName(other));
+});
+
+// ── 讀數第三行、圖與表格逐格相同 ─────────────────────────────
+
+for (const mode of ["count", "pooled", "equal"] as const) {
+  test(`readout = table row at every year (${mode}); the third line is pairShareOfTopics; the table has no baseline column; the list count is the table's papers summed over the list years`, async ({ page }) => {
+    const view = pairView(TREND_CUBE_FIXTURE, ALL_JOURNALS, mode === "equal" ? "journal_equal" : "pooled");
+    await openPairs(page, modeQuery(mode));
+    const readouts = await readoutsByYear(page, view.model);
+    readouts.forEach(({ text }, index) => expect(text, `${view.model.years.years[index]}`).toBe(pairReadout(view, index, mode)));
+    // 第三行單獨也等於 pairShareOfTopics（最後停在當年度）。
+    await expect(page.locator("[data-trend-pair-share]")).toHaveText(thirdLine(view, view.model.current));
+    await page.locator("[data-trend-filters]").getByRole("button", { name: tr("view.table"), exact: true }).click();
+    await expect(page.locator("[data-trend-table='detail']")).toBeVisible();
+    expect(searchOf(page).get("view")).toBe("table");
+    const { heads, rows } = await detailColumns(page);
+    const shareHead = mode === "equal" ? tr("detail.equalShare") : tr("detail.share");
+    const columns =
+      mode === "count"
+        ? [tr("detail.papers"), tr("detail.share"), tr("detail.allPapers"), tr("detail.withAbstract")]
+        : [shareHead, tr("detail.papers"), tr("detail.allPapers"), tr("detail.withAbstract")];
+    expect(heads).toEqual([tr("detail.year"), ...columns]);
+    expect(heads).not.toContain(tr("detail.baseline"));
+    rows.forEach((row, index) => {
+      const pooled = view.pooled.points[index]!;
+      const weighted = view.weighted.points[index]!;
+      const year = view.model.years.years[index]!;
+      expect(row[tr("detail.papers")], `${year} papers`).toBe(count(pooled.count));
+      expect(row[tr("detail.allPapers")], `${year} total`).toBe(count(pooled.total));
+      expect(row[shareHead], `${year} share`).toBe(share1(mode === "equal" ? weighted.share : pooled.share));
+      expect(row[tr("detail.withAbstract")], `${year} abstracts`).toBe(percent(view.model.coverage[index]!.ratio));
+      // 讀數換到這一年的字 = 表格這一列（逐字）。
+      const text =
+        row[shareHead] === DASH
+          ? `${yearText(view.model, index)}${tr("readout.emptyYear")}`
+          : mode === "count"
+            ? `${yearText(view.model, index)}${row[tr("detail.papers")]}${tr("readout.unit")}${tr("readout.countLine", { total: row[tr("detail.allPapers")]!, share: row[tr("detail.share")]! })}${thirdLine(view, index)}`
+            : `${yearText(view.model, index)}${row[shareHead]}${mode === "equal" ? tr("readout.journals", { count: weighted.journalsAveraged! }) : ""}${tr("readout.pairShareLine", { count: row[tr("detail.papers")]!, total: row[tr("detail.allPapers")]! })}${thirdLine(view, index)}`;
+      expect(readouts[index]!.text, `${year}: readout = table row`).toBe(text);
+    });
+    // 清單上這個組合的篇數 = 表格那幾年的篇數加起來。
+    const sum = view.ranking.years.reduce((total, year) => total + Number((rows[view.model.years.years.indexOf(year)]![tr("detail.papers")] ?? "").replace(/,/g, "")), 0);
+    await expect(rowOf(page, view.keys).locator(":scope > :last-child")).toHaveText(tr("card.papers", { count: count(sum) }));
+    // 表格下面沒有對照那一行。
+    await expect(page.locator("[data-trend-reference]")).toHaveCount(0);
+  });
+}
+
+test("topic_empty_year in the fixture: with MISQ only, the readout's third line says the year had no papers of that topic (never 0%)", async ({ page }) => {
+  const view = pairView(TREND_CUBE_FIXTURE, ["misq"]);
+  const empty = view.shares.flatMap((year, index) => year.sides.filter((side) => side.reason === "topic_empty_year").map(() => index));
+  expect(empty.length).toBeGreaterThan(0);
+  await openPairs(page, `journal=misq&pair=${pairKey(view.keys)}`);
+  const readouts = await readoutsByYear(page, view.model);
+  for (const index of empty) {
+    expect(readouts[index]!.text).toBe(pairReadout(view, index, "count"));
+    const side = view.shares[index]!.sides.find((entry) => entry.reason === "topic_empty_year")!;
+    expect(readouts[index]!.text).toContain(tr("readout.pairSideEmpty", { topic: spacedName(side.key) }));
+    expect(readouts[index]!.text).not.toContain(tr("readout.pairSide", { topic: spacedName(side.key), share: share1(0) }));
+  }
+});
+
+for (const mode of ["count", "pooled"] as const) {
+  test(`by journal on the pair tab (${mode}): one journal picked, every readout year = the journal row = the zoomed table; cells from trendSeries of that journal; 0 is not a link`, async ({ page }) => {
+    const journal = "misq";
+    const view = pairView(TREND_CUBE_FIXTURE, [journal]);
+    // 第一名（misq 那一份）：有「有論文、這個組合 0 篇」的年。
+    await openPairs(page, join(`journal=${journal}`, modeQuery(mode), "by_journal=true"));
+    const cells = await journalCells(page, journal);
+    expect(cells).toHaveLength(view.model.years.years.length);
+    expect(cells.some((cell) => cell.number === "0" || cell.link === null)).toBe(true);
+    const readouts = await readoutsByYear(page, view.model);
+    await page.locator("[data-trend-filters]").getByRole("button", { name: tr("view.table"), exact: true }).click();
+    const { rows } = await detailColumns(page);
+    expect(await journalCells(page, journal)).toEqual(cells);
+    const series = trendSeries(TREND_CUBE_FIXTURE.rows, TREND_CUBE_FIXTURE.params, [journal], TREND_CUBE_FIXTURE.snapshot!.as_of, { dim: "topic_pair", keys: view.keys }, "pooled");
+    cells.forEach((cell, index) => {
+      const point = series.points[index]!;
+      const year = view.model.years.years[index]!;
+      const papers = rows[index]![tr("detail.papers")]!;
+      if (point.total === 0) {
+        expect(cell, `${year}: empty`).toEqual({ number: DASH, link: null, ring: false });
+        return;
+      }
+      expect(papers, `${year}: table`).toBe(count(point.count));
+      if (point.count === 0) {
+        expect(cell.link, `${year}: 0 is not a link`).toBeNull();
+        expect(cell.number, `${year}: 0`).toBe("0");
+      } else {
+        expect(cell.link, `${year}: link`).toBe(papers);
+        if (mode === "pooled") expect(cell.number, `${year}: share number`).toBe(share1(point.share).replace(/%$/, ""));
+      }
+      expect(readouts[index]!.text, `${year}: readout`).toBe(pairReadout(view, index, mode));
+    });
+  });
+}
+
+test("raw counts on the pair tab draw no reference ticks and no legend line, chart and table; share and raw counts both have the by-journal button", async ({ page }) => {
+  await openPairs(page);
+  await expect(page.locator("[data-trend-main-chart] [data-chart-references]")).toHaveCount(0);
+  await expect(page.locator("[data-trend-reference]")).toHaveCount(0);
+  await expect(page.locator("[data-trend-main-chart] svg").getByText(tr("ref.chartLine1"), { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: tr("ref.why") })).toHaveCount(0);
+  await openPairs(page, "view=table");
+  await expect(page.locator("[data-trend-reference]")).toHaveCount(0);
+  await openPairs(page, "mode=share");
+  await expect(page.locator("[data-trend-main-chart] svg")).toHaveAttribute("data-trend-chart", "line");
+  await expect(page.getByRole("button", { name: tr("journals.expand") })).toBeVisible();
+});
+
+/** 主圖左邊的刻度字（0、一半、最上面；占比的線圖後面還有一個靠右對齊的「到 11/12」，不算）。 */
+async function axisLabels(page: Page): Promise<string[]> {
+  return (await page.locator("[data-trend-main-chart] svg text[text-anchor='end']").allTextContents()).slice(0, 3);
+}
+
+test("vertical axis floor: raw counts reach at least 10, share at least 2%, even when every year is smaller", async ({ page }) => {
+  const max = Math.max(...VIEW.pooled.points.map((point) => point.count));
+  const maxShare = Math.max(...VIEW.pooled.points.map((point) => point.share ?? 0));
+  expect(max).toBeLessThan(10);
+  expect(maxShare).toBeLessThan(0.02);
+  await openPairs(page);
+  const counts = await axisLabels(page);
+  expect(counts).toHaveLength(3);
+  expect(Number(counts.at(-1)!.replace(/,/g, ""))).toBeGreaterThanOrEqual(10);
+  await openPairs(page, "mode=share");
+  const shares = await axisLabels(page);
+  expect(shares).toHaveLength(3);
+  expect(shares.at(-1)!.endsWith("%")).toBe(true);
+  expect(Number.parseFloat(shares.at(-1)!)).toBeGreaterThanOrEqual(2);
+});
+
+test("main chart dots and bars are not links: a click only moves the readout year, the url stays", async ({ page }) => {
+  for (const query of ["", "mode=share"]) {
+    await openPairs(page, query);
+    await expect(page.locator("[data-trend-main-chart] a")).toHaveCount(0);
+    const before = page.url();
+    const year = VIEW.model.years.years[2]!;
+    const { x, y } = await yearCenter(page, year);
+    await page.mouse.click(x, y);
+    await expect(readout(page).locator("> div").first()).toContainText(String(year));
+    await expect(page.locator("[data-trend-main-chart] svg line[data-chart-selected]")).toHaveCount(1);
+    expect(page.url()).toBe(before);
+  }
+});
+
+// ── 整段期間 0 篇（State Patterns「主題交集：整段期間沒有這個組合」） ─────────────
+
+test("state: a pair with no papers in the whole period — no chart, no readout, no by-journal; the sentence names all N journals or the picked ones and the year span", async ({ page }) => {
+  const zero = { keys: ZERO };
+  const years = VIEW.model.years.years;
+  await openPairs(page);
+  await rowOf(page, zero.keys).locator("button").click();
+  const focus = page.locator(`[data-trend-pair='${pairKey(zero.keys)}']`);
+  await expect(focus.locator("[data-trend-pair-zero]")).toHaveText(tr("pairs.zeroAll", { count: ALL_JOURNALS.length, from: years[0]!, to: years.at(-1)! }));
+  await expect(focus.locator("h2")).toHaveAccessibleName(plainName(zero.keys));
+  await expect(focus.locator("[data-trend-main-chart], [data-trend-readout], [data-trend-table]")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: tr("journals.expand") })).toHaveCount(0);
+  // 表格也一樣只寫那一句。
+  await openPairs(page, `pair=${pairKey(zero.keys)}&view=table`);
+  await expect(page.locator("[data-trend-pair-zero]")).toBeVisible();
+  await expect(page.locator("[data-trend-table]")).toHaveCount(0);
+  // 沒選滿：「選的這 2 本期刊…」。
+  const some = ["misq", "isr"];
+  await openPairs(page, `journal=${some.join(",")}&pair=${pairKey(zero.keys)}`);
+  await expect(page.locator("[data-trend-pair-zero]")).toHaveText(tr("pairs.zeroSome", { count: some.length, from: years[0]!, to: years.at(-1)! }));
+});
+
+// ── 篇數連結（9.5 第五條；Story 3.20 topic_match=all） ─────────────────────
+
+interface PairLanding {
+  journal: string | null;
+  from: number;
+  to: number;
+  topic: string | null;
+}
+
+async function expectPairLanding(page: Page, link: Locator, want: PairLanding, what: string): Promise<void> {
+  const href = await link.getAttribute("href");
+  const url = new URL(href!, MEMBER.baseURL);
+  expect(url.pathname, what).toBe("/search");
+  expect(url.searchParams.get("journal"), `${what}: journal`).toBe(want.journal);
+  expect(url.searchParams.get("from"), `${what}: from`).toBe(String(want.from));
+  expect(url.searchParams.get("to"), `${what}: to`).toBe(String(want.to));
+  expect(url.searchParams.get("topic"), `${what}: topic`).toBe(want.topic);
+  expect(url.searchParams.get("topic_match"), `${what}: topic_match`).toBe(want.topic !== null && want.topic.includes(",") ? "all" : null);
+  await link.click();
+  await expect(page).toHaveURL(url.href);
+  await expect(page.locator("main h1")).toHaveText(tr("search.page.title", {}, "search"));
+  await page.goBack();
+  await pairReady(page);
+}
+
+test("count links land on search with both topics and topic_match=all: the list (three years), the readout (count and share), the table (papers, all papers), by journal", async ({ page }) => {
+  const keys = VIEW.keys;
+  const both = pairKey(keys);
+  const year = VIEW.model.years.years[VIEW.model.lastFull]!;
+  const [from, to] = [VIEW.ranking.years[0]!, VIEW.ranking.years.at(-1)!];
+  await openPairs(page);
+  await expectPairLanding(page, rowOf(page, keys).locator("a"), { journal: null, from, to, topic: both }, "list");
+  await expectPairLanding(page, readout(page).locator("a").first(), { journal: null, from: year, to: year, topic: both }, "readout count: big number");
+  await expectPairLanding(page, readout(page).locator("a").last(), { journal: null, from: year, to: year, topic: null }, "readout count: total");
+  await expect(page.locator("[data-trend-pair-share] a")).toHaveCount(0);
+  await openPairs(page, "mode=share");
+  await expectPairLanding(page, readout(page).locator("a").first(), { journal: null, from: year, to: year, topic: both }, "readout share: pair count");
+  await expectPairLanding(page, readout(page).locator("a").last(), { journal: null, from: year, to: year, topic: null }, "readout share: total");
+  const some = ["misq", "isr"];
+  await openPairs(page, `journal=${some.join(",")}&pair=${both}&view=table`);
+  const { heads } = await detailColumns(page);
+  const view = pairView(TREND_CUBE_FIXTURE, some, "pooled", keys);
+  const withPapers = view.pooled.points.findIndex((point) => point.count > 0);
+  const cellsOf = (index: number) => page.locator("[data-trend-table='detail'] [role=row]").nth(index + 1).locator("[role=rowheader], [role=cell]");
+  const listYears = view.ranking.years;
+  await expectPairLanding(page, rowOf(page, keys).locator("a"), { journal: some.join(","), from: listYears[0]!, to: listYears.at(-1)!, topic: both }, "list, two journals");
+  await expectPairLanding(page, cellsOf(withPapers).nth(heads.indexOf(tr("detail.papers"))).locator("a"), { journal: some.join(","), from: view.model.years.years[withPapers]!, to: view.model.years.years[withPapers]!, topic: both }, "table papers");
+  await expectPairLanding(page, cellsOf(0).nth(heads.indexOf(tr("detail.allPapers"))).locator("a"), { journal: some.join(","), from: view.model.years.years[0]!, to: view.model.years.years[0]!, topic: null }, "table all papers");
+  // 展開各期刊：只帶那一本。
+  const isr = trendSeries(TREND_CUBE_FIXTURE.rows, TREND_CUBE_FIXTURE.params, ["isr"], TREND_CUBE_FIXTURE.snapshot!.as_of, { dim: "topic_pair", keys }, "pooled");
+  const at = isr.points.findIndex((point) => point.count > 0);
+  await openPairs(page, `pair=${both}&by_journal=true`);
+  await expectPairLanding(page, page.locator("[data-trend-table='journals'] [data-journal='isr'] [role=cell]").nth(at).locator("a"), { journal: "isr", from: VIEW.model.years.years[at]!, to: VIEW.model.years.years[at]!, topic: both }, "journal cell");
+});
+
+/** 篇數連結：常駐底線（1px、主要文字色 38%、離字 6px）。 */
+async function expectCountUnderline(page: Page, link: Locator, what: string): Promise<void> {
+  await page.mouse.move(0, 0);
+  const primary = await tokenColor(page, "--color-text-primary");
+  const style = (property: string) => link.evaluate((element, prop) => getComputedStyle(element).getPropertyValue(prop), property);
+  expect(await style("text-decoration-line"), `${what}: underline`).toBe("underline");
+  expect(await style("text-decoration-thickness"), `${what}: 1px`).toBe("1px");
+  expect(await style("text-underline-offset"), `${what}: 6px`).toBe("6px");
+  const rest = await colorOf(link, "text-decoration-color");
+  expect(sameRgb(rest, primary), `${what}: primary`).toBe(true);
+  expect(Math.abs(rest[3] - 0.38), `${what}: alpha ${rest[3]}`).toBeLessThanOrEqual(0.01);
+}
+
+/** 不是連結的字：一路往上到 `stop` 都沒有底線，也不在連結裡。 */
+async function expectNoUnderline(target: Locator, stop: string, what: string): Promise<void> {
+  await expect(target.locator("a")).toHaveCount(0);
+  const lines = await target.evaluate((element, until) => {
+    const found: string[] = [];
+    for (let node: Element | null = element; node !== null; node = node.parentElement) {
+      found.push(`${node.tagName} ${getComputedStyle(node).textDecorationLine}`);
+      if (node.matches(until)) break;
+    }
+    return found;
+  }, stop);
+  expect(lines.filter((line) => !line.endsWith(" none")), `${what}: ${lines.join(" / ")}`).toEqual([]);
+  expect(await target.evaluate((element) => element.closest("a")), `${what}: not inside a link`).toBeNull();
+}
+
+test("count links have the resting underline (list, readout, table, by journal); the list's 0, the readout's percentages and the third line have none", async ({ page }) => {
+  await openPairs(page, "by_journal=true");
+  const keys = VIEW.keys;
+  await expectCountUnderline(page, rowOf(page, keys).locator("a"), "list count");
+  // 底線也畫在字那一層（同 PR 1 的 LinkText）。
+  await expectCountUnderline(page, rowOf(page, keys).locator("a > span"), "list count text");
+  await expectCountUnderline(page, readout(page).locator("a").first(), "readout big number");
+  await expectCountUnderline(page, readout(page).locator("a").last(), "readout total");
+  await expectCountUnderline(page, page.locator("[data-trend-table='journals'] a").first(), "journal cell");
+  const zero = VIEW.ranking.entries.find((entry) => entry.count === 0)!;
+  await expectNoUnderline(rowOf(page, zero.keys).locator(":scope > :last-child"), "[data-pair]", "list 0");
+  await expectNoUnderline(page.locator("[data-trend-pair-share]"), "[data-trend-readout]", "third line");
+  await openPairs(page, "mode=share&view=table");
+  const detail = page.locator("[data-trend-table='detail']");
+  await expectCountUnderline(page, detail.locator("a").first(), "table count");
+  const { heads } = await detailColumns(page);
+  const row = detail.locator("[role=row]").nth(1).locator("[role=rowheader], [role=cell]");
+  await expectNoUnderline(row.nth(heads.indexOf(tr("detail.share"))).locator(".font-mono"), "[role=cell]", "table share");
+});
+
+// ── 分頁切換與網址（決定 13） ───────────────────────────────────
+
+test("switching tabs keeps the journals and the weight; mode, view, zoom and by journal go back to each tab's default (pair: raw counts, topic: share)", async ({ page }) => {
+  const topic = "ai_data_analytics";
+  await page.setViewportSize(DESKTOP);
+  await page.goto(`${TREND_URL}?journal=misq,isr&weight=equal&mode=count&topic=${topic}&topic_view=table&by_journal=true`);
+  await trendReady(page);
+  await page.getByRole("tab", { name: tr("page.pairTab") }).click();
+  await pairReady(page);
+  expect(Object.fromEntries(searchOf(page))).toEqual({ tab: "pair", journal: "misq,isr", weight: "equal" });
+  await expect(page.locator("[data-filter-chip]").first()).toHaveText(tr("journal.some", { count: 2 }));
+  await expect(page.getByRole("button", { name: tr("mode.count"), exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("[data-trend-table]")).toHaveCount(0);
+  // 主題交集換成占比：寫 mode=share；各期刊平均還在。
+  await page.getByRole("button", { name: tr("mode.share"), exact: true }).click();
+  await expect.poll(() => searchOf(page).get("mode")).toBe("share");
+  await expect(page.getByRole("button", { name: tr("weight.equal"), exact: true })).toHaveAttribute("aria-pressed", "true");
+  const view = pairView(TREND_CUBE_FIXTURE, ["misq", "isr"], "journal_equal");
+  await expect(readout(page)).toHaveText(pairReadout(view, view.model.lastFull, "equal"));
+  // 回到主題趨勢：占比（預設）、總覽，期刊與算法留著。
+  await page.getByRole("tab", { name: tr("page.topicTab") }).click();
+  await trendReady(page);
+  expect(Object.fromEntries(searchOf(page))).toEqual({ journal: "misq,isr", weight: "equal" });
+  await expect(page.locator("[data-trend-overview]")).toBeVisible();
+  await expect(page.getByRole("button", { name: tr("mode.share"), exact: true })).toHaveAttribute("aria-pressed", "true");
+});
+
+test("tabs with the keyboard: only the picked tab is in the Tab order; arrow keys, Home and End switch tabs and move focus", async ({ page, browserName }) => {
+  await page.setViewportSize(DESKTOP);
+  await page.goto(TREND_URL);
+  await trendReady(page);
+  const topicTab = page.getByRole("tab", { name: tr("page.topicTab") });
+  const pairTab = page.getByRole("tab", { name: tr("page.pairTab") });
+  await expect(topicTab).toHaveAttribute("tabindex", "0");
+  await expect(pairTab).toHaveAttribute("tabindex", "-1");
+  await fromTop(page);
+  await tabTo(page, browserName, topicTab, "topic tab");
+  await page.keyboard.press("ArrowRight");
+  await pairReady(page);
+  await expect(pairTab).toBeFocused();
+  await expect(pairTab).toHaveAttribute("aria-selected", "true");
+  await expect(pairTab).toHaveAttribute("tabindex", "0");
+  expect(searchOf(page).get("tab")).toBe("pair");
+  // 分頁面板跟著選中的分頁。
+  const panel = await pairTab.getAttribute("aria-controls");
+  await expect(page.locator(`[id='${panel}']`)).toHaveAttribute("aria-labelledby", (await pairTab.getAttribute("id"))!);
+  await page.keyboard.press("ArrowLeft");
+  await trendReady(page);
+  await expect(topicTab).toBeFocused();
+  await page.keyboard.press("End");
+  await pairReady(page);
+  await expect(pairTab).toBeFocused();
+  await page.keyboard.press("Home");
+  await trendReady(page);
+  await expect(topicTab).toBeFocused();
+  expect(searchOf(page).has("tab")).toBe(false);
+  // 下一個 Tab 不經過沒選中的分頁。
+  await page.keyboard.press(tabKey(browserName));
+  await expect(pairTab).not.toBeFocused();
+});
+
+test("url: switch to the pair tab, pick a pair, share, click the readout count, go back — the same view; none of it adds history entries", async ({ page }) => {
+  await page.setViewportSize(DESKTOP);
+  await page.goto(`${MEMBER.baseURL}/notice`);
+  await page.goto(TREND_URL);
+  await trendReady(page);
+  await page.getByRole("tab", { name: tr("page.pairTab") }).click();
+  await pairReady(page);
+  const keys = VIEW.ranking.entries[2]!.keys as Keys;
+  await rowOf(page, keys).locator("button").click();
+  await expect(page.locator(`[data-trend-pair='${pairKey(keys)}']`)).toBeVisible();
+  await page.getByRole("button", { name: tr("mode.share"), exact: true }).click();
+  await expect(page.locator("[data-trend-main-chart] svg")).toHaveAttribute("data-trend-chart", "line");
+  const before = page.url();
+  expect(Object.fromEntries(searchOf(page))).toEqual({ tab: "pair", pair: pairKey(keys), mode: "share" });
+  await readout(page).locator("a").first().click();
+  await expect(page).toHaveURL(/\/search\?/);
+  await page.goBack();
+  await expect(page).toHaveURL(before);
+  await pairReady(page);
+  const view = pairView(TREND_CUBE_FIXTURE, ALL_JOURNALS, "pooled", keys);
+  await expect(page.locator(`[data-trend-pair='${pairKey(keys)}']`)).toBeVisible();
+  await expect(rowOf(page, keys).locator("button")).toHaveAttribute("aria-pressed", "true");
+  await expect(readout(page)).toHaveText(pairReadout(view, view.model.lastFull, "pooled"));
+  // 重新整理也一樣。
+  await page.reload();
+  await pairReady(page);
+  await expect(readout(page)).toHaveText(pairReadout(view, view.model.lastFull, "pooled"));
+  // 換分頁、選組合、換占比都是換掉這一筆：再按返回回到使用須知。
+  await page.goBack();
+  await expect(page).toHaveURL(`${MEMBER.baseURL}/notice`);
+});
+
+test("url: unknown tab and pair values — tab=pairs is the topic tab; a pair that is not two different focus topics picks the first one and leaves the url; a reversed pair is put in the settings order", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.setViewportSize(DESKTOP);
+  for (const query of ["tab=pairs", "tab=PAIR", "tab=pair,pair"]) {
+    await page.goto(`${TREND_URL}?${query}`);
+    await trendReady(page);
+    await expect(page.getByRole("tab", { name: tr("page.topicTab") })).toHaveAttribute("aria-selected", "true");
+    await expect(page.locator("[data-trend-pairs]")).toHaveCount(0);
+    await expect.poll(() => searchOf(page).has("tab"), query).toBe(false);
+  }
+  const first = pairKey(VIEW.ranking.entries[0]!.keys);
+  for (const pair of ["erp,erp", "erp,nope", "platforms,erp", "erp", "erp,supply_chain,e_commerce", "%3Cscript%3E"]) {
+    await openPairs(page, `pair=${pair}`);
+    await expect(page.locator(`[data-trend-pair='${first}']`), pair).toBeVisible();
+    await expect.poll(() => searchOf(page).has("pair"), pair).toBe(false);
+  }
+  // 反過來寫：認得，照設定順序寫回去。
+  const keys = VIEW.ranking.entries[1]!.keys;
+  await openPairs(page, `pair=${keys[1]},${keys[0]}`);
+  await expect(page.locator(`[data-trend-pair='${pairKey(keys)}']`)).toBeVisible();
+  await expect.poll(() => searchOf(page).get("pair")).toBe(pairKey(keys));
+  // 主題交集不用的參數（topic、topic_view）、這個分頁不認得的 mode=count 拿掉。
+  await openPairs(page, "topic=erp&topic_view=table&mode=count");
+  await expect.poll(() => Object.fromEntries(searchOf(page))).toEqual({ tab: "pair" });
+  await expect(page.getByRole("button", { name: tr("mode.count"), exact: true })).toHaveAttribute("aria-pressed", "true");
+  expect(errors).toEqual([]);
+});
+
+// ── 只用鍵盤走一遍（9.5「清單的每一列用 Tab 走得到」） ──────────────────────
+
+test("keyboard only: every list row and its count link in order, Enter picks a row, then the readout links, the chart's arrow keys and the by-journal button", async ({ page, browserName }) => {
+  await openPairs(page);
+  await fromTop(page);
+  const entries = VIEW.ranking.entries;
+  await tabTo(page, browserName, rowOf(page, entries[0]!.keys).locator("button"), "first row");
+  const pick = entries[2]!.keys;
+  for (const [at, entry] of entries.entries()) {
+    const row = rowOf(page, entry.keys);
+    if (at > 0) await tabNext(page, browserName, row.locator("button"), `row ${pairKey(entry.keys)}`);
+    if (pairKey(entry.keys) === pairKey(pick)) {
+      await page.keyboard.press("Enter");
+      await expect(page.locator(`[data-trend-pair='${pairKey(pick)}']`)).toBeVisible();
+      await expect(row.locator("button")).toBeFocused();
+      await expect(row.locator("button")).toHaveAttribute("aria-pressed", "true");
+    }
+    if (entry.count > 0) await tabNext(page, browserName, row.locator("a"), `row ${pairKey(entry.keys)} count`);
+  }
+  const view = pairView(TREND_CUBE_FIXTURE, ALL_JOURNALS, "pooled", pick as Keys);
+  const links = readout(page).locator("a");
+  await tabNext(page, browserName, links.first(), "readout big number");
+  await tabNext(page, browserName, links.last(), "readout total");
+  const chart = page.locator("[data-trend-main-chart]");
+  await expect(chart).toHaveAccessibleName(tr("focus.chartName", { topic: plainName(pick) }));
+  await tabNext(page, browserName, chart, "main chart");
+  await page.keyboard.press("ArrowLeft");
+  await expect(readout(page)).toHaveText(pairReadout(view, view.model.lastFull - 1, "count"));
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await expect(readout(page)).toHaveText(pairReadout(view, view.model.current, "count"));
+  await tabNext(page, browserName, page.getByRole("button", { name: tr("journals.expand") }), "expand journals");
+  await page.keyboard.press("Enter");
+  await expect(page.locator("[data-trend-table='journals']")).toBeVisible();
+  await tabNext(page, browserName, page.locator("[data-trend-table='journals'] a").first(), "first journal cell link");
+});
+
+test("keyboard only, table: after the list the table's count links come next; Enter on one opens search with topic_match=all", async ({ page, browserName }) => {
+  await openPairs(page, "view=table");
+  await fromTop(page);
+  const last = VIEW.ranking.entries.at(-1)!;
+  await tabTo(page, browserName, rowOf(page, last.keys).locator("button"), "last row");
+  // 第一個連結是第一年的「全部論文」（那一年這個組合 0 篇，不是連結）；再往下走到第一個組合篇數的連結。
+  const links = page.locator("[data-trend-table='detail'] a");
+  await tabNext(page, browserName, links.first(), "first table link");
+  const first = VIEW.pooled.points.findIndex((point) => point.count > 0);
+  const { heads } = await detailColumns(page);
+  const papers = page.locator("[data-trend-table='detail'] [role=row]").nth(first + 1).locator("[role=rowheader], [role=cell]").nth(heads.indexOf(tr("detail.papers"))).locator("a");
+  for (let index = 1; index < first; index += 1) await tabNext(page, browserName, page.locator("[data-trend-table='detail'] [role=row]").nth(index + 1).locator("a").last(), `year ${index} total`);
+  await tabNext(page, browserName, papers, "first pair count in the table");
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/search\?/);
+  expect(searchOf(page).get("topic_match")).toBe("all");
+  await page.goBack();
+  await pairReady(page);
+});
+
+// ── 版面與手機 ───────────────────────────────────────────────
+
+test("left column: 280 at 1231px and below, 320 from 1232px", async ({ page }) => {
+  for (const [width, column] of [
+    [900, 280],
+    [1231, 280],
+    [1232, 320],
+    [1440, 320],
+  ] as const) {
+    await openPairs(page, "", { width, height: 900 });
+    const box = (await page.locator("[data-trend-pair-list]").boundingBox())!;
+    expect(box.width, `${width}px`).toBeCloseTo(column, 0);
+    // 右邊的主圖區在清單右邊（兩欄）。
+    const right = (await page.locator("[data-trend-pair]").boundingBox())!;
+    expect(right.x, `${width}px`).toBeGreaterThan(box.x + box.width);
+  }
+});
+
+for (const width of [320, 390, 500, 768, 900, 1231, 1232, 1440]) {
+  test(`pair tab: no horizontal page scroll at ${width}px (chart, table, share by journal, raw counts by journal)`, async ({ page }) => {
+    for (const query of ["", "view=table", "mode=share&by_journal=true", "by_journal=true&view=table"]) {
+      await openPairs(page, query, { width, height: 900 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), `${width}px ${query}`).toBe(width);
+    }
+  });
+}
+
+test("phone: a full-width button under the caption (two names and a caret, no count) opens the list in place; its counts are not links; picking one closes it and focus returns to the button", async ({ page }) => {
+  await openPairs(page, "", PHONE);
+  await expect(page.locator("[data-trend-pair-list]")).toHaveCount(0);
+  const toggle = page.locator("[data-trend-pair-toggle]");
+  const first = VIEW.ranking.entries[0]!.keys;
+  await expect(toggle).toHaveText(plainName(first));
+  await expect(toggle).not.toContainText(tr("readout.unit"));
+  await expect(toggle.locator("svg")).toHaveCount(1);
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  const pairs = (await page.locator("[data-trend-pairs]").boundingBox())!;
+  const button = (await toggle.boundingBox())!;
+  expect(button.width).toBeCloseTo(pairs.width, 0);
+  const caption = (await page.locator("[data-trend-pairs] > p").first().boundingBox())!;
+  expect(button.y).toBeGreaterThan(caption.y + caption.height);
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  const list = page.locator(`[id='${await toggle.getAttribute("aria-controls")}']`);
+  await expect(list).toBeVisible();
+  // 原地展開：在按鈕下面、標題上面。
+  const listBox = (await list.boundingBox())!;
+  const titleBox = (await page.locator("[data-trend-pair] h2").boundingBox())!;
+  expect(listBox.y).toBeGreaterThanOrEqual(button.y + button.height);
+  expect(listBox.y + listBox.height).toBeLessThanOrEqual(titleBox.y);
+  await expect(list.locator("[data-pair]")).toHaveCount(15);
+  await expect(list.locator("a")).toHaveCount(0);
+  const rows = await listText(page);
+  VIEW.ranking.entries.forEach((entry, at) => {
+    expect(rows[at]!.pair).toBe(pairKey(entry.keys));
+    expect(rows[at]!.count).toBe(entry.count === 0 ? "0" : tr("card.papers", { count: count(entry.count) }));
+    expect(rows[at]!.link).toBe(false);
+  });
+  const pick = VIEW.ranking.entries[4]!.keys;
+  await list.locator(`[data-pair='${pairKey(pick)}'] button`).click();
+  await expect(list).toHaveCount(0);
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(toggle).toBeFocused();
+  await expect(toggle).toHaveText(plainName(pick));
+  await expect(page.locator(`[data-trend-pair='${pairKey(pick)}']`)).toBeVisible();
+  expect(searchOf(page).get("pair")).toBe(pairKey(pick));
+  // 手機的讀數：標題下面三行，篇數是連結。
+  const view = pairView(TREND_CUBE_FIXTURE, ALL_JOURNALS, "pooled", pick as Keys);
+  await expect(readout(page)).toHaveText(pairReadout(view, view.model.lastFull, "count"));
+  await expect(readout(page).locator("a")).toHaveCount(2);
+  const closedTitle = (await page.locator("[data-trend-pair] h2").boundingBox())!;
+  expect((await readout(page).boundingBox())!.y).toBeGreaterThanOrEqual(closedTitle.y + closedTitle.height);
+});
+
+test("desktop readout sits under the title, left-aligned (the title can be long)", async ({ page }) => {
+  await openPairs(page);
+  const title = (await page.locator("[data-trend-pair] h2").boundingBox())!;
+  const box = (await readout(page).boundingBox())!;
+  expect(box.y).toBeGreaterThanOrEqual(title.y + title.height);
+  expect(Math.abs(box.x - title.x)).toBeLessThan(1);
+});
+
+// ── 可點範圍與 axe ───────────────────────────────────────────
+
+const INTERACTIVE = "a[href], button, [role=button], [role=tab], summary, input, select, textarea";
+
+/** 看得到的可點元素，可點範圍（連結加上看不見的 ::after）小於 44×44 的（同 trend-interaction.spec.ts）。 */
+async function smallTargets(page: Page): Promise<string[]> {
+  return page.evaluate((selector) => {
+    const px = (value: string) => (value.endsWith("px") ? parseFloat(value) : 0);
+    return [...document.querySelectorAll<HTMLElement>(selector)]
+      .filter((element) => !element.hasAttribute("data-base-ui-focus-guard") && getComputedStyle(element).visibility !== "hidden")
+      .map((element) => {
+        const rect = element.getBoundingClientRect();
+        const after = getComputedStyle(element, "::after");
+        const absolute = after.content !== "none" && after.position === "absolute";
+        const width = Math.max(rect.width, absolute ? rect.width - px(after.left) - px(after.right) : 0);
+        const height = Math.max(rect.height, absolute ? rect.height - px(after.top) - px(after.bottom) : 0);
+        return { element, rect, width, height };
+      })
+      .filter(({ rect }) => rect.width > 0 && rect.height > 0)
+      .filter(({ width, height }) => width < 43.5 || height < 43.5)
+      .map(({ element, width, height }) => `${element.outerHTML.slice(0, 90)} ${width.toFixed(1)}×${height.toFixed(1)}`);
+  }, INTERACTIVE);
+}
+
+/** 兩個可點範圍互相蓋住的（同 trend-interaction.spec.ts 的 P4）。 */
+async function overlappingTargets(page: Page): Promise<string[]> {
+  return page.evaluate((selector) => {
+    const sticky = (element: Element) => {
+      for (let node: Element | null = element; node !== null; node = node.parentElement) if (getComputedStyle(node).position === "sticky") return node;
+      return null;
+    };
+    const boxes = [...document.querySelectorAll<HTMLElement>(selector)]
+      .filter((element) => !element.hasAttribute("data-base-ui-focus-guard") && getComputedStyle(element).visibility !== "hidden")
+      .map((element) => ({ element, rect: element.getBoundingClientRect(), sticky: sticky(element) }))
+      .filter(({ rect }) => rect.width > 0 && rect.height > 0);
+    const name = (element: HTMLElement) => `${element.tagName.toLowerCase()} "${(element.getAttribute("aria-label") ?? element.textContent ?? "").trim().slice(0, 24)}"`;
+    const found: string[] = [];
+    for (let i = 0; i < boxes.length; i += 1) {
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        const a = boxes[i]!;
+        const b = boxes[j]!;
+        if (a.element.contains(b.element) || b.element.contains(a.element) || a.sticky !== b.sticky) continue;
+        const width = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
+        const height = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
+        const detail = a.element.closest("[data-trend-table='detail']") !== null && b.element.closest("[data-trend-table='detail']") !== null;
+        if (width > 0.5 && height > (detail ? 2.01 : 0.5)) found.push(`${name(a.element)} × ${name(b.element)} ${width.toFixed(1)}×${height.toFixed(1)}`);
+      }
+    }
+    return found;
+  }, INTERACTIVE);
+}
+
+async function openPhoneList(page: Page): Promise<void> {
+  await page.locator("[data-trend-pair-toggle]").click();
+  await expect(page.locator("[data-trend-pairs] [data-pair]")).toHaveCount(15);
+}
+
+for (const [name, query, size, list] of [
+  ["pair tab", "", DESKTOP, false],
+  ["pair tab, table, by journal", "view=table&by_journal=true", DESKTOP, false],
+  ["pair tab, share, by journal", "mode=share&by_journal=true", { width: 1000, height: 900 }, false],
+  ["phone pair tab, list open", "", PHONE, true],
+  ["phone pair tab, by journal", "by_journal=true", PHONE, false],
+] as const) {
+  test(`pair tab: every clickable thing is at least 44×44 and no two cover each other (${name})`, async ({ page }) => {
+    await openPairs(page, query, size);
+    if (list) await openPhoneList(page);
+    expect(await smallTargets(page)).toEqual([]);
+    expect(await overlappingTargets(page)).toEqual([]);
+  });
+}
+
+/** 表格裡字跑進隔壁格、超出表格右緣的（同 trend-interaction.spec.ts 的 P13）。 */
+async function crowdedCells(page: Page, table: string): Promise<string[]> {
+  return page.locator(`[data-trend-table='${table}']`).evaluate((element) => {
+    const found: string[] = [];
+    const edge = element.getBoundingClientRect().right;
+    const textBoxes = (cell: Element) => {
+      const boxes: DOMRect[] = [];
+      const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+        if ((node.textContent ?? "").trim() === "") continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        boxes.push(...range.getClientRects());
+      }
+      for (const ring of cell.querySelectorAll("[role=img]")) boxes.push(ring.getBoundingClientRect());
+      return boxes;
+    };
+    for (const row of element.querySelectorAll("[role=row]")) {
+      const cells = [...row.children].map((cell) => {
+        const boxes = textBoxes(cell);
+        if (boxes.length === 0) return null;
+        const own = cell.getBoundingClientRect();
+        const right = Math.max(...boxes.map((box) => box.right));
+        return {
+          text: (cell.textContent ?? "").trim().slice(0, 16),
+          left: Math.min(...boxes.map((box) => box.left)),
+          right: cell.getAttribute("role") === "rowheader" ? Math.min(own.right, right) : right,
+          cell: own.left,
+        };
+      });
+      cells.forEach((a, at) => {
+        if (a === null) return;
+        if (a.left < a.cell - 0.5) found.push(`left of its cell: ${a.text}`);
+        if (a.right > edge + 0.5) found.push(`past the table's right edge: ${a.text}`);
+        const next = cells.slice(at + 1).find((cell) => cell !== null);
+        if (next !== undefined && next !== null && next.left < a.right - 0.5) found.push(`${a.text} runs into ${next.text}`);
+      });
+    }
+    return found;
+  });
+}
+
+for (const width of [1000, 1231, 1232, 1440]) {
+  test(`pair tab: at ${width}px no table cell runs into its neighbour (table; by journal share and raw counts)`, async ({ page }) => {
+    for (const [query, table] of [
+      ["view=table", "detail"],
+      ["mode=share&view=table", "detail"],
+      ["mode=share&by_journal=true", "journals"],
+      ["by_journal=true", "journals"],
+    ] as const) {
+      await openPairs(page, query, { width, height: 900 });
+      expect(await crowdedCells(page, table), query).toEqual([]);
+    }
+  });
+}
+
+async function axe(page: Page): Promise<string[]> {
+  await page.waitForFunction(() => document.getAnimations().every((animation) => animation.playState !== "running"));
+  const results = await new AxeBuilder({ page, axeSource: axeSourceFor(page) }).withTags(AXE_TAGS).exclude("[data-base-ui-focus-guard]").analyze();
+  return results.violations.map((violation) => `${violation.id}: ${violation.help} ${violation.nodes.map((node) => node.html.slice(0, 120)).join(" | ")}`);
+}
+
+for (const [name, query, size, list] of [
+  ["pair tab default", "", DESKTOP, false],
+  ["pair tab share", "mode=share", DESKTOP, false],
+  ["pair tab table", "view=table", DESKTOP, false],
+  ["pair tab by journal", "by_journal=true", DESKTOP, false],
+  ["pair tab share table by journal, equal", "mode=share&weight=equal&view=table&by_journal=true", DESKTOP, false],
+  ["pair tab zero pair", `pair=${pairKey(ZERO)}`, DESKTOP, false],
+  ["phone pair tab", "", PHONE, false],
+  ["phone pair list open", "", PHONE, true],
+] as const) {
+  test(`axe: ${name}`, async ({ page }) => {
+    await openPairs(page, query, size);
+    if (list) await openPhoneList(page);
+    expect(await axe(page)).toEqual([]);
+  });
+}
+
+// ── State Patterns「5. 趨勢」在主題交集分頁 ──────────────────────────
+
+test("state (pair tab): no journal picked — the message and its button bring all back, staying on the pair tab", async ({ page }) => {
+  await page.setViewportSize(DESKTOP);
+  await page.goto(`${TREND_URL}?tab=pair&journal=none`);
+  await expect(page.locator("[data-page='trend']")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("[data-filter-chip]").first()).toHaveText(tr("journal.some", { count: 0 }));
+  const message = page.getByRole("status").filter({ hasText: tr("state.noJournals") });
+  await expect(message).toBeVisible();
+  await expect(page.locator("[data-trend-pairs]")).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: tr("page.pairTab") })).toHaveAttribute("aria-selected", "true");
+  await message.getByRole("button", { name: tr("state.selectAll", { count: ALL_JOURNALS.length }) }).click();
+  await pairReady(page);
+  expect(Object.fromEntries(searchOf(page))).toEqual({ tab: "pair" });
+});
+
+test("state (pair tab): no papers for the picked journal — every row is 0, axes drawn with no bars, the no-papers message wins over the zero-pair sentence", async ({ page }) => {
+  const view = pairView(TREND_CUBE_FIXTURE, ["jes"]);
+  expect(view.pooled.reason).toBe("no_papers");
+  for (const query of ["journal=jes", "journal=jes&mode=share"]) {
+    await openPairs(page, query);
+    const rows = await listText(page);
+    expect(rows.every((row) => row.count === "0" && !row.link)).toBe(true);
+    const chart = page.locator("[data-trend-main-chart] svg");
+    await expect(chart.locator("line")).not.toHaveCount(0);
+    await expect(chart.locator("path, circle, rect")).toHaveCount(0);
+    await expect(page.getByRole("status").filter({ hasText: tr("state.noPapers") })).toBeVisible();
+    await expect(page.locator("[data-trend-pair-zero], [data-trend-readout]")).toHaveCount(0);
+  }
+});
+
+test("state (pair tab): loading — the filter bar with raw counts picked, the chart area is axes and grid only, the footer only has the caution line", async ({ page, apiMock }) => {
+  const [cubeGate, release] = gate();
+  apiMock.cubeGate = cubeGate;
+  try {
+    await page.setViewportSize(DESKTOP);
+    await page.goto(`${TREND_URL}?tab=pair`);
+    const skeleton = page.getByRole("status", { name: tr("state.loading") });
+    await expect(skeleton).toBeVisible();
+    await expect(page.locator("[data-page='trend']")).toHaveAttribute("data-state", "loading");
+    await expect(page.getByRole("tab", { name: tr("page.pairTab") })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByRole("button", { name: tr("mode.count"), exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(skeleton.locator("svg line")).toHaveCount(3);
+    await expect(skeleton.locator("svg path, svg circle, svg rect")).toHaveCount(0);
+    await expect(page.locator("[data-trend-pairs]")).toHaveCount(0);
+    await expect(page.locator("[data-trend-notes] p")).toHaveText([tr("notes.caution")]);
+  } finally {
+    release();
+  }
+  await pairReady(page);
+});
+
+test("state (pair tab): error — the load-failed message and retry, the filter bar stays on raw counts; retry shows the pair tab; signed out goes to login and back to the same url", async ({ page, apiMock }) => {
+  apiMock.cube = "failed";
+  await page.setViewportSize(DESKTOP);
+  await page.goto(`${TREND_URL}?tab=pair`);
+  await expect(page.locator("[data-page='trend']")).toHaveAttribute("data-state", "error");
+  await expect(page.getByRole("alert").filter({ hasText: tr("states.loadFailed.message", {}, "common") })).toBeVisible();
+  await expect(page.locator("[data-trend-filters]")).toBeVisible();
+  await expect(page.getByRole("button", { name: tr("mode.count"), exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("[data-trend-pairs], [data-trend-notes]")).toHaveCount(0);
+  apiMock.cube = "ok";
+  await page.getByRole("button", { name: tr("states.loadFailed.action", {}, "common") }).click();
+  await pairReady(page);
+  apiMock.cube = "expired";
+  const keys = pairKey(VIEW.ranking.entries[1]!.keys);
+  await page.goto(`${TREND_URL}?tab=pair&pair=${keys}&mode=share`);
+  await expect(page).toHaveURL(/\/login\?/);
+  const next = new URL(new URL(page.url()).searchParams.get("next")!, MEMBER.baseURL);
+  expect(next.pathname).toBe("/trend");
+  expect(Object.fromEntries(next.searchParams)).toEqual({ tab: "pair", pair: keys, mode: "share" });
+});
+
+test("state (pair tab): the current year — dashed last segment and a hollow dot, outline-only last bar, the cut-off date under the year, the footer line", async ({ page }) => {
+  const model = VIEW.model;
+  await openPairs(page, "mode=share");
+  const svg = page.locator("[data-trend-main-chart] svg");
+  await expect(svg.locator("path[stroke-dasharray]")).toHaveCount(1);
+  const background = await tokenColor(page, "--color-background");
+  const white = await tokenColor(page, "--color-data-white");
+  const dots = svg.locator("circle");
+  expect(sameRgb(await colorOf(dots.last(), "fill"), background)).toBe(true);
+  expect(sameRgb(await colorOf(dots.first(), "fill"), white)).toBe(true);
+  await expect(svg.getByText(tr("axis.partial", { date: model.partial }), { exact: true })).toHaveCount(1);
+  await openPairs(page);
+  const bars = page.locator("[data-trend-main-chart] svg rect");
+  const drawn = VIEW.pooled.points.filter((point) => point.share !== null).length;
+  await expect(bars).toHaveCount(drawn);
+  expect(await bars.last().getAttribute("fill")).toBe("none");
+  expect(await bars.last().getAttribute("stroke-dasharray")).toBe("3 3");
+  const [, month, day] = model.years.asOfDate.split("-");
+  await expect(page.locator("[data-trend-notes] p").first()).toHaveText(tr("notes.partialIncluded", { year: model.years.currentYear, month: Number(month), day: Number(day) }));
+});
+
+test("state (pair tab): an empty year (golden scenario 15, the pair version of 3) — the line breaks, no dot or bar there, the readout says no papers that year with no third line, the table writes – and 0", async ({ page, apiMock }) => {
+  const { body, journals } = pairCube("trend-15-topic-pair.json", 0);
+  apiMock.cubeBody = body;
+  const keys = pagePair(["ai", "erp"]);
+  const view = pairView(body, journals, "pooled", keys);
+  expect(view.ranking.entries[0]!.keys).toEqual(keys);
+  const empty = view.pooled.points.findIndex((point, index) => index < view.model.current && point.share === null);
+  expect(view.model.years.years[empty]).toBe(2022);
+  const query = journalQuery(journals);
+  await openPairs(page, join(query, "mode=share"));
+  const svg = page.locator("[data-trend-main-chart] svg");
+  const drawn = view.pooled.points.filter((point) => point.share !== null).length;
+  await expect(svg.locator("circle")).toHaveCount(drawn);
+  // 線在空年斷開：完整年度的實線分成兩段（空年前、空年後）。
+  await expect(svg.locator("path:not([stroke-dasharray])")).toHaveCount(2);
+  const readouts = await readoutsByYear(page, view.model);
+  expect(readouts[empty]).toEqual({ text: `${view.model.years.years[empty]}${tr("readout.emptyYear")}`, links: 0 });
+  readouts.forEach(({ text }, index) => expect(text, `${view.model.years.years[index]}`).toBe(pairReadout(view, index, "pooled")));
+  await moveTo(page, view.model.current, empty);
+  await expect(readout(page)).toHaveText(`${view.model.years.years[empty]}${tr("readout.emptyYear")}`);
+  await expect(page.locator("[data-trend-pair-share]")).toHaveCount(0);
+  await openPairs(page, query);
+  await expect(page.locator("[data-trend-main-chart] svg rect")).toHaveCount(drawn);
+  await openPairs(page, join(query, "view=table"));
+  const { rows } = await detailColumns(page);
+  expect(rows[empty]).toMatchObject({ [tr("detail.papers")]: "0", [tr("detail.share")]: DASH, [tr("detail.withAbstract")]: DASH });
+  await expect(page.locator("[data-trend-table='detail'] [role=row]").nth(empty + 1).locator("a")).toHaveCount(0);
+});
+
+test("state (pair tab): current year past the cutoff but the picked journal has no paper yet (golden scenario 15, the pair version of 9) — the footer line, no dashed segment, the list years end last year", async ({ page, apiMock }) => {
+  // 情境 15 只有 misq 有主題列（isr 的組合列沒有對應的主題列，讀數第三行會丟錯）：補「主題篇數＝全部」的列。
+  const { body, journals } = pairCube("trend-15-topic-pair.json", 3, true);
+  apiMock.cubeBody = body;
+  const view = pairView(body, journals);
+  expect(view.model.years.currentYearStatus).toBe("current_year_empty");
+  expect(view.keys).toEqual(pagePair(["ai", "erp"]));
+  await openPairs(page, join(journalQuery(journals), "mode=share"));
+  const [, month, day] = view.model.years.asOfDate.split("-");
+  await expect(page.locator("[data-trend-notes] p").first()).toHaveText(tr("notes.partialCurrentEmpty", { year: view.model.years.currentYear, month: Number(month), day: Number(day) }));
+  await expect(page.locator("[data-trend-main-chart] svg path[stroke-dasharray]")).toHaveCount(0);
+  await expect(page.locator("[data-trend-pair-rows] > div").first()).toHaveText(
+    `${tr("pairs.head")}${tr("pairs.years", { from: view.ranking.years[0]!, to: view.ranking.years.at(-1)! })}`,
+  );
+  expect(view.ranking.years.at(-1)).toBe(view.model.years.currentYear - 1);
+  expect(await readoutText(page)).toBe(pairReadout(view, view.model.lastFull, "pooled"));
+});
+
+test("state (pair tab): papers with a later publication year (golden scenario 18) — the later-papers line under the pair tab too", async ({ page, apiMock }) => {
+  const { body } = goldenCube("trend-18-later-papers.json");
+  apiMock.cubeBody = body;
+  const journals = ["misq"];
+  const model = expectedModel(body, journals);
+  expect(model.later).not.toBeNull();
+  await openPairs(page, journalQuery(journals));
+  await expect(page.locator("[data-trend-later]")).toHaveText(tr("notes.laterOne", { count: count(model.later!.count), year: model.later!.earliestYear }));
+});
+
+// ── 情境檔餵進畫面（9.5「ADR-0011 情境 15 與 v5-pair-share、v5-pair-ranking 在畫面上各有一個測試」） ─────────
+
+test("golden v5-pair-share: the readout's third line at every year equals the file's expected shares (sides in the page's order), topic_empty_year and the empty year written out", async ({ page, apiMock }) => {
+  const { body, journals, golden } = pairCube("v5-pair-share.json", 0);
+  apiMock.cubeBody = body;
+  type Side = { key: string; share: number | null; reason: string | null };
+  type Year = { year: number; sides: Side[] };
+  const expectedFor = (name: number) => golden.cases[name]!.expected as Year[];
+  // 案例 1（keys erp, ai）和頁面的順序相同；案例 3（scm, ai）也是。案例 2 只選 isr。
+  for (const [at, chosen, first] of [
+    [1, journals, true],
+    [3, journals, false],
+    [2, ["isr"], false],
+  ] as const) {
+    const want = expectedFor(at);
+    const keys = pagePair(golden.cases[at]!.keys!);
+    const view = pairView(body, chosen, "pooled", keys);
+    // 案例 1 的組合是清單第一名（一進來就選它）；其他用網址選。
+    if (first) expect(view.ranking.entries[0]!.keys, `case ${at}: first`).toEqual(keys);
+    await openPairs(page, join(journalQuery(chosen), first ? "" : `pair=${pairKey(keys)}`));
+    const readouts = await readoutsByYear(page, view.model);
+    want.forEach((year, index) => {
+      expect(view.model.years.years[index]).toBe(year.year);
+      const sides = keys.map((key) => year.sides.find((side) => rename(side.key) === key)!);
+      if (sides.every((side) => side.reason === "empty_year")) {
+        expect(readouts[index]!.text, `case ${at} ${year.year}: empty year`).toBe(`${yearText(view.model, index)}${tr("readout.emptyYear")}`);
+        return;
+      }
+      const [first, second] = sides.map((side) =>
+        side.share === null
+          ? tr("readout.pairSideEmpty", { topic: spacedName(rename(side.key)) })
+          : tr("readout.pairSide", { topic: spacedName(rename(side.key)), share: share1(side.share) }),
+      );
+      expect(readouts[index]!.text.endsWith(tr("readout.pairLine", { first: first!, second: second! })), `case ${at} ${year.year}: ${readouts[index]!.text}`).toBe(true);
+      expect(readouts[index]!.text, `case ${at} ${year.year}`).toBe(pairReadout(view, index, "count"));
+    });
+    // 這份檔一定有 topic_empty_year 的年（案例 1、2、3 都有）。
+    expect(want.some((year) => year.sides.some((side) => side.reason === "topic_empty_year"))).toBe(true);
+  }
+});
+
+test("golden v5-pair-ranking: for cases A–E the list on screen is pairRanking over the 15 pairs; its non-zero rows, counts and head years are the file's expected entries", async ({ page, apiMock }) => {
+  for (const at of [0, 1, 2, 3, 4]) {
+    const { body, journals, golden } = pairCube("v5-pair-ranking.json", at, true);
+    apiMock.cubeBody = body;
+    const want = golden.cases[at]!.expected as { years: number[]; entries: { keys: string[]; count: number }[] };
+    const view = pairView(body, journals);
+    await openPairs(page, journalQuery(journals));
+    const rows = await listText(page);
+    expect(rows.map((row) => row.pair), golden.cases[at]!.name).toEqual(view.ranking.entries.map((entry) => pairKey(entry.keys)));
+    const nonZero = want.entries.filter((entry) => entry.count > 0);
+    expect(rows.slice(0, nonZero.length).map((row) => [row.pair, row.count]), golden.cases[at]!.name).toEqual(
+      nonZero.map((entry) => [pairKey(pagePair(entry.keys)), tr("card.papers", { count: count(entry.count) })]),
+    );
+    expect(rows.slice(nonZero.length).every((row) => row.count === "0" && !row.link), golden.cases[at]!.name).toBe(true);
+    await expect(page.locator("[data-trend-pair-rows] > div").first()).toHaveText(`${tr("pairs.head")}${tr("pairs.years", { from: want.years[0]!, to: want.years.at(-1)! })}`);
+    // 第一名選中。
+    await expect(rowOf(page, view.ranking.entries[0]!.keys).locator("button")).toHaveAttribute("aria-pressed", "true");
+  }
+});
+
+test("golden scenario 15 (the pair version of 3): the list count is the pair's papers over the growth years, the table equals trendSeries of the pair", async ({ page, apiMock }) => {
+  const { body, journals, golden } = pairCube("trend-15-topic-pair.json", 1);
+  apiMock.cubeBody = body;
+  const keys = pagePair(["ai", "erp"]);
+  const view = pairView(body, journals, "pooled", keys);
+  const series = golden.cases[1]!.expected as { points: { year: number; count: number; total: number; share: number | null }[] };
+  await openPairs(page, join(journalQuery(journals), "view=table"));
+  const { rows } = await detailColumns(page);
+  series.points.forEach((point, index) => {
+    expect(rows[index]![tr("detail.year")]!.startsWith(String(point.year))).toBe(true);
+    expect(rows[index]![tr("detail.papers")]).toBe(count(point.count));
+    expect(rows[index]![tr("detail.allPapers")]).toBe(count(point.total));
+    expect(rows[index]![tr("detail.share")]).toBe(share1(point.share));
+  });
+  const growthYears = (golden.cases[0]!.expected as { later: { years: number[] } }[])[0]!.later.years;
+  expect(view.ranking.years).toEqual(growthYears);
+  const sum = series.points.filter((point) => growthYears.includes(point.year)).reduce((total, point) => total + point.count, 0);
+  await expect(rowOf(page, keys).locator(":scope > :last-child")).toHaveText(tr("card.papers", { count: count(sum) }));
+});
+
+// ── 截圖（9.5「截圖寬度沿用既有的」：1440、1000、500） ─────────────────────
+
+for (const [name, query] of [
+  ["pairs", ""],
+  ["pairs-table", "view=table"],
+] as const) {
+  for (const width of [1440, 1000, 500]) {
+    test(`trend screenshot: ${name} at ${width}px`, async ({ page, browserName }) => {
+      await openPairs(page, query, { width, height: 900 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+      await page.evaluate(() => document.fonts.ready);
+      if (browserName === "chromium") await page.screenshot({ path: `${SCREENSHOT_DIR}trend-${name}-${width}.png`, fullPage: true });
+    });
+  }
+}
