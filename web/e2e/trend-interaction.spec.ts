@@ -766,13 +766,17 @@ test("P3: one tracked year (tracking starts this year) — no NaN in any chart, 
     await openTrend(page, query);
     expect(await nan(page), query).toEqual([]);
   }
-  const columns = (table: string) =>
-    page.locator(`[data-trend-table='${table}'] [role=row]`).evaluateAll((rows) => rows.map((row) => getComputedStyle(row).gridTemplateColumns));
+  // 欄寬寫壞（repeat(0, …)）時整條宣告被丟掉，格子擠成一欄（瀏覽器自己補的欄）：每一列的欄數要等於格子數。
+  const broken = (table: string) =>
+    page
+      .locator(`[data-trend-table='${table}'] [role=row]`)
+      .evaluateAll((rows) => rows.filter((row) => getComputedStyle(row).gridTemplateColumns.split(" ").length !== row.children.length).length);
   await openTrend(page, "view=table", PHONE);
-  expect((await columns("overview")).filter((value) => value === "none")).toEqual([]);
+  await expect(page.locator("[data-trend-table='overview'] [role=row]").first()).toBeVisible();
+  expect(await broken("overview")).toBe(0);
   await openTrend(page, `topic=${TOPIC}&by_journal=true`, PHONE);
   expect(await nan(page)).toEqual([]);
-  expect((await columns("journals")).filter((value) => value === "none")).toEqual([]);
+  expect(await broken("journals")).toBe(0);
 });
 
 /**
@@ -971,10 +975,11 @@ test("P12: keyboard focus underlines the card name and the overview table's topi
   expect(await underlined(row.getByText(topicName(TOPIC), { exact: true }))).toBe("underline");
 });
 
-/** 表格每一列：相鄰格子的字（含小圈）有沒有疊在一起、字有沒有跑出自己那一格的左邊、「到 11/12」有沒有跨過虛線。 */
+/** 表格每一列：相鄰格子的字（含小圈）有沒有疊在一起、字有沒有跑出自己那一格的左邊或表格的右緣、「到 11/12」有沒有跨過虛線。 */
 async function crowdedCells(page: Page, table: string): Promise<string[]> {
   return page.locator(`[data-trend-table='${table}']`).evaluate((element) => {
     const found: string[] = [];
+    const edge = element.getBoundingClientRect().right;
     const textBoxes = (cell: Element) => {
       const boxes: DOMRect[] = [];
       const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
@@ -1004,6 +1009,7 @@ async function crowdedCells(page: Page, table: string): Promise<string[]> {
       cells.forEach((a, at) => {
         if (a === null) return;
         if (a.left < a.cell - 0.5) found.push(`left of its cell: ${a.text}`);
+        if (a.right > edge + 0.5) found.push(`past the table's right edge: ${a.text}`);
         const next = cells.slice(at + 1).find((cell) => cell !== null);
         if (next !== undefined && next !== null && next.left < a.right - 0.5) found.push(`${a.text} runs into ${next.text}`);
       });
