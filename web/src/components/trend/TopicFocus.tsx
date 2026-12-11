@@ -645,7 +645,7 @@ function DetailTable({ view, subject }: { view: TrendView; subject: FocusSubject
  * 展開各期刊（設計稿 journalsTable()）：每本選的期刊一列（縮寫與全名），每一年一格。占比時兩行（上面占比、下面篇數連結），
  * 原始篇數一行篇數連結；那本期刊那一年有論文但這個主題 0 篇寫暗一階的「0」，那一年沒有論文寫「–」；
  * 有摘要不到一半的格子前面一個空心小圈（次要文字色）。手機（與主題交集的桌機，`swipe`）：期刊固定在左邊、年份欄固定寬、
- * 左右滑，一打開捲到最右邊。
+ * 左右滑；手機一打開捲到最右邊，主題交集的桌機停在最左。
  */
 function JournalsTable({
   view,
@@ -678,11 +678,12 @@ function JournalsTable({
     );
   }, [data.rows, data.params, data.asOf, picked, topics]);
   const scrollRef = useRef<HTMLDivElement>(null);
-  // 一打開（換主題或組合、換成左右滑的版面）時捲到最右邊；之後重畫（例如讀數換年份）不動（審查 P6）。
+  // 手機一打開（換主題或組合、換成左右滑的版面）時捲到最右邊；之後重畫（例如讀數換年份）不動（審查 P6）。
+  // 主題交集的桌機停在最左（設計稿桌機沒有捲動；捲到最右時固定的期刊欄蓋住捲出去的格子。fix5 決定選項二）。
   useLayoutEffect(() => {
     const element = scrollRef.current;
-    if (element !== null) element.scrollLeft = element.scrollWidth;
-  }, [swipe, key]);
+    if (element !== null) element.scrollLeft = phone ? element.scrollWidth : 0;
+  }, [phone, swipe, key]);
   if (rows === null) return null;
   const anyLow = rows.some((row) => row.coverage.cells.some((cell) => cell.low));
   const grid: CSSProperties = {
