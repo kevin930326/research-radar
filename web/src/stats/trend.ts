@@ -1,15 +1,20 @@
 // 趨勢的計算（AD-19：比例只在 web/src/stats/ 算；ADR-0011「趨勢的年度規則」第 1～8 點；Story 9.1）。
 // 吃計數方塊的列、規則的設定值（params）、選的期刊與快照的截止時間；成員版與示範站用同一份。
 // 回傳不四捨五入（顯示位數由 format.ts 決定）；算不出來的是 null 加原因代碼，不回 0；沒有給人看的字。
-// 設定值只從 params 讀，時區只看 params.timezone。運算順序寫在 trend-types.ts 檔頭（答案檔要逐位元相等）。
-// 驗收情境在 tests/golden/stats/trend-*.json（trend.test.ts 讀）。
+// 設定值只從 params 讀，時區只看 params.timezone。運算順序寫在 trend-types.ts 檔頭（答案檔要逐位元相等）；
+// 第五版畫面用的 pairShareOfTopics、pairRanking、axisTotals 的運算順序寫在各自的 JSDoc。
+// 驗收情境在 tests/golden/stats/trend-*.json（trend.test.ts 讀）；第五版的在 v5-*.json（v5.test.ts 讀）。
 
 import type {
+  AxisTotals,
   CubeRow,
   GrowthEntry,
   GrowthGroup,
   LaterPapers,
   LaterPapersFilter,
+  PairRanking,
+  PairShareSide,
+  PairShareYear,
   TrendMode,
   TrendParams,
   TrendPoint,
@@ -333,4 +338,142 @@ export function laterPapersFilter(rows: readonly CubeRow[], journals: readonly s
   const later = laterPapers(rows, journals, currentYear);
   if (later === null) return null;
   return { journal: selection(journals), year: range(later.earliestYear, later.latestYear) };
+}
+
+/** 選的期刊（已去掉重複）在某一年某一種計數的篇數加總，照 `journals` 的順序從 0 開始相加（整數，順序不影響結果）。 */
+function sumCounts(index: CubeIndex, journals: readonly string[], dim: string, keyA: string, keyB: string | null, year: number): number {
+  let sum = 0;
+  for (const journal of journals) sum += index.counts.get(countKey(dim, keyA, keyB, journal, year)) ?? 0;
+  return sum;
+}
+
+/** 組合的兩個代號照字母順序排成計數方塊的樣子；兩個一樣丟 RangeError（不是一個組合）。 */
+function pairKeys(keys: readonly [string, string]): [string, string] {
+  if (keys[0] === keys[1]) throw new RangeError(`a pair needs two different topics: ${keys[0]}`);
+  const [, first, second] = subjectKeys({ dim: "topic_pair", keys: [keys[0], keys[1]] });
+  return [first, second!];
+}
+
+/**
+ * 兩個主題都有的論文，占兩個主題各自的幾成（第五版畫面）。年份軸（`trendYears` 的 `years`）上每一年一筆。
+ *
+ * 每一年：`total`＝選的期刊的 `total` 列加總；`pairCount`＝`topic_pair` 列（`key_a` 是兩個代號裡 JavaScript `<` 較小的）加總；
+ * 每一邊的 `count`＝那個主題的 `topic` 列加總。`sides` 照 `keys` 傳進來的順序。
+ *
+ * 判斷順序（寫死）：先做下面的檢查；再看 `total === 0` → 兩邊都是 `share: null`、`reason: "empty_year"`（count、pairCount 照實寫）；
+ * 否則每一邊各自看：`count === 0` → 那一邊 `share: null`、`reason: "topic_empty_year"`；否則 `share = pairCount / count`（一次除法）、
+ * `reason: null`。
+ *
+ * 丟 RangeError：`keys` 兩個一樣；計數壞掉（和其他趨勢函式同一套檢查：篇數不是非負整數、某一格的主題或組合比總篇數多、
+ * 組合的 key_a 不是字母順序在前的；不在選的期刊裡的格子也檢查）；每一年加總之後 `pairCount` 比任何一邊的 `count` 多，
+ * 或任何一邊的 `count` 比 `total` 多。
+ */
+export function pairShareOfTopics(
+  rows: readonly CubeRow[],
+  params: TrendParams,
+  journals: readonly string[],
+  asOf: string,
+  keys: [string, string],
+): PairShareYear[] {
+  const [keyA, keyB] = pairKeys(keys);
+  const index = indexRows(rows);
+  const selected = selection(journals);
+  const axis = yearsOf(index, params, selected, asOf);
+  return axis.years.map((year) => {
+    const total = totalOf(index, selected, year);
+    const pairCount = sumCounts(index, selected, "topic_pair", keyA, keyB, year);
+    const counts = keys.map((key) => sumCounts(index, selected, "topic", key, null, year));
+    for (const count of counts) {
+      if (count > total || pairCount > count) throw new RangeError(`bad counts for ${keys.join("+")} ${year}: ${pairCount}/${count}/${total}`);
+    }
+    const side = (key: string, count: number): PairShareSide => {
+      if (total === 0) return { key, count, share: null, reason: "empty_year" };
+      if (count === 0) return { key, count, share: null, reason: "topic_empty_year" };
+      return { key, count, share: pairCount / count, reason: null };
+    };
+    return { year, total, pairCount, sides: [side(keys[0], counts[0]!), side(keys[1], counts[1]!)] };
+  });
+}
+
+/**
+ * 兩個主題的組合照最近幾年的篇數排（第五版畫面的組合清單）。
+ *
+ * 年份＝`trendYears` 的 `lastYear` 往前數共 `params.growth_window_years` 年，遞增（和 `growthRanking` 後一組的 `years` 相同）。
+ * `lastYear` 本身照 `trendYears` 的規則決定（還沒到分界日、或當年度選的期刊沒有論文時是前一年）；定了 `lastYear` 之後，
+ * 這幾年裡就算有空年也不跳過、不往前多補一年。早於追蹤起始年的年份算 0 篇，就算有列也不算。每個組合的 `count`＝這幾年、
+ * 選的期刊的 `topic_pair` 列加總（照年份遞增、期刊照 `journals` 的順序從 0 開始相加；都是整數，順序不影響結果）。
+ * `keys` 照傳進來的樣子回。`pairs` 裡同一組出現不只一次（含兩個代號順序反過來的）時不合併，各算一筆。
+ *
+ * 排序：`count` 由多到少；一樣多照 `pairs` 傳進來的順序（穩定排序）。0 篇的自然排最後。
+ *
+ * 丟 RangeError：某一組的兩個代號一樣；計數壞掉（和其他趨勢函式同一套檢查）。
+ */
+export function pairRanking(
+  rows: readonly CubeRow[],
+  params: TrendParams,
+  journals: readonly string[],
+  asOf: string,
+  pairs: readonly [string, string][],
+): PairRanking {
+  const sorted = pairs.map(pairKeys);
+  const index = indexRows(rows);
+  const selected = selection(journals);
+  const axis = yearsOf(index, params, selected, asOf);
+  const years = range(axis.lastYear - params.growth_window_years + 1, axis.lastYear);
+  const entries = pairs.map((keys, at) => {
+    const [keyA, keyB] = sorted[at]!;
+    let count = 0;
+    for (const year of years) {
+      if (year < params.tracking_start_year) continue;
+      count += sumCounts(index, selected, "topic_pair", keyA, keyB, year);
+    }
+    return { keys: [keys[0], keys[1]] as [string, string], count };
+  });
+  // Array.prototype.sort 是穩定的：一樣多的保持 pairs 的順序。
+  entries.sort((a, b) => b.count - a.count);
+  return { years, entries };
+}
+
+/**
+ * 年份軸上的合計：年份軸的第一年（`params.tracking_start_year`）與最後一年（當年度，不是 `TrendYears.lastYear`），
+ * 以及選的期刊在這段年份的 `total` 列、`topic` 列裡 `key_a` 是 `unclassified` 的、`pending_classification` 列各自的加總。
+ * 出版年比當年度晚、或早於追蹤起始年的列不算；不在選的期刊裡的不算。`asOf` 早於追蹤起始年時 `toYear` 比 `fromYear` 小
+ * （和 `trendYears` 的年份軸一致，那時軸是空的），三個數都是 0。
+ *
+ * 運算順序（寫死）：照 `rows` 的順序走一遍，三個數各從 0 開始累加自己那一種列（都是整數）。
+ *
+ * 示範站的主題類計數不含分類標籤不公開的論文（ADR-0074）：那些論文算在 `total` 裡，卻不在任何 `topic` 列裡，
+ * 所以在示範站用「`total` − 有主題的 − `unclassified`」推還沒分類的篇數會偏大，對不上 `pendingClassification`。
+ * 這個函式不做這種推算：`total`、`unclassified`、`pendingClassification` 各自只加自己那一種列。
+ *
+ * 丟 RangeError：計數壞掉（和其他趨勢函式同一套檢查；篇數是負的就會在這裡丟，所以加總不會是負的）；任何一個
+ * （期刊, 年份）格子（不限選的期刊與年份軸；同一格的列先加總）`pending_classification` 比 `total` 多。
+ */
+export function axisTotals(rows: readonly CubeRow[], params: TrendParams, journals: readonly string[], asOf: string): AxisTotals {
+  const index = indexRows(rows);
+  const pending = new Map<string, number>();
+  for (const row of rows) {
+    if (row.dim !== "pending_classification") continue;
+    const key = cellKey(row.journal, row.year);
+    pending.set(key, (pending.get(key) ?? 0) + row.n);
+  }
+  for (const [key, n] of pending) {
+    const total = index.totals.get(key) ?? 0;
+    if (n > total) throw new RangeError(`bad pending_classification for ${key.replace(SEP, " ")}: ${n}/${total}`);
+  }
+  const selected = selection(journals);
+  const axis = yearsOf(index, params, selected, asOf);
+  const fromYear = params.tracking_start_year;
+  const toYear = axis.currentYear;
+  const chosen = new Set(selected);
+  let total = 0;
+  let unclassified = 0;
+  let pendingClassification = 0;
+  for (const row of rows) {
+    if (!chosen.has(row.journal) || row.year < fromYear || row.year > toYear) continue;
+    if (row.dim === "total") total += row.n;
+    else if (row.dim === "topic" && row.key_a === "unclassified") unclassified += row.n;
+    else if (row.dim === "pending_classification") pendingClassification += row.n;
+  }
+  return { fromYear, toYear, total, unclassified, pendingClassification };
 }

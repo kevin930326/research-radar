@@ -1,0 +1,625 @@
+{
+  "description": "選的期刊合起來每年的有摘要比例（coverageByYear）。tracking_start_year 2022；as_of 2025-02-10T00:00:00Z（台北 2025-02-10），當年度 2025，年份軸 2022～2025。misq 2021（早於起始年）與 2026（比當年度晚）的列不算。預設選 misq、isr：2022 total 10+5=15、有摘要 7+5=12 → 12/15=0.8；2023 total 8（isr 沒有論文）、有摘要 2 → 2/8=0.25；2024 misq、isr 都沒有論文 → total 0、ratio null＋empty_year（jmis 的 6 篇不算）；2025 total 3+4=7、有摘要 1+0=1 → 1/7=0.14285714285714285。jmis 2022 有 20 篇、0 篇有摘要，沒選所以不拉低 2022（和 coverageTable 的全部合計不同）。只選 isr：2022 5/5=1；2023、2024 空年；2025 total 4、有摘要 0（沒有 with_abstract 列）→ 0/4=0（不是 null）。只選 jmis、misq：2022 total 20+10=30、有摘要 0+7=7 → 7/30=0.23333333333333334；2023 4+8=12、4+2=6 → 0.5；2024 6/6=1；2025 total 3、有摘要 1 → 1/3=0.3333333333333333。丟錯：misq 2022 有摘要 6 比總數 5 多；有摘要比總數多的格子在年份軸外（misq 2026）也丟錯（C-contract：這一格的檢查不限年份軸）；沒選的 jmis 有壞格子時也丟錯（和 coverageTable 一樣檢查全部期刊；C-contract 2026-12-11 審查後改）。 審查後補的案例：期刊重複（misq, misq）去掉重複，2022 total 5、有摘要 3 → 3/5=0.6（一次除法；乘倒數會是 0.6000000000000001）。as_of 2025-12-31T16:00:00Z＝台北 2026-01-01 00:00 → 年份軸到 2026，2022～2025 空年、2026 total 2、有摘要 1 → 0.5；前一秒 2025-12-31T15:59:59Z＝台北 2025-12-31 23:59:59 → 年份軸到 2025，2026 的列不算、四年都是空年。as_of 沒有時區（2025-12-31T16:00:00）丟 RangeError。篇數是負的（−1）、不是整數（2.5）丟 RangeError。有摘要的篇數是負的（total 5、with_abstract −1）也丟 RangeError。",
+  "params": {
+    "timezone": "Asia/Taipei",
+    "tracking_start_year": 2022,
+    "current_year_cutoff": "07-01",
+    "growth_window_years": 3,
+    "baseline_years": 3,
+    "low_coverage_threshold": 0.5
+  },
+  "journals": [
+    "misq",
+    "isr"
+  ],
+  "rows": [
+    {
+      "journal": "misq",
+      "year": 2021,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 9
+    },
+    {
+      "journal": "misq",
+      "year": 2021,
+      "dim": "with_abstract",
+      "key_a": null,
+      "key_b": null,
+      "n": 9
+    },
+    {
+      "journal": "misq",
+      "year": 2022,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2022,
+      "dim": "with_abstract",
+      "key_a": null,
+      "key_b": null,
+      "n": 7
+    },
+    {
+      "journal": "isr",
+      "year": 2022,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 5
+    },
+    {
+      "journal": "isr",
+      "year": 2022,
+      "dim": "with_abstract",
+      "key_a": null,
+      "key_b": null,
+      "n": 5
+    },
+    {
+      "journal": "jmis",
+      "year": 2022,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 20
+    },
+    {
+      "journal": "misq",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 8
+    },
+    {
+      "journal": "misq",
+      "year": 2023,
+      "dim": "with_abstract",
+      "key_a": null,
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "jmis",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "jmis",
+      "year": 2023,
+      "dim": "with_abstract",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "jmis",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 6
+    },
+    {
+      "journal": "jmis",
+      "year": 2024,
+      "dim": "with_abstract",
+      "key_a": null,
+      "key_b": null,
+      "n": 6
+    },
+    {
+      "journal": "misq",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 3
+    },
+    {
+      "journal": "misq",
+      "year": 2025,
+      "dim": "with_abstract",
+      "key_a": null,
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "isr",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "misq",
+      "year": 2026,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "misq",
+      "year": 2026,
+      "dim": "with_abstract",
+      "key_a": null,
+      "key_b": null,
+      "n": 2
+    }
+  ],
+  "cases": [
+    {
+      "name": "一般（misq、isr）：含一年空年，沒選的 jmis 不算",
+      "as_of": "2025-02-10T00:00:00Z",
+      "call": "coverage_by_year",
+      "expected": [
+        {
+          "year": 2022,
+          "total": 15,
+          "withAbstract": 12,
+          "ratio": 0.8,
+          "reason": null
+        },
+        {
+          "year": 2023,
+          "total": 8,
+          "withAbstract": 2,
+          "ratio": 0.25,
+          "reason": null
+        },
+        {
+          "year": 2024,
+          "total": 0,
+          "withAbstract": 0,
+          "ratio": null,
+          "reason": "empty_year"
+        },
+        {
+          "year": 2025,
+          "total": 7,
+          "withAbstract": 1,
+          "ratio": 0.14285714285714285,
+          "reason": null
+        }
+      ]
+    },
+    {
+      "name": "只選 isr：其他期刊不算；有論文但 0 篇有摘要是 0",
+      "as_of": "2025-02-10T00:00:00Z",
+      "journals": [
+        "isr"
+      ],
+      "call": "coverage_by_year",
+      "expected": [
+        {
+          "year": 2022,
+          "total": 5,
+          "withAbstract": 5,
+          "ratio": 1,
+          "reason": null
+        },
+        {
+          "year": 2023,
+          "total": 0,
+          "withAbstract": 0,
+          "ratio": null,
+          "reason": "empty_year"
+        },
+        {
+          "year": 2024,
+          "total": 0,
+          "withAbstract": 0,
+          "ratio": null,
+          "reason": "empty_year"
+        },
+        {
+          "year": 2025,
+          "total": 4,
+          "withAbstract": 0,
+          "ratio": 0,
+          "reason": null
+        }
+      ]
+    },
+    {
+      "name": "選 jmis、misq：每年都有論文",
+      "as_of": "2025-02-10T00:00:00Z",
+      "journals": [
+        "jmis",
+        "misq"
+      ],
+      "call": "coverage_by_year",
+      "expected": [
+        {
+          "year": 2022,
+          "total": 30,
+          "withAbstract": 7,
+          "ratio": 0.23333333333333334,
+          "reason": null
+        },
+        {
+          "year": 2023,
+          "total": 12,
+          "withAbstract": 6,
+          "ratio": 0.5,
+          "reason": null
+        },
+        {
+          "year": 2024,
+          "total": 6,
+          "withAbstract": 6,
+          "ratio": 1,
+          "reason": null
+        },
+        {
+          "year": 2025,
+          "total": 3,
+          "withAbstract": 1,
+          "ratio": 0.3333333333333333,
+          "reason": null
+        }
+      ]
+    },
+    {
+      "name": "有摘要比總數多：丟錯",
+      "as_of": "2025-02-10T00:00:00Z",
+      "call": "coverage_by_year",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 5
+        },
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "with_abstract",
+          "key_a": null,
+          "key_b": null,
+          "n": 6
+        }
+      ],
+      "error": "RangeError"
+    },
+    {
+      "name": "有摘要比總數多的格子在年份軸外（比當年度晚）：也丟錯",
+      "as_of": "2025-02-10T00:00:00Z",
+      "call": "coverage_by_year",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 5
+        },
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "with_abstract",
+          "key_a": null,
+          "key_b": null,
+          "n": 5
+        },
+        {
+          "journal": "misq",
+          "year": 2026,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 1
+        },
+        {
+          "journal": "misq",
+          "year": 2026,
+          "dim": "with_abstract",
+          "key_a": null,
+          "key_b": null,
+          "n": 2
+        }
+      ],
+      "error": "RangeError"
+    },
+    {
+      "name": "壞格子在沒選的期刊：也丟錯（和 coverageTable 一樣）",
+      "as_of": "2025-02-10T00:00:00Z",
+      "call": "coverage_by_year",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 5
+        },
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "with_abstract",
+          "key_a": null,
+          "key_b": null,
+          "n": 5
+        },
+        {
+          "journal": "jmis",
+          "year": 2022,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 1
+        },
+        {
+          "journal": "jmis",
+          "year": 2022,
+          "dim": "with_abstract",
+          "key_a": null,
+          "key_b": null,
+          "n": 3
+        }
+      ],
+      "error": "RangeError"
+    },
+    {
+      "name": "期刊重複（misq, misq）與一次除法 3 ÷ 5",
+      "as_of": "2022-12-01T00:00:00Z",
+      "journals": [
+        "misq",
+        "misq"
+      ],
+      "call": "coverage_by_year",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 5
+        },
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "with_abstract",
+          "key_a": null,
+          "key_b": null,
+          "n": 3
+        }
+      ],
+      "expected": [
+        {
+          "year": 2022,
+          "total": 5,
+          "withAbstract": 3,
+          "ratio": 0.6,
+          "reason": null
+        }
+      ]
+    },
+    {
+      "name": "台北跨年那一刻（UTC 2025-12-31 16:00＝台北 2026-01-01 00:00）：年份軸到 2026",
+      "as_of": "2025-12-31T16:00:00Z",
+      "journals": [
+        "misq"
+      ],
+      "call": "coverage_by_year",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2026,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 2
+        },
+        {
+          "journal": "misq",
+          "year": 2026,
+          "dim": "with_abstract",
+          "key_a": null,
+          "key_b": null,
+          "n": 1
+        }
+      ],
+      "expected": [
+        {
+          "year": 2022,
+          "total": 0,
+          "withAbstract": 0,
+          "ratio": null,
+          "reason": "empty_year"
+        },
+        {
+          "year": 2023,
+          "total": 0,
+          "withAbstract": 0,
+          "ratio": null,
+          "reason": "empty_year"
+        },
+        {
+          "year": 2024,
+          "total": 0,
+          "withAbstract": 0,
+          "ratio": null,
+          "reason": "empty_year"
+        },
+        {
+          "year": 2025,
+          "total": 0,
+          "withAbstract": 0,
+          "ratio": null,
+          "reason": "empty_year"
+        },
+        {
+          "year": 2026,
+          "total": 2,
+          "withAbstract": 1,
+          "ratio": 0.5,
+          "reason": null
+        }
+      ]
+    },
+    {
+      "name": "前一秒（台北 2025-12-31 23:59:59）：年份軸到 2025，2026 的列不算",
+      "as_of": "2025-12-31T15:59:59Z",
+      "journals": [
+        "misq"
+      ],
+      "call": "coverage_by_year",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2026,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 2
+        },
+        {
+          "journal": "misq",
+          "year": 2026,
+          "dim": "with_abstract",
+          "key_a": null,
+          "key_b": null,
+          "n": 1
+        }
+      ],
+      "expected": [
+        {
+          "year": 2022,
+          "total": 0,
+          "withAbstract": 0,
+          "ratio": null,
+          "reason": "empty_year"
+        },
+        {
+          "year": 2023,
+          "total": 0,
+          "withAbstract": 0,
+          "ratio": null,
+          "reason": "empty_year"
+        },
+        {
+          "year": 2024,
+          "total": 0,
+          "withAbstract": 0,
+          "ratio": null,
+          "reason": "empty_year"
+        },
+        {
+          "year": 2025,
+          "total": 0,
+          "withAbstract": 0,
+          "ratio": null,
+          "reason": "empty_year"
+        }
+      ]
+    },
+    {
+      "name": "as_of 沒有時區：丟錯",
+      "as_of": "2025-12-31T16:00:00",
+      "journals": [
+        "misq"
+      ],
+      "call": "coverage_by_year",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2026,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 2
+        },
+        {
+          "journal": "misq",
+          "year": 2026,
+          "dim": "with_abstract",
+          "key_a": null,
+          "key_b": null,
+          "n": 1
+        }
+      ],
+      "error": "RangeError"
+    },
+    {
+      "name": "篇數是負的：丟錯",
+      "as_of": "2022-12-01T00:00:00Z",
+      "call": "coverage_by_year",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": -1
+        }
+      ],
+      "error": "RangeError"
+    },
+    {
+      "name": "篇數不是整數：丟錯",
+      "as_of": "2022-12-01T00:00:00Z",
+      "call": "coverage_by_year",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 2.5
+        },
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "with_abstract",
+          "key_a": null,
+          "key_b": null,
+          "n": 1
+        }
+      ],
+      "error": "RangeError"
+    },
+    {
+      "name": "有摘要的篇數是負的：丟錯",
+      "as_of": "2022-12-01T00:00:00Z",
+      "call": "coverage_by_year",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 5
+        },
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "with_abstract",
+          "key_a": null,
+          "key_b": null,
+          "n": -1
+        }
+      ],
+      "error": "RangeError"
+    }
+  ]
+}

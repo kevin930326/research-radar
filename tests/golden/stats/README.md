@@ -23,3 +23,20 @@
   - 數字要和實作逐位元相等（測試用深度比對、不容許誤差），所以算式照 `trend-types.ts` 檔頭寫的運算順序；
     非整數的值照那個順序算出來的雙精度浮點數寫（例如 (0.1 + 0.2) / 2 寫 0.15000000000000002）。
   - 每個檔經成員版（模擬 `GET /api/v1/cube`）與示範站（模擬 `cube.json`）兩個資料來源層各跑一次，`as_of` 放在快照的截至時間裡。
+- `v5-*.json`：第五版畫面用的五樣（`web/src/stats/v5.test.ts` 讀；要剛好是下面這 5 個檔）。檔名一律 `v5-` 開頭，
+  才不會被 `trend-NN-`、`coverage-` 的找法撈到。型別在 `trend-types.ts`（`CoverageYear` 在 `coverage.ts`）。
+  - `v5-pair-share.json`、`v5-pair-ranking.json`、`v5-coverage-by-year.json`、`v5-axis-totals.json`：和 `trend-NN-*.json` 同一種寫法
+    （`description` 寫情境與手算的算式、`params`、`journals`、`rows`、`cases`）。案例有 `name`、`as_of`、`call`，
+    以及 `expected` 或 `error`（只會有一個）；可以另外給 `journals`、`rows` 或 `params` 蓋掉檔案那一層的（`params` 用來測不同的設定值，例如 `growth_window_years`）。
+    `call` 是下面其中一個：
+    - `pair_share` → `pairShareOfTopics(rows, params, journals, as_of, keys)`，案例另外給 `keys`（兩個主題代號），
+      預期是年份軸上每一年一筆的 `PairShareYear[]`（`sides` 照 `keys` 的順序）。
+    - `pair_ranking` → `pairRanking(rows, params, journals, as_of, pairs)`，案例另外給 `pairs`（組合清單），預期是 `PairRanking`
+      （篇數由多到少，一樣多時照 `pairs` 的順序）。
+    - `coverage_by_year` → `coverageByYear(rows, params, journals, as_of)`，預期是年份軸上每一年一筆的 `CoverageYear[]`。
+    - `axis_totals` → `axisTotals(rows, params, journals, as_of)`，預期是 `AxisTotals`。
+  - `v5-format.json`：一位小數的百分比與百分點（`web/src/stats/format.ts`）。只有 `description` 與 `cases`；每個案例有 `name`、
+    `call`（`percent1` → `formatPercent1(input)`，`points` → `formatPoints(input)`）、`input`（可以是 null），以及 `expected`（畫面上的字或 null）
+    或 `error`（只會有一個）。百分點的負號是 U+2212「−」。
+  - `error` 寫錯誤類別的名字（目前只有 `RangeError`），測試斷言丟出那一類的錯。
+  - 和 `trend-NN-*.json` 一樣逐位元相等：算式照各函式註解寫的運算順序，非整數照那個順序算出來的雙精度浮點數寫（例如 1 ÷ 3 寫 0.3333333333333333）。

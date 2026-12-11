@@ -1,0 +1,377 @@
+{
+  "description": "年份軸上的合計（axisTotals）：只照給的列加總，不做推算。tracking_start_year 2022。as_of 2025-12-31T17:00:00Z＝台北 2026-01-01 01:00 → 當年度 2026，fromYear 2022、toYear 2026（toYear 是當年度，不是 lastYear）。列：misq 2021（早於起始年，不算）total 9/unclassified 9/pending 9；misq 2022 total 10、topic unclassified 2、pending 1、topic ai 5、method 的 unclassified 4（不是 topic 列，不算進 unclassified）；misq 2024 total 8、unclassified 1；misq 2026 total 4、unclassified 1、pending 3；misq 2027（比當年度晚，不算）total 6/unclassified 2/pending 2；isr 2023 total 5、ai 5；isr 2025 total 7、pending 2；jmis 2023 total 20、unclassified 5、pending 5。預設選 misq、isr：total 10+8+4+5+7=34、unclassified 2+1+1=4、pending 1+3+2=6。as_of 2025-12-31T15:59:59Z＝台北 2025-12-31 23:59:59 → 當年度 2025，misq 2026 也變成「比當年度晚」：total 10+8+5+7=30、unclassified 2+1=3、pending 1+2=3。只選 isr：total 5+7=12、沒有 unclassified 列 → 0、pending 2。只選 jmis、isr：total 20+5+7=32、unclassified 5、pending 5+2=7。選的期刊完全沒有列（jais）：三個都是 0。 審查後補的案例：期刊重複（misq, misq）只算一次：as_of 2022-12-01，total 4、unclassified 1、pending 2。還沒分類的比總數多（misq 2022 total 5、pending 6）丟 RangeError；這種格子在沒選的期刊（jmis 2022 total 1、pending 2）也丟 RangeError（不限期刊與年份）。",
+  "params": {
+    "timezone": "Asia/Taipei",
+    "tracking_start_year": 2022,
+    "current_year_cutoff": "07-01",
+    "growth_window_years": 3,
+    "baseline_years": 3,
+    "low_coverage_threshold": 0.5
+  },
+  "journals": [
+    "misq",
+    "isr"
+  ],
+  "rows": [
+    {
+      "journal": "misq",
+      "year": 2021,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 9
+    },
+    {
+      "journal": "misq",
+      "year": 2021,
+      "dim": "topic",
+      "key_a": "unclassified",
+      "key_b": null,
+      "n": 9
+    },
+    {
+      "journal": "misq",
+      "year": 2021,
+      "dim": "pending_classification",
+      "key_a": null,
+      "key_b": null,
+      "n": 9
+    },
+    {
+      "journal": "misq",
+      "year": 2022,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2022,
+      "dim": "topic",
+      "key_a": "unclassified",
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "misq",
+      "year": 2022,
+      "dim": "pending_classification",
+      "key_a": null,
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "misq",
+      "year": 2022,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 5
+    },
+    {
+      "journal": "misq",
+      "year": 2022,
+      "dim": "method",
+      "key_a": "unclassified",
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "misq",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 8
+    },
+    {
+      "journal": "misq",
+      "year": 2024,
+      "dim": "topic",
+      "key_a": "unclassified",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "misq",
+      "year": 2026,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 4
+    },
+    {
+      "journal": "misq",
+      "year": 2026,
+      "dim": "topic",
+      "key_a": "unclassified",
+      "key_b": null,
+      "n": 1
+    },
+    {
+      "journal": "misq",
+      "year": 2026,
+      "dim": "pending_classification",
+      "key_a": null,
+      "key_b": null,
+      "n": 3
+    },
+    {
+      "journal": "misq",
+      "year": 2027,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 6
+    },
+    {
+      "journal": "misq",
+      "year": 2027,
+      "dim": "topic",
+      "key_a": "unclassified",
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "misq",
+      "year": 2027,
+      "dim": "pending_classification",
+      "key_a": null,
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "isr",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 5
+    },
+    {
+      "journal": "isr",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "ai",
+      "key_b": null,
+      "n": 5
+    },
+    {
+      "journal": "isr",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 7
+    },
+    {
+      "journal": "isr",
+      "year": 2025,
+      "dim": "pending_classification",
+      "key_a": null,
+      "key_b": null,
+      "n": 2
+    },
+    {
+      "journal": "jmis",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 20
+    },
+    {
+      "journal": "jmis",
+      "year": 2023,
+      "dim": "topic",
+      "key_a": "unclassified",
+      "key_b": null,
+      "n": 5
+    },
+    {
+      "journal": "jmis",
+      "year": 2023,
+      "dim": "pending_classification",
+      "key_a": null,
+      "key_b": null,
+      "n": 5
+    }
+  ],
+  "cases": [
+    {
+      "name": "一般（misq、isr）：台北已跨年，當年度 2026；2021、2027 的列不算",
+      "as_of": "2025-12-31T17:00:00Z",
+      "call": "axis_totals",
+      "expected": {
+        "fromYear": 2022,
+        "toYear": 2026,
+        "total": 34,
+        "unclassified": 4,
+        "pendingClassification": 6
+      }
+    },
+    {
+      "name": "台北還沒跨年：當年度 2025，出版年 2026 的列也不算",
+      "as_of": "2025-12-31T15:59:59Z",
+      "call": "axis_totals",
+      "expected": {
+        "fromYear": 2022,
+        "toYear": 2025,
+        "total": 30,
+        "unclassified": 3,
+        "pendingClassification": 3
+      }
+    },
+    {
+      "name": "只選 isr：沒有 unclassified 列是 0；有 pending_classification",
+      "as_of": "2025-12-31T17:00:00Z",
+      "journals": [
+        "isr"
+      ],
+      "call": "axis_totals",
+      "expected": {
+        "fromYear": 2022,
+        "toYear": 2026,
+        "total": 12,
+        "unclassified": 0,
+        "pendingClassification": 2
+      }
+    },
+    {
+      "name": "只選 jmis、isr：misq 的列都不算",
+      "as_of": "2025-12-31T17:00:00Z",
+      "journals": [
+        "jmis",
+        "isr"
+      ],
+      "call": "axis_totals",
+      "expected": {
+        "fromYear": 2022,
+        "toYear": 2026,
+        "total": 32,
+        "unclassified": 5,
+        "pendingClassification": 7
+      }
+    },
+    {
+      "name": "選的期刊沒有任何列：全部 0",
+      "as_of": "2025-12-31T17:00:00Z",
+      "journals": [
+        "jais"
+      ],
+      "call": "axis_totals",
+      "expected": {
+        "fromYear": 2022,
+        "toYear": 2026,
+        "total": 0,
+        "unclassified": 0,
+        "pendingClassification": 0
+      }
+    },
+    {
+      "name": "期刊重複（misq, misq）",
+      "as_of": "2022-12-01T00:00:00Z",
+      "journals": [
+        "misq",
+        "misq"
+      ],
+      "call": "axis_totals",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 4
+        },
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "topic",
+          "key_a": "unclassified",
+          "key_b": null,
+          "n": 1
+        },
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "pending_classification",
+          "key_a": null,
+          "key_b": null,
+          "n": 2
+        }
+      ],
+      "expected": {
+        "fromYear": 2022,
+        "toYear": 2022,
+        "total": 4,
+        "unclassified": 1,
+        "pendingClassification": 2
+      }
+    },
+    {
+      "name": "還沒分類的比總數多：丟錯",
+      "as_of": "2022-12-01T00:00:00Z",
+      "journals": [
+        "misq"
+      ],
+      "call": "axis_totals",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 5
+        },
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "pending_classification",
+          "key_a": null,
+          "key_b": null,
+          "n": 6
+        }
+      ],
+      "error": "RangeError"
+    },
+    {
+      "name": "還沒分類比總數多的格子在沒選的期刊：也丟錯",
+      "as_of": "2022-12-01T00:00:00Z",
+      "journals": [
+        "misq"
+      ],
+      "call": "axis_totals",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2022,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 5
+        },
+        {
+          "journal": "jmis",
+          "year": 2022,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 1
+        },
+        {
+          "journal": "jmis",
+          "year": 2022,
+          "dim": "pending_classification",
+          "key_a": null,
+          "key_b": null,
+          "n": 2
+        }
+      ],
+      "error": "RangeError"
+    }
+  ]
+}

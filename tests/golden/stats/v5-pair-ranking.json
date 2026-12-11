@@ -1,0 +1,799 @@
+{
+  "description": "15 個組合照最近三年篇數排（pairRanking），這裡用 5 組：pairs 依序 erp×sec、ai×erp、ai×scm、erp×scm、sec×ai（最後一組故意反過來傳，列裡是 key_a ai、key_b sec；回傳的 keys 照傳進來的樣子 [sec, ai]）。erp×sec 完全沒有列。tracking_start_year 2020、growth_window_years 3、分界日 07-01。total 列：misq 2019～2026 每年 10、isr 2020～2025 每年 10（2026 沒有）、jmis 2026 有 10（只在沒選 jmis 時用來確認不影響當年度狀態）。組合列（misq）：2019 ai×scm 5（早於追蹤起始年）、2020 ai×sec 3、2023 ai×erp 1/ai×scm 2、2024 ai×erp 2/ai×scm 1/ai×sec 1、2025 ai×erp 1/ai×scm 1/ai×sec 2、2026 ai×erp 3；（isr）：2023 erp×scm 4、2024 erp×scm 1/ai×erp 1、2025 erp×scm 2/ai×sec 1；（jmis）2026 ai×scm 9。A. as_of 2026-06-30T16:00:00Z＝台北 2026-07-01 00:00，到了分界日（含當天），misq 2026 有 10 篇 → included，lastYear 2026，years [2024,2025,2026]：ai×erp 2+1+3+1(isr 2024)=7、sec×ai 1+2+1(isr 2025)=4、erp×scm 1+2=3、ai×scm 1+1=2、erp×sec 0 → 7,4,3,2,0。B. as_of 2026-06-30T15:59:59Z＝台北 2026-06-30 23:59:59，還沒到分界日 → lastYear 2025，years [2023,2024,2025]：erp×scm 4+1+2=7、ai×erp 1+2+1+1=5、ai×scm 2+1+1=4、sec×ai 1+2+1=4（和 ai×scm 一樣多 → 照 pairs 順序 ai×scm 在前）、erp×sec 0。C. 只選 isr、as_of 2026-08-01：isr 2026 沒有論文 → current_year_empty → lastYear 2025，years [2023,2024,2025]：erp×scm 7、ai×erp 1、sec×ai 1（同數照 pairs 順序）、再來 0 篇的 erp×sec、ai×scm（0 篇之間也照 pairs 順序）。jmis 2026 有論文但沒選，不影響。D. 只選 misq、和 B 同一個 as_of：ai×erp 1+2+1=4、ai×scm 2+1+1=4、sec×ai 1+2=3、erp×sec 0、erp×scm 0 → 和 B 的順序不同。E. as_of 2021-03-01（台北 2021-03-01），還沒到分界日 → lastYear 2020，years [2018,2019,2020]；2018、2019 早於追蹤起始年當 0 篇（misq 2019 的 ai×scm 5 篇不算），只有 2020 的 sec×ai 3 → sec×ai 3，其他都 0 照 pairs 順序。F. 有一組兩個代號一樣 → RangeError（C-contract 補的規則）。 G.（審查後補）案例另外給 params，growth_window_years 2、選 misq 兩次（去掉重複），as_of 2026-08-01（台北 2026-08-01，到了分界日、misq 2026 有論文 → included）→ lastYear 2026，years [2025,2026]：erp×ai＝ai×erp 2+3=5、ai×scm 0（2024 的 5 篇不在兩年的視窗裡）；重複的 misq 只算一次所以不是 10。",
+  "params": {
+    "timezone": "Asia/Taipei",
+    "tracking_start_year": 2020,
+    "current_year_cutoff": "07-01",
+    "growth_window_years": 3,
+    "baseline_years": 3,
+    "low_coverage_threshold": 0.5
+  },
+  "journals": [
+    "misq",
+    "isr"
+  ],
+  "rows": [
+    {
+      "journal": "misq",
+      "year": 2019,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2020,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2021,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2022,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2026,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2020,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2021,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2022,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2023,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2024,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "isr",
+      "year": 2025,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "jmis",
+      "year": 2026,
+      "dim": "total",
+      "key_a": null,
+      "key_b": null,
+      "n": 10
+    },
+    {
+      "journal": "misq",
+      "year": 2019,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "scm",
+      "n": 5
+    },
+    {
+      "journal": "misq",
+      "year": 2020,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "sec",
+      "n": 3
+    },
+    {
+      "journal": "misq",
+      "year": 2023,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 1
+    },
+    {
+      "journal": "misq",
+      "year": 2023,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "scm",
+      "n": 2
+    },
+    {
+      "journal": "misq",
+      "year": 2024,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 2
+    },
+    {
+      "journal": "misq",
+      "year": 2024,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "scm",
+      "n": 1
+    },
+    {
+      "journal": "misq",
+      "year": 2024,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "sec",
+      "n": 1
+    },
+    {
+      "journal": "misq",
+      "year": 2025,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 1
+    },
+    {
+      "journal": "misq",
+      "year": 2025,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "scm",
+      "n": 1
+    },
+    {
+      "journal": "misq",
+      "year": 2025,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "sec",
+      "n": 2
+    },
+    {
+      "journal": "misq",
+      "year": 2026,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 3
+    },
+    {
+      "journal": "isr",
+      "year": 2023,
+      "dim": "topic_pair",
+      "key_a": "erp",
+      "key_b": "scm",
+      "n": 4
+    },
+    {
+      "journal": "isr",
+      "year": 2024,
+      "dim": "topic_pair",
+      "key_a": "erp",
+      "key_b": "scm",
+      "n": 1
+    },
+    {
+      "journal": "isr",
+      "year": 2024,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "erp",
+      "n": 1
+    },
+    {
+      "journal": "isr",
+      "year": 2025,
+      "dim": "topic_pair",
+      "key_a": "erp",
+      "key_b": "scm",
+      "n": 2
+    },
+    {
+      "journal": "isr",
+      "year": 2025,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "sec",
+      "n": 1
+    },
+    {
+      "journal": "jmis",
+      "year": 2026,
+      "dim": "topic_pair",
+      "key_a": "ai",
+      "key_b": "scm",
+      "n": 9
+    }
+  ],
+  "cases": [
+    {
+      "name": "A. 到了分界日、當年度有論文：年份含當年度",
+      "as_of": "2026-06-30T16:00:00Z",
+      "call": "pair_ranking",
+      "pairs": [
+        [
+          "erp",
+          "sec"
+        ],
+        [
+          "ai",
+          "erp"
+        ],
+        [
+          "ai",
+          "scm"
+        ],
+        [
+          "erp",
+          "scm"
+        ],
+        [
+          "sec",
+          "ai"
+        ]
+      ],
+      "expected": {
+        "years": [
+          2024,
+          2025,
+          2026
+        ],
+        "entries": [
+          {
+            "keys": [
+              "ai",
+              "erp"
+            ],
+            "count": 7
+          },
+          {
+            "keys": [
+              "sec",
+              "ai"
+            ],
+            "count": 4
+          },
+          {
+            "keys": [
+              "erp",
+              "scm"
+            ],
+            "count": 3
+          },
+          {
+            "keys": [
+              "ai",
+              "scm"
+            ],
+            "count": 2
+          },
+          {
+            "keys": [
+              "erp",
+              "sec"
+            ],
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "B. 當年度還沒到分界日：年份往前退一年；同數照傳入順序；0 篇排最後",
+      "as_of": "2026-06-30T15:59:59Z",
+      "call": "pair_ranking",
+      "pairs": [
+        [
+          "erp",
+          "sec"
+        ],
+        [
+          "ai",
+          "erp"
+        ],
+        [
+          "ai",
+          "scm"
+        ],
+        [
+          "erp",
+          "scm"
+        ],
+        [
+          "sec",
+          "ai"
+        ]
+      ],
+      "expected": {
+        "years": [
+          2023,
+          2024,
+          2025
+        ],
+        "entries": [
+          {
+            "keys": [
+              "erp",
+              "scm"
+            ],
+            "count": 7
+          },
+          {
+            "keys": [
+              "ai",
+              "erp"
+            ],
+            "count": 5
+          },
+          {
+            "keys": [
+              "ai",
+              "scm"
+            ],
+            "count": 4
+          },
+          {
+            "keys": [
+              "sec",
+              "ai"
+            ],
+            "count": 4
+          },
+          {
+            "keys": [
+              "erp",
+              "sec"
+            ],
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "C. 只選 isr、當年度選的期刊沒有論文：也退一年",
+      "as_of": "2026-08-01T00:00:00Z",
+      "journals": [
+        "isr"
+      ],
+      "call": "pair_ranking",
+      "pairs": [
+        [
+          "erp",
+          "sec"
+        ],
+        [
+          "ai",
+          "erp"
+        ],
+        [
+          "ai",
+          "scm"
+        ],
+        [
+          "erp",
+          "scm"
+        ],
+        [
+          "sec",
+          "ai"
+        ]
+      ],
+      "expected": {
+        "years": [
+          2023,
+          2024,
+          2025
+        ],
+        "entries": [
+          {
+            "keys": [
+              "erp",
+              "scm"
+            ],
+            "count": 7
+          },
+          {
+            "keys": [
+              "ai",
+              "erp"
+            ],
+            "count": 1
+          },
+          {
+            "keys": [
+              "sec",
+              "ai"
+            ],
+            "count": 1
+          },
+          {
+            "keys": [
+              "erp",
+              "sec"
+            ],
+            "count": 0
+          },
+          {
+            "keys": [
+              "ai",
+              "scm"
+            ],
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "D. 只選 misq：和 B 選的期刊不同、順序跟著變",
+      "as_of": "2026-06-30T15:59:59Z",
+      "journals": [
+        "misq"
+      ],
+      "call": "pair_ranking",
+      "pairs": [
+        [
+          "erp",
+          "sec"
+        ],
+        [
+          "ai",
+          "erp"
+        ],
+        [
+          "ai",
+          "scm"
+        ],
+        [
+          "erp",
+          "scm"
+        ],
+        [
+          "sec",
+          "ai"
+        ]
+      ],
+      "expected": {
+        "years": [
+          2023,
+          2024,
+          2025
+        ],
+        "entries": [
+          {
+            "keys": [
+              "ai",
+              "erp"
+            ],
+            "count": 4
+          },
+          {
+            "keys": [
+              "ai",
+              "scm"
+            ],
+            "count": 4
+          },
+          {
+            "keys": [
+              "sec",
+              "ai"
+            ],
+            "count": 3
+          },
+          {
+            "keys": [
+              "erp",
+              "sec"
+            ],
+            "count": 0
+          },
+          {
+            "keys": [
+              "erp",
+              "scm"
+            ],
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "E. 年份早於追蹤起始年：當 0 篇（就算有列也不算）",
+      "as_of": "2021-03-01T00:00:00Z",
+      "call": "pair_ranking",
+      "pairs": [
+        [
+          "erp",
+          "sec"
+        ],
+        [
+          "ai",
+          "erp"
+        ],
+        [
+          "ai",
+          "scm"
+        ],
+        [
+          "erp",
+          "scm"
+        ],
+        [
+          "sec",
+          "ai"
+        ]
+      ],
+      "expected": {
+        "years": [
+          2018,
+          2019,
+          2020
+        ],
+        "entries": [
+          {
+            "keys": [
+              "sec",
+              "ai"
+            ],
+            "count": 3
+          },
+          {
+            "keys": [
+              "erp",
+              "sec"
+            ],
+            "count": 0
+          },
+          {
+            "keys": [
+              "ai",
+              "erp"
+            ],
+            "count": 0
+          },
+          {
+            "keys": [
+              "ai",
+              "scm"
+            ],
+            "count": 0
+          },
+          {
+            "keys": [
+              "erp",
+              "scm"
+            ],
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "F. 有一組兩個代號一樣：丟錯",
+      "as_of": "2026-06-30T15:59:59Z",
+      "call": "pair_ranking",
+      "pairs": [
+        [
+          "ai",
+          "erp"
+        ],
+        [
+          "ai",
+          "ai"
+        ]
+      ],
+      "error": "RangeError"
+    },
+    {
+      "name": "G. growth_window_years 2、期刊重複（misq, misq）",
+      "params": {
+        "timezone": "Asia/Taipei",
+        "tracking_start_year": 2020,
+        "current_year_cutoff": "07-01",
+        "growth_window_years": 2,
+        "baseline_years": 3,
+        "low_coverage_threshold": 0.5
+      },
+      "as_of": "2026-08-01T00:00:00Z",
+      "journals": [
+        "misq",
+        "misq"
+      ],
+      "call": "pair_ranking",
+      "rows": [
+        {
+          "journal": "misq",
+          "year": 2024,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 10
+        },
+        {
+          "journal": "misq",
+          "year": 2025,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 10
+        },
+        {
+          "journal": "misq",
+          "year": 2026,
+          "dim": "total",
+          "key_a": null,
+          "key_b": null,
+          "n": 10
+        },
+        {
+          "journal": "misq",
+          "year": 2024,
+          "dim": "topic",
+          "key_a": "ai",
+          "key_b": null,
+          "n": 5
+        },
+        {
+          "journal": "misq",
+          "year": 2024,
+          "dim": "topic",
+          "key_a": "scm",
+          "key_b": null,
+          "n": 5
+        },
+        {
+          "journal": "misq",
+          "year": 2025,
+          "dim": "topic",
+          "key_a": "ai",
+          "key_b": null,
+          "n": 2
+        },
+        {
+          "journal": "misq",
+          "year": 2025,
+          "dim": "topic",
+          "key_a": "erp",
+          "key_b": null,
+          "n": 2
+        },
+        {
+          "journal": "misq",
+          "year": 2026,
+          "dim": "topic",
+          "key_a": "ai",
+          "key_b": null,
+          "n": 3
+        },
+        {
+          "journal": "misq",
+          "year": 2026,
+          "dim": "topic",
+          "key_a": "erp",
+          "key_b": null,
+          "n": 3
+        },
+        {
+          "journal": "misq",
+          "year": 2024,
+          "dim": "topic_pair",
+          "key_a": "ai",
+          "key_b": "scm",
+          "n": 5
+        },
+        {
+          "journal": "misq",
+          "year": 2025,
+          "dim": "topic_pair",
+          "key_a": "ai",
+          "key_b": "erp",
+          "n": 2
+        },
+        {
+          "journal": "misq",
+          "year": 2026,
+          "dim": "topic_pair",
+          "key_a": "ai",
+          "key_b": "erp",
+          "n": 3
+        }
+      ],
+      "pairs": [
+        [
+          "ai",
+          "scm"
+        ],
+        [
+          "erp",
+          "ai"
+        ]
+      ],
+      "expected": {
+        "years": [
+          2025,
+          2026
+        ],
+        "entries": [
+          {
+            "keys": [
+              "erp",
+              "ai"
+            ],
+            "count": 5
+          },
+          {
+            "keys": [
+              "ai",
+              "scm"
+            ],
+            "count": 0
+          }
+        ]
+      }
+    }
+  ]
+}
