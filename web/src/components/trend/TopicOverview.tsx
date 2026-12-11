@@ -351,7 +351,7 @@ function OverviewCell({
   return (
     <span>
       <Mono className={`${size} ${color}`}>{number}</Mono>
-      {/* 小一號的「%」：設計稿是數字的字級減 2（桌機 11、手機 10；10px 待 Kevin 決定，見 TrendChart 的 TINY_SIZE）。 */}
+      {/* 小一號的「%」：設計稿是數字的字級減 2、最小 11（桌機 11、手機 11；設計稿 2026-12-12 改成 11px（epic-9d 決定 1，Kevin 決定 B），見 TrendChart 的 TINY_SIZE）。 */}
       <span className={`font-mono tracking-0 text-text-tertiary ${view.phone ? TINY_SIZE : "text-s11"}`}>{percent}</span>
     </span>
   );

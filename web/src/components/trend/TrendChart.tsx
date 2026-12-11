@@ -4,8 +4,8 @@ import { chartScale, lineRuns, pathOf, type ChartBox, type TickCandidate } from 
 
 // 趨勢圖（Story 9.3、9.4）：SVG 自己畫（不裝圖表套件，Kevin 決定）。畫法照設計稿 docs/runs/epic-9c/design/trend_v5.js 的 chart()：
 // - 三條格線：0 是髮線色，一半與最上面是格線代幣 data-grid；刻度字在左邊（DM Mono 12px、字距 0.04em、第三層字色），0 寫「0」。
-// - 橫軸年份（同樣的字），手機寫「'16」；當年度下面一行 10px 第二層字色的「到 11/12」（線圖靠右對齊在年份右邊 15px，
-//   短寫時 11px；長條圖置中）。
+// - 橫軸年份（同樣的字），手機寫「'16」；當年度下面一行 11px 第二層字色的「到 11/12」（線圖靠右對齊在年份右邊 15px，
+//   短寫時 11px；長條圖置中）。設計稿 2026-12-12 改成 11px（epic-9d 決定 1，Kevin 決定 B），見下面的 TINY_SIZE。
 // - 讀數對著的那一年：年份字變金色；線圖一條 1px 金色直線從圖的上緣到橫軸，長條圖是長條底下一段 3px 的金色橫線。
 // - 線圖：完整年度白色實線 1.5px、實心點；最近一個完整年度到當年度是虛線「3 4」，當年度是空心點（底色填、白框）。
 //   空年（值是 null）不畫點，線斷開（State Patterns「某一年沒有論文」）。
@@ -48,8 +48,8 @@ export interface TrendChartProps {
 
 const AXIS_TEXT = "font-mono text-s12 tracking-004";
 /**
- * 「到 11/12」：設計稿是 10px，DESIGN.md 的字級尺度最小 11px，沒有 10。照 README 第 6 點停下來列給 Kevin 決定
- * （impl1-decisions D1）；決定之前先用 11px，改這一個常數就換掉全頁。
+ * 「到 11/12」：設計稿 2026-12-12 改成 11px（epic-9d 決定 1，Kevin 決定 B）。原本設計稿是 10px，
+ * DESIGN.md 的字級尺度最小 11px、沒有 10，所以程式一直用 11px，值不用改。
  */
 export const TINY_SIZE = "text-s11";
 export const PARTIAL_TEXT = `font-mono ${TINY_SIZE} tracking-004`;
