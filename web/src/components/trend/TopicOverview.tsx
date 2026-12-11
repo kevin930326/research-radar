@@ -18,7 +18,7 @@ import {
   splitPercent,
   type TrendView,
 } from "./trend-view";
-import { Mono, TREND_LINK_CLASS, TrendMessage, useWidth } from "./trend-ui";
+import { LinkText, Mono, TREND_CELL_LINK_CLASS, TREND_LINK_CLASS, TrendMessage, useWidth } from "./trend-ui";
 
 // 主題趨勢的總覽（EXPERIENCE 畫面 5「主題趨勢：總覽」；設計稿 trend_v5.js 的 topicTab() 沒有放大時）：
 // 說明句、排序行（＋「成長怎麼算」）、原始篇數時的圖例行、六張小圖或總覽表。
@@ -134,17 +134,18 @@ function SmallCard({
   } else {
     value = view.link(
       countTarget(view, year, entry.key),
-      t("trend.card.papers", { count: formatCount(point.count) }),
-      `${TREND_LINK_CLASS} font-mono text-s13 tracking-002 text-text-reading`,
+      <LinkText>{t("trend.card.papers", { count: formatCount(point.count) })}</LinkText>,
+      `${TREND_LINK_CLASS} -my-[13px] py-[13px] font-mono text-s13 tracking-002 text-text-reading`,
     );
   }
   return (
     <div data-trend-card={entry.key} className="group/card min-w-[0px]">
+      {/* 按鈕本身至少 44 高（ADR-0037）：上下各 11px 內距、同樣大小的負外距抵掉，看得到的那一行位置不變。 */}
       <button
         type="button"
         data-zoom
         onClick={() => onZoom(entry.key)}
-        className="peer block w-full cursor-pointer bg-transparent p-[0px] text-left"
+        className="peer -my-[11px] block min-h-tap-target w-full cursor-pointer bg-transparent px-[0px] py-[11px] text-left"
       >
         <span className="flex items-baseline justify-between gap-[12px]">
           <span className="text-s16 leading-normal tracking-002 text-text-primary">
@@ -257,7 +258,7 @@ function OverviewTable({ view, onZoom }: { view: TrendView; onZoom: (topic: stri
                 type="button"
                 aria-label={t("trend.card.zoom", { topic: name })}
                 onClick={() => onZoom(entry.key)}
-                className={`group min-h-tap-target cursor-pointer bg-transparent p-[0px] text-left leading-140 tracking-002 whitespace-nowrap text-text-primary ${phone ? "text-s13" : "text-s14"}`}
+                className={`group min-h-tap-target min-w-tap-target cursor-pointer bg-transparent p-[0px] text-left leading-140 tracking-002 whitespace-nowrap text-text-primary ${phone ? "text-s13" : "text-s14"}`}
               >
                 <span className="decoration-1 underline-offset-[5px] group-hover:underline">{name}</span>
                 <span aria-hidden="true" className={`text-text-tertiary transition-[color] duration-200 group-hover:text-text-primary ${phone ? "pl-[5px]" : "pl-[8px]"}`}>
@@ -288,7 +289,7 @@ function OverviewTable({ view, onZoom }: { view: TrendView; onZoom: (topic: stri
             {point.total === 0 ? (
               <Mono className={`${size} text-text-tertiary`}>0</Mono>
             ) : (
-              view.link(countTarget(view, point.year, null), formatCount(point.total), `${TREND_LINK_CLASS} font-mono ${size} tracking-002 text-text-secondary`)
+              view.link(countTarget(view, point.year, null), <LinkText>{formatCount(point.total)}</LinkText>, `${TREND_CELL_LINK_CLASS} -my-[14px] py-[14px] font-mono ${size} tracking-002 text-text-secondary`)
             )}
           </div>
         ))}
@@ -324,7 +325,7 @@ function OverviewCell({
   const color = current ? "text-text-secondary" : "text-text-reading";
   if (view.count) {
     if (point.count === 0) return <Mono className={`${size} text-text-tertiary`}>0</Mono>;
-    return view.link(countTarget(view, point.year, topic), formatCount(point.count), `${TREND_LINK_CLASS} font-mono ${size} tracking-002 ${color}`);
+    return view.link(countTarget(view, point.year, topic), <LinkText>{formatCount(point.count)}</LinkText>, `${TREND_CELL_LINK_CLASS} -my-[14px] py-[14px] font-mono ${size} tracking-002 ${color}`);
   }
   const [number, percent] = splitPercent(shareText(point.share));
   return (

@@ -24,7 +24,16 @@ import {
   splitPercent,
   type TrendView,
 } from "./trend-view";
-import { Mono, SegButton, TREND_LINK_CLASS, TrendMessage, useWidth } from "./trend-ui";
+import {
+  LinkText,
+  Mono,
+  SegButton,
+  TREND_BIG_LINK_CLASS,
+  TREND_CELL_LINK_CLASS,
+  TREND_LINK_CLASS,
+  TrendMessage,
+  useWidth,
+} from "./trend-ui";
 
 // 放大看一個主題（EXPERIENCE 畫面 5「主題趨勢：放大看一個主題」；設計稿 trend_v5.js 的 focusBlock()）：
 // 上面一列「← 六個主題」與六個主題名稱（手機是標題的下拉按鈕）、標題與讀數、主圖或表格、原始篇數的圖例行、「展開各期刊」。
@@ -209,7 +218,7 @@ function Readout({ view, entry, index }: { view: TrendView; entry: TopicTrend; i
   const small = "font-mono tracking-002 text-text-reading";
   // 0 篇不是連結：等寬字、字色跟著這一行（設計稿 L(0)）。
   const zero = "font-mono tracking-002";
-  const link = (topic: string | null) => (text: string) => view.link(countTarget(view, pooled.year, topic), text, `${TREND_LINK_CLASS} ${small}`);
+  const link = (topic: string | null) => (text: string) => view.link(countTarget(view, pooled.year, topic), text, `${TREND_LINK_CLASS} -my-[13px] py-[13px] ${small}`);
   let first: ReactNode;
   let second: ReactNode = null;
   if (pooled.share === null) {
@@ -220,7 +229,7 @@ function Readout({ view, entry, index }: { view: TrendView; entry: TopicTrend; i
         {pooled.count === 0 ? (
           <span className={big}>0</span>
         ) : (
-          view.link(countTarget(view, pooled.year, entry.key), formatCount(pooled.count), `${TREND_LINK_CLASS} ${big}`)
+          view.link(countTarget(view, pooled.year, entry.key), <LinkText>{formatCount(pooled.count)}</LinkText>, `${TREND_BIG_LINK_CLASS} ${big}`)
         )}
         <span className="pl-[6px] font-body text-s14 tracking-0 text-text-secondary">{unit}</span>
       </span>
@@ -399,7 +408,7 @@ function DetailTable({ view, entry }: { view: TrendView; entry: TopicTrend }) {
   type Column = { head: string; cell: (point: TrendPoint, weighted: TrendPoint, index: number) => ReactNode };
   const mono = (text: string, color: string) => <Mono className={`text-s13 ${color}`}>{text}</Mono>;
   const linkCell = (value: number, year: number, topic: string | null) =>
-    value === 0 ? mono("0", "text-text-tertiary") : view.link(countTarget(view, year, topic), formatCount(value), `${TREND_LINK_CLASS} font-mono text-s13 tracking-004 text-text-primary`);
+    value === 0 ? mono("0", "text-text-tertiary") : view.link(countTarget(view, year, topic), <LinkText>{formatCount(value)}</LinkText>, `${TREND_CELL_LINK_CLASS} -my-[14px] py-[14px] font-mono text-s13 tracking-004 text-text-primary`);
   const papers: Column = { head: t("trend.detail.papers"), cell: (point) => linkCell(point.count, point.year, entry.key) };
   const total: Column = { head: totalHead, cell: (point) => linkCell(point.total, point.year, null) };
   const share: Column = {
@@ -575,11 +584,14 @@ function JournalCell({
   const color = current ? "text-text-secondary" : "text-text-reading";
   const target = countTarget(view, point.year, topic, [row.journal]);
   if (view.count) {
-    return (
+    // 小圈放進連結裡（照原本的行內對齊）：連結的盒子往左撐到 44，小圈在外面會被推開。
+    return view.link(
+      target,
       <>
         {mark}
-        {view.link(target, formatCount(point.count), `${TREND_LINK_CLASS} font-mono text-s12 tracking-002 ${color}`)}
-      </>
+        <LinkText>{formatCount(point.count)}</LinkText>
+      </>,
+      `${TREND_CELL_LINK_CLASS} -my-[14px] py-[14px] font-mono text-s12 tracking-002 ${color}`,
     );
   }
   const [number] = splitPercent(shareText(point.share));
@@ -587,7 +599,7 @@ function JournalCell({
     <>
       {mark}
       <Mono className={`text-s12 ${color}`}>{number}</Mono>
-      <div className="mt-[1px]">{view.link(target, formatCount(point.count), `${TREND_LINK_CLASS} font-mono text-s11 tracking-002 text-text-secondary`)}</div>
+      <div className="mt-[1px]">{view.link(target, <LinkText>{formatCount(point.count)}</LinkText>, `${TREND_CELL_LINK_CLASS} -my-[15px] py-[15px] font-mono text-s11 tracking-002 text-text-secondary`)}</div>
     </>
   );
 }

@@ -106,14 +106,15 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
       )}
       <h1 className="mt-[14px] font-title-zh text-page-title-zh text-balance text-text-primary split:mt-[18px]">{t("trend.page.title")}</h1>
       <div role="tablist" className="mt-[28px] flex gap-x-[24px] border-b border-hairline split:mt-[36px] split:gap-x-[40px]">
+        {/* 分頁本身至少 44 高（ADR-0037）：字和金線（畫在裡面那一層）貼在下面，多出來的高度往上長（手機 38→44、桌機 42→44），負的上外距抵掉。 */}
         <button
           type="button"
           role="tab"
           id={tabId}
           aria-selected="true"
-          className="relative -mb-px cursor-default border-b border-accent-gold bg-transparent p-[0px] pb-[13px] font-title-zh text-section-title-zh text-s17 leading-normal tracking-004 text-text-primary after:absolute after:inset-x-[0px] after:-top-[4px] after:bottom-[0px] split:text-s20 split:tracking-006"
+          className="-mt-[6px] -mb-px flex min-h-tap-target cursor-default items-end bg-transparent p-[0px] font-title-zh text-section-title-zh text-s17 leading-normal tracking-004 text-text-primary split:-mt-[2px] split:text-s20 split:tracking-006"
         >
-          {t("trend.page.topicTab")}
+          <span className="block border-b border-accent-gold pb-[13px]">{t("trend.page.topicTab")}</span>
         </button>
       </div>
       <div role="tabpanel" aria-labelledby={tabId}>

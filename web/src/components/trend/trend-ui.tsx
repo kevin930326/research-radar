@@ -48,11 +48,46 @@ export function useWidth<T extends HTMLElement>(): [RefObject<T | null>, number]
 
 /**
  * 篇數連結的樣子（EXPERIENCE Interaction Primitives「數字是連結」，全站規則）：常駐 1px 細底線，主要文字色的 38%，離字 6px；
- * 滑過或鍵盤聚焦變成主要文字色，0.2 秒漸變。字色由用的地方給。可點範圍至少 44×44（ADR-0037）：
- * 用看不見的 ::after 往外撐（設計稿 a.cnt::after），版面不動。
+ * 滑過或鍵盤聚焦變成主要文字色，0.2 秒漸變。字色由用的地方給。
  */
-export const TREND_LINK_CLASS =
-  "relative underline decoration-text-primary/38 decoration-1 underline-offset-[6px] transition-[text-decoration-color] duration-200 hover:decoration-text-primary focus-visible:decoration-text-primary after:absolute after:-inset-x-[8px] after:-inset-y-[14px]";
+const LINK_LOOK =
+  "group/link underline decoration-text-primary/38 decoration-1 underline-offset-[6px] transition-[text-decoration-color] duration-200 hover:decoration-text-primary focus-visible:decoration-text-primary";
+
+/**
+ * 連結的盒子都是行內塊、至少 44×44（ADR-0037；量的是盒子本身）。高度：上下內距加上同樣大小的負外距（用的地方給，
+ * `py-[N] -my-[N]`，N 讓「一行的高度＋2N」至少 44），外距盒剛好是原本那一行的高度、基線就是字的基線，行距與字的位置不變；
+ * min-h-tap-target 只在字型還沒載完、行高比較矮時補足。
+ *
+ * 字另外包一層 LinkText（行內塊）：設計稿比對量的是有字的那一層，包起來之後它的大小、位置和原本的行內連結相同；
+ * 底線畫在它自己身上（行內塊不會接到外層連結的底線，所以不會畫兩條），滑過或聚焦跟著連結變亮。連結本身的底線設定照舊。
+ * 句子中間的連結不包（比對只看行內連結的樣式；字直接在連結裡）。
+ */
+export const TREND_LINK_TEXT_CLASS =
+  "inline-block underline decoration-text-primary/38 decoration-1 underline-offset-[6px] transition-[text-decoration-color] duration-200 group-hover/link:decoration-text-primary group-focus-visible/link:decoration-text-primary";
+
+export function LinkText({ children }: { children: ReactNode }) {
+  return <span className={TREND_LINK_TEXT_CLASS}>{children}</span>;
+}
+
+/**
+ * 句子裡、小圖右上的篇數連結（小圖的字用 LinkText 包）：寬度用左右各 8px 內距撐（「5 篇」29px＋16＝45），
+ * 同樣大小的負外距抵掉，前後的字不動。高度見上面（用的地方給 `py-[N] -my-[N]`）。
+ */
+export const TREND_LINK_CLASS = `${LINK_LOOK} inline-block min-h-tap-target -mx-[8px] px-[8px]`;
+
+/**
+ * 讀數的大數字（原始篇數；字用 LinkText 包。桌機 28px、手機 24px，行高 1）：寬度用左右各 16px 內距撐（一位數 24px 約 14px＋32＝46），
+ * 負外距抵掉；高度 24＋2×11、28＋2×9。
+ */
+export const TREND_BIG_LINK_CLASS = `${LINK_LOOK} inline-block min-h-tap-target -mx-[16px] px-[16px] -my-[11px] py-[11px] split:-my-[9px] split:py-[9px]`;
+
+/**
+ * 表格格子裡靠右的篇數連結（字用 LinkText 包）：盒子至少 44 寬，字靠右（仍貼在原本的右緣），從字往左撐。左外距 -44px：
+ * 在這一行裡只佔「字寬 − 44」（不到 44 時是 0），格子比 44 窄（桌機 900–1199 的展開各期刊約 39px）也不會把字往右擠，
+ * 盒子往左多出來的部分落在欄與欄的間隔裡。這一行裡不能再放別的東西（「覆蓋率低」的小圈要放進連結裡）。
+ * 高度見上面（用的地方給 `py-[N] -my-[N]`）。
+ */
+export const TREND_CELL_LINK_CLASS = `${LINK_LOOK} -ml-[44px] inline-block min-h-tap-target min-w-tap-target text-right`;
 
 /** 篇數連到找論文的條件：選的期刊（全部時是 null）、一年、主題（全部論文時是 null）。 */
 export interface CountTarget {
@@ -97,20 +132,28 @@ export function TrendTip({
   children: ReactNode;
 }) {
   const triggerId = useId();
+  // 說明框照看得到的 22px 圓定位（按鈕本身是 44×44，四邊各多 11px）。
+  const iconRef = useRef<HTMLSpanElement>(null);
   return (
     <Popover.Root>
+      {/* 按鈕本身 44×44（ADR-0037，量的是盒子本身），四邊 -11px 外距抵掉，外距盒仍是 22px，版面不動；看得到的圓在裡面。 */}
       <Popover.Trigger
         id={triggerId}
         aria-label={label}
         openOnHover
         delay={TIP_DELAY_MS}
         data-trend-tip
-        className="relative inline-flex size-[22px] shrink-0 cursor-pointer items-center justify-center rounded-full bg-transparent p-[0px] text-text-secondary transition-[color,background-color] duration-200 after:absolute after:-inset-[11px] hover:bg-clear-button-hover hover:text-text-primary data-[popup-open]:bg-clear-button-hover data-[popup-open]:text-text-primary"
+        className="group -m-[11px] inline-flex size-tap-target shrink-0 cursor-pointer items-center justify-center bg-transparent p-[0px] text-text-secondary transition-[color] duration-200 hover:text-text-primary data-[popup-open]:text-text-primary"
       >
-        <InfoIcon />
+        <span
+          ref={iconRef}
+          className="inline-flex size-[22px] items-center justify-center rounded-full transition-[background-color] duration-200 group-hover:bg-clear-button-hover group-data-[popup-open]:bg-clear-button-hover"
+        >
+          <InfoIcon />
+        </span>
       </Popover.Trigger>
       <Popover.Portal>
-        <Popover.Positioner side="bottom" align={align} sideOffset={8} alignOffset={align === "start" ? -16 : -8} collisionPadding={16} className="z-10">
+        <Popover.Positioner anchor={iconRef} side="bottom" align={align} sideOffset={8} alignOffset={align === "start" ? -16 : -8} collisionPadding={16} className="z-10">
           <Popover.Popup
             aria-labelledby={triggerId}
             style={{ width }}
@@ -131,7 +174,8 @@ export function TipParagraph({ first = false, children }: { first?: boolean; chi
 
 /**
  * 兩選一的按鈕（設計稿 .seg 與 .vsg）：14px、字距 0.04em，平常第二層字色，滑過或選中變亮，選中的字下面一條金色底線（字的上下 5px）。
- * 看得到的 32px 高，按鈕本身 44px（ADR-0037），負外距抵掉。`wide` 是「圖」「表格」：至少 44 寬、字靠右。
+ * 看得到的 32px 高，按鈕本身 44px（ADR-0037），負外距抵掉。`wide` 是「圖」「表格」：至少 44 寬、字靠右；
+ * 其他的左右各 8px 內距、同樣大小的負外距抵掉（「占比」29px＋16＝45），按鈕之間的間距不變。
  */
 export function SegButton({
   pressed,
@@ -152,9 +196,9 @@ export function SegButton({
       type="button"
       aria-pressed={pressed}
       onClick={onClick}
-      className={`group inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] text-s14 leading-normal tracking-004 whitespace-nowrap transition-[color] duration-200 hover:text-text-primary ${
+      className={`group inline-flex h-tap-target cursor-pointer items-center bg-transparent py-[0px] text-s14 leading-normal tracking-004 whitespace-nowrap transition-[color] duration-200 hover:text-text-primary ${
         height === "row" ? "-my-[6px]" : ""
-      } ${wide ? "min-w-tap-target justify-end" : ""} ${pressed ? "text-text-primary" : "text-text-secondary"}`}
+      } ${wide ? "min-w-tap-target justify-end px-[0px]" : "-mx-[8px] px-[8px]"} ${pressed ? "text-text-primary" : "text-text-secondary"}`}
     >
       <span className={`border-b py-[5px] transition-[border-color] duration-200 ${pressed ? "border-accent-gold" : "border-transparent"}`}>{children}</span>
     </button>
