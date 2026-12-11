@@ -1951,6 +1951,11 @@ for (const query of ["view=table", "by_journal=true", "view=table&by_journal=tru
       const right = (await page.locator("[data-trend-pair]").boundingBox())!;
       expect(right.x, `${width}px`).toBeGreaterThan(box.x + box.width);
       expect(right.x + right.width, `${width}px right column inside the page`).toBeLessThanOrEqual(width);
+      // 表格（放大表格、展開各期刊的框）不超出右欄。
+      for (const table of await page.locator("[data-trend-pair] :is([data-trend-table='detail'], [data-trend-scroll])").all()) {
+        const edge = (await table.boundingBox())!;
+        expect(edge.x + edge.width, `${width}px table inside the right column`).toBeLessThanOrEqual(right.x + right.width + 0.5);
+      }
     }
   });
 }
