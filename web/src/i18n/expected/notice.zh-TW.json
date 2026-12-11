@@ -351,7 +351,20 @@
     "trend:trend.notes.laterMore": "另有 {{count}} 篇出版年是 {{year}} 以後，還沒列入",
     "trend:trend.notes.caution": "論文從開始做到刊出要好幾年，這裡看到的是幾年前開始的研究",
     "trend:trend.notes.scope": "這裡只列 {{all}} 個主題裡的 {{shown}} 個，一篇論文可以有多個主題。{{from}}–{{to}} 的 {{total}} 篇裡，有 {{unclassified}} 篇不屬於任何主題，一樣算進全部論文",
-    "trend:trend.notes.abstracts": "沒有摘要的論文只靠標題分主題，比較容易漏掉，一樣算進篇數。有摘要的比例：{{firstYear}} 年 {{firstRatio}}、{{lastYear}} 年 {{lastRatio}}"
+    "trend:trend.notes.abstracts": "沒有摘要的論文只靠標題分主題，比較容易漏掉，一樣算進篇數。有摘要的比例：{{firstYear}} 年 {{firstRatio}}、{{lastYear}} 年 {{lastRatio}}",
+    "trend:trend.page.pairTab": "主題交集",
+    "trend:trend.readout.pairShareLine": "同時有兩個主題 {{count}} 篇，全部 {{total}} 篇",
+    "trend:trend.readout.pairSide": "占{{topic}}論文的 {{share}}",
+    "trend:trend.readout.pairSideEmpty": "那一年沒有{{topic}}的論文",
+    "trend:trend.readout.pairLine": "{{first}}，{{second}}",
+    "trend:trend.pairs.caption": "只算同時有這兩個主題的論文",
+    "trend:trend.pairs.head": "組合",
+    "trend:trend.pairs.years": "{{from}}–{{to}} 篇數",
+    "trend:trend.pairs.and": "與",
+    "trend:trend.pairs.plain": "{{a}} 與 {{b}}",
+    "trend:trend.pairs.pick": "{{a}} 與 {{b}}，看這個組合",
+    "trend:trend.pairs.zeroAll": "這 {{count}} 本期刊 {{from}}–{{to}} 年沒有同時有這兩個主題的論文",
+    "trend:trend.pairs.zeroSome": "選的這 {{count}} 本期刊 {{from}}–{{to}} 年沒有同時有這兩個主題的論文"
   },
   "absent": [
     "問答的資料怎麼處理",

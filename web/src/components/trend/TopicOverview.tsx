@@ -139,7 +139,7 @@ function SmallCard({
     value = <Mono className="text-s13 text-text-tertiary">{t("trend.card.papers", { count: "0" })}</Mono>;
   } else {
     value = view.link(
-      countTarget(view, year, entry.key),
+      countTarget(view, year, [entry.key]),
       <LinkText>{t("trend.card.papers", { count: formatCount(point.count) })}</LinkText>,
       // 高度：上 2px、下 24px（和上面的按鈕在兩行中間分開，不重疊；審查 P4）。下緣伸進圖上面的留白（圖點了也是放大）。
       `${TREND_LINK_CLASS} -mt-[2px] pt-[2px] -mb-[24px] pb-[24px] font-mono text-s13 tracking-002 text-text-reading`,
@@ -309,7 +309,7 @@ function OverviewTable({ view, onZoom }: { view: TrendView; onZoom: (topic: stri
             {point.total === 0 ? (
               <Mono className={`${size} text-text-tertiary`}>0</Mono>
             ) : (
-              view.link(countTarget(view, point.year, null), <LinkText>{formatCount(point.total)}</LinkText>, `${TREND_CELL_LINK_CLASS} -my-[14px] py-[14px] font-mono ${size} tracking-002 text-text-secondary`)
+              view.link(countTarget(view, point.year, []), <LinkText>{formatCount(point.total)}</LinkText>, `${TREND_CELL_LINK_CLASS} -my-[14px] py-[14px] font-mono ${size} tracking-002 text-text-secondary`)
             )}
           </div>
         ))}
@@ -345,7 +345,7 @@ function OverviewCell({
   const color = current ? "text-text-secondary" : "text-text-reading";
   if (view.count) {
     if (point.count === 0) return <Mono className={`${size} text-text-tertiary`}>0</Mono>;
-    return view.link(countTarget(view, point.year, topic), <LinkText>{formatCount(point.count)}</LinkText>, `${TREND_CELL_LINK_CLASS} -my-[14px] py-[14px] font-mono ${size} tracking-002 ${color}`);
+    return view.link(countTarget(view, point.year, [topic]), <LinkText>{formatCount(point.count)}</LinkText>, `${TREND_CELL_LINK_CLASS} -my-[14px] py-[14px] font-mono ${size} tracking-002 ${color}`);
   }
   const [number, percent] = splitPercent(shareText(point.share));
   return (
