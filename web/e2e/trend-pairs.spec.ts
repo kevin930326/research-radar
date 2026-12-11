@@ -1343,10 +1343,12 @@ test("Q2 url: the list's first pair is the default and never written — picking
 });
 
 /** 展開各期刊左右滑的框：放不下（要滑）嗎、捲軸樣式、能不能聚焦。 */
-async function scrollBox(page: Page): Promise<{ overflow: boolean; scrollbar: string; tabindex: string | null; role: string | null }> {
+async function scrollBox(page: Page): Promise<{ overflow: boolean; scrollbar: string; page: string; tabindex: string | null; role: string | null }> {
   return page.locator("[data-trend-scroll]").evaluate((element) => ({
     overflow: element.scrollWidth > element.clientWidth,
     scrollbar: getComputedStyle(element).getPropertyValue("scrollbar-width"),
+    // 頁面本身的捲軸樣式：playwright 的 firefox 整頁都是 none（測試環境藏捲軸），所以比「和頁面一樣、沒有另外藏起來」。
+    page: getComputedStyle(document.documentElement).getPropertyValue("scrollbar-width"),
     tabindex: element.getAttribute("tabindex"),
     role: element.getAttribute("role"),
   }));
@@ -1363,7 +1365,7 @@ test("Q3 by journal on the desktop pair tab: the swipe hint, a scrollbar and a f
   const box = page.locator("[data-trend-scroll]");
   const found = await scrollBox(page);
   expect(found).toMatchObject({ overflow: true, tabindex: "0", role: "region" });
-  expect(found.scrollbar).not.toBe("none");
+  expect(found.scrollbar).toBe(found.page);
   await expect(hint()).toBeVisible();
   await expect(box).toHaveAccessibleName(new RegExp(tr("journals.expand")));
   expect(await box.getAttribute("aria-labelledby")).toBe(await page.locator("[data-trend-table='journals']").getAttribute("aria-labelledby"));
@@ -1407,7 +1409,6 @@ for (const [name, size] of [
     expect(at).toBeGreaterThan(0);
     // 讀者往右滑了一點，焦點在上一個連結；要走到的連結還在框裡、但左邊一截被固定的期刊欄蓋住（框左緣右邊 20px，
     // 瀏覽器自己看會當成「看得到」不捲）。
-    const box = page.locator("[data-trend-scroll]");
     await links.nth(at - 1).focus();
     await links.nth(at).evaluate((link) => {
       const scroller = link.closest<HTMLElement>("[data-trend-scroll]")!;
