@@ -269,21 +269,25 @@ for (const [name, query] of [
       await expect(hint(page)).toBeVisible();
       expect(await smallTargets(page)).toEqual([]);
       expect(await overlappingTargets(page)).toEqual([]);
-      // 被固定的期刊欄蓋住（左緣在期刊欄右緣左邊）的篇數連結：中間那一點是期刊欄，不是連結（點不到）。
+      // 被固定的期刊欄蓋住（左緣在期刊欄右緣左邊）的篇數連結：被蓋住的那一段裡的一點，點到的是期刊欄、不是連結（點不到）。
+      // 先把那一列捲到視窗中間（elementFromPoint 只看得到視窗裡的；只捲頁面，不動左右滑的框）。
       const links = page.locator("[data-trend-table='journals'] a");
       const covered = await links.evaluateAll((all) =>
         all.flatMap((link, index) => {
+          const header = link.closest("[role=row]")!.querySelector("[role=rowheader]")!;
+          const first = link.getBoundingClientRect();
+          if (first.left >= header.getBoundingClientRect().right - 0.5) return [];
+          window.scrollBy(0, first.top + first.height / 2 - window.innerHeight / 2);
           const rect = link.getBoundingClientRect();
-          const stuck = link.closest("[role=row]")!.querySelector("[role=rowheader]")!.getBoundingClientRect();
-          if (rect.left >= stuck.right - 0.5) return [];
-          const x = Math.max(rect.left + rect.width / 2, stuck.left + 1);
-          const hit = document.elementFromPoint(Math.min(x, stuck.right - 1), rect.top + rect.height / 2);
-          return [{ index, hit: hit !== null && link.contains(hit) }];
+          const stuck = header.getBoundingClientRect();
+          const x = Math.min(Math.max(rect.left + rect.width / 2, stuck.left + 1), stuck.right - 1);
+          const hit = document.elementFromPoint(x, rect.top + rect.height / 2);
+          return [{ index, hit: hit === null ? "nothing" : link.contains(hit) ? "link" : header.contains(hit) ? "journal column" : hit.tagName }];
         }),
       );
       // 1277 只多 1px（捲 1px，沒有連結被蓋住）；其他兩個寬度一定有。
       if (width !== 1277) expect(covered.length, "some count links start under the sticky journal column").toBeGreaterThan(0);
-      expect(covered.filter((entry) => entry.hit)).toEqual([]);
+      expect(covered.filter((entry) => entry.hit !== "journal column")).toEqual([]);
       if (covered.length > 0) {
         // 焦點從前一個連結（不捲動）用 Tab 走到第一個被蓋住的：捲到期刊欄右邊。
         const at = covered[0]!.index;
