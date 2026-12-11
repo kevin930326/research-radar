@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { DataDateBar } from "../components/DataDateBar";
 import { ErrorBar } from "../components/search/ListParts";
 import { COUNT_TICKS, SHARE_TICKS } from "../components/trend/chart-geometry";
+import { PairTab } from "../components/trend/PairTab";
 import { TopicFocus } from "../components/trend/TopicFocus";
 import { TopicOverview } from "../components/trend/TopicOverview";
 import { TrendChart } from "../components/trend/TrendChart";
@@ -16,13 +17,26 @@ import type { CubeRow, SnapshotRef, TrendParams } from "../generated/model";
 import { formatPercent } from "../stats/format";
 import { FOCUS_TOPICS } from "./focus-topics";
 import { TRACKING_START_YEAR, currentTaipeiYear } from "./search-filters";
-import { trendModel } from "./trend-model";
-import { canonicalTrendParams, focusTopic, journalParam, selectedJournals, type TrendSearch } from "./trend-params";
+import { pairModel, trendModel } from "./trend-model";
+import {
+  PAIR_TAB,
+  canonicalTrendParams,
+  countMode,
+  focusPairs,
+  focusTopic,
+  journalParam,
+  modeParam,
+  pairKeys,
+  pairParam,
+  selectedJournals,
+  type TrendSearch,
+} from "./trend-params";
 
-// 趨勢頁（Story 9.3、9.4；EXPERIENCE 畫面 5、State Patterns「5. 趨勢」；設計稿 docs/ux/reference/screens/trend.html 第五版）。
+// 趨勢頁（Story 9.3～9.5；EXPERIENCE 畫面 5、State Patterns「5. 趨勢」；設計稿 docs/ux/reference/screens/trend.html 第五版）。
 // 路由讀資料（計數方塊、顯示名稱），這裡只吃 props（routes/member.tsx；9.6 接示範站時同一個頁面）。
-// 由上到下：資料日期列、「趨勢」、分頁列（這一輪只有「主題趨勢」；「主題交集」Story 9.5、爆紅關鍵字 Epic 12）、篩選列、
-// 總覽（六張小圖或總覽表）或放大一個主題、頁尾說明。看的狀態都在網址（trend-params.ts）。
+// 由上到下：資料日期列、「趨勢」、分頁列（「主題趨勢」「主題交集」；爆紅關鍵字 Epic 12）、篩選列、
+// 主題趨勢是總覽（六張小圖或總覽表）或放大一個主題，主題交集是組合清單與主圖區（PairTab）、頁尾說明。看的狀態都在網址（trend-params.ts）。
+// 換分頁時期刊與算法留著，其他回到那個分頁的預設（占比／原始篇數各分頁自己的預設：主題交集預設原始篇數）。
 // 狀態：載入中是篩選列照常、圖的位置是座標軸與格線（沒有線與長條）；沒有載入成功是「沒有載入成功」＋「重新整理」，篩選列留著；
 // 一本期刊都沒選是「至少選一本期刊」＋「選回全部 14 本」。
 
@@ -60,25 +74,37 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
   const { t: tc } = useTranslation("common");
   const phone = usePhone();
   const tabId = useId();
+  const pairTabId = useId();
   const panelId = useId();
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const titleId = useId();
   const allJournals = names?.journals ?? [];
   const known = allJournals.map((journal) => journal.key);
   const journals = selectedJournals(params, known);
   const topics = FOCUS_TOPICS.filter((key) => names === null || names.topics.some((topic) => topic.key === key));
-  const count = params.mode === "count";
+  const pairTab = params.tab === PAIR_TAB;
+  const count = countMode(params);
   const equal = params.weight === "equal" && !count;
-  const focus = focusTopic(params, topics);
+  const focus = pairTab ? null : focusTopic(params, topics);
   // 原始篇數時排序與成長一律用全部論文一起算（設計稿；審查 P8）：篩選列在原始篇數時沒有算法那一組，
   // 看不到的 `weight=equal` 不能改變畫面。網址上的 `weight` 照樣留著，切回占比時還原。
   const model =
     state === "ready" && data !== null && names !== null && journals.length > 0
       ? trendModel({ rows: data.rows, params: data.params, asOf: data.snapshot.as_of, journals, topics, weight: equal ? "journal_equal" : "pooled" })
       : null;
+  // 主題交集：15 個組合的清單與選的組合（傳進去的順序照六個主題的設定順序；網址上沒寫或不認得時選第一名）。
+  const pairs =
+    pairTab && model !== null && data !== null
+      ? pairModel(
+          { rows: data.rows, params: data.params, asOf: data.snapshot.as_of, journals, weight: equal ? "journal_equal" : "pooled" },
+          focusPairs(topics),
+          pairKeys(params, topics),
+        )
+      : null;
   // 計數壞掉（stats 丟 RangeError）：整頁當成「沒有載入成功」。
-  const shown = state === "ready" && journals.length > 0 && model === null ? "error" : state;
+  const shown = state === "ready" && journals.length > 0 && (model === null || (pairTab && pairs === null)) ? "error" : state;
   const noJournals = shown === "ready" && journals.length === 0;
-  const table = focus === null ? params.view === "table" : params.topic_view === "table";
+  const table = pairTab || focus === null ? params.view === "table" : params.topic_view === "table";
   const update = (change: Partial<TrendSearch>) => onUpdate({ ...params, ...change });
   // 對過顯示名稱之後，網址上不認得的期刊與主題拿掉（審查 P5；換掉這一筆紀錄，不多一筆）。
   const canonical = canonicalTrendParams(params, known, topics);
@@ -109,6 +135,24 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
         };
   // 顯示骨架（載入中）的條件，和下面主區塊那一串相同：頁尾只顯示警語列。
   const skeleton = shown !== "error" && !noJournals && (shown === "loading" || view === null || data === null);
+  // 換分頁：期刊與算法留著，其他（放大、組合、圖或表格、展開各期刊、占比或原始篇數）回到那個分頁的預設（設計稿換分頁時也清掉表格與展開）。
+  const switchTab = (pair: boolean) => {
+    if (pair !== pairTab) onUpdate({ tab: pair ? PAIR_TAB : undefined, journal: params.journal, weight: params.weight });
+  };
+  // 分頁的鍵盤（WAI-ARIA 分頁的寫法）：只有選中的分頁在 Tab 的順序裡，左右鍵（與 Home、End）換分頁、焦點跟著過去。
+  const onTabKey = (event: KeyboardEvent<HTMLButtonElement>) => {
+    // 只有兩個分頁：左右鍵都是換到另一個（到頭繞回來）；Home 第一個、End 最後一個。
+    const other = pairTab ? 0 : 1;
+    const target = event.key === "ArrowRight" || event.key === "ArrowLeft" ? other : event.key === "Home" ? 0 : event.key === "End" ? 1 : null;
+    if (target === null) return;
+    event.preventDefault();
+    switchTab(target === 1);
+    tabRefs.current[target]?.focus();
+  };
+  const tabClass = (selected: boolean) =>
+    `-mt-[6px] -mb-px flex min-h-tap-target items-end bg-transparent p-[0px] font-title-zh text-section-title-zh text-s17 leading-normal tracking-004 transition-[color] duration-200 split:-mt-[2px] split:text-s20 split:tracking-006 ${
+      selected ? "cursor-default text-text-primary" : "cursor-pointer text-text-secondary hover:text-text-primary"
+    }`;
   return (
     <div data-page="trend" data-state={shown} className="text-s14 leading-normal tracking-0 text-text-primary">
       {snapshot === null ? (
@@ -125,18 +169,33 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
       </h1>
       <div role="tablist" aria-labelledby={titleId} className="mt-[28px] flex gap-x-[24px] border-b border-hairline split:mt-[36px] split:gap-x-[40px]">
         {/* 分頁本身至少 44 高（ADR-0037）：字和金線（畫在裡面那一層）貼在下面，多出來的高度往上長（手機 38→44、桌機 42→44），負的上外距抵掉。 */}
-        <button
-          type="button"
-          role="tab"
-          id={tabId}
-          aria-selected="true"
-          aria-controls={panelId}
-          className="-mt-[6px] -mb-px flex min-h-tap-target cursor-default items-end bg-transparent p-[0px] font-title-zh text-section-title-zh text-s17 leading-normal tracking-004 text-text-primary split:-mt-[2px] split:text-s20 split:tracking-006"
-        >
-          <span className="block border-b border-accent-gold pb-[13px]">{t("trend.page.topicTab")}</span>
-        </button>
+        {[
+          { id: tabId, pair: false, label: t("trend.page.topicTab") },
+          { id: pairTabId, pair: true, label: t("trend.page.pairTab") },
+        ].map((tab, at) => {
+          const selected = tab.pair === pairTab;
+          return (
+            <button
+              key={tab.id}
+              ref={(element) => {
+                tabRefs.current[at] = element;
+              }}
+              type="button"
+              role="tab"
+              id={tab.id}
+              aria-selected={selected}
+              aria-controls={panelId}
+              tabIndex={selected ? 0 : -1}
+              onClick={() => switchTab(tab.pair)}
+              onKeyDown={onTabKey}
+              className={tabClass(selected)}
+            >
+              <span className={`block border-b pb-[13px] transition-[border-color] duration-200 ${selected ? "border-accent-gold" : "border-transparent"}`}>{tab.label}</span>
+            </button>
+          );
+        })}
       </div>
-      <div role="tabpanel" id={panelId} aria-labelledby={tabId}>
+      <div role="tabpanel" id={panelId} aria-labelledby={pairTab ? pairTabId : tabId}>
         <TrendFilters
           phone={phone}
           values={{ journals, allJournals, count, equal, table, showView: shown === "ready" && !noJournals }}
@@ -145,9 +204,9 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
             setJournals: (next) => {
               if (known.length > 0) update({ journal: journalParam(next, known) });
             },
-            setCount: (next) => update({ mode: next ? "count" : undefined }),
+            setCount: (next) => update({ mode: modeParam(params, next) }),
             setEqual: (next) => update({ weight: next ? "equal" : undefined }),
-            setTable: (next) => update(focus === null ? { view: next ? "table" : undefined } : { topic_view: next ? "table" : undefined }),
+            setTable: (next) => update(pairTab || focus === null ? { view: next ? "table" : undefined } : { topic_view: next ? "table" : undefined }),
           }}
         />
         <div className="mt-[36px] split:mt-[48px]">
@@ -161,6 +220,18 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
             <TrendMessage text={t("trend.state.noJournals")} action={t("trend.state.selectAll", { count: known.length })} onAction={() => update({ journal: undefined })} />
           ) : shown === "loading" || view === null || data === null ? (
             <TrendSkeleton phone={phone} count={count} />
+          ) : pairTab ? (
+            pairs === null ? null : (
+              <PairTab
+                view={view}
+                data={{ rows: data.rows, params: data.params, asOf: data.snapshot.as_of }}
+                pairs={pairs}
+                table={table}
+                byJournal={params.by_journal === true}
+                onPair={(keys) => update({ pair: pairParam(keys) })}
+                onByJournal={(open) => update({ by_journal: open ? true : undefined })}
+              />
+            )
           ) : focus === null ? (
             <TopicOverview view={view} table={table} onZoom={(topic) => update({ topic, topic_view: undefined, by_journal: undefined })} />
           ) : (
