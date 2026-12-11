@@ -56,22 +56,24 @@ function isAis(journals: readonly string[], all: readonly string[]): boolean {
 export function TrendFilters({ values, actions, phone }: { values: FilterValues; actions: FilterActions; phone: boolean }) {
   const { t } = useTranslation("trend");
   const barRef = useRef<HTMLDivElement>(null);
+  // 手機第一排的按鈕多的高度往上長（下面隔 6px 是第二排；審查 P4）。
+  const row = phone ? "up" : "row";
   const mode = (
     <div className={`flex flex-wrap gap-x-[22px] ${phone ? "flex-auto" : ""}`}>
-      <SegButton pressed={!values.count} onClick={() => actions.setCount(false)}>
+      <SegButton height={row} pressed={!values.count} onClick={() => actions.setCount(false)}>
         {t("trend.mode.share")}
       </SegButton>
-      <SegButton pressed={values.count} onClick={() => actions.setCount(true)}>
+      <SegButton height={row} pressed={values.count} onClick={() => actions.setCount(true)}>
         {t("trend.mode.count")}
       </SegButton>
     </div>
   );
   const view = values.showView ? (
     <div role="group" aria-label={t("trend.view.label")} className="ml-auto flex gap-x-[6px]">
-      <SegButton wide pressed={!values.table} onClick={() => actions.setTable(false)}>
+      <SegButton wide height={row} pressed={!values.table} onClick={() => actions.setTable(false)}>
         {t("trend.view.chart")}
       </SegButton>
-      <SegButton wide pressed={values.table} onClick={() => actions.setTable(true)}>
+      <SegButton wide height={row} pressed={values.table} onClick={() => actions.setTable(true)}>
         {t("trend.view.table")}
       </SegButton>
     </div>
@@ -132,8 +134,9 @@ export function TrendFilters({ values, actions, phone }: { values: FilterValues;
             <SegButton pressed={values.equal} onClick={() => actions.setEqual(true)}>
               {t("trend.weight.equal")}
             </SegButton>
+            {/* 可點範圍往右撐（左邊緊接著「各期刊平均」，不重疊；審查 P4）。 */}
             <span className="-ml-[14px] inline-flex">
-              <TrendTip label={t("trend.weight.tipLabel")} width={340}>
+              <TrendTip label={t("trend.weight.tipLabel")} width={340} reach="right">
                 {tips}
               </TrendTip>
             </span>

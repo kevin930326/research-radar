@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { formatCount, splitTemplate } from "../../pages/paper-format";
 import type { TrendSeries } from "../../stats/trend-types";
 import { allSelected, lastIndexes, type TrendView } from "./trend-view";
-import { TipParagraph, TrendTip } from "./trend-ui";
+import { TipParagraph, TrendTip, type TipReach } from "./trend-ui";
 
 // 趨勢頁幾個區塊共用的說明：「成長怎麼算」、原始篇數的圖例行與「為什麼要對照」（EXPERIENCE 畫面 5「對照」）、
 // 句子裡的篇數連結。
@@ -13,7 +13,7 @@ import { TipParagraph, TrendTip } from "./trend-ui";
  * 「成長怎麼算」（排序行後面的說明圖示）：照當年度的狀態三種寫法；兩組年份裡有空年時，每個空年多一句
  * 「2021 年沒有論文，不算進平均」（State Patterns「某一年沒有論文」；兩個以上時一年一句，見 impl1-decisions）。
  */
-export function GrowthTip({ view }: { view: TrendView }) {
+export function GrowthTip({ view, reach }: { view: TrendView; reach?: TipReach }) {
   const { t } = useTranslation("trend");
   const entry = view.model.topics[0];
   if (entry === undefined) return null;
@@ -38,7 +38,7 @@ export function GrowthTip({ view }: { view: TrendView }) {
         : t("trend.growth.tipCurrentEmpty", values);
   const skipped = [...earlier.years, ...later.years].filter((year) => !earlier.usedYears.includes(year) && !later.usedYears.includes(year));
   return (
-    <TrendTip label={t("trend.growth.tipLabel")} width={view.phone ? 260 : 300} align={view.phone ? "end" : "start"}>
+    <TrendTip label={t("trend.growth.tipLabel")} width={view.phone ? 260 : 300} align={view.phone ? "end" : "start"} reach={reach}>
       <TipParagraph first>{main}</TipParagraph>
       {skipped.map((year) => (
         <TipParagraph key={year}>{t("trend.growth.notAveraged", { years: year })}</TipParagraph>
@@ -105,7 +105,8 @@ function WhyTip({ view, series, scope, table }: { view: TrendView; series: Trend
   return (
     <span className="inline-flex items-center gap-[4px] whitespace-nowrap">
       <span>{t("trend.ref.why")}</span>
-      <TrendTip label={t("trend.ref.why")} width={view.phone ? 280 : 340}>
+      {/* 總覽的圖例行下面緊接著小圖的按鈕：可點範圍往上撐（審查 P4）。 */}
+      <TrendTip label={t("trend.ref.why")} width={view.phone ? 280 : 340} reach={scope === "each" ? "up" : "around"}>
         <TipParagraph first>{allSelected(view) ? t("trend.ref.totalsAll", totals) : t("trend.ref.totalsSome", totals)}</TipParagraph>
         <TipParagraph>{line}</TipParagraph>
         <TipParagraph>{table ? t("trend.ref.higherTable") : t("trend.ref.higher")}</TipParagraph>

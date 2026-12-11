@@ -27,6 +27,24 @@ export function usePhone(): boolean {
   return useSyncExternalStore(subscribe, read, () => false);
 }
 
+/** 1200px 以上（ADR-0010 的 desktop 斷點）。 */
+const WIDE_QUERY = "(min-width: 1200px)";
+
+/**
+ * 1200px 以上（桌機寬的版面）。900–1199 的表格欄寬另外排（審查 P13：「到 11/12」與格子的字不壓到隔壁）；
+ * 跨過斷點時重新渲染。不能量寬度（單元測試）時當寬的。
+ */
+export function useWide(): boolean {
+  const subscribe = useCallback((onChange: () => void) => {
+    if (!canMatchMedia()) return () => {};
+    const query = window.matchMedia(WIDE_QUERY);
+    query.addEventListener("change", onChange);
+    return () => query.removeEventListener("change", onChange);
+  }, []);
+  const read = () => !canMatchMedia() || window.matchMedia(WIDE_QUERY).matches;
+  return useSyncExternalStore(subscribe, read, () => true);
+}
+
 /**
  * 量一個容器的寬度（像素，不四捨五入）：圖照容器的實際寬度畫，視窗窄的時候字不會跟著縮小（設計稿 trend_v5.js 的 fit()）。
  * 還沒量到（第一次畫、沒有 ResizeObserver 的單元測試）是 0。
@@ -71,15 +89,26 @@ export function LinkText({ children }: { children: ReactNode }) {
 
 /**
  * 句子裡、小圖右上的篇數連結（小圖的字用 LinkText 包）：寬度用左右各 8px 內距撐（「5 篇」29px＋16＝45），
- * 同樣大小的負外距抵掉，前後的字不動。高度見上面（用的地方給 `py-[N] -my-[N]`）。
+ * 同樣大小的負外距抵掉，前後的字不動；min-w-tap-target 是保底（字型比較窄、撐不到 44 時才有作用；審查 P4）。
+ * 高度見上面（用的地方給上下的內距與負外距；上下不一定一樣多：和上一行、下一行的可點範圍不能重疊，審查 P4）。
  */
-export const TREND_LINK_CLASS = `${LINK_LOOK} inline-block min-h-tap-target -mx-[8px] px-[8px]`;
+export const TREND_LINK_CLASS = `${LINK_LOOK} inline-block min-h-tap-target min-w-tap-target -mx-[8px] px-[8px]`;
 
 /**
  * 讀數的大數字（原始篇數；字用 LinkText 包。桌機 28px、手機 24px，行高 1）：寬度用左右各 16px 內距撐（一位數 24px 約 14px＋32＝46），
- * 負外距抵掉；高度 24＋2×11、28＋2×9。
+ * 負外距抵掉。高度多的部分大多往上長，下緣停在和第二行之間的一半（第二行的篇數連結從那裡往下長；兩個不重疊，審查 P4）：
+ * 手機 24＋15.8125（上）＋4.1875（下）；桌機 28＋12＋4（1200 以上兩行間隔 8），900–1199 間隔 12 所以 28＋10＋6。
+ * 手機上面的主題標題按鈕在標題字的上方補高度（TopicTitleMenu），往上 15.8125 剛好到標題字的下緣，不會碰到它。
  */
-export const TREND_BIG_LINK_CLASS = `${LINK_LOOK} inline-block min-h-tap-target -mx-[16px] px-[16px] -my-[11px] py-[11px] split:-my-[9px] split:py-[9px]`;
+export const TREND_BIG_LINK_CLASS = `${LINK_LOOK} inline-block min-h-tap-target min-w-tap-target -mx-[16px] px-[16px] -mt-[15.8125px] pt-[15.8125px] -mb-[4.1875px] pb-[4.1875px] split:-mt-[10px] split:pt-[10px] split:-mb-[6px] split:pb-[6px] desktop:-mt-[12px] desktop:pt-[12px] desktop:-mb-[4px] desktop:pb-[4px]`;
+
+/**
+ * 讀數第二行的篇數連結的高度（接在 TREND_LINK_CLASS 後面）：從和第一行之間的一半往下長（見 TREND_BIG_LINK_CLASS）。
+ * 字高 19.5：手機上 2.8125、下 21.6875（1/64px 的倍數，見 TopicTitleMenu）；900–1199 上 6、下 18.5；1200 以上上 4、下 20.5。手機的下緣會伸進主圖上面 5.7px 的留白
+ * （主圖點了是選年份；版面不能動，擠不下，列在 fix3-decisions）。
+ */
+export const TREND_READOUT_LINE_CLASS =
+  "-mt-[2.8125px] pt-[2.8125px] -mb-[21.6875px] pb-[21.6875px] split:-mt-[6px] split:pt-[6px] split:-mb-[18.5px] split:pb-[18.5px] desktop:-mt-[4px] desktop:pt-[4px] desktop:-mb-[20.5px] desktop:pb-[20.5px]";
 
 /**
  * 表格格子裡靠右的篇數連結（字用 LinkText 包）：盒子至少 44 寬，字靠右（仍貼在原本的右緣），從字往左撐。左外距 -44px：
@@ -114,7 +143,19 @@ export function InfoIcon() {
 const TIP_DELAY_MS = 250;
 
 /**
- * 說明圖示＋說明框（設計稿 .ib 與 .tip.fl）：圖示 22px 圓、第二層字色，滑過或打開時變亮、底色淡白；可點範圍往外撐到 44px。
+ * 說明圖示的可點範圍往哪裡撐到 44px（看得到的 22px 圓位置都不動）：`around` 四邊各 11px；`up` 往上 22px、左右各 11px
+ * （下面緊接著別的可點的東西，例如小圖的按鈕）；`right` 往右 22px、上下各 11px（左邊緊接著「各期刊平均」）。審查 P4。
+ */
+export type TipReach = "around" | "up" | "right";
+
+const TIP_REACH: Record<TipReach, string> = {
+  around: "-m-[11px] items-center justify-center",
+  up: "-mx-[11px] -mt-[22px] -mb-[0px] items-end justify-center",
+  right: "-my-[11px] -ml-[0px] -mr-[22px] items-center justify-start",
+};
+
+/**
+ * 說明圖示＋說明框（設計稿 .ib 與 .tip.fl）：圖示 22px 圓、第二層字色，滑過或打開時變亮、底色淡白；可點範圍往外撐到 44px（TipReach）。
  * 說明框 13px、行高 1.75、字距 0.02em、閱讀字色，內距 14／16，框線 border；滑過、點一下、Enter／空白鍵打開，
  * 再點一下、點別處、按 Esc 關掉（EXPERIENCE「為什麼要對照」的說明）。底色用不透明的頁面底色（同 InfoPopover 的理由）。
  * 位置照設計稿：圖示下緣往下 8px（框的上緣離圖示上緣 30px）、往左 16px；放不下時 Base UI 往內推，不撐出橫向捲軸。
@@ -123,12 +164,14 @@ export function TrendTip({
   label,
   width,
   align = "start",
+  reach = "around",
   children,
 }: {
   label: string;
   /** 說明框的寬度（設計稿：桌機 300 或 340、手機 260 或 280）。 */
   width: number;
   align?: "start" | "end";
+  reach?: TipReach;
   children: ReactNode;
 }) {
   const triggerId = useId();
@@ -136,14 +179,14 @@ export function TrendTip({
   const iconRef = useRef<HTMLSpanElement>(null);
   return (
     <Popover.Root>
-      {/* 按鈕本身 44×44（ADR-0037，量的是盒子本身），四邊 -11px 外距抵掉，外距盒仍是 22px，版面不動；看得到的圓在裡面。 */}
+      {/* 按鈕本身 44×44（ADR-0037，量的是盒子本身），負外距抵掉多出來的 22px，外距盒仍是 22px，版面不動；看得到的圓在裡面。 */}
       <Popover.Trigger
         id={triggerId}
         aria-label={label}
         openOnHover
         delay={TIP_DELAY_MS}
         data-trend-tip
-        className="group -m-[11px] inline-flex size-tap-target shrink-0 cursor-pointer items-center justify-center bg-transparent p-[0px] text-text-secondary transition-[color] duration-200 hover:text-text-primary data-[popup-open]:text-text-primary"
+        className={`group ${TIP_REACH[reach]} inline-flex size-tap-target shrink-0 cursor-pointer bg-transparent p-[0px] text-text-secondary transition-[color] duration-200 hover:text-text-primary data-[popup-open]:text-text-primary`}
       >
         <span
           ref={iconRef}
@@ -175,7 +218,8 @@ export function TipParagraph({ first = false, children }: { first?: boolean; chi
 /**
  * 兩選一的按鈕（設計稿 .seg 與 .vsg）：14px、字距 0.04em，平常第二層字色，滑過或選中變亮，選中的字下面一條金色底線（字的上下 5px）。
  * 看得到的 32px 高，按鈕本身 44px（ADR-0037），負外距抵掉。`wide` 是「圖」「表格」：至少 44 寬、字靠右；
- * 其他的左右各 8px 內距、同樣大小的負外距抵掉（「占比」29px＋16＝45），按鈕之間的間距不變。
+ * 其他的左右各 8px 內距、同樣大小的負外距抵掉（「占比」29px＋16＝45），按鈕之間的間距不變；min-w-tap-target 是保底（審查 P4）。
+ * `up`：多的 12px 全部往上長（手機篩選列第一排：下面隔 6px 就是第二排的按鈕，往下長會蓋到它，審查 P4）。
  */
 export function SegButton({
   pressed,
@@ -187,18 +231,19 @@ export function SegButton({
   pressed: boolean;
   onClick: () => void;
   wide?: boolean;
-  /** `row` 是篩選列（看得到的 32px）；`tall` 是放大後的換主題（44px，設計稿 style="height: 44px"）。 */
-  height?: "row" | "tall";
+  /** `row` 是篩選列（看得到的 32px）；`up` 同 `row` 但多的高度往上長；`tall` 是放大後的換主題（44px，設計稿 style="height: 44px"）。 */
+  height?: "row" | "up" | "tall";
   children: ReactNode;
 }) {
+  const reach = height === "row" ? "-my-[6px] items-center" : height === "up" ? "-mt-[12.5px] mb-[0.5px] items-end" : "items-center";
   return (
     <button
       type="button"
       aria-pressed={pressed}
       onClick={onClick}
-      className={`group inline-flex h-tap-target cursor-pointer items-center bg-transparent py-[0px] text-s14 leading-normal tracking-004 whitespace-nowrap transition-[color] duration-200 hover:text-text-primary ${
-        height === "row" ? "-my-[6px]" : ""
-      } ${wide ? "min-w-tap-target justify-end px-[0px]" : "-mx-[8px] px-[8px]"} ${pressed ? "text-text-primary" : "text-text-secondary"}`}
+      className={`group inline-flex h-tap-target min-w-tap-target cursor-pointer bg-transparent py-[0px] text-s14 leading-normal tracking-004 whitespace-nowrap transition-[color] duration-200 hover:text-text-primary ${reach} ${
+        wide ? "justify-end px-[0px]" : "-mx-[8px] justify-center px-[8px]"
+      } ${pressed ? "text-text-primary" : "text-text-secondary"}`}
     >
       <span className={`border-b py-[5px] transition-[border-color] duration-200 ${pressed ? "border-accent-gold" : "border-transparent"}`}>{children}</span>
     </button>

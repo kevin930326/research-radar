@@ -18,12 +18,12 @@ import {
   splitPercent,
   type TrendView,
 } from "./trend-view";
-import { LinkText, Mono, TREND_CELL_LINK_CLASS, TREND_LINK_CLASS, TrendMessage, useWidth } from "./trend-ui";
+import { LinkText, Mono, TREND_CELL_LINK_CLASS, TREND_LINK_CLASS, TrendMessage, useWide, useWidth } from "./trend-ui";
 
 // 主題趨勢的總覽（EXPERIENCE 畫面 5「主題趨勢：總覽」；設計稿 trend_v5.js 的 topicTab() 沒有放大時）：
 // 說明句、排序行（＋「成長怎麼算」）、原始篇數時的圖例行、六張小圖或總覽表。
-// 小圖照成長由多到少排（growthRanking 的順序）；桌機一排 3 張、內容寬度不到 1200 時 2 張（Kevin 決定斷點用 1200，
-// 用 ADR-0010 的 desktop 斷點；設計稿的 1139 不照做），手機 1 張。
+// 小圖照成長由多到少排（growthRanking 的順序）；桌機一排 3 張、視窗寬度不到 1200 時 2 張（Kevin 決定斷點用 1200，
+// 用 ADR-0010 的 desktop 斷點，量的是視窗寬度、和 TASK 的測試「1199 寬 2 欄、1200 寬 3 欄」一致；設計稿的 1139 不照做），手機 1 張。
 
 export function TopicOverview({
   view,
@@ -77,7 +77,7 @@ function SortLine({ view }: { view: TrendView }) {
       <span className="whitespace-nowrap">
         {last}
         <span className="-mt-[4px] -mb-[2px] ml-[6px] inline-flex align-middle">
-          <GrowthTip view={view} />
+          <GrowthTip view={view} reach="up" />
         </span>
       </span>
     </p>
@@ -141,21 +141,25 @@ function SmallCard({
     value = view.link(
       countTarget(view, year, entry.key),
       <LinkText>{t("trend.card.papers", { count: formatCount(point.count) })}</LinkText>,
-      `${TREND_LINK_CLASS} -my-[13px] py-[13px] font-mono text-s13 tracking-002 text-text-reading`,
+      // 高度：上 2px、下 24px（和上面的按鈕在兩行中間分開，不重疊；審查 P4）。下緣伸進圖上面的留白（圖點了也是放大）。
+      `${TREND_LINK_CLASS} -mt-[2px] pt-[2px] -mb-[24px] pb-[24px] font-mono text-s13 tracking-002 text-text-reading`,
     );
   }
   return (
     <div data-trend-card={entry.key} className="group/card min-w-[0px]">
-      {/* 按鈕本身至少 44 高（ADR-0037）：上下各 11px 內距、同樣大小的負外距抵掉，看得到的那一行位置不變。 */}
+      {/* 按鈕本身至少 44 高（ADR-0037）：上 20px、下 2px 內距、同樣大小的負外距抵掉，看得到的那一行位置不變。
+          下面隔 4px 是篇數連結（原始篇數時），在兩行中間分開，不重疊（審查 P4）。 */}
       <button
         type="button"
         data-zoom
         onClick={() => onZoom(entry.key)}
-        className="peer -my-[11px] block min-h-tap-target w-full cursor-pointer bg-transparent px-[0px] py-[11px] text-left"
+        className="peer -mt-[20px] -mb-[2px] block min-h-tap-target w-full cursor-pointer bg-transparent px-[0px] pt-[20px] pb-[2px] text-left"
       >
         <span className="flex items-baseline justify-between gap-[12px]">
           <span className="text-s16 leading-normal tracking-002 text-text-primary">
-            <span className="decoration-1 underline-offset-[5px] group-has-[[data-zoom]:hover]/card:underline">{name}</span>
+            <span className="decoration-1 underline-offset-[5px] group-has-[[data-zoom]:hover]/card:underline group-has-[[data-zoom]:focus-visible]/card:underline">
+              {name}
+            </span>
             <span
               aria-hidden="true"
               className="pl-[8px] text-text-tertiary transition-[color] duration-200 group-has-[[data-zoom]:hover]/card:text-text-primary group-has-[[data-zoom]:focus-visible]/card:text-text-primary"
@@ -205,24 +209,31 @@ function SmallCard({
 function OverviewTable({ view, onZoom }: { view: TrendView; onZoom: (topic: string) => void }) {
   const { t } = useTranslation("trend");
   const { model, count, phone } = view;
+  const wide = useWide();
   const years = model.years.years;
   const { current } = lastIndexes(view);
   const scrollRef = useRef<HTMLDivElement>(null);
+  // 一打開（或換成手機的版面）時捲到最右邊；之後重畫不動，使用者滑過去的位置留著（審查 P6）。
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (element !== null) element.scrollLeft = element.scrollWidth;
-  });
+  }, [phone]);
+  // 900–1199（審查 P13）：主題欄最少 112、成長欄 84、當年度那一欄 1.3 倍寬、格子右邊留 8、虛線離左邊 2（同手機），
+  // 「到 11/12」與格子的字不會跨過虛線或壓到前一年；1200 以上照設計稿。
+  const earlier = years.length > 1 ? `repeat(${years.length - 1}, minmax(0, 1fr)) ` : "";
   const columns: CSSProperties = {
     gridTemplateColumns: phone
-      ? `112px repeat(${years.length - 1}, 54px) 62px 76px`
-      : `minmax(148px, 1.7fr) repeat(${years.length}, minmax(0, 1fr)) 108px`,
+      ? `112px ${years.length > 1 ? `repeat(${years.length - 1}, 54px) ` : ""}62px 76px`
+      : wide
+        ? `minmax(148px, 1.7fr) repeat(${years.length}, minmax(0, 1fr)) 108px`
+        : `minmax(112px, 1.4fr) ${earlier}minmax(0, 1.3fr) 84px`,
   };
   const size = phone ? "text-s12" : "text-s13";
-  const pad = phone ? "pr-[8px]" : "pr-[12px]";
+  const pad = wide && !phone ? "pr-[12px]" : "pr-[8px]";
   const stick = phone ? "sticky left-[0px] z-[2] border-r border-hairline bg-background" : "";
   const dash = (index: number) =>
     index === current ? (
-      <span aria-hidden="true" className={`absolute top-[0px] bottom-[0px] border-l border-dashed border-border ${phone ? "left-[2px]" : "left-[9px]"}`} />
+      <span aria-hidden="true" className={`absolute top-[0px] bottom-[0px] border-l border-dashed border-border ${wide && !phone ? "left-[9px]" : "left-[2px]"}`} />
     ) : null;
   const cell = `relative flex items-center justify-end self-stretch ${pad}`;
   const totals = model.topics[0]?.pooled.points ?? [];
@@ -266,8 +277,11 @@ function OverviewTable({ view, onZoom }: { view: TrendView; onZoom: (topic: stri
                 onClick={() => onZoom(entry.key)}
                 className={`group min-h-tap-target min-w-tap-target cursor-pointer bg-transparent p-[0px] text-left leading-140 tracking-002 whitespace-nowrap text-text-primary ${phone ? "text-s13" : "text-s14"}`}
               >
-                <span className="decoration-1 underline-offset-[5px] group-hover:underline">{name}</span>
-                <span aria-hidden="true" className={`text-text-tertiary transition-[color] duration-200 group-hover:text-text-primary ${phone ? "pl-[5px]" : "pl-[8px]"}`}>
+                <span className="decoration-1 underline-offset-[5px] group-hover:underline group-focus-visible:underline">{name}</span>
+                <span
+                  aria-hidden="true"
+                  className={`text-text-tertiary transition-[color] duration-200 group-hover:text-text-primary group-focus-visible:text-text-primary ${phone ? "pl-[5px]" : "pl-[8px]"}`}
+                >
                   ›
                 </span>
               </button>

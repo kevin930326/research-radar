@@ -339,6 +339,7 @@
     "trend:trend.journals.legendEmpty": "– 那一年沒有論文",
     "trend:trend.journals.legendLow": "那一年有摘要的論文不到一半",
     "trend:trend.journals.low": "有摘要的論文不到一半",
+    "trend:trend.journals.head": "期刊",
     "trend:trend.state.noJournals": "至少選一本期刊",
     "trend:trend.state.selectAll": "選回全部 {{count}} 本",
     "trend:trend.state.noPapers": "沒有符合的論文",
