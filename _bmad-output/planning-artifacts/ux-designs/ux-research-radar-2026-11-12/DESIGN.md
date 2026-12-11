@@ -27,6 +27,7 @@ colors:
   data-cool: '#C4D6FF'
   data-dim: '#7E8CAC'
   data-ring: '#8A98BA'
+  data-grid: '#EFEAE014'
   danger: '#E58B7B'
 typography:
   display-zh:
@@ -313,6 +314,7 @@ components:
     lineColor: '{colors.data-white}'
     contextLineColor: '{colors.data-dim}'
     axisColor: '{colors.hairline}'
+    gridColor: '{colors.data-grid}'
     cursorColor: '{colors.accent-gold}'
     labelTypography: '{typography.micro-mono}'
   popover:
@@ -424,6 +426,7 @@ v1 的 Must 畫面裡只有示範站首頁是探索類。之後的 2D 鄰居圖�
 | `data-warm`、`data-white`、`data-cool` | `#FFECD0`、`#F4F5FA`、`#C4D6FF` | 資料。星系裡由內圈到外圈；圖表的主要線條用 `data-white` | 按鈕、文字 | 17.5、18.6、13.9 : 1 |
 | `data-dim` | `#7E8CAC` | 不完整或作為背景的資料：沒有摘要的星、圖表裡沒被選取的線 | — | 6.0 : 1 |
 | `data-ring` | `#8A98BA` | 星系上的空心圈 | — | 7.0 : 1 |
+| `data-grid` | `#EFEAE0` 不透明度 8%（`#EFEAE014`） | 趨勢圖縱軸中間與最上面的格線（設計稿 `trend.html` 的 `rgba(239,234,224,0.08)`；ADR-0080，第 141 項，2026-12-11 加）；0 那一條是座標軸，用 `hairline` | 文字、分隔線 | — |
 | `danger` | `#E58B7B` | 錯誤：上傳失敗、表單錯誤、載入失敗 | 警語、覆蓋率警告（那些用金色，因為不是出錯；2026-12-10 起低覆蓋率改用 `text-secondary`，見 ADR-0080） | 8.0 : 1 |
 
 規則：
