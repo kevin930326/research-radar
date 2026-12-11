@@ -784,8 +784,7 @@ test("keyboard only: every list row and its count link in order, Enter picks a r
   await tabNext(page, browserName, page.getByRole("button", { name: tr("journals.expand") }), "expand journals");
   await page.keyboard.press("Enter");
   await expect(page.locator("[data-trend-table='journals']")).toBeVisible();
-  // 1280 寬放不下展開各期刊：左右滑的框先停一下（鍵盤捲得到，fix6 Q3），再到第一個篇數連結。
-  await tabNext(page, browserName, page.locator("[data-trend-scroll]"), "by-journal scroll box (the table does not fit)");
+  // 1280 寬放得下展開各期刊（epic-9d 決定 8 D）：框不停，直接到第一個篇數連結。
   await tabNext(page, browserName, page.locator("[data-trend-table='journals'] a").first(), "first journal cell link");
 });
 
@@ -963,11 +962,15 @@ for (const [name, query, size, list] of [
   });
 }
 
-/** 表格裡字跑進隔壁格、超出表格右緣的（同 trend-interaction.spec.ts 的 P13）。 */
+/**
+ * 表格裡字跑進隔壁格、超出表格右緣的（同 trend-interaction.spec.ts 的 P13）。展開各期刊在左右滑的框裡時只量框裡看得到的格子：
+ * 一打開捲到最右（epic-9d 決定 8 D），捲出去的格子在固定的期刊欄下面、或在框的右緣外面，是預期的（Kevin 2026-12-12 准改）。
+ */
 async function crowdedCells(page: Page, table: string): Promise<string[]> {
   return page.locator(`[data-trend-table='${table}']`).evaluate((element) => {
     const found: string[] = [];
     const edge = element.getBoundingClientRect().right;
+    const scroller = element.closest("[data-trend-scroll]")?.getBoundingClientRect() ?? null;
     const textBoxes = (cell: Element) => {
       const boxes: DOMRect[] = [];
       const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
@@ -981,10 +984,13 @@ async function crowdedCells(page: Page, table: string): Promise<string[]> {
       return boxes;
     };
     for (const row of element.querySelectorAll("[role=row]")) {
-      const cells = [...row.children].map((cell) => {
+      const stuck = row.firstElementChild?.getBoundingClientRect().right ?? -Infinity;
+      const cells = [...row.children].map((cell, at) => {
         const boxes = textBoxes(cell);
         if (boxes.length === 0) return null;
         const own = cell.getBoundingClientRect();
+        // 框裡看得到：整格在固定的期刊欄右邊、框的右緣左邊（期刊欄本身一定看得到）。
+        if (scroller !== null && at > 0 && (own.left < stuck - 0.5 || own.right > scroller.right + 0.5)) return null;
         const right = Math.max(...boxes.map((box) => box.right));
         return {
           text: (cell.textContent ?? "").trim().slice(0, 16),
@@ -1341,23 +1347,27 @@ test("Q1 phone list: tapping the count side of a row picks it too (the whole row
   expect(await page.evaluate(([px, py]) => document.elementFromPoint(px!, py!)?.closest("a") !== null, [link.x + link.width / 2, link.y + link.height / 2])).toBe(true);
 });
 
-test("Q2 url: the list's first pair is the default and never written — picking it drops pair, a url naming it is cleaned; the first one is that of the current journal filter", async ({ page }) => {
+test("Q2 url: a picked pair is always written, the list's first one too (epic-9d decision 9 B); a url naming the first one keeps it; with no pair the first one of the current journal filter is shown and nothing is written", async ({ page }) => {
   await openPairs(page);
   const [first, second] = [VIEW.ranking.entries[0]!.keys, VIEW.ranking.entries[1]!.keys];
-  await rowOf(page, second).locator("button").click();
-  await expect.poll(() => searchOf(page).get("pair")).toBe(pairKey(second));
-  await rowOf(page, first).locator("button").click();
-  await expect(page.locator(`[data-trend-pair='${pairKey(first)}']`)).toBeVisible();
-  await expect.poll(() => searchOf(page).has("pair")).toBe(false);
-  // 已經選中的第一名再點一次：網址照樣不寫。
-  await rowOf(page, first).locator("button").click();
+  // 一進來網址沒寫：選第一名、網址不寫。
   await expect(rowOf(page, first).locator("button")).toHaveAttribute("aria-pressed", "true");
   expect(searchOf(page).has("pair")).toBe(false);
-  // 直接打開寫著第一名的網址：拿掉（畫面一樣是第一名）。
+  await rowOf(page, second).locator("button").click();
+  await expect.poll(() => searchOf(page).get("pair")).toBe(pairKey(second));
+  // 點第一名：寫進網址。
+  await rowOf(page, first).locator("button").click();
+  await expect(page.locator(`[data-trend-pair='${pairKey(first)}']`)).toBeVisible();
+  await expect.poll(() => searchOf(page).get("pair")).toBe(pairKey(first));
+  // 已經選中的第一名再點一次：照樣寫著。
+  await rowOf(page, first).locator("button").click();
+  await expect(rowOf(page, first).locator("button")).toHaveAttribute("aria-pressed", "true");
+  expect(searchOf(page).get("pair")).toBe(pairKey(first));
+  // 直接打開寫著第一名的網址：留著（畫面一樣是第一名）。
   await openPairs(page, `pair=${pairKey(first)}`);
   await expect(page.locator(`[data-trend-pair='${pairKey(first)}']`)).toBeVisible();
-  await expect.poll(() => Object.fromEntries(searchOf(page))).toEqual({ tab: "pair" });
-  // 篩選期刊之後的第一名不一樣：那一份的第一名不寫，全部期刊的第一名要寫。
+  await expect.poll(() => Object.fromEntries(searchOf(page))).toEqual({ tab: "pair", pair: pairKey(first) });
+  // 篩選期刊之後的第一名不一樣：網址寫的哪一個都留著；沒寫時選那一份的第一名、網址不寫。
   const journal = ALL_JOURNALS.find((key) => {
     const ranking = pairView(TREND_CUBE_FIXTURE, [key]).ranking;
     return ranking.entries[0]!.count > 0 && pairKey(ranking.entries[0]!.keys) !== pairKey(first);
@@ -1366,12 +1376,15 @@ test("Q2 url: the list's first pair is the default and never written — picking
   const own = pairView(TREND_CUBE_FIXTURE, [journal]).ranking.entries[0]!.keys;
   await openPairs(page, `journal=${journal}&pair=${pairKey(own)}`);
   await expect(page.locator(`[data-trend-pair='${pairKey(own)}']`)).toBeVisible();
-  await expect.poll(() => Object.fromEntries(searchOf(page))).toEqual({ tab: "pair", journal });
+  await expect.poll(() => Object.fromEntries(searchOf(page))).toEqual({ tab: "pair", journal, pair: pairKey(own) });
   await openPairs(page, `journal=${journal}&pair=${pairKey(first)}`);
   await expect(page.locator(`[data-trend-pair='${pairKey(first)}']`)).toBeVisible();
   await expect.poll(() => Object.fromEntries(searchOf(page))).toEqual({ tab: "pair", journal, pair: pairKey(first) });
-  await rowOf(page, own).locator("button").click();
+  await openPairs(page, `journal=${journal}`);
+  await expect(page.locator(`[data-trend-pair='${pairKey(own)}']`)).toBeVisible();
   await expect.poll(() => Object.fromEntries(searchOf(page))).toEqual({ tab: "pair", journal });
+  await rowOf(page, own).locator("button").click();
+  await expect.poll(() => Object.fromEntries(searchOf(page))).toEqual({ tab: "pair", journal, pair: pairKey(own) });
 });
 
 /** 展開各期刊左右滑的框：放不下（要滑）嗎、捲軸樣式、能不能聚焦。 */
@@ -1386,31 +1399,34 @@ async function scrollBox(page: Page): Promise<{ overflow: boolean; scrollbar: st
   }));
 }
 
-test("Q3 by journal on the desktop pair tab: the swipe hint, a scrollbar and a focusable scroll region only when the table does not fit; the keyboard scrolls it; when it fits none of them; the phone keeps PR 1's box", async ({ page, browserName }) => {
+test("Q3 by journal on the desktop pair tab: the swipe hint, a scrollbar and a focusable scroll region only when the table does not fit; it opens scrolled to the right end; the keyboard scrolls it; when it fits none of them; the phone keeps PR 1's box", async ({ page, browserName }) => {
   const hint = () => page.locator("[data-trend-journals]").getByText(tr("table.swipe"), { exact: true });
-  // 1231 寬右欄 815，放得下 752 寬的表。
-  await openPairs(page, "by_journal=true", { width: 1231, height: 900 });
-  expect(await scrollBox(page)).toMatchObject({ overflow: false, tabindex: null, role: null });
-  await expect(hint()).toHaveCount(0);
-  // 1280 寬右欄 704，放不下。
-  await openPairs(page, "by_journal=true", DESKTOP);
+  // 1231 寬右欄 815、1280 寬右欄 704，都放得下 702 寬的表（桌機年份欄 53，epic-9d 決定 8 D）。
+  for (const size of [{ width: 1231, height: 900 }, DESKTOP]) {
+    await openPairs(page, "by_journal=true", size);
+    expect(await scrollBox(page), `${size.width}px`).toMatchObject({ overflow: false, tabindex: null, role: null });
+    await expect(hint(), `${size.width}px`).toHaveCount(0);
+  }
+  // 1240 寬右欄 664，放不下：打開捲到最右（看得到當年度）。
+  await openPairs(page, "by_journal=true", { width: 1240, height: 900 });
   const box = page.locator("[data-trend-scroll]");
+  const rest = () => box.evaluate((element) => element.scrollWidth - element.clientWidth - element.scrollLeft);
   const found = await scrollBox(page);
   expect(found).toMatchObject({ overflow: true, tabindex: "0", role: "region" });
   expect(found.scrollbar).toBe(found.page);
   await expect(hint()).toBeVisible();
   await expect(box).toHaveAccessibleName(new RegExp(tr("journals.expand")));
   expect(await box.getAttribute("aria-labelledby")).toBe(await page.locator("[data-trend-table='journals']").getAttribute("aria-labelledby"));
-  // 鍵盤：「展開各期刊」之後 Tab 停在框上，右鍵往右捲。
+  // 鍵盤：「展開各期刊」之後 Tab 停在框上（還在最右），左鍵往左捲、Home 回到最左、End 再到最右。
   await page.getByRole("button", { name: tr("journals.expand") }).focus();
   await tabNext(page, browserName, box, "scroll box");
-  expect(await box.evaluate((element) => element.scrollLeft)).toBe(0);
-  await page.keyboard.press("ArrowRight");
-  await expect.poll(() => box.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
-  await page.keyboard.press("End");
-  await expect.poll(() => box.evaluate((element) => element.scrollWidth - element.clientWidth - element.scrollLeft)).toBeLessThanOrEqual(1);
+  expect(await rest()).toBeLessThanOrEqual(1);
+  await page.keyboard.press("ArrowLeft");
+  await expect.poll(rest).toBeGreaterThan(1);
   await page.keyboard.press("Home");
   await expect.poll(() => box.evaluate((element) => element.scrollLeft)).toBe(0);
+  await page.keyboard.press("End");
+  await expect.poll(rest).toBeLessThanOrEqual(1);
   await expect(box).toBeFocused();
   // 手機照 PR 1：一定有那一行字、捲軸藏起來、框不另外聚焦。
   await openPairs(page, "by_journal=true", PHONE);
