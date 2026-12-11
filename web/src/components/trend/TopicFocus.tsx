@@ -569,8 +569,12 @@ function DetailTable({ view, subject }: { view: TrendView; subject: FocusSubject
   const totalHead = phone ? t("trend.detail.allShort") : t("trend.detail.allPapers");
   type Column = { head: string; cell: (point: TrendPoint, weighted: TrendPoint, index: number) => ReactNode };
   const mono = (text: string, color: string) => <Mono className={`text-s13 ${color}`}>{text}</Mono>;
+  // 篇數連結的行高也固定（leading-130：13px 的字一行 16.9，連結 44.9 高）：normal 跟著字型變，沒有 DM Mono 的電腦（CI 的 Linux）
+  // 一行 17～18、連結 45～46 高，和固定 43 的列距一比就蓋到 3px（fix4）。字在格子裡的位置照樣對齊基線，看得到的字不動。
   const linkCell = (value: number, year: number, topics: readonly string[]) =>
-    value === 0 ? mono("0", "text-text-tertiary") : view.link(countTarget(view, year, topics), <LinkText>{formatCount(value)}</LinkText>, `${TREND_CELL_LINK_CLASS} -my-[14px] py-[14px] font-mono text-s13 tracking-004 text-text-primary`);
+    value === 0
+      ? mono("0", "text-text-tertiary")
+      : view.link(countTarget(view, year, topics), <LinkText>{formatCount(value)}</LinkText>, `${TREND_CELL_LINK_CLASS} -my-[14px] py-[14px] font-mono text-s13 leading-130 tracking-004 text-text-primary`);
   const papers: Column = { head: t("trend.detail.papers"), cell: (point) => linkCell(point.count, point.year, subject.topics) };
   const total: Column = { head: totalHead, cell: (point) => linkCell(point.total, point.year, []) };
   const share: Column = {
@@ -613,8 +617,10 @@ function DetailTable({ view, subject }: { view: TrendView; subject: FocusSubject
           <Fragment key={column.head}>{head(column.head)}</Fragment>
         ))}
       </div>
+      {/* 列高固定 43（設計稿：髮線 1＋上下 11＋一行 20，20 是蘋方 14px 的 normal 行高）：沒有蘋方的電腦（CI 的 Linux）一行只有 16～17，
+          列距變 39～40，上下兩列 44 高的篇數連結就蓋到 5px（CI 失敗；決定 D1 只容許 2px，fix4）。手機當年度那一列兩行，照樣撐高。 */}
       {subject.pooled.points.map((point, index) => (
-        <div role="row" key={point.year} className="grid items-baseline gap-x-[16px] border-t border-hairline py-[11px]" style={grid}>
+        <div role="row" key={point.year} className="grid min-h-[43px] items-baseline gap-x-[16px] border-t border-hairline py-[11px]" style={grid}>
           <div role="rowheader">
             <YearCell view={view} year={point.year} current={index === current} />
           </div>

@@ -65,7 +65,11 @@ export function TrendChart({ box, years, bars, values, references, tick, labels,
     { value: tick.half, label: labels.half, line: "stroke-data-grid" },
     { value: tick.top, label: labels.top, line: "stroke-data-grid" },
   ];
-  const labelY = box.height - box.bottom + 20;
+  // 年份字的基線在圖底下 20、「到 11/12」再往下 14（設計稿）。小圖各多 2、3px（fix4）：firefox 量 SVG 字的外框是字級的 1.5 倍
+  // （12px 是 18 高、11px 是 17 高），照設計稿的距離，縱軸「0」和第一個年份的外框疊 2px、最後一個年份和「到 11/12」疊 3px，
+  // 200% 縮放的疊字檢查（a11y-floor）會紅。看得到的字本來就沒有疊到；只挪小圖（主圖不在那條檢查裡，見 fix4-decisions）。
+  const labelY = box.height - box.bottom + 20 + (small ? 2 : 0);
+  const partialGap = 14 + (small ? 3 : 0);
   const hoverHalf = Math.max(3, Math.min(26, band * 0.46)) / 2 + 3;
   const parts: ReactNode[] = [];
   if (values !== null) {
@@ -196,7 +200,7 @@ export function TrendChart({ box, years, bars, values, references, tick, labels,
           {index === last ? (
             <text
               x={bars ? x(index) : x(index) + (short ? 11 : 15)}
-              y={labelY + 14}
+              y={labelY + partialGap}
               textAnchor={bars ? "middle" : "end"}
               className={`${PARTIAL_TEXT} fill-text-secondary`}
             >
