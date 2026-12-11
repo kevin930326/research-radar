@@ -725,18 +725,26 @@ function JournalsTable({
   // 主題交集的桌機：框現在停在最右嗎（差 ≤1px；放得下時沒得捲，也算在最右）。讀者捲動（滑鼠、鍵盤、焦點捲動）時更新；
   // 框的寬度變了（改視窗大小）時，改之前停在最右就留在最右（看得到當年度），讀者自己捲離最右的不動（審查 C1：用拖的改窄，
   // 寬度一格一格變，只在「放得下 → 放不下」那一刻捲的話，之後每一格都停在原位、右邊越切越多）。
+  // 捲動事件要到下一個畫面才送出：程式自己捲到最右（measure）之後，下一個畫面框的寬可能已經又變了（拖視窗時每個畫面都是新的寬），
+  // 那時用新的寬算會以為「離開最右」，之後就不跟了、右邊越切越多（確認審查 D1）。所以 measure 記下量的那時框的寬（measured），
+  // scroll 事件看到框的寬和記下的不同（ResizeObserver 還沒跑到）就不更新 atEnd，等 ResizeObserver 照改寬之前的 atEnd 處理。
+  // 不用「自己捲時記一個旗標、跳過下一個 scroll 事件」：已經在最右時再捲不會有 scroll 事件，旗標會留著、吃掉讀者下一次捲動。
+  // 留下的邊界：讀者在框的寬剛變的那一個畫面裡捲動，那一次不算（人手拖視窗和捲動是分開的動作）。
   const atEnd = useRef(true);
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (element === null) return undefined;
     const follow = swipe && !phone;
+    let measured = element.clientWidth;
     const measure = () => {
-      setOverflow(need > element.clientWidth);
+      measured = element.clientWidth;
+      setOverflow(need > measured);
       if (!follow) return;
       if (atEnd.current) element.scrollLeft = element.scrollWidth;
       atEnd.current = atRightEnd(element);
     };
     const onScroll = () => {
+      if (element.clientWidth !== measured) return;
       atEnd.current = atRightEnd(element);
     };
     measure();
