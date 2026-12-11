@@ -128,3 +128,20 @@ test("demo build has no cross-tab member hint", () => {
     expect(demo.includes(marker), `demo has ${marker}`).toBe(false);
   }
 });
+
+// Story 9.6（epic-9e PR 2）：示範站的建置有趨勢頁——路由那一段（返回總覽的連結 data-trend-back，只在兩站的 /trend 路由裡）
+// 與共用的頁面（篩選列 data-trend-filters、主題交集 data-trend-pairs，只在 TrendPage 底下）都在；每個記號先確認成員版也有。
+// 導覽列與手機選單沒有帶進成員版的導覽（nav-links.ts 的 /library、登入頁 /login、登出的端點）。
+// 讀建置結果的檔案、不開瀏覽器，三個瀏覽器的專案都跑也一樣快（同上一條，不加 skip）。
+test("demo build has the trend page but not the member nav links or logout", () => {
+  const member = jsText("dist");
+  const demo = jsText("dist-demo");
+  for (const marker of ["data-trend-back", "data-trend-filters", "data-trend-pairs"]) {
+    expect(member.includes(marker), `member has ${marker}`).toBe(true);
+    expect(demo.includes(marker), `demo has ${marker}`).toBe(true);
+  }
+  for (const marker of ["/library", "/login", "/api/v1/auth"]) {
+    expect(member.includes(marker), `member has ${marker}`).toBe(true);
+    expect(demo.includes(marker), `demo has ${marker}`).toBe(false);
+  }
+});
