@@ -475,6 +475,69 @@ test("decision 8 D: opened where the table fits, then the window made narrower s
   expect(await box.evaluate((element) => element.scrollLeft)).toBe(0);
 });
 
+/**
+ * 改完視窗大小、等版面穩定（不固定等幾秒）：視窗寬已經是 width，而且框的寬、表格寬、捲動位置隔兩個畫面都沒再變
+ * （ResizeObserver、重畫、捲動事件都跑完了）。回傳那時框的樣子。
+ */
+async function settle(page: Page, width: number): Promise<Layout> {
+  const box = page.locator("[data-trend-scroll]");
+  await expect
+    .poll(() =>
+      box.evaluate(async (element, wanted) => {
+        const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+        const read = () => [window.innerWidth, element.clientWidth, element.scrollWidth, element.scrollLeft].join(",");
+        const before = read();
+        await frame();
+        await frame();
+        return window.innerWidth === wanted && read() === before;
+      }, width),
+    )
+    .toBe(true);
+  return layout(page);
+}
+
+/** 用拖的改視窗寬：從 from 每次改 step（負的是改窄）到 to，每一步等版面穩定，交給 check 看。 */
+async function drag(page: Page, from: number, to: number, step: number, check: (width: number, now: Layout) => void): Promise<void> {
+  for (let width = from + step; step < 0 ? width >= to : width <= to; width += step) {
+    await page.setViewportSize({ width, height: 900 });
+    check(width, await settle(page, width));
+  }
+}
+
+test("decision 8 D: dragging the window narrower from 1440 to 1000 step by step — at every width the current year stays whole (the box stays at the right end while it swipes)", async ({ page }) => {
+  await openPairs(page, "pair=supply_chain,information_economics", { width: 1440, height: 900 });
+  await expandJournals(page);
+  expect(await settle(page, 1440)).toMatchObject({ overflow: false, currentWhole: true });
+  const seen = new Set<boolean>();
+  await drag(page, 1440, 1000, -10, (width, now) => {
+    seen.add(now.overflow);
+    expect(now.currentWhole, `${width}px: the current year whole (scrollLeft ${now.scrollLeft}, rest ${now.rest})`).toBe(true);
+    if (now.overflow) expect(now.rest, `${width}px: at the right end`).toBeLessThanOrEqual(1);
+  });
+  // 拖的路上放得下、放不下兩種都經過（1270、1100 放不下，1280、1220 放得下）。
+  expect([...seen].sort()).toEqual([false, true]);
+});
+
+test("decision 8 D: where the table swipes, the reader scrolls away from the right end, then drags the window narrower — the box stays where the reader put it", async ({ page }) => {
+  await openPairs(page, "pair=supply_chain,information_economics", { width: 1110, height: 900 });
+  await expandJournals(page);
+  const opened = await settle(page, 1110);
+  expect(opened).toMatchObject({ overflow: true, currentWhole: true });
+  expect(opened.rest).toBeLessThanOrEqual(1);
+  const box = page.locator("[data-trend-scroll]");
+  const put = Math.floor(opened.scrollLeft / 2);
+  expect(put, "room to scroll away from both ends").toBeGreaterThan(1);
+  await box.evaluate((element, left) => {
+    element.scrollLeft = left;
+  }, put);
+  expect((await settle(page, 1110)).scrollLeft).toBe(put);
+  await drag(page, 1110, 1000, -10, (width, now) => {
+    expect(now.overflow, `${width}px swipes`).toBe(true);
+    expect(now.scrollLeft, `${width}px: where the reader put it`).toBe(put);
+    expect(now.rest, `${width}px: not pulled back to the right end`).toBeGreaterThan(1);
+  });
+});
+
 // 鍵盤聚焦時把連結捲出來（onCellFocus）只在主題交集桌機要滑的框：手機（主題交集與主題趨勢的展開各期刊）不掛（審查 T7）。
 // 量法：讓一個連結被期刊欄蓋一半，焦點用 preventScroll 放上去（瀏覽器自己不捲）、而且是鍵盤焦點（:focus-visible），
 // 框有沒有被程式捲動。桌機 1000 是對照組（一定會捲），手機兩種都不能捲。
