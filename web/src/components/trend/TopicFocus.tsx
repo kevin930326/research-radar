@@ -671,12 +671,17 @@ const FOCUS_RING_ROOM = 6;
  */
 const SWIPE_FIRST_YEAR_ROOM = 5;
 
+/** 左右滑的框停在最右（還能捲的距離 ≤1px；縮放時 scrollLeft 可能有小數）。 */
+function atRightEnd(element: HTMLElement): boolean {
+  return element.scrollWidth - element.clientWidth - element.scrollLeft <= 1;
+}
+
 /**
  * 展開各期刊（設計稿 journalsTable()）：每本選的期刊一列（縮寫與全名），每一年一格。占比時兩行（上面占比、下面篇數連結），
  * 原始篇數一行篇數連結；那本期刊那一年有論文但這個主題 0 篇寫暗一階的「0」，那一年沒有論文寫「–」；
  * 有摘要不到一半的格子前面一個空心小圈（次要文字色）。手機（與主題交集的桌機，`swipe`）：期刊固定在左邊、年份欄固定寬、
  * 左右滑；一打開捲到最右邊（看得到當年度；主題交集的桌機也是，epic-9d 決定 8 D）。主題交集的桌機年份欄比手機窄
- * （SWIPE_YEAR_COLUMN_DESKTOP），1280 寬以上放得下、不用滑。
+ * （SWIPE_YEAR_COLUMN_DESKTOP），放得下（1118～1231、1278 寬以上，量到的區間見那個常數的註解）就不用滑。
  * 桌機的左右滑只在真的放不下時才有：「左右滑看其他年份」、捲軸、框本身可以用鍵盤聚焦（Tab 停一下、左右鍵捲；
  * 名稱同表格）；放得下時都沒有（審查 Q3）。手機照 PR 1：一定有那一行字、不顯示捲軸、框不另外聚焦。
  * 捲動留白左邊等於期刊欄寬：用 Tab 走到左邊的格子時，瀏覽器把它捲到期刊欄右邊，不會被固定的期刊欄蓋住（審查 Q4）。
@@ -717,29 +722,50 @@ function JournalsTable({
   // SWIPE_FIRST_YEAR_ROOM，量表格的話加寬之後就永遠「放不下」。
   const need = SWIPE_JOURNAL_COLUMN + (years.length - 1) * yearColumn + SWIPE_CURRENT_COLUMN;
   const [overflow, setOverflow] = useState(false);
+  // 主題交集的桌機：框現在停在最右嗎（差 ≤1px；放得下時沒得捲，也算在最右）。讀者捲動（滑鼠、鍵盤、焦點捲動）時更新；
+  // 框的寬度變了（改視窗大小）時，改之前停在最右就留在最右（看得到當年度），讀者自己捲離最右的不動（審查 C1：用拖的改窄，
+  // 寬度一格一格變，只在「放得下 → 放不下」那一刻捲的話，之後每一格都停在原位、右邊越切越多）。
+  const atEnd = useRef(true);
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (element === null) return undefined;
-    const measure = () => setOverflow(need > element.clientWidth);
+    const follow = swipe && !phone;
+    const measure = () => {
+      setOverflow(need > element.clientWidth);
+      if (!follow) return;
+      if (atEnd.current) element.scrollLeft = element.scrollWidth;
+      atEnd.current = atRightEnd(element);
+    };
+    const onScroll = () => {
+      atEnd.current = atRightEnd(element);
+    };
     measure();
-    if (typeof ResizeObserver === "undefined") return undefined;
-    const observer = new ResizeObserver(measure);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [swipe, key, need]);
+    if (follow) element.addEventListener("scroll", onScroll, { passive: true });
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(element);
+    return () => {
+      observer?.disconnect();
+      if (follow) element.removeEventListener("scroll", onScroll);
+    };
+  }, [swipe, phone, key, need]);
   // 一打開（換主題或組合、換成左右滑的版面）時捲到最右邊（看得到當年度）；之後重畫（例如讀數換年份）不動（審查 P6）。
   // 主題交集的桌機也是（epic-9d 決定 8 D；原本停在最左）。捲出去的格子在固定的期刊欄下面：期刊欄是 sticky（有定位）、有底色，
   // 畫在沒有定位的格子上面，點不到（epic-9e 故意改壞 M11：和 z-[2] 無關）；用 Tab 走到那裡時，捲動留白（期刊欄寬）與
   // onCellFocus 把它捲到期刊欄右邊（審查 Q4、T1）。放得下時沒有可以捲的，停在 0。
   useLayoutEffect(() => {
     const element = scrollRef.current;
-    if (element !== null) element.scrollLeft = element.scrollWidth;
+    if (element === null) return;
+    element.scrollLeft = element.scrollWidth;
+    atEnd.current = true;
   }, [phone, swipe, key]);
-  // 主題交集的桌機從放得下變成放不下（例如把視窗改窄）的那一刻，也捲到最右（看得到當年度；審查 T2）。只在那一刻：
-  // 之後讀者自己捲過、視窗再變，不搶回來。放不下 → 放得下時瀏覽器自己回到 0。
+  // 主題交集的桌機從放得下變成放不下（例如把視窗改窄）的那一刻，也捲到最右（審查 T2）。改寬度時的「留在最右」（atEnd）
+  // 在重畫之前就捲了，但變成放不下之後第一個年份欄才多 SWIPE_FIRST_YEAR_ROOM，要在重畫後再捲一次。放得下時一定算在最右，
+  // 所以這一刻一律捲；讀者捲離最右之後視窗再變（一直放不下）不動，見 atEnd。放不下 → 放得下時瀏覽器自己回到 0。
   useLayoutEffect(() => {
     const element = scrollRef.current;
-    if (element !== null && overflow && swipe && !phone) element.scrollLeft = element.scrollWidth;
+    if (element === null || !overflow || !swipe || phone) return;
+    element.scrollLeft = element.scrollWidth;
+    atEnd.current = true;
   }, [overflow, swipe, phone]);
   if (rows === null) return null;
   // 桌機的框真的要滑時才能聚焦（Tab 停一下、左右鍵捲；axe scrollable-region-focusable、WCAG 2.1.1）。
