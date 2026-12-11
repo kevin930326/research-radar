@@ -31,6 +31,8 @@
 // state.similar 改成 none 時回 0 篇（看「沒有夠相似的論文」）。沒有 similar_to 的請求和原本一樣。
 // Story 4.5（系統首頁）加上清單的 has_abstract（true 只留有摘要的、false 只留沒有的；沒帶的請求和原本一樣）與
 // state.namesGate（顯示名稱晚一點回，看「還沒有題目？」的骨架）。論文列的 summary_research_question 照 state.listRows 裡的。
+// Story 9.3＋9.4（趨勢頁）：從 /trend 這一頁發出的計數方塊請求，預設回 fixtures/trend-cube.json（設計稿示範資料換來的，
+// 畫面上看得到圖）；其他頁照舊回 fixtures/cube.json。測試把 state.cubeBody 換掉時，兩種頁都回測試給的那一份。
 // 其他 /api/ 路徑不處理（交給後面的 route 或預設行為）。
 import type { Page, Route } from "@playwright/test";
 
@@ -54,6 +56,7 @@ import type {
   ZhSummaryBlock,
 } from "../src/generated/model";
 import cubeFixture from "./fixtures/cube.json" with { type: "json" };
+import trendCubeFixture from "./fixtures/trend-cube.json" with { type: "json" };
 import listFixtures from "./fixtures/paper-list.json" with { type: "json" };
 import fixtures from "./fixtures/papers.json" with { type: "json" };
 
@@ -324,7 +327,10 @@ export interface ApiMockState {
   cube: "ok" | "failed" | "expired";
   /** 計數方塊：設了就等它 resolve 才回（看載入中的骨架）。 */
   cubeGate: Promise<void> | null;
-  /** 計數方塊回的內容（預設 fixtures/cube.json；測試可以換，例如沒有快照）。 */
+  /**
+   * 計數方塊回的內容（預設 fixtures/cube.json；測試可以換，例如沒有快照）。沒換的時候，從 /trend 這一頁發出的請求
+   * 回 TREND_CUBE_FIXTURE；換了就每一頁都回這一份。
+   */
   cubeBody: CubeResponse;
   /** 修正分類的送出：成功／伺服器錯誤（500）／登入過期（401）。 */
   classificationFix: "ok" | "failed" | "expired";
@@ -351,6 +357,26 @@ export interface ApiMockState {
 
 /** 成員版資料涵蓋範圍的假計數方塊（Story 3.15；數字是編的）。 */
 export const CUBE_FIXTURE: CubeResponse = { rows: cubeFixture.rows, params: cubeFixture.params, snapshot: cubeFixture.snapshot } as CubeResponse;
+
+/**
+ * 趨勢頁的假計數方塊（Story 9.3＋9.4）：設計稿 trend.html 內嵌的示範資料換成計數方塊的列（只取篇數；換法寫在檔裡的 _note），
+ * 畫面上的數字和設計稿相同。檔裡的 displayNames 只給 scripts/mock-api.mjs 用，這裡不讀。
+ */
+export const TREND_CUBE_FIXTURE: CubeResponse = {
+  rows: trendCubeFixture.rows,
+  params: trendCubeFixture.params,
+  snapshot: trendCubeFixture.snapshot,
+} as CubeResponse;
+
+/** 這個請求是不是從趨勢頁（/trend）發出的：看發出請求的那一頁的網址。 */
+function fromTrendPage(route: Route): boolean {
+  try {
+    return new URL(route.request().frame().url()).pathname === "/trend";
+  } catch {
+    // 不是從頁面發的（例如 service worker）：當成其他頁。
+    return false;
+  }
+}
 
 /** 加入、移出、復原帶的「這個分頁以為的成員」標頭（小寫：Playwright 給的標頭名稱都是小寫）。 */
 export const EXPECTED_MEMBER_HEADER = "x-radar-expected-member";
@@ -590,7 +616,7 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       await state.cubeGate;
       if (asker === null || state.cube === "expired") return problem(route, 401, "not_authenticated");
       if (state.cube === "failed") return problem(route, 500, "internal_error");
-      return json(route, state.cubeBody);
+      return json(route, state.cubeBody === CUBE_FIXTURE && fromTrendPage(route) ? TREND_CUBE_FIXTURE : state.cubeBody);
     }
     if (method === "GET" && path === "/api/v1/papers") {
       state.requests.push({ method, path: `${path}${url.search}`, body });
