@@ -17,6 +17,7 @@ import { RowsReadAs } from "../routes/library-change";
 import { cubeQuery, displayNamesQuery, homeLibraryQuery, paperListQuery, thisWeekQuery } from "../routes/paper-queries";
 import { coverageTable } from "../stats/coverage";
 import { journalAbbreviation } from "./CoveragePage";
+import { FOCUS_TOPICS as HOME_TOPICS } from "./focus-topics";
 import { externalUrl, formatCount } from "./paper-format";
 
 // 系統首頁：兩步版（Story 4.5；EXPERIENCE.md 畫面 11、State Patterns「11. 系統首頁」；
@@ -45,8 +46,6 @@ import { externalUrl, formatCount } from "./paper-format";
 //   （ADR-0055「讀取 409 期間清單是骨架」；審查 G-s1-H、D 補審 #1）。
 // 「看完整趨勢」、小趨勢圖、上傳區、問答、關係排行表照 AR-67 不放。
 
-/** 第一步的六個領域（決定第 7 點；順序照設計稿）。 */
-export const HOME_TOPICS = ["erp", "supply_chain", "e_commerce", "it_project_management", "information_economics", "ai_data_analytics"] as const;
 /** 第二步最多幾篇（EXPERIENCE.md 畫面 11）。 */
 export const HOME_TOPIC_ROWS = 5;
 
