@@ -1,6 +1,6 @@
 // 顯示位數只由這裡決定（AD-19、ADR-0011 規則 7）：統計函式回傳不四捨五入的比例，畫面要顯示時才經過這裡。
 // 圖、表格、說明框的數字因此一致。驗收情境在 tests/golden/stats/format-percent.json（format.test.ts 讀）；
-// formatPercent1、formatPoints 的在 v5-format.json（v5.test.ts 讀）。
+// formatPercent1、formatPoints 的在 v5-format.json（v5.test.ts 讀）；formatBaselineCount 的在 baseline-count.json（baseline-count.test.ts 讀；不用 v5- 開頭，因為 v5.test.ts 鎖住 v5- 開頭只有那五個檔）。
 
 /**
  * 0 到 1 的比例 → 整數百分比的文字（例如 0.725 → "73%"）。
@@ -47,4 +47,21 @@ export function formatPoints(diff: number | null): string | null {
   const tenths = tenthsOfPercent(Math.abs(diff));
   if (tenths === 0) return "0.0";
   return `${diff > 0 ? "+" : "−"}${(tenths / 10).toFixed(1)}`;
+}
+
+/**
+ * 對照值（帶小數的篇數，規則 5）→ 整數篇數的文字，每三位加半形逗號（198.6222 → "199"、1004.5 → "1,005"）。
+ * 運算順序（寫死）：`n = Math.floor(Number(value.toPrecision(12)) + 0.5)`，先用 12 位有效數字消掉浮點誤差再 .5 進位，
+ * 和 formatPercent 同一套（14.499999999999998 要當成 14.5 → "15"）；輸出 n 的十進位整數文字加逗號，沒有小數點、單位、正負號。
+ * 值是 null（算不出來，例如 baseline_all_empty）時回 null，由畫面顯示「–」。不是有限數字或小於 0 時丟 RangeError。
+ */
+export function formatBaselineCount(value: number | null): string | null {
+  if (value === null) return null;
+  // 錯誤訊息不放輸入值（同 formatPercent1）。
+  if (!Number.isFinite(value) || value < 0) throw new RangeError("count must be a finite number from 0");
+  const n = Math.floor(Number(value.toPrecision(12)) + 0.5);
+  // BigInt 才不會在很大的數變成 1e+21 這種寫法；n 一定是整數。
+  return BigInt(n)
+    .toString()
+    .replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }

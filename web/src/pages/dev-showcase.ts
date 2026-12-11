@@ -28,6 +28,7 @@ export const COLOR_SWATCHES: readonly string[] = [
   "bg-data-cool",
   "bg-data-dim",
   "bg-data-ring",
+  "bg-data-grid",
   "bg-danger",
 ];
 

@@ -169,7 +169,7 @@ function expectedFont(fontFamily: string): { font: string; italic: boolean } {
 
 describe("DESIGN.md tokens equal the Tailwind theme", () => {
   it("reads the expected number of tokens from DESIGN.md", () => {
-    expect(Object.keys(colors)).toHaveLength(21);
+    expect(Object.keys(colors)).toHaveLength(22);
     expect(Object.keys(typography)).toHaveLength(21);
     // 18：ADR-0054 加了 page-max-width（2026-11-20）。
     expect(Object.keys(spacing)).toHaveLength(18);

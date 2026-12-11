@@ -13,7 +13,8 @@
     },
     "links": {
       "search": "找論文",
-      "library": "我的文獻庫"
+      "library": "我的文獻庫",
+      "trend": "趨勢"
     },
     "back": {
       "label": "返回"

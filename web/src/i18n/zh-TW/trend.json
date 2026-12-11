@@ -1,0 +1,131 @@
+{
+  "trend": {
+    "page": {
+      "title": "趨勢",
+      "topicTab": "主題趨勢"
+    },
+    "journal": {
+      "all": "全部 {{count}} 本期刊",
+      "ais": "AIS 核心 {{count}} 本",
+      "some": "選了 {{count}} 本期刊",
+      "quickAll": "全部 {{count}} 本"
+    },
+    "mode": {
+      "share": "占比",
+      "count": "原始篇數"
+    },
+    "weight": {
+      "pooled": "全部論文一起算",
+      "equal": "各期刊平均",
+      "tipLabel": "兩種算法差在哪",
+      "tipPooled": "全部論文一起算：論文多的期刊影響比較大。",
+      "tipEqual": "各期刊平均：每本期刊先算自己的占比，再平均，每本一樣重。",
+      "tipDiffer": "兩種差很多時，表示論文多的那幾本期刊和其他期刊不一樣。"
+    },
+    "view": {
+      "label": "怎麼看",
+      "chart": "圖",
+      "table": "表格"
+    },
+    "overview": {
+      "captionPooled": "各主題占當年全部論文的比例",
+      "captionEqual": "各主題的占比，每本期刊先各自算、再平均",
+      "captionCount": "各主題每年的論文篇數",
+      "sortShare": "照成長排列：{{laterFrom}}–{{laterTo}} 的平均占比，比 {{earlierFrom}}–{{earlierTo}} 多幾個百分點",
+      "sortCount": "照占比的成長排列：{{laterFrom}}–{{laterTo}} 的平均占比，比 {{earlierFrom}}–{{earlierTo}} 多幾個百分點"
+    },
+    "growth": {
+      "tipLabel": "成長怎麼算",
+      "tipIncluded": "最近 {{window}} 年（{{laterFrom}}–{{laterTo}}）的平均占比，減去再之前 {{window}} 年（{{earlierFrom}}–{{earlierTo}}）的平均占比，單位是百分點。{{year}} 年只到 {{month}} 月 {{day}} 日，用到目前為止的占比",
+      "tipBeforeCutoff": "最近 {{window}} 年（{{laterFrom}}–{{laterTo}}）的平均占比，減去再之前 {{window}} 年（{{earlierFrom}}–{{earlierTo}}）的平均占比，單位是百分點。{{year}} 年未滿 6 個月，不列入",
+      "tipCurrentEmpty": "最近 {{window}} 年（{{laterFrom}}–{{laterTo}}）的平均占比，減去再之前 {{window}} 年（{{earlierFrom}}–{{earlierTo}}）的平均占比，單位是百分點。{{year}} 年還沒有論文，不列入",
+      "notAveraged": "{{years}} 年沒有論文，不算進平均",
+      "unit": "百分點"
+    },
+    "card": {
+      "zoom": "{{topic}}，放大看",
+      "zoomHint": "，放大看",
+      "papers": "{{count}} 篇",
+      "chartShare": "{{topic}} 逐年占比",
+      "chartCount": "{{topic}} 逐年篇數"
+    },
+    "table": {
+      "topic": "主題",
+      "growth": "成長",
+      "shareGrowth": "占比成長",
+      "allPapers": "全部論文",
+      "papersUnit": "（篇）",
+      "nameShare": "六個主題逐年占比",
+      "nameCount": "六個主題逐年篇數",
+      "swipe": "左右滑看其他年份"
+    },
+    "axis": {
+      "partial": "到 {{date}}"
+    },
+    "ref": {
+      "legend": "占比維持在 {{from}}–{{to}} 的平均時，會有的篇數",
+      "tableLegend": "對照篇數：占比維持在 {{from}}–{{to}} 的平均時，會有的篇數",
+      "why": "為什麼要對照",
+      "totalsAll": "這 {{count}} 本期刊的論文總數 {{firstYear}} 年 {{firstTotal}} 篇、{{lastYear}} 年 {{lastTotal}} 篇。總數變多，篇數就會跟著變多，不一定是變熱門。",
+      "totalsSome": "選的這 {{count}} 本期刊的論文總數 {{firstYear}} 年 {{firstTotal}} 篇、{{lastYear}} 年 {{lastTotal}} 篇。總數變多，篇數就會跟著變多，不一定是變熱門。",
+      "lineEach": "這條線是每個主題的占比停在最早三年（{{from}}–{{to}}）平均時，每年會有的篇數。",
+      "lineThis": "這條線是這個主題的占比停在最早三年（{{from}}–{{to}}）平均時，每年會有的篇數。",
+      "lineTable": "對照篇數是這個主題的占比停在最早三年（{{from}}–{{to}}）平均時，每年會有的篇數。",
+      "higher": "長條比線高，就是占比比那三年高。",
+      "higherTable": "篇數比對照篇數高，就是占比比那三年高。",
+      "none": "最早三年沒有論文，沒有對照",
+      "chartLine1": "占比維持在",
+      "chartLine2": "{{from}}–{{to}} 時"
+    },
+    "focus": {
+      "back": "六個主題",
+      "switch": "換主題",
+      "chartName": "{{topic}}，左右鍵換年份",
+      "tapHint": "點圖上的年份換數字"
+    },
+    "readout": {
+      "partialYear": "{{year}}（到 {{date}}）",
+      "unit": "篇",
+      "journals": "{{count}} 本期刊平均",
+      "shareLine": "這個主題 {{count}} 篇，全部 {{total}} 篇",
+      "countLine": "全部 {{total}} 篇，占 {{share}}",
+      "emptyYear": "這一年沒有論文"
+    },
+    "detail": {
+      "year": "年份",
+      "share": "占比",
+      "equalShare": "期刊平均占比",
+      "equalShareShort": "平均占比",
+      "papers": "篇數",
+      "baseline": "對照篇數",
+      "baselineShort": "對照",
+      "allPapers": "全部論文",
+      "allShort": "全部",
+      "withAbstract": "全部論文有摘要"
+    },
+    "journals": {
+      "expand": "展開各期刊",
+      "legendShare": "上面是占比（%，分母是那本期刊那一年的全部論文），下面是篇數",
+      "legendEmpty": "– 那一年沒有論文",
+      "legendLow": "那一年有摘要的論文不到一半",
+      "low": "有摘要的論文不到一半",
+      "head": "期刊"
+    },
+    "state": {
+      "noJournals": "至少選一本期刊",
+      "selectAll": "選回全部 {{count}} 本",
+      "noPapers": "沒有符合的論文",
+      "loading": "載入中"
+    },
+    "notes": {
+      "partialIncluded": "{{year}} 年只到 {{month}} 月 {{day}} 日，未滿一年",
+      "partialBeforeCutoff": "{{year}} 年只到 {{month}} 月 {{day}} 日，未滿 6 個月，不列入成長排名",
+      "partialCurrentEmpty": "{{year}} 年只到 {{month}} 月 {{day}} 日，選的期刊今年還沒有論文，不列入成長排名",
+      "laterOne": "另有 {{count}} 篇出版年是 {{year}}，還沒列入",
+      "laterMore": "另有 {{count}} 篇出版年是 {{year}} 以後，還沒列入",
+      "caution": "論文從開始做到刊出要好幾年，這裡看到的是幾年前開始的研究",
+      "scope": "這裡只列 {{all}} 個主題裡的 {{shown}} 個，一篇論文可以有多個主題。{{from}}–{{to}} 的 {{total}} 篇裡，有 {{unclassified}} 篇不屬於任何主題，一樣算進全部論文",
+      "abstracts": "沒有摘要的論文只靠標題分主題，比較容易漏掉，一樣算進篇數。有摘要的比例：{{firstYear}} 年 {{firstRatio}}、{{lastYear}} 年 {{lastRatio}}"
+    }
+  }
+}

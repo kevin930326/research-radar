@@ -1,0 +1,191 @@
+{
+  "description": "對照篇數的整數格式（formatBaselineCount，D2 合約）。null → null（畫面寫「–」）。不是有限數字或小於 0 → 丟 RangeError（錯誤訊息不放輸入值）。其他：n＝Math.floor(Number(value.toPrecision(12)) + 0.5)（和 formatPercent 同一套），輸出 n 的十進位整數文字，每三位加半形逗號，沒有小數點、單位、正負號。手算後用 python 的 math.floor(float('%.12g' % v) + 0.5) 核對過。浮點值（python 算的實際值 → 12 位有效數字 → 結果）：1.005×100＝100.49999999999999 → 100.5 → 101（直接 Math.round 會得 100）；0.285×100＝28.499999999999996 → 28.5 → 29（直接取整得 28）；0.4999999999999999 → 0.5 → 1；2.4999999999999996 → 2.5 → 3（照合約先取 12 位，所以這兩個進位）；規則 5 的占比×總數：0.1834×1083＝198.62220000000002 → 198.6222 → 199；0.2351×1083＝254.6133 → 255；0.15×1083＝162.45 → 162；0.0725×200＝14.499999999999998 → 14.5 → 15（直接取整得 14）；0.205×4900＝1004.4999999999999 → 1004.5 → 1005 → \"1,005\"（直接取整得 1004）；0.1×3＝0.30000000000000004 → 0.3 → 0。.5 剛好一律往上：0.5→1、2.5→3、1234.5→1235、999.5→1000、999999.5→1000000。−0 不小於 0，Math.floor(−0 + 0.5)＝0 → \"0\"（JSON 直接寫 -0）。NaN、Infinity、−Infinity 不能寫進 JSON，由測試另外檢查會丟 RangeError。",
+  "cases": [
+    {
+      "name": "null（算不出來）",
+      "call": "baselineCount",
+      "input": null,
+      "expected": null
+    },
+    {
+      "name": "0",
+      "call": "baselineCount",
+      "input": 0,
+      "expected": "0"
+    },
+    {
+      "name": "負零：−0",
+      "call": "baselineCount",
+      "input": -0,
+      "expected": "0"
+    },
+    {
+      "name": "整數 7",
+      "call": "baselineCount",
+      "input": 7,
+      "expected": "7"
+    },
+    {
+      "name": "整數 198",
+      "call": "baselineCount",
+      "input": 198,
+      "expected": "198"
+    },
+    {
+      "name": "整數 1000（加逗號）",
+      "call": "baselineCount",
+      "input": 1000,
+      "expected": "1,000"
+    },
+    {
+      "name": "整數 1234（加逗號）",
+      "call": "baselineCount",
+      "input": 1234,
+      "expected": "1,234"
+    },
+    {
+      "name": "整數 12345",
+      "call": "baselineCount",
+      "input": 12345,
+      "expected": "12,345"
+    },
+    {
+      "name": "整數 1000000（兩個逗號）",
+      "call": "baselineCount",
+      "input": 1000000,
+      "expected": "1,000,000"
+    },
+    {
+      "name": ".5 剛好：0.5",
+      "call": "baselineCount",
+      "input": 0.5,
+      "expected": "1"
+    },
+    {
+      "name": ".5 剛好：2.5",
+      "call": "baselineCount",
+      "input": 2.5,
+      "expected": "3"
+    },
+    {
+      "name": ".5 剛好：1234.5",
+      "call": "baselineCount",
+      "input": 1234.5,
+      "expected": "1,235"
+    },
+    {
+      "name": ".5 進位後多一位：999.5",
+      "call": "baselineCount",
+      "input": 999.5,
+      "expected": "1,000"
+    },
+    {
+      "name": ".5 進位後多一個逗號：999999.5",
+      "call": "baselineCount",
+      "input": 999999.5,
+      "expected": "1,000,000"
+    },
+    {
+      "name": "差一點到 .5：0.49",
+      "call": "baselineCount",
+      "input": 0.49,
+      "expected": "0"
+    },
+    {
+      "name": "過了 .5：0.51",
+      "call": "baselineCount",
+      "input": 0.51,
+      "expected": "1"
+    },
+    {
+      "name": "差一點到 .5：1.49",
+      "call": "baselineCount",
+      "input": 1.49,
+      "expected": "1"
+    },
+    {
+      "name": "過了 .5：1.51",
+      "call": "baselineCount",
+      "input": 1.51,
+      "expected": "2"
+    },
+    {
+      "name": "浮點誤差：1.005×100＝100.49999999999999（12 位是 100.5）",
+      "call": "baselineCount",
+      "input": 100.49999999999999,
+      "expected": "101"
+    },
+    {
+      "name": "浮點誤差：0.285×100＝28.499999999999996（12 位是 28.5）",
+      "call": "baselineCount",
+      "input": 28.499999999999996,
+      "expected": "29"
+    },
+    {
+      "name": "浮點誤差：0.4999999999999999（12 位是 0.5）",
+      "call": "baselineCount",
+      "input": 0.4999999999999999,
+      "expected": "1"
+    },
+    {
+      "name": "浮點誤差：2.4999999999999996（12 位是 2.5）",
+      "call": "baselineCount",
+      "input": 2.4999999999999996,
+      "expected": "3"
+    },
+    {
+      "name": "規則 5：0.1834×1083＝198.62220000000002",
+      "call": "baselineCount",
+      "input": 198.62220000000002,
+      "expected": "199"
+    },
+    {
+      "name": "規則 5：0.2351×1083＝254.6133",
+      "call": "baselineCount",
+      "input": 254.6133,
+      "expected": "255"
+    },
+    {
+      "name": "規則 5：0.15×1083＝162.45",
+      "call": "baselineCount",
+      "input": 162.45,
+      "expected": "162"
+    },
+    {
+      "name": "規則 5 浮點誤差：0.0725×200＝14.499999999999998（12 位是 14.5）",
+      "call": "baselineCount",
+      "input": 14.499999999999998,
+      "expected": "15"
+    },
+    {
+      "name": "規則 5 浮點誤差加逗號：0.205×4900＝1004.4999999999999（12 位是 1004.5）",
+      "call": "baselineCount",
+      "input": 1004.4999999999999,
+      "expected": "1,005"
+    },
+    {
+      "name": "浮點誤差（略大一點）：0.1×3＝0.30000000000000004",
+      "call": "baselineCount",
+      "input": 0.30000000000000004,
+      "expected": "0"
+    },
+    {
+      "name": "負數：−1",
+      "call": "baselineCount",
+      "input": -1,
+      "error": "RangeError"
+    },
+    {
+      "name": "負數：−0.0001",
+      "call": "baselineCount",
+      "input": -0.0001,
+      "error": "RangeError"
+    },
+    {
+      "name": "負數：−0.5",
+      "call": "baselineCount",
+      "input": -0.5,
+      "error": "RangeError"
+    }
+  ]
+}

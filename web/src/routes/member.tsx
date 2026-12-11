@@ -21,8 +21,10 @@ import { LoginPage } from "../pages/LoginPage";
 import { NoticePage } from "../pages/NoticePage";
 import { PaperPage } from "../pages/PaperPage";
 import { SearchPage } from "../pages/SearchPage";
+import { TrendPage } from "../pages/TrendPage";
 import { isPaperId } from "../pages/paper-format";
 import { validateSearchParams, type SearchParams } from "../pages/search-filters";
+import { validateTrendParams, type TrendSearch } from "../pages/trend-params";
 import type { ReadAs } from "../datasource/types";
 import { classificationFixesQuery, useSendClassificationFix } from "./classification-fix";
 import { useSendSummaryReport } from "./summary-report";
@@ -57,6 +59,8 @@ import {
 //   論文讀到就顯示整頁；顯示名稱沒讀到只有分類那一行顯示訊息條與「重試」（Codex 審查 3.8 中 3、中 6）。
 // - /library：我的文獻庫（Story 3.17）。「目前顯示幾篇」寫進網址（AD-21）；資料在頁面裡讀，任何一個 API 回 401
 //   時照登入過期處理。
+// - /trend：趨勢（Story 9.3、9.4）。看的狀態寫進網址（trend-params.ts）；計數方塊與顯示名稱在路由讀，頁面吃 props；
+//   任何一個 API 回 401 時照登入過期處理。示範站沒有這一頁（9.6 再接）。
 // - 找不到的網址由最外層顯示（routes/root.tsx），不用登入。
 
 const loginRoute = createRoute({
@@ -220,6 +224,74 @@ const coverageRoute = createRoute({
             if (query.isError || query.data?.kind === "memberChanged") void query.refetch({ cancelRefetch: false });
           }
           if (noSnapshot) void cube.refetch({ cancelRefetch: false });
+        }}
+      />
+    );
+  },
+});
+
+// 趨勢（Story 9.3、9.4）：計數方塊與顯示名稱（主題、期刊的名稱）。兩個都讀到才顯示；任一個讀不到是「沒有載入成功」
+// （按「重新整理」重讀沒讀到的，篩選列留著）；任一個回 401 照登入過期處理（同資料涵蓋範圍）。看的狀態寫進網址（trend-params.ts）；
+// 換狀態時換掉這一筆瀏覽紀錄（不多一筆），捲動位置不動（同找論文的篩選）。篇數連到找論文，帶期刊（全部時不帶）、那一年、主題。
+const trendRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/trend",
+  validateSearch: validateTrendParams,
+  component: function TrendRoute() {
+    const params = trendRoute.useSearch();
+    const navigate = trendRoute.useNavigate();
+    const queryClient = useQueryClient();
+    const href = useLocation({ select: (location) => location.href });
+    const cube = useQuery(cubeQuery);
+    const names = useQuery(displayNamesQuery);
+    const signedOut = cube.data?.kind === "signedOut" || names.data?.kind === "signedOut";
+    useEffect(() => {
+      if (!signedOut) return;
+      void (async () => {
+        await clearMemberQueries(queryClient);
+        await navigate({ to: "/login", search: { next: href, expired: true as const }, replace: true });
+      })();
+    }, [signedOut, queryClient, navigate, href]);
+    if (signedOut) return null;
+    const cubeData = cube.data?.kind === "found" ? cube.data.cube : null;
+    const namesData = names.data?.kind === "found" ? names.data.names : null;
+    const failed = cube.isError || names.isError;
+    // 快照還沒發佈（snapshot 是 null）：同資料涵蓋範圍，當成沒有載入成功。
+    const noSnapshot = cubeData !== null && cubeData.snapshot === null;
+    const ready = cubeData !== null && cubeData.snapshot !== null && namesData !== null;
+    return (
+      <TrendPage
+        state={failed || noSnapshot ? "error" : ready ? "ready" : "loading"}
+        snapshot={cubeData?.snapshot ?? null}
+        data={ready && cubeData.snapshot !== null ? { rows: cubeData.rows, params: cubeData.params, snapshot: cubeData.snapshot } : null}
+        names={namesData}
+        params={params}
+        onUpdate={(next: TrendSearch) => void navigate({ search: next, replace: true, resetScroll: false })}
+        link={(target, children, className) => (
+          <Link
+            to="/search"
+            search={{
+              journal: target.journals === null ? undefined : target.journals.join(","),
+              from: target.year,
+              to: target.year,
+              topic: target.topic ?? undefined,
+            }}
+            className={className}
+          >
+            {children}
+          </Link>
+        )}
+        stateLink={(next, children, className) => (
+          <Link to="/trend" search={next} replace resetScroll={false} data-trend-back className={className}>
+            {children}
+          </Link>
+        )}
+        // 「重新整理」重讀沒讀到的；兩個都讀到了還是「沒有載入成功」（快照還沒發佈，或計數壞掉、stats 丟 RangeError）時重讀計數方塊
+        // （審查 P1：按了一定有作用）。
+        onRetry={() => {
+          const failed = [cube, names].filter((query) => query.isError);
+          for (const query of failed) void query.refetch({ cancelRefetch: false });
+          if (failed.length === 0) void cube.refetch({ cancelRefetch: false });
         }}
       />
     );
@@ -793,7 +865,7 @@ function FollowMemberChange({ result }: { result: object }) {
   );
 }
 
-const appTree = appRoute.addChildren([indexRoute, noticeRoute, coverageRoute, searchRoute, libraryRoute, paperRoute]);
+const appTree = appRoute.addChildren([indexRoute, noticeRoute, coverageRoute, trendRoute, searchRoute, libraryRoute, paperRoute]);
 
 export const routeTree = import.meta.env.DEV
   ? rootRoute.addChildren([loginRoute, appTree, ...devRoutes()])
