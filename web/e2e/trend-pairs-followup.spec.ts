@@ -538,6 +538,61 @@ test("decision 8 D: where the table swipes, the reader scrolls away from the rig
   });
 });
 
+// 真的用滑鼠拖視窗時，每個畫面都是新的寬，不會等版面穩定（確認審查 D1）：程式自己捲到最右之後，捲動事件晚一個畫面才到，
+// 那時框已經又變窄，不能被當成讀者捲走。每次改 2～10px、中間不等，最後一次才等穩定。
+test("decision 8 D: resizing the window narrower fast, from 1440 to 1000 without waiting between sizes — the box ends at the right end with the current year whole", async ({ page }) => {
+  await openPairs(page, "pair=supply_chain,information_economics", { width: 1440, height: 900 });
+  await expandJournals(page);
+  expect(await settle(page, 1440)).toMatchObject({ overflow: false, currentWhole: true });
+  const steps = [2, 5, 10, 3, 7, 4, 9, 6, 8];
+  for (let width = 1440, at = 0; width > 1000; at += 1) {
+    width = Math.max(1000, width - steps[at % steps.length]!);
+    await page.setViewportSize({ width, height: 900 });
+  }
+  const end = await settle(page, 1000);
+  expect(end, `1000px after the fast resize (scrollLeft ${end.scrollLeft}, rest ${end.rest})`).toMatchObject({ overflow: true, currentWhole: true });
+  expect(end.rest).toBeLessThanOrEqual(1);
+});
+
+// 讀者只捲離最右一點點（2px）再改窄：位置不被搶回（確認審查 D3）。2 是「不在最右」最小的整數距離：停在最右的容許值是 ≤1
+// （縮放時 scrollLeft 可能有小數），容許值放寬到 2 以上這條就紅。1000 打開可以捲 123，拖到 900 一路都要滑。
+test("decision 8 D: the reader scrolls just 2px away from the right end, then drags the window narrower — the box stays where the reader put it", async ({ page }) => {
+  await openPairs(page, "pair=supply_chain,information_economics", { width: 1000, height: 900 });
+  await expandJournals(page);
+  const opened = await settle(page, 1000);
+  expect(opened).toMatchObject({ overflow: true, currentWhole: true });
+  expect(opened.rest).toBeLessThanOrEqual(1);
+  const box = page.locator("[data-trend-scroll]");
+  const put = await box.evaluate((element) => {
+    element.scrollLeft = element.scrollWidth - element.clientWidth - 2;
+    return element.scrollLeft;
+  });
+  expect(await settle(page, 1000)).toMatchObject({ scrollLeft: put, rest: 2 });
+  await drag(page, 1000, 900, -10, (width, now) => {
+    expect(now.overflow, `${width}px swipes`).toBe(true);
+    expect(now.scrollLeft, `${width}px: where the reader put it`).toBe(put);
+    expect(now.rest, `${width}px: not pulled back to the right end`).toBeGreaterThan(2);
+  });
+});
+
+// 手機照舊（確認審查 D2）：打開捲到最右（#235），之後改視窗大小不跟著留在最右（只有主題交集桌機跟）。
+for (const [name, open] of [
+  ["phone pair tab", "pair"],
+  ["phone topic trends zoomed", "topic"],
+] as const) {
+  test(`decision 8 D: on the phone the box opens at the right end and a narrower window leaves it where it was (${name})`, async ({ page }) => {
+    if (open === "pair") await openPairs(page, "by_journal=true&pair=supply_chain,information_economics", PHONE);
+    else await openTrend(page, "topic=ai_data_analytics&by_journal=true", PHONE);
+    const opened = await settle(page, PHONE.width);
+    expect(opened.overflow).toBe(true);
+    expect(opened.rest).toBeLessThanOrEqual(1);
+    await page.setViewportSize({ width: PHONE.width - 30, height: PHONE.height });
+    const now = await settle(page, PHONE.width - 30);
+    expect(now.scrollLeft, "where it was").toBe(opened.scrollLeft);
+    expect(now.rest, "not kept at the right end").toBeGreaterThan(1);
+  });
+}
+
 // 鍵盤聚焦時把連結捲出來（onCellFocus）只在主題交集桌機要滑的框：手機（主題交集與主題趨勢的展開各期刊）不掛（審查 T7）。
 // 量法：讓一個連結被期刊欄蓋一半，焦點用 preventScroll 放上去（瀏覽器自己不捲）、而且是鍵盤焦點（:focus-visible），
 // 框有沒有被程式捲動。桌機 1000 是對照組（一定會捲），手機兩種都不能捲。
