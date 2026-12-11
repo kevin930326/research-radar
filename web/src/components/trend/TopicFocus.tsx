@@ -397,7 +397,8 @@ export function Readout({
     // 算不出來（這個主題那一年 0 篇，topic_empty_year）寫那一句，不寫 0%；比例只用 formatPercent1，寫法同第二行的「占 0.7%」。
     const [left, right] = shares.sides.map((side, at) => {
       const topic: SentenceSlot = { text: spaced(pair.names[at] ?? side.key), link: null, className: null };
-      return side.share === null
+      // 看原因代碼（ADR-0011）：這個主題那一年 0 篇才寫「那一年沒有X的論文」；其他算不出來的寫「–」（shareText）。
+      return side.reason === "topic_empty_year"
         ? sentence(t("trend.readout.pairSideEmpty"), unit, { topic })
         : sentence(t("trend.readout.pairSide"), unit, { topic, share: { text: shareText(side.share), link: null, className: small } });
     });
@@ -646,6 +647,9 @@ function DetailTable({ view, subject }: { view: TrendView; subject: FocusSubject
  * 原始篇數一行篇數連結；那本期刊那一年有論文但這個主題 0 篇寫暗一階的「0」，那一年沒有論文寫「–」；
  * 有摘要不到一半的格子前面一個空心小圈（次要文字色）。手機（與主題交集的桌機，`swipe`）：期刊固定在左邊、年份欄固定寬、
  * 左右滑；手機一打開捲到最右邊，主題交集的桌機停在最左。
+ * 桌機的左右滑只在真的放不下時才有：「左右滑看其他年份」、捲軸、框本身可以用鍵盤聚焦（Tab 停一下、左右鍵捲；
+ * 名稱同表格）；放得下時都沒有（審查 Q3）。手機照 PR 1：一定有那一行字、不顯示捲軸、框不另外聚焦。
+ * 捲動留白左邊等於期刊欄寬：用 Tab 走到左邊的格子時，瀏覽器把它捲到期刊欄右邊，不會被固定的期刊欄蓋住（審查 Q4）。
  */
 function JournalsTable({
   view,
@@ -678,6 +682,19 @@ function JournalsTable({
     );
   }, [data.rows, data.params, data.asOf, picked, topics]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  // 左右滑的框放不下表格（要滑才看得到全部）：框或表格的寬度變了就重量。
+  const [overflow, setOverflow] = useState(false);
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (element === null) return undefined;
+    const measure = () => setOverflow(element.scrollWidth > element.clientWidth);
+    measure();
+    if (typeof ResizeObserver === "undefined") return undefined;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    if (element.firstElementChild !== null) observer.observe(element.firstElementChild);
+    return () => observer.disconnect();
+  }, [swipe, key]);
   // 手機一打開（換主題或組合、換成左右滑的版面）時捲到最右邊；之後重畫（例如讀數換年份）不動（審查 P6）。
   // 主題交集的桌機停在最左（設計稿桌機沒有捲動；捲到最右時固定的期刊欄蓋住捲出去的格子。fix5 決定選項二）。
   useLayoutEffect(() => {
@@ -697,6 +714,19 @@ function JournalsTable({
         : `160px ${years.length > 1 ? `repeat(${years.length - 1}, minmax(0, 1fr)) ` : ""}minmax(0, 1.2fr)`,
   };
   const gap = swipe ? "" : "gap-x-[8px]";
+  // 桌機的框真的要滑時才能聚焦（Tab 停一下、左右鍵捲；axe scrollable-region-focusable、WCAG 2.1.1）。
+  const focusable = swipe && !phone && overflow;
+  // 框本身聚焦時左右鍵一次捲一個年份欄（58）、Home／End 捲到頭尾：WebKit 不會用方向鍵捲聚焦的框（fix6 實測），自己捲，
+  // 三種引擎一樣。焦點在框裡的連結上、或按著修飾鍵時不處理。
+  const onScrollKey = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.target !== event.currentTarget || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    const element = event.currentTarget;
+    const left =
+      event.key === "ArrowRight" ? element.scrollLeft + 58 : event.key === "ArrowLeft" ? element.scrollLeft - 58 : event.key === "Home" ? 0 : event.key === "End" ? element.scrollWidth : null;
+    if (left === null) return;
+    event.preventDefault();
+    element.scrollLeft = left;
+  };
   const stick = swipe ? "sticky left-[0px] z-[2] self-stretch border-r border-hairline bg-background" : "";
   const pad = swipe ? "pr-[8px]" : "";
   const name = (key: string) => view.allJournals.find((journal) => journal.key === key)?.name ?? key;
@@ -751,14 +781,17 @@ function JournalsTable({
       </div>
       {swipe ? (
         <>
-          <p className="mb-[8px] text-s12 leading-160 text-text-tertiary">{t("trend.table.swipe")}</p>
-          {/* 桌機（主題交集）：firefox 會把能捲動的框放進 Tab 順序，夾在「展開各期刊」和第一個篇數連結中間；裡面的連結本來就能
-              用 Tab 走到、走到時框會自己捲過去，所以框本身不進 Tab 順序。手機照 PR 1 不動。 */}
+          {phone || overflow ? <p className="mb-[8px] text-s12 leading-160 text-text-tertiary">{t("trend.table.swipe")}</p> : null}
+          {/* 桌機要滑時：框可以聚焦（名稱同表格：標題與「展開各期刊」）、顯示捲軸。手機照 PR 1（捲軸藏起來、框不另外聚焦）。
+              捲動留白左邊 108 是期刊欄寬（gridTemplateColumns 的第一欄）。 */}
           <div
             ref={scrollRef}
             data-trend-scroll
-            tabIndex={phone ? undefined : -1}
-            className="overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            tabIndex={focusable ? 0 : undefined}
+            role={focusable ? "region" : undefined}
+            aria-labelledby={focusable ? labelledBy : undefined}
+            onKeyDown={focusable ? onScrollKey : undefined}
+            className={`overflow-x-auto scroll-pl-[108px] ${phone ? "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : ""}`}
           >
             {table}
           </div>
