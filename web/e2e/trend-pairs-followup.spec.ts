@@ -6,11 +6,11 @@
 // 預期的數字一律在測試裡呼叫 web/src/stats/ 的函式對同一份資料（fixtures/trend-cube.json）算，不寫死。
 // 可點範圍的兩個量法照 trend-pairs.spec.ts（同一份寫法；e2e 檔之間不互相 import 測試檔）。
 // ESLint 不准 e2e 字串裡有中文，所以測試標題寫英文。WebKit 預設 Tab 不走連結，用 Alt+Tab（tabKey）。
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 
 import { pairRanking } from "../src/stats/trend.ts";
 import { expect, test } from "./fixtures.ts";
-import { ALL_JOURNALS, DESKTOP, FOCUS, MEMBER, TREND_CUBE_FIXTURE, TREND_URL, expectedModel, journalName, searchOf, tabKey, tabNext, tr } from "./trend-helpers.ts";
+import { ALL_JOURNALS, DESKTOP, FOCUS, MEMBER, PHONE, TREND_CUBE_FIXTURE, TREND_URL, expectedModel, journalName, openTrend, searchOf, tabKey, tabNext, topicName, tr } from "./trend-helpers.ts";
 
 type Keys = [string, string];
 
@@ -24,9 +24,14 @@ function ranking(journals: readonly string[]): Keys[] {
 }
 
 const ALL = ranking(ALL_JOURNALS);
-/** 拿掉一本期刊之後，全部期刊的第二名變成第一名（換期刊的情境；資料換了找不到時測試直接失敗）。 */
-const DROP = ALL_JOURNALS.find((key) => pairKey(ranking(ALL_JOURNALS.filter((other) => other !== key))[0]!) === pairKey(ALL[1]!))!;
+/** 拿掉一本期刊之後，全部期刊的第二名變成第一名（換期刊的情境）。 */
+const FOUND_DROP = ALL_JOURNALS.find((key) => pairKey(ranking(ALL_JOURNALS.filter((other) => other !== key))[0]!) === pairKey(ALL[1]!));
+const DROP = FOUND_DROP ?? "";
 const AFTER_DROP = ranking(ALL_JOURNALS.filter((key) => key !== DROP));
+/** 每一條用到 DROP 的測試先確認資料裡找得到（資料換了找不到時，訊息寫明原因；審查 T14）。 */
+function dropFound(): void {
+  expect(FOUND_DROP, "a journal whose removal makes the second pair the first one (trend-cube.json)").toBeDefined();
+}
 
 async function pairReady(page: Page): Promise<void> {
   await expect(page.locator("[data-page='trend']")).toHaveAttribute("data-state", "ready");
@@ -68,7 +73,7 @@ async function allJournals(page: Page): Promise<void> {
 // ── 決定 9 B：讀者點過的組合留在網址 ─────────────────────────────
 
 test("decision 9 B: the second pair, picked, stays picked through a journal filter where it is the first one, and back on all journals", async ({ page }) => {
-  expect(DROP, "a journal whose removal makes the second pair the first one").toBeDefined();
+  dropFound();
   await openPairs(page);
   await rowOf(page, ALL[1]!).locator("button").click();
   await expect.poll(() => searchOf(page).get("pair")).toBe(pairKey(ALL[1]!));
@@ -77,7 +82,7 @@ test("decision 9 B: the second pair, picked, stays picked through a journal filt
   // 這一份的第一名就是它：清單第一列是它、選中的是它、網址照樣寫著。
   await expect(page.locator("[data-trend-pair-rows] [data-pair]").first()).toHaveAttribute("data-pair", pairKey(ALL[1]!));
   await expect(shown(page, ALL[1]!)).toBeVisible();
-  expect(searchOf(page).get("pair")).toBe(pairKey(ALL[1]!));
+  await expect.poll(() => searchOf(page).get("pair")).toBe(pairKey(ALL[1]!));
   await allJournals(page);
   await expect(shown(page, ALL[1]!)).toBeVisible();
   await expect(rowOf(page, ALL[1]!).locator("button")).toHaveAttribute("aria-pressed", "true");
@@ -85,14 +90,17 @@ test("decision 9 B: the second pair, picked, stays picked through a journal filt
 });
 
 test("decision 9 B: the first pair, clicked, is written and stays through a journal filter whose first one is another pair; share, table and by journal keep it too", async ({ page }) => {
+  dropFound();
   await openPairs(page);
   await rowOf(page, ALL[0]!).locator("button").click();
   await expect.poll(() => searchOf(page).get("pair")).toBe(pairKey(ALL[0]!));
   await toggleJournal(page, DROP);
   expect(pairKey(AFTER_DROP[0]!)).not.toBe(pairKey(ALL[0]!));
+  // 網址整理（canonicalTrendParams）在換期刊之後才跑：等期刊寫進網址、再看組合還在（審查 T12）。
+  await expect.poll(() => searchOf(page).get("journal")).toBe(ALL_JOURNALS.filter((key) => key !== DROP).join(","));
   await expect(shown(page, ALL[0]!)).toBeVisible();
   await expect(rowOf(page, ALL[0]!).locator("button")).toHaveAttribute("aria-pressed", "true");
-  expect(searchOf(page).get("pair")).toBe(pairKey(ALL[0]!));
+  await expect.poll(() => searchOf(page).get("pair")).toBe(pairKey(ALL[0]!));
   await page.getByRole("button", { name: tr("mode.share"), exact: true }).click();
   await page.getByRole("button", { name: tr("view.table"), exact: true }).click();
   await page.getByRole("button", { name: tr("journals.expand") }).click();
@@ -104,6 +112,7 @@ test("decision 9 B: the first pair, clicked, is written and stays through a jour
 });
 
 test("decision 9 B: no pair in the url picks the list's first one and writes nothing, on all journals and after a journal filter (never clicked)", async ({ page }) => {
+  dropFound();
   await openPairs(page);
   await expect(shown(page, ALL[0]!)).toBeVisible();
   await expect(rowOf(page, ALL[0]!).locator("button")).toHaveAttribute("aria-pressed", "true");
@@ -130,6 +139,7 @@ test("decision 9 B: a pair the page does not know is cleaned away, the first one
 });
 
 test("decision 9 B: after picking the first pair and filtering journals, a reload and a count link then the browser's back show the same view and url", async ({ page }) => {
+  dropFound();
   await openPairs(page);
   await rowOf(page, ALL[0]!).locator("button").click();
   await toggleJournal(page, DROP);
@@ -147,6 +157,24 @@ test("decision 9 B: after picking the first pair and filtering journals, a reloa
   await expect(shown(page, ALL[0]!)).toBeVisible();
   await expect(rowOf(page, ALL[0]!).locator("button")).toHaveAttribute("aria-pressed", "true");
   expect(Object.fromEntries(searchOf(page))).toEqual(wanted);
+});
+
+test("decision 9 B on the phone: the first pair picked from the full-width list button is written, and stays through a journal filter whose first one is another pair", async ({ page }) => {
+  dropFound();
+  await openPairs(page, "", PHONE);
+  const toggle = page.locator("[data-trend-pair-toggle]");
+  await toggle.click();
+  const list = page.locator(`[id='${await toggle.getAttribute("aria-controls")}']`);
+  await expect(list.locator("[data-pair]")).toHaveCount(15);
+  await list.locator(`[data-pair='${pairKey(ALL[0]!)}'] button`).click();
+  await expect(list).toHaveCount(0);
+  await expect.poll(() => searchOf(page).get("pair")).toBe(pairKey(ALL[0]!));
+  await toggleJournal(page, DROP);
+  expect(pairKey(AFTER_DROP[0]!)).not.toBe(pairKey(ALL[0]!));
+  await expect.poll(() => searchOf(page).get("journal")).toBe(ALL_JOURNALS.filter((key) => key !== DROP).join(","));
+  await expect(shown(page, ALL[0]!)).toBeVisible();
+  await expect(toggle).toHaveText(tr("pairs.plain", { a: topicName(ALL[0]![0]), b: topicName(ALL[0]![1]) }));
+  await expect.poll(() => Object.fromEntries(searchOf(page))).toEqual({ tab: "pair", journal: ALL_JOURNALS.filter((key) => key !== DROP).join(","), pair: pairKey(ALL[0]!) });
 });
 
 // ── 決定 8 D：展開各期刊的年份欄縮窄、放不下時打開捲到最右 ──────────────────
@@ -241,37 +269,129 @@ async function layout(page: Page): Promise<Layout> {
 
 const hint = (page: Page) => page.locator("[data-trend-journals]").getByText(tr("table.swipe"), { exact: true });
 
+/** 按「展開各期刊」打開（讀者的做法；網址直開見 trend-pairs.spec.ts 的 Q3、Q4。審查 T10）。 */
+async function expandJournals(page: Page): Promise<void> {
+  const button = page.getByRole("button", { name: tr("journals.expand") });
+  await expect(button).toHaveAttribute("aria-expanded", "false");
+  await button.click();
+  await expect(button).toHaveAttribute("aria-expanded", "true");
+  await expect(page.locator("[data-trend-table='journals']")).toBeVisible();
+  await expect.poll(() => searchOf(page).get("by_journal")).toBe("true");
+}
+
+interface Ring {
+  /** 焦點框外框（連結的盒子往外 outline-width＋outline-offset）的左右緣。 */
+  left: number;
+  right: number;
+  /** 那一列的期刊欄右緣；期刊欄是固定的（sticky，畫在格子上面）時才會蓋住焦點框。 */
+  stuck: number;
+  covering: boolean;
+  frameLeft: number;
+  frameRight: number;
+  focused: boolean;
+  visible: boolean;
+}
+
+/** 篇數連結的焦點框外框，和會蓋住它、切掉它的東西（固定的期刊欄、框的左右緣）。 */
+async function ringOf(link: Locator): Promise<Ring> {
+  return link.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    const out = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+    const header = element.closest("[role=row]")!.querySelector("[role=rowheader]")!;
+    const frame = element.closest("[data-trend-scroll]")!.getBoundingClientRect();
+    return {
+      left: rect.left - out,
+      right: rect.right + out,
+      stuck: header.getBoundingClientRect().right,
+      covering: getComputedStyle(header).position === "sticky",
+      frameLeft: frame.left,
+      frameRight: frame.right,
+      focused: element === document.activeElement,
+      visible: element.matches(":focus-visible"),
+    };
+  });
+}
+
+/** 焦點框整個看得到：沒被固定的期刊欄蓋住、沒被框的左右緣切掉（ADR-0037；審查 T1）。 */
+function expectWholeRing(ring: Ring, what: string): void {
+  expect(ring.focused && ring.visible, `${what}: focused with the keyboard`).toBe(true);
+  const detail = `${what}: ring ${ring.left.toFixed(1)}–${ring.right.toFixed(1)}, journal column right ${ring.stuck.toFixed(1)} (${ring.covering ? "sticky" : "not sticky"}), box ${ring.frameLeft.toFixed(1)}–${ring.frameRight.toFixed(1)}`;
+  if (ring.covering) expect(ring.left, detail).toBeGreaterThanOrEqual(ring.stuck - 0.5);
+  expect(ring.left, detail).toBeGreaterThanOrEqual(ring.frameLeft - 0.5);
+  expect(ring.right, detail).toBeLessThanOrEqual(ring.frameRight + 0.5);
+}
+
+/** 焦點先放在前一個連結（第一個連結時是框本身；不捲動），再按一次 Tab 走到第 `at` 個連結。 */
+async function tabInto(page: Page, browserName: string, links: Locator, at: number): Promise<void> {
+  const before = at > 0 ? links.nth(at - 1) : page.locator("[data-trend-scroll]");
+  await before.evaluate((element: HTMLElement) => element.focus({ preventScroll: true }));
+  await page.keyboard.press(tabKey(browserName));
+  await expect(links.nth(at)).toBeFocused();
+}
+
+/** 每個篇數連結的位置（框的捲動位置不動）：被固定的期刊欄蓋住多少、在不在框的右緣外面、在第幾年那一欄。 */
+async function linkSpots(links: Locator): Promise<{ index: number; column: number; under: "whole" | "half" | null; pastRight: boolean }[]> {
+  return links.evaluateAll((all) =>
+    all.map((link, index) => {
+      const row = link.closest("[role=row]")!;
+      const rect = link.getBoundingClientRect();
+      const stuck = row.querySelector("[role=rowheader]")!.getBoundingClientRect();
+      const frame = link.closest("[data-trend-scroll]")!.getBoundingClientRect();
+      const under = rect.right <= stuck.right + 0.5 ? "whole" : rect.left < stuck.right - 0.5 ? "half" : null;
+      return { index, column: [...row.querySelectorAll("[role=cell]")].indexOf(link.closest("[role=cell]")!), under, pastRight: rect.right > frame.right + 0.5 };
+    }),
+  );
+}
+
 for (const [name, query] of [
-  ["raw counts", "by_journal=true"],
-  ["share", "mode=share&by_journal=true"],
+  ["raw counts", ""],
+  ["share", "mode=share"],
 ] as const) {
-  for (const width of [1280, 1440]) {
-    test(`decision 8 D: at ${width}px the pair tab's by-journal table fits (${name}) — no swipe hint, no scrollbar, the box takes no focus, all 11 year columns inside, the current year whole; 44×44, no overlap`, async ({ page }) => {
-      await openPairs(page, query, { width, height: 900 });
+  // 放得下：1118（右欄 702，放得下的最窄一段的起點）、1278（1232 以上放得下的最窄）、1280、1440（審查 T14）。
+  for (const width of [1118, 1278, 1280, 1440]) {
+    test(`decision 8 D: at ${width}px the pair tab's by-journal table fits (${name}) — no swipe hint, no scrollbar, the box takes no focus, all 11 year columns inside, the current year whole; Tab goes straight to the count links and every focus ring is whole; 44×44, no overlap`, async ({ page, browserName }) => {
+      await openPairs(page, `${query}&pair=supply_chain,information_economics`, { width, height: 900 });
+      await expandJournals(page);
       const found = await layout(page);
       expect(found).toMatchObject({ overflow: false, scrollLeft: 0, tabindex: null, role: null, currentWhole: true });
       expect(found.years).toBe(expectedModel(TREND_CUBE_FIXTURE).years.years.length);
       expect(found.yearsInside).toBe(found.years);
+      // 捲軸只在真的有東西可捲時出現（overflow-x: auto，不是 scroll）。
+      expect(await page.locator("[data-trend-scroll]").evaluate((box) => getComputedStyle(box).overflowX)).toBe("auto");
       await expect(hint(page)).toHaveCount(0);
+      const links = page.locator("[data-trend-table='journals'] a");
+      expect(await links.count(), "count links to measure").toBeGreaterThan(0);
       expect(await smallTargets(page)).toEqual([]);
       expect(await overlappingTargets(page)).toEqual([]);
+      // 框不在 Tab 順序裡：「展開各期刊」的下一個就是第一個篇數連結；一路走過每個連結，焦點框都整個看得到
+      // （最早那一年的焦點框伸進期刊欄的右內距，期刊欄不固定、不蓋住它；審查 T1）。
+      const spots = await linkSpots(links);
+      expect(spots.some((spot) => spot.column === 0), "a count link in the first year").toBe(true);
+      await page.getByRole("button", { name: tr("journals.expand") }).focus();
+      for (let at = 0; at < spots.length; at += 1) {
+        await tabNext(page, browserName, links.nth(at), `count link ${at}`);
+        expectWholeRing(await ringOf(links.nth(at)), `count link ${at} (year column ${spots[at]!.column})`);
+      }
     });
   }
-  // 放不下：1232（右欄最窄 656）、1277（放不下的最寬，右欄 701）、1000（900～1117 之間）。
-  for (const width of [1232, 1277, 1000]) {
-    test(`decision 8 D: at ${width}px the pair tab's by-journal table swipes (${name}) — the hint, a focusable box opened at the right end with the current year whole; covered cells cannot be clicked and Tab brings them out from under the journal column; the keyboard scrolls; 44×44, no overlap`, async ({ page, browserName }) => {
+  // 放不下：1000（900～1117 之間、捲得最遠）、1117（放不下的最寬，多 1px）、1232（右欄最窄 656）、1277（放不下的最寬，多 1px）。
+  for (const width of [1000, 1117, 1232, 1277]) {
+    test(`decision 8 D: at ${width}px the pair tab's by-journal table swipes (${name}) — the hint, a focusable box opened at the right end with the current year whole; covered cells cannot be clicked; Tab brings covered and cut links out with the whole focus ring; the keyboard scrolls; 44×44, no overlap`, async ({ page, browserName }) => {
       // 這個組合在 trend-cube.json 有一列的連結在第一年（同 trend-pairs.spec.ts 的 Q4）：打開捲到最右時有連結在期刊欄下面。
       await openPairs(page, `${query}&pair=supply_chain,information_economics`, { width, height: 900 });
+      await expandJournals(page);
       const found = await layout(page);
       expect(found).toMatchObject({ overflow: true, tabindex: "0", role: "region", currentWhole: true });
       expect(found.scrollLeft).toBeGreaterThan(0);
       expect(found.rest).toBeLessThanOrEqual(1);
       await expect(hint(page)).toBeVisible();
+      const links = page.locator("[data-trend-table='journals'] a");
+      expect(await links.count(), "count links to measure").toBeGreaterThan(0);
       expect(await smallTargets(page)).toEqual([]);
       expect(await overlappingTargets(page)).toEqual([]);
-      // 被固定的期刊欄蓋住（左緣在期刊欄右緣左邊）的篇數連結：被蓋住的那一段裡的一點，點到的是期刊欄、不是連結（點不到）。
+      // 被固定的期刊欄蓋住（左緣在期刊欄右緣左邊）的篇數連結：連結和期刊欄重疊那一段的正中間，點到的是期刊欄、不是連結。
       // 先把那一列捲到視窗中間（elementFromPoint 只看得到視窗裡的；只捲頁面，不動左右滑的框）。
-      const links = page.locator("[data-trend-table='journals'] a");
       const covered = await links.evaluateAll((all) =>
         all.flatMap((link, index) => {
           const header = link.closest("[role=row]")!.querySelector("[role=rowheader]")!;
@@ -280,26 +400,45 @@ for (const [name, query] of [
           window.scrollBy(0, first.top + first.height / 2 - window.innerHeight / 2);
           const rect = link.getBoundingClientRect();
           const stuck = header.getBoundingClientRect();
-          const x = Math.min(Math.max(rect.left + rect.width / 2, stuck.left + 1), stuck.right - 1);
-          const hit = document.elementFromPoint(x, rect.top + rect.height / 2);
+          const from = Math.max(rect.left, stuck.left);
+          const to = Math.min(rect.right, stuck.right);
+          if (to - from < 1) return [{ index, hit: `no overlap with the journal column (${from.toFixed(1)}–${to.toFixed(1)})` }];
+          const hit = document.elementFromPoint((from + to) / 2, rect.top + rect.height / 2);
           return [{ index, hit: hit === null ? "nothing" : link.contains(hit) ? "link" : header.contains(hit) ? "journal column" : hit.tagName }];
         }),
       );
-      // 1277 只多 1px（捲 1px，沒有連結被蓋住）；其他兩個寬度一定有。
-      if (width !== 1277) expect(covered.length, "some count links start under the sticky journal column").toBeGreaterThan(0);
+      // 1117、1277 只多 1px（捲幾 px，沒有連結被蓋住）；1000、1232 一定有。
+      const deep = width === 1000 || width === 1232;
+      if (deep) expect(covered.length, "some count links start under the sticky journal column").toBeGreaterThan(0);
       expect(covered.filter((entry) => entry.hit !== "journal column")).toEqual([]);
-      if (covered.length > 0) {
-        // 焦點從前一個連結（不捲動）用 Tab 走到第一個被蓋住的：捲到期刊欄右邊。
-        const at = covered[0]!.index;
-        if (at > 0) await links.nth(at - 1).evaluate((link: HTMLElement) => link.focus({ preventScroll: true }));
-        else await page.locator("[data-trend-scroll]").evaluate((box: HTMLElement) => box.focus({ preventScroll: true }));
-        await page.keyboard.press(tabKey(browserName));
-        await expect(links.nth(at)).toBeFocused();
-        const link = (await links.nth(at).boundingBox())!;
-        const sticky = (await links.nth(at).locator("xpath=ancestor::*[@role='row'][1]").locator("[role=rowheader]").boundingBox())!;
-        expect(link.x, `link ${link.x} vs journal column right ${sticky.x + sticky.width}`).toBeGreaterThanOrEqual(sticky.x + sticky.width - 0.5);
+      const spots = await linkSpots(links);
+      if (deep) {
+        // 整個被蓋住、在第一年那一欄的連結：Tab 走到它，捲到最左附近，焦點框整個在期刊欄右邊（第一個年份欄多留的空間）。
+        const first = spots.find((spot) => spot.under === "whole" && spot.column === 0);
+        expect(first, "a count link in the first year, wholly under the journal column").toBeDefined();
+        await tabInto(page, browserName, links, first!.index);
+        expectWholeRing(await ringOf(links.nth(first!.index)), "first-year link under the journal column");
       }
-      // 鍵盤：「展開各期刊」之後 Tab 停在框上，左鍵往左、End 回到最右。
+      if (width === 1000) {
+        // 被蓋一半的連結（瀏覽器自己看會當成「看得到」、不捲）：Tab 走到它，焦點框整個在期刊欄右邊（審查 T1、T8）。
+        const box = page.locator("[data-trend-scroll]");
+        await box.evaluate((element) => {
+          element.scrollLeft = element.scrollWidth;
+        });
+        const half = (await linkSpots(links)).find((spot) => spot.under === "half");
+        expect(half, "a count link half under the journal column").toBeDefined();
+        await tabInto(page, browserName, links, half!.index);
+        expectWholeRing(await ringOf(links.nth(half!.index)), "link half under the journal column");
+        // 右緣：捲到最左，從左往右 Tab 走到第一個在框右緣外面的連結，焦點框整個在框的右緣左邊。
+        await box.evaluate((element) => {
+          element.scrollLeft = 0;
+        });
+        const past = (await linkSpots(links)).find((spot) => spot.pastRight);
+        expect(past, "a count link past the box's right edge").toBeDefined();
+        await tabInto(page, browserName, links, past!.index);
+        expectWholeRing(await ringOf(links.nth(past!.index)), "link past the right edge");
+      }
+      // 鍵盤：「展開各期刊」之後 Tab 停在框上，左鍵往左、End 回到最右（每一步都有實際移動）。
       const box = page.locator("[data-trend-scroll]");
       await box.evaluate((element) => {
         element.scrollLeft = element.scrollWidth;
@@ -309,8 +448,72 @@ for (const [name, query] of [
       const before = await box.evaluate((element) => element.scrollLeft);
       await page.keyboard.press("ArrowLeft");
       await expect.poll(() => box.evaluate((element) => element.scrollLeft)).toBeLessThan(before);
+      const moved = await box.evaluate((element) => element.scrollLeft);
       await page.keyboard.press("End");
+      await expect.poll(() => box.evaluate((element) => element.scrollLeft)).toBeGreaterThan(moved);
       await expect.poll(() => box.evaluate((element) => element.scrollWidth - element.clientWidth - element.scrollLeft)).toBeLessThanOrEqual(1);
     });
   }
+}
+
+test("decision 8 D: opened where the table fits, then the window made narrower so it does not — the box scrolls to the right end once (the current year whole); a later resize after the reader scrolled leaves it where the reader put it", async ({ page }) => {
+  await openPairs(page, "pair=supply_chain,information_economics", { width: 1440, height: 900 });
+  await expandJournals(page);
+  expect(await layout(page)).toMatchObject({ overflow: false, scrollLeft: 0 });
+  await page.setViewportSize({ width: 1240, height: 900 });
+  await expect.poll(async () => (await layout(page)).overflow).toBe(true);
+  await expect.poll(async () => (await layout(page)).rest).toBeLessThanOrEqual(1);
+  expect(await layout(page)).toMatchObject({ tabindex: "0", currentWhole: true });
+  await expect(hint(page)).toBeVisible();
+  // 讀者往左捲到最左，視窗再改：照讀者放的位置，不搶回最右。
+  const box = page.locator("[data-trend-scroll]");
+  await box.evaluate((element) => {
+    element.scrollLeft = 0;
+  });
+  await page.setViewportSize({ width: 1000, height: 900 });
+  await expect.poll(() => box.evaluate((element) => element.clientWidth)).toBeLessThan(664);
+  expect(await box.evaluate((element) => element.scrollLeft)).toBe(0);
+});
+
+// 鍵盤聚焦時把連結捲出來（onCellFocus）只在主題交集桌機要滑的框：手機（主題交集與主題趨勢的展開各期刊）不掛（審查 T7）。
+// 量法：讓一個連結被期刊欄蓋一半，焦點用 preventScroll 放上去（瀏覽器自己不捲）、而且是鍵盤焦點（:focus-visible），
+// 框有沒有被程式捲動。桌機 1000 是對照組（一定會捲），手機兩種都不能捲。
+for (const [name, open, size, moves] of [
+  ["desktop pair tab 1000px (control)", "pair", { width: 1000, height: 900 }, true],
+  ["phone pair tab", "pair", PHONE, false],
+  ["phone topic trends zoomed", "topic", PHONE, false],
+] as const) {
+  test(`decision 8 D: keyboard focus on a half-covered count link scrolls the box only on the desktop pair tab (${name})`, async ({ page, browserName }) => {
+    if (open === "pair") await openPairs(page, "by_journal=true&pair=supply_chain,information_economics", size);
+    else await openTrend(page, "topic=ai_data_analytics&by_journal=true", size);
+    const links = page.locator("[data-trend-table='journals'] a");
+    // 捲得到「左緣在期刊欄右緣左邊 20px」的連結（不是第一個，前面要有一個連結放焦點）。
+    const at = await links.evaluateAll((all) =>
+      all.findIndex((link, index) => {
+        const scroller = link.closest<HTMLElement>("[data-trend-scroll]")!;
+        const stuck = link.closest("[role=row]")!.querySelector("[role=rowheader]")!.getBoundingClientRect().right;
+        const wanted = scroller.scrollLeft + link.getBoundingClientRect().left - (stuck - 20);
+        return index > 0 && wanted >= 1 && wanted <= scroller.scrollWidth - scroller.clientWidth - 1;
+      }),
+    );
+    expect(at, "a count link that can be scrolled half under the journal column").toBeGreaterThan(0);
+    // 先用鍵盤（Tab）把焦點放到前一個連結，之後程式移焦點也算鍵盤焦點。
+    await links.nth(at).evaluate((link: HTMLElement) => link.focus({ preventScroll: true }));
+    await page.keyboard.press(tabKey(browserName, true));
+    await expect(links.nth(at - 1)).toBeFocused();
+    const target = links.nth(at);
+    const before = await target.evaluate((link) => {
+      const scroller = link.closest<HTMLElement>("[data-trend-scroll]")!;
+      const stuck = link.closest("[role=row]")!.querySelector("[role=rowheader]")!.getBoundingClientRect().right;
+      scroller.scrollLeft += link.getBoundingClientRect().left - (stuck - 20);
+      const rect = link.getBoundingClientRect();
+      return { left: scroller.scrollLeft, half: rect.left < stuck - 0.5 && rect.right > stuck + 0.5 };
+    });
+    expect(before.half, "the link is half under the journal column").toBe(true);
+    await target.evaluate((link: HTMLElement) => link.focus({ preventScroll: true }));
+    expect(await target.evaluate((link) => link === document.activeElement && link.matches(":focus-visible")), "keyboard focus on the link").toBe(true);
+    const after = await page.locator("[data-trend-scroll]").evaluate((box) => box.scrollLeft);
+    if (moves) expect(after).toBeLessThan(before.left);
+    else expect(after).toBe(before.left);
+  });
 }
