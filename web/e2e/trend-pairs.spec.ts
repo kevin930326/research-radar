@@ -1407,24 +1407,31 @@ test("Q3 by journal on the desktop pair tab: the swipe hint, a scrollbar and a f
     expect(await scrollBox(page), `${size.width}px`).toMatchObject({ overflow: false, tabindex: null, role: null });
     await expect(hint(), `${size.width}px`).toHaveCount(0);
   }
-  // 1240 寬右欄 664，放不下：打開捲到最右（看得到當年度）。
-  await openPairs(page, "by_journal=true", { width: 1240, height: 900 });
+  // 1000 寬右欄 584，放不下：打開捲到最右（看得到當年度）。可以捲的距離超過兩個年份欄，鍵盤每一步都有實際移動（審查 T8）。
+  await openPairs(page, "by_journal=true", { width: 1000, height: 900 });
   const box = page.locator("[data-trend-scroll]");
   const rest = () => box.evaluate((element) => element.scrollWidth - element.clientWidth - element.scrollLeft);
+  const left = () => box.evaluate((element) => element.scrollLeft);
   const found = await scrollBox(page);
   expect(found).toMatchObject({ overflow: true, tabindex: "0", role: "region" });
   expect(found.scrollbar).toBe(found.page);
   await expect(hint()).toBeVisible();
   await expect(box).toHaveAccessibleName(new RegExp(tr("journals.expand")));
   expect(await box.getAttribute("aria-labelledby")).toBe(await page.locator("[data-trend-table='journals']").getAttribute("aria-labelledby"));
-  // 鍵盤：「展開各期刊」之後 Tab 停在框上（還在最右），左鍵往左捲、Home 回到最左、End 再到最右。
+  // 鍵盤：「展開各期刊」之後 Tab 停在框上（還在最右），左鍵往左捲（還沒到最左）、Home 回到最左、右鍵往右捲（還沒到最右）、
+  // End 再到最右。
   await page.getByRole("button", { name: tr("journals.expand") }).focus();
   await tabNext(page, browserName, box, "scroll box");
   expect(await rest()).toBeLessThanOrEqual(1);
+  const end = await left();
   await page.keyboard.press("ArrowLeft");
   await expect.poll(rest).toBeGreaterThan(1);
+  expect(await left()).toBeGreaterThan(0);
   await page.keyboard.press("Home");
-  await expect.poll(() => box.evaluate((element) => element.scrollLeft)).toBe(0);
+  await expect.poll(left).toBe(0);
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(left).toBeGreaterThan(0);
+  expect(await left()).toBeLessThan(end - 1);
   await page.keyboard.press("End");
   await expect.poll(rest).toBeLessThanOrEqual(1);
   await expect(box).toBeFocused();
