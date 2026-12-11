@@ -1484,7 +1484,7 @@ test("Q7 phone list: aria-controls only while open (pointing at the list); Esc c
   expect(searchOf(page).has("pair")).toBe(false);
 });
 
-test("Q8 list head and count links start no earlier than the tracking start year (pairRanking's first year can be earlier)", async ({ page, apiMock }) => {
+test("Q8 count links start no earlier than the tracking start year, while the list head keeps pairRanking's years (pairRanking's first year can be earlier)", async ({ page, apiMock }) => {
   const start = 2025;
   const body = {
     ...TREND_CUBE_FIXTURE,
@@ -1497,7 +1497,7 @@ test("Q8 list head and count links start no earlier than the tracking start year
   expect(view.ranking.years[0]).toBeLessThan(start);
   const to = view.ranking.years.at(-1)!;
   await openPairs(page);
-  await expect(page.locator("[data-trend-pair-rows] > div").first()).toHaveText(`${tr("pairs.head")}${tr("pairs.years", { from: start, to })}`);
+  await expect(page.locator("[data-trend-pair-rows] > div").first()).toHaveText(`${tr("pairs.head")}${tr("pairs.years", { from: view.ranking.years[0]!, to })}`);
   const entry = view.ranking.entries[0]!;
   expect(entry.count).toBeGreaterThan(0);
   await expectPairLanding(page, rowOf(page, entry.keys).locator("a"), { journal: null, from: start, to, topic: pairKey(entry.keys) }, "list from the tracking start");

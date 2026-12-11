@@ -154,11 +154,12 @@ function PairList({
 }) {
   const { t } = useTranslation("trend");
   const { years, entries } = pairs.ranking;
-  // 起始年：pairRanking 的第一年與年份軸的第一年（追蹤起始年）較大的那個（篇數只算追蹤之後的年份）。算不出來時是 null：
+  // 表頭照 pairRanking 的三年寫（EXPERIENCE：年份和成長排序同一組）。篇數連結的起始年取 pairRanking 第一年與年份軸第一年
+  // （追蹤起始年）較大的那個：pairRanking 的篇數只算追蹤之後的年份，連過去的清單篇數才相等（審查 Q8）。算不出來時是 null：
   // 表頭寫「–」、篇數不畫連結。
   const axisFirst = view.model.years.years[0];
-  const first = years[0];
-  const from = first === undefined || axisFirst === undefined ? null : Math.max(first, axisFirst);
+  const first = years[0] ?? null;
+  const from = first === null || axisFirst === undefined ? null : Math.max(first, axisFirst);
   const to = years.length === 0 ? null : years[years.length - 1]!;
   const current = pairs.current.keys;
   const count = (entry: PairRankingEntry, name: string) => {
@@ -179,7 +180,7 @@ function PairList({
     <div data-trend-pair-rows>
       <div className="flex items-baseline justify-between pb-[10px] pl-[14px]">
         <Mono className="text-s12 text-text-tertiary">{t("trend.pairs.head")}</Mono>
-        <Mono className="text-s12 text-text-tertiary">{from === null || to === null ? MISSING : t("trend.pairs.years", { from, to })}</Mono>
+        <Mono className="text-s12 text-text-tertiary">{first === null || to === null ? MISSING : t("trend.pairs.years", { from: first, to })}</Mono>
       </div>
       <div className="border-b border-hairline">
         {entries.map((entry) => {
