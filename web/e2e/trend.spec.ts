@@ -81,7 +81,7 @@ async function tipParagraphs(popup: Locator): Promise<string[]> {
 
 // ── 篩選列與分頁列（9.3 第一條） ─────────────────────────────
 
-test("tabs: only the topic-trend tab (keyword bursts come in Epic 12, topic pairs in 9.5); the page title and the data date with no snapshot number", async ({ page }) => {
+test("tabs: topic trends and topic pairs in that order, topic trends picked (keyword bursts come in Epic 12); the page title and the data date with no snapshot number", async ({ page }) => {
   await openTrend(page);
   const tabs = page.getByRole("tab");
   await expect(tabs).toHaveCount(2);
