@@ -461,10 +461,17 @@ test("vertical axis floor: raw counts reach at least 10, share at least 2%, even
   const maxShare = Math.max(...VIEW.pooled.points.map((point) => point.share ?? 0));
   expect(max).toBeLessThan(10);
   expect(maxShare).toBeLessThan(0.02);
-  await openPairs(page);
-  const counts = await axisLabels(page);
-  expect(counts).toHaveLength(3);
-  expect(Number(counts.at(-1)!.replace(/,/g, ""))).toBeGreaterThanOrEqual(10);
+  // 篇數最多只有 2 篇的組合（第一名最多 8 篇，刻度本來就會到 10，驗不出下限）。
+  const small = VIEW.ranking.entries.map((entry) => pairView(TREND_CUBE_FIXTURE, ALL_JOURNALS, "pooled", entry.keys as Keys)).find((view) => {
+    const most = Math.max(...view.pooled.points.map((point) => point.count));
+    return most > 0 && most <= 2;
+  })!;
+  for (const query of ["", `pair=${pairKey(small.keys)}`]) {
+    await openPairs(page, query);
+    const counts = await axisLabels(page);
+    expect(counts).toHaveLength(3);
+    expect(Number(counts.at(-1)!.replace(/,/g, "")), query).toBeGreaterThanOrEqual(10);
+  }
   await openPairs(page, "mode=share");
   const shares = await axisLabels(page);
   expect(shares).toHaveLength(3);
