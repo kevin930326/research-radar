@@ -129,8 +129,11 @@ export interface CountTarget {
   topics: readonly string[];
 }
 
-/** 篇數連結（路由給：成員版連到找論文）。0 篇不叫這個（不是連結）。 */
-export type CountLink = (target: CountTarget, children: ReactNode, className: string) => ReactNode;
+/**
+ * 篇數連結（路由給：成員版連到找論文）。0 篇不叫這個（不是連結）。
+ * `name`：給螢幕報讀器的名稱（看得到的字放在最前面；主題交集清單的「19 篇 電子商務 與 AI／資料分析」，審查 Q5）；省略是連結裡的字。
+ */
+export type CountLink = (target: CountTarget, children: ReactNode, className: string, name?: string) => ReactNode;
 
 /** 說明圖示（設計稿 K.INFO：13px 空心圓加 i）。 */
 export function InfoIcon() {

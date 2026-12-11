@@ -268,7 +268,7 @@ const trendRoute = createRoute({
         names={namesData}
         params={params}
         onUpdate={(next: TrendSearch) => void navigate({ search: next, replace: true, resetScroll: false })}
-        link={(target, children, className) => (
+        link={(target, children, className, name) => (
           <Link
             to="/search"
             search={{
@@ -280,6 +280,7 @@ const trendRoute = createRoute({
               topic_match: target.topics.length >= 2 ? ("all" as const) : undefined,
             }}
             className={className}
+            aria-label={name}
           >
             {children}
           </Link>

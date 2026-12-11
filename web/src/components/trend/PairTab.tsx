@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useId, useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 
 import { formatCount } from "../../pages/paper-format";
@@ -6,14 +6,15 @@ import type { PairModel, PairTrend } from "../../pages/trend-model";
 import type { PairRankingEntry } from "../../stats/trend-types";
 import { Caret } from "../search/parts";
 import { FocusMain, Readout, TITLE_CLASS, useFocusYear, type FocusData, type FocusSubject } from "./TopicFocus";
-import { allSelected, type TrendView } from "./trend-view";
+import { MISSING, allSelected, type TrendView } from "./trend-view";
 import { Mono, TREND_LINK_LOOK, TREND_LINK_TEXT_CLASS } from "./trend-ui";
 
 // 主題交集（Story 9.5；EXPERIENCE 畫面 5「主題交集」；設計稿 trend_v5.js 的 crossTab()、pairList()）：
 // 說明句「只算同時有這兩個主題的論文」；桌機左右兩欄：左邊 15 個組合的清單（pairRanking：照最近三年的篇數由多到少，
 // 一樣多照六個主題的設定順序；一進來選第一名），右邊是和主題趨勢放大後同一套的主圖區（FocusMain：標題、讀數三行、主圖或表格、
 // 展開各期刊）。左欄 320px、欄距 64；視窗 1231px 以下 280、欄距 40（ADR-0010 的 1232 斷點，設計稿 @media (max-width:1231px)）。
-// 手機：說明句下面一顆全寬按鈕（兩個主題名加小箭頭，不寫篇數），點開在原地展開同一張清單（篇數不是連結），選一個就收起來。
+// 手機：說明句下面一顆全寬按鈕（兩個主題名加小箭頭，不寫篇數），點開在原地展開同一張清單（篇數不是連結，整列都點得到），
+// 選一個或按 Esc 就收起來。
 // 整段期間都是 0 篇的組合：右邊不畫圖、不放讀數與展開各期刊，標題下面一行「這 14 本期刊 2016–2026 年沒有同時有這兩個主題的論文」。
 
 /**
@@ -71,15 +72,27 @@ export function PairTab({
   const focus = <PairFocus view={view} data={data} pair={current} names={names(current.keys)} table={table} byJournal={byJournal} onByJournal={onByJournal} />;
   if (phone) {
     const [first, second] = names(current.keys);
+    // 收起來，焦點回到按鈕（選的那一列已經不在畫面上；按 Esc 時焦點可能在清單裡）。
+    const close = () => {
+      setOpen(false);
+      toggleRef.current?.focus();
+    };
+    // 清單打開時按 Esc 收起來（焦點在按鈕或清單裡都一樣；審查 Q7）。
+    const onKey = (event: KeyboardEvent<HTMLDivElement>) => {
+      if (event.key !== "Escape" || !open) return;
+      event.preventDefault();
+      close();
+    };
     return (
       <div data-trend-pairs>
         {caption}
-        <div className="mt-[16px]">
+        <div className="mt-[16px]" onKeyDown={onKey}>
           <button
             ref={toggleRef}
             type="button"
             aria-expanded={open}
-            aria-controls={listId}
+            // 收起來時清單不在畫面上：不指向不存在的 id（審查 Q7）。
+            aria-controls={open ? listId : undefined}
             data-trend-pair-toggle
             onClick={() => setOpen(!open)}
             className={`group flex h-tap-target w-full cursor-pointer items-center justify-between gap-[8px] rounded-full border bg-transparent px-[14px] text-s13 leading-normal tracking-004 whitespace-nowrap transition-[border-color,color] duration-200 hover:border-text-primary ${
@@ -96,10 +109,8 @@ export function PairTab({
                 pairs={pairs}
                 names={names}
                 onPair={(keys) => {
-                  setOpen(false);
                   onPair(keys);
-                  // 清單收起來，焦點回到這顆按鈕（選的按鈕已經不在畫面上）。
-                  toggleRef.current?.focus();
+                  close();
                 }}
               />
             </div>
@@ -125,7 +136,10 @@ export function PairTab({
 /**
  * 15 個組合的清單（設計稿 pairList()）：表頭「組合」「2024–2026 篇數」（pairRanking 的年份）；每列是選組合的按鈕
  * （報讀器的名稱「電子商務 與 AI／資料分析，看這個組合」）與那幾年的篇數。桌機篇數是連結（帶兩個主題、那幾年、topic_match=all）；
- * 手機的篇數不是連結（整列是用來選組合的）。0 篇寫暗一階的「0」、不是連結。選中的那一列名稱是主要文字色、左邊一條 2px 金色直線。
+ * 手機的篇數不是連結（整列是用來選組合的：按鈕的可點範圍用看不見的 ::after 撐到整列，點篇數那一側也選得到；審查 Q1）。
+ * 0 篇寫暗一階的「0」、不是連結。選中的那一列名稱是主要文字色、左邊一條 2px 金色直線。
+ * 桌機篇數連結的報讀名稱是「19 篇 電子商務 與 AI／資料分析」（看得到的字在前，兩組同篇數分得出來；審查 Q5）。
+ * 表頭與連結的起始年不早於追蹤起始年（篇數只算追蹤之後；審查 Q8）。
  */
 function PairList({
   view,
@@ -140,26 +154,32 @@ function PairList({
 }) {
   const { t } = useTranslation("trend");
   const { years, entries } = pairs.ranking;
-  const from = years[0] ?? 0;
-  const to = years[years.length - 1] ?? 0;
+  // 起始年：pairRanking 的第一年與年份軸的第一年（追蹤起始年）較大的那個（篇數只算追蹤之後的年份）。算不出來時是 null：
+  // 表頭寫「–」、篇數不畫連結。
+  const axisFirst = view.model.years.years[0];
+  const first = years[0];
+  const from = first === undefined || axisFirst === undefined ? null : Math.max(first, axisFirst);
+  const to = years.length === 0 ? null : years[years.length - 1]!;
   const current = pairs.current.keys;
-  const count = (entry: PairRankingEntry) => {
+  const count = (entry: PairRankingEntry, name: string) => {
     if (entry.count === 0) return <Mono className="text-s13 text-text-tertiary">0</Mono>;
     const text = t("trend.card.papers", { count: formatCount(entry.count) });
-    if (view.phone) return <Mono className="text-s13 whitespace-nowrap text-text-reading">{text}</Mono>;
+    if (view.phone || from === null || to === null) return <Mono className="text-s13 whitespace-nowrap text-text-reading">{text}</Mono>;
     // 連結本身至少 44×44（左右各 8px 內距、負外距抵掉）；字那一層上下撐到 44 高（設計稿 a.cnt 的 min-height: 44px，
     // 比對工具量的是有字的那一層），底線畫在字那一層（LinkText 的寫法）。
+    // 報讀名稱：看得到的「19 篇」在前，接著這一列的組合名稱（兩組同篇數時分得出來）。
     return view.link(
       { journals: allSelected(view) ? null : view.journals, from, to, topics: entry.keys },
       <span className={`${TREND_LINK_TEXT_CLASS} py-[12.25px]`}>{text}</span>,
       `${TREND_LINK_LOOK} -mx-[8px] inline-flex min-h-tap-target min-w-tap-target justify-end px-[8px] font-mono text-s13 tracking-002 whitespace-nowrap text-text-reading`,
+      `${text} ${name}`,
     );
   };
   return (
     <div data-trend-pair-rows>
       <div className="flex items-baseline justify-between pb-[10px] pl-[14px]">
         <Mono className="text-s12 text-text-tertiary">{t("trend.pairs.head")}</Mono>
-        <Mono className="text-s12 text-text-tertiary">{t("trend.pairs.years", { from, to })}</Mono>
+        <Mono className="text-s12 text-text-tertiary">{from === null || to === null ? MISSING : t("trend.pairs.years", { from, to })}</Mono>
       </div>
       <div className="border-b border-hairline">
         {entries.map((entry) => {
@@ -174,13 +194,14 @@ function PairList({
                 aria-pressed={on}
                 aria-label={t("trend.pairs.pick", { a: first, b: second })}
                 onClick={() => onPair(entry.keys)}
+                // 手機：看不見的 ::after 蓋住整列（這一列是 relative），點篇數那一側也是按這顆按鈕；滑過時名稱照樣變亮。
                 className={`min-h-[46px] min-w-[0px] flex-1 cursor-pointer bg-transparent p-[0px] text-left text-s14 leading-140 tracking-002 transition-[color] duration-200 hover:text-text-primary ${
-                  on ? "text-text-primary" : "text-text-reading"
-                }`}
+                  view.phone ? "after:absolute after:inset-[0px] after:content-['']" : ""
+                } ${on ? "text-text-primary" : "text-text-reading"}`}
               >
                 <PairName names={[first, second]} title={false} />
               </button>
-              {count(entry)}
+              {count(entry, t("trend.pairs.plain", { a: first, b: second }))}
             </div>
           );
         })}
