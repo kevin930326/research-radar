@@ -81,12 +81,12 @@ async function tipParagraphs(popup: Locator): Promise<string[]> {
 
 // ── 篩選列與分頁列（9.3 第一條） ─────────────────────────────
 
-test("tabs: only the topic-trend tab (keyword bursts come in Epic 12, topic pairs in 9.5); the page title and the data date with no snapshot number", async ({ page }) => {
+test("tabs: topic trends and topic pairs in that order, topic trends picked (keyword bursts come in Epic 12); the page title and the data date with no snapshot number", async ({ page }) => {
   await openTrend(page);
   const tabs = page.getByRole("tab");
-  await expect(tabs).toHaveCount(1);
-  await expect(tabs).toHaveText(tr("page.topicTab"));
-  await expect(tabs).toHaveAttribute("aria-selected", "true");
+  await expect(tabs).toHaveCount(2);
+  await expect(tabs).toHaveText([tr("page.topicTab"), tr("page.pairTab")]);
+  await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
   await expect(page.locator("main h1")).toHaveText(tr("page.title"));
   // FR-40：數字旁標資料截止日（只有截至日期，沒有快照編號）。
   const bar = page.locator("[data-page='trend'] > :first-child");

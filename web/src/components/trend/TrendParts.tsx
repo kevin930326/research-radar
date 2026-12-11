@@ -118,11 +118,11 @@ function WhyTip({ view, series, scope, table }: { view: TrendView; series: Trend
   );
 }
 
-/** 句子裡的一個佔位符：字、連結（null 是不是連結）、不是連結時的樣子。 */
+/** 句子裡的一個佔位符：字、連結（null 是不是連結）、不是連結時的樣子（null 是直接接在句子裡，不另外包一層）。 */
 export interface SentenceSlot {
   text: string;
   link: ((text: string) => ReactNode) | null;
-  className: string;
+  className: string | null;
 }
 
 /**
@@ -145,7 +145,17 @@ export function sentence(template: string, unit: string, slots: Record<string, S
     if (joined) parts[at + 1] = { text: next.text.slice(suffix.length), slot: null };
     const text = joined ? slot.text + suffix : slot.text;
     // 連結直接放在句子裡（不再包一層）：和設計稿一樣是句子中間的行內連結。
-    out.push(slot.link === null ? <span key={`slot-${at}`} className={slot.className}>{text}</span> : <Fragment key={`slot-${at}`}>{slot.link(text)}</Fragment>);
+    out.push(
+      slot.link !== null ? (
+        <Fragment key={`slot-${at}`}>{slot.link(text)}</Fragment>
+      ) : slot.className === null ? (
+        text
+      ) : (
+        <span key={`slot-${at}`} className={slot.className}>
+          {text}
+        </span>
+      ),
+    );
   }
   return out;
 }

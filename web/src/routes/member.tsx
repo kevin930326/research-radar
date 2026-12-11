@@ -230,9 +230,10 @@ const coverageRoute = createRoute({
   },
 });
 
-// 趨勢（Story 9.3、9.4）：計數方塊與顯示名稱（主題、期刊的名稱）。兩個都讀到才顯示；任一個讀不到是「沒有載入成功」
+// 趨勢（Story 9.3～9.5）：計數方塊與顯示名稱（主題、期刊的名稱）。兩個都讀到才顯示；任一個讀不到是「沒有載入成功」
 // （按「重新整理」重讀沒讀到的，篩選列留著）；任一個回 401 照登入過期處理（同資料涵蓋範圍）。看的狀態寫進網址（trend-params.ts）；
-// 換狀態時換掉這一筆瀏覽紀錄（不多一筆），捲動位置不動（同找論文的篩選）。篇數連到找論文，帶期刊（全部時不帶）、那一年、主題。
+// 換狀態時換掉這一筆瀏覽紀錄（不多一筆），捲動位置不動（同找論文的篩選）。篇數連到找論文，帶期刊（全部時不帶）、那一年、主題
+// （主題交集是兩個主題加 topic_match=all）。
 const trendRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/trend",
@@ -267,16 +268,19 @@ const trendRoute = createRoute({
         names={namesData}
         params={params}
         onUpdate={(next: TrendSearch) => void navigate({ search: next, replace: true, resetScroll: false })}
-        link={(target, children, className) => (
+        link={(target, children, className, name) => (
           <Link
             to="/search"
             search={{
               journal: target.journals === null ? undefined : target.journals.join(","),
-              from: target.year,
-              to: target.year,
-              topic: target.topic ?? undefined,
+              from: target.from,
+              to: target.to,
+              topic: target.topics.length === 0 ? undefined : target.topics.join(","),
+              // 主題交集的兩個主題：同時符合（Story 3.20）。
+              topic_match: target.topics.length >= 2 ? ("all" as const) : undefined,
             }}
             className={className}
+            aria-label={name}
           >
             {children}
           </Link>

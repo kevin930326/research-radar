@@ -1,4 +1,4 @@
-// 趨勢頁（Story 9.3、9.4）畫面共用的資料與小函式：哪些值要畫、刻度的字、篇數連結的條件。
+// 趨勢頁（Story 9.3～9.5）畫面共用的資料與小函式：哪些值要畫、刻度的字、篇數連結的條件。
 // 顯示的數字只經過 stats/format.ts（formatPercent1、formatPoints、formatPercent）與整數的千分位（formatCount，不四捨五入）。
 import { formatCount } from "../../pages/paper-format";
 import type { TrendModel } from "../../pages/trend-model";
@@ -32,14 +32,29 @@ export interface TrendView {
   lowCoverage: number;
 }
 
+/**
+ * 主題交集主圖的縱軸下限（EXPERIENCE 畫面 5「主題交集」第 4 點）：篇數的上限至少 10、占比的上限至少 2%。
+ * 不是要顯示的數字：當成一個值和資料一起挑刻度（pickTick），刻度照樣從候選值清單挑。
+ */
+export const PAIR_COUNT_FLOOR = 10;
+export const PAIR_SHARE_FLOOR = 0.02;
+
+/**
+ * 主題名稱放進中文句子時前後的空白（設計稿 sp()）：開頭是英數字時前面空一格、結尾是英數字時後面空一格
+ * （「占 AI／資料分析論文的」「那一年沒有 ERP 的論文」；「占電子商務論文的」不空）。
+ */
+export function spaced(name: string): string {
+  return `${/^[A-Za-z0-9]/.test(name) ? " " : ""}${name}${/[A-Za-z0-9]$/.test(name) ? " " : ""}`;
+}
+
 /** 選的是不是全部期刊（連到找論文時不帶期刊條件）。 */
 export function allSelected(view: TrendView): boolean {
   return view.journals.length === view.allJournals.length;
 }
 
-/** 篇數連結的條件。 */
-export function countTarget(view: TrendView, year: number, topic: string | null, journals?: readonly string[]): CountTarget {
-  return { journals: journals ?? (allSelected(view) ? null : view.journals), year, topic };
+/** 篇數連結的條件（一年；`topics` 空的是全部論文）。 */
+export function countTarget(view: TrendView, year: number, topics: readonly string[], journals?: readonly string[]): CountTarget {
+  return { journals: journals ?? (allSelected(view) ? null : view.journals), from: year, to: year, topics };
 }
 
 /** 一條線要畫的值：占比（0～1）或篇數；空年是 null（不畫、線斷開）。 */

@@ -495,9 +495,9 @@ test("T11: url — journal=misq,misq counts once (one row by journal, the url ke
   for (const query of ["tab=pairs", "tab=%3Cscript%3E&weight=bogus&view=grid"]) {
     await openTrend(page, query);
     const tabs = page.getByRole("tab");
-    await expect(tabs).toHaveCount(1);
-    await expect(tabs).toHaveText(tr("page.topicTab"));
-    await expect(tabs).toHaveAttribute("aria-selected", "true");
+    await expect(tabs).toHaveCount(2);
+    await expect(tabs).toHaveText([tr("page.topicTab"), tr("page.pairTab")]);
+    await expect(page.getByRole("tab", { name: tr("page.topicTab") })).toHaveAttribute("aria-selected", "true");
     await expect(page.locator("[data-trend-card]")).toHaveCount(6);
     await expect(page.getByRole("button", { name: tr("weight.pooled"), exact: true })).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByRole("button", { name: tr("view.chart"), exact: true })).toHaveAttribute("aria-pressed", "true");

@@ -2,7 +2,8 @@
   "trend": {
     "page": {
       "title": "趨勢",
-      "topicTab": "主題趨勢"
+      "topicTab": "主題趨勢",
+      "pairTab": "主題交集"
     },
     "journal": {
       "all": "全部 {{count}} 本期刊",
@@ -89,7 +90,21 @@
       "journals": "{{count}} 本期刊平均",
       "shareLine": "這個主題 {{count}} 篇，全部 {{total}} 篇",
       "countLine": "全部 {{total}} 篇，占 {{share}}",
-      "emptyYear": "這一年沒有論文"
+      "emptyYear": "這一年沒有論文",
+      "pairShareLine": "同時有兩個主題 {{count}} 篇，全部 {{total}} 篇",
+      "pairSide": "占{{topic}}論文的 {{share}}",
+      "pairSideEmpty": "那一年沒有{{topic}}的論文",
+      "pairLine": "{{first}}，{{second}}"
+    },
+    "pairs": {
+      "caption": "只算同時有這兩個主題的論文",
+      "head": "組合",
+      "years": "{{from}}–{{to}} 篇數",
+      "and": "與",
+      "plain": "{{a}} 與 {{b}}",
+      "pick": "{{a}} 與 {{b}}，看這個組合",
+      "zeroAll": "這 {{count}} 本期刊 {{from}}–{{to}} 年沒有同時有這兩個主題的論文",
+      "zeroSome": "選的這 {{count}} 本期刊 {{from}}–{{to}} 年沒有同時有這兩個主題的論文"
     },
     "detail": {
       "year": "年份",

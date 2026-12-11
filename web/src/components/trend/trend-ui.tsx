@@ -68,7 +68,7 @@ export function useWidth<T extends HTMLElement>(): [RefObject<T | null>, number]
  * 篇數連結的樣子（EXPERIENCE Interaction Primitives「數字是連結」，全站規則）：常駐 1px 細底線，主要文字色的 38%，離字 6px；
  * 滑過或鍵盤聚焦變成主要文字色，0.2 秒漸變。字色由用的地方給。
  */
-const LINK_LOOK =
+export const TREND_LINK_LOOK =
   "group/link underline decoration-text-primary/38 decoration-1 underline-offset-[6px] transition-[text-decoration-color] duration-200 hover:decoration-text-primary focus-visible:decoration-text-primary";
 
 /**
@@ -92,7 +92,7 @@ export function LinkText({ children }: { children: ReactNode }) {
  * 同樣大小的負外距抵掉，前後的字不動；min-w-tap-target 是保底（字型比較窄、撐不到 44 時才有作用；審查 P4）。
  * 高度見上面（用的地方給上下的內距與負外距；上下不一定一樣多：和上一行、下一行的可點範圍不能重疊，審查 P4）。
  */
-export const TREND_LINK_CLASS = `${LINK_LOOK} inline-block min-h-tap-target min-w-tap-target -mx-[8px] px-[8px]`;
+export const TREND_LINK_CLASS = `${TREND_LINK_LOOK} inline-block min-h-tap-target min-w-tap-target -mx-[8px] px-[8px]`;
 
 /**
  * 讀數的大數字（原始篇數；字用 LinkText 包。桌機 28px、手機 24px，行高 1）：寬度用左右各 16px 內距撐（一位數 24px 約 14px＋32＝46），
@@ -100,7 +100,7 @@ export const TREND_LINK_CLASS = `${LINK_LOOK} inline-block min-h-tap-target min-
  * 手機 24＋15.8125（上）＋4.1875（下）；桌機 28＋12＋4（1200 以上兩行間隔 8），900–1199 間隔 12 所以 28＋10＋6。
  * 手機上面的主題標題按鈕在標題字的上方補高度（TopicTitleMenu），往上 15.8125 剛好到標題字的下緣，不會碰到它。
  */
-export const TREND_BIG_LINK_CLASS = `${LINK_LOOK} inline-block min-h-tap-target min-w-tap-target -mx-[16px] px-[16px] -mt-[15.8125px] pt-[15.8125px] -mb-[4.1875px] pb-[4.1875px] split:-mt-[10px] split:pt-[10px] split:-mb-[6px] split:pb-[6px] desktop:-mt-[12px] desktop:pt-[12px] desktop:-mb-[4px] desktop:pb-[4px]`;
+export const TREND_BIG_LINK_CLASS = `${TREND_LINK_LOOK} inline-block min-h-tap-target min-w-tap-target -mx-[16px] px-[16px] -mt-[15.8125px] pt-[15.8125px] -mb-[4.1875px] pb-[4.1875px] split:-mt-[10px] split:pt-[10px] split:-mb-[6px] split:pb-[6px] desktop:-mt-[12px] desktop:pt-[12px] desktop:-mb-[4px] desktop:pb-[4px]`;
 
 /**
  * 讀數第二行的篇數連結的高度（接在 TREND_LINK_CLASS 後面）：從和第一行之間的一半往下長（見 TREND_BIG_LINK_CLASS）。
@@ -116,17 +116,24 @@ export const TREND_READOUT_LINE_CLASS =
  * 盒子往左多出來的部分落在欄與欄的間隔裡。這一行裡不能再放別的東西（「覆蓋率低」的小圈要放進連結裡）。
  * 高度見上面（用的地方給 `py-[N] -my-[N]`）。
  */
-export const TREND_CELL_LINK_CLASS = `${LINK_LOOK} -ml-[44px] inline-block min-h-tap-target min-w-tap-target text-right`;
+export const TREND_CELL_LINK_CLASS = `${TREND_LINK_LOOK} -ml-[44px] inline-block min-h-tap-target min-w-tap-target text-right`;
 
-/** 篇數連到找論文的條件：選的期刊（全部時是 null）、一年、主題（全部論文時是 null）。 */
+/**
+ * 篇數連到找論文的條件：選的期刊（全部時是 null）、年份（頭尾；一年時兩個一樣，主題交集清單是最近三年）、
+ * 主題（全部論文時是空的；主題交集是兩個主題，找論文要「同時符合」，Story 3.20）。
+ */
 export interface CountTarget {
   journals: readonly string[] | null;
-  year: number;
-  topic: string | null;
+  from: number;
+  to: number;
+  topics: readonly string[];
 }
 
-/** 篇數連結（路由給：成員版連到找論文）。0 篇不叫這個（不是連結）。 */
-export type CountLink = (target: CountTarget, children: ReactNode, className: string) => ReactNode;
+/**
+ * 篇數連結（路由給：成員版連到找論文）。0 篇不叫這個（不是連結）。
+ * `name`：給螢幕報讀器的名稱（看得到的字放在最前面；主題交集清單的「19 篇 電子商務 與 AI／資料分析」，審查 Q5）；省略是連結裡的字。
+ */
+export type CountLink = (target: CountTarget, children: ReactNode, className: string, name?: string) => ReactNode;
 
 /** 說明圖示（設計稿 K.INFO：13px 空心圓加 i）。 */
 export function InfoIcon() {

@@ -1080,7 +1080,7 @@ test("P15: table and tab semantics — named corner header, headers sit right in
   await expect(detail).toHaveCount(1);
   await expect(page.locator("[data-trend-table='journals']")).toHaveAccessibleName(`${topicName(TOPIC)} ${tr("journals.expand")}`);
   await expect(page.getByRole("tablist")).toHaveAccessibleName(tr("page.title"));
-  const panel = await page.getByRole("tab").getAttribute("aria-controls");
+  const panel = await page.getByRole("tab", { name: tr("page.topicTab") }).getAttribute("aria-controls");
   await expect(page.locator(`[id='${panel}']`)).toHaveAttribute("role", "tabpanel");
   // 載入中：骨架只有「載入中」這個名稱，座標軸的字不唸。
   const [cubeGate, release] = gate();

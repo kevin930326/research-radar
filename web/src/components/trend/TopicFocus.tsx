@@ -3,17 +3,19 @@ import { Fragment, useId, useLayoutEffect, useMemo, useRef, useState, type CSSPr
 import { useTranslation } from "react-i18next";
 
 import { journalAbbreviation } from "../../pages/CoveragePage";
-import { formatCount } from "../../pages/paper-format";
+import { formatCount, splitTemplate } from "../../pages/paper-format";
 import { journalTrends, type JournalTrend, type TopicTrend } from "../../pages/trend-model";
 import { formatBaselineCount, formatPercent } from "../../stats/format";
 import type { CubeRow, TrendParams } from "../../generated/model";
-import type { TrendPoint } from "../../stats/trend-types";
+import type { PairShareYear, TrendPoint, TrendSeries } from "../../stats/trend-types";
 import { Caret } from "../search/parts";
 import { chartScale, type ChartBox } from "./chart-geometry";
 import { PARTIAL_TEXT, TrendChart } from "./TrendChart";
-import { ReferenceNote, sentence } from "./TrendParts";
+import { ReferenceNote, sentence, type SentenceSlot } from "./TrendParts";
 import {
   MISSING,
+  PAIR_COUNT_FLOOR,
+  PAIR_SHARE_FLOOR,
   axisTick,
   chartValues,
   countTarget,
@@ -21,6 +23,7 @@ import {
   lastIndexes,
   referenceValues,
   shareText,
+  spaced,
   splitPercent,
   type TrendView,
 } from "./trend-view";
@@ -39,6 +42,7 @@ import {
 
 // 放大看一個主題（EXPERIENCE 畫面 5「主題趨勢：放大看一個主題」；設計稿 trend_v5.js 的 focusBlock()）：
 // 上面一列「← 六個主題」與六個主題名稱（手機是標題的下拉按鈕）、標題與讀數、主圖或表格、原始篇數的圖例行、「展開各期刊」。
+// 讀數、主圖、表格、展開各期刊（FocusMain）主題交集（PairTab.tsx，Story 9.5）也用同一套：輸入換成組合（FocusSubject）。
 // 主圖的資料點與長條不是連結（Kevin 決定）：主圖本身可以聚焦（「AI／資料分析，左右鍵換年份」），左右鍵換年份、讀數跟著換；
 // 滑鼠滑到哪一年讀數就換哪一年；在圖上點一下把那一年釘住（和手機一樣），離開圖回到釘住的那一年，沒釘時回到最近一個完整年度
 // （規格沒寫桌機點擊，審查 P9：滑鼠要點得到讀數裡那一年的篇數連結）；手機點或拖圖上任何位置選最近的那一年（不會回去）。
@@ -48,6 +52,61 @@ export interface FocusData {
   rows: readonly CubeRow[];
   params: TrendParams;
   asOf: string;
+}
+
+/**
+ * 放大看的對象：一個主題，或主題交集的一個組合（兩個主題）。組合的原始篇數不畫對照、沒有圖例行與「對照篇數」欄，
+ * 縱軸有下限（篇數至少到 10、占比至少到 2%），讀數多第三行（EXPERIENCE 畫面 5「主題交集」第 3、4 點）。
+ */
+export interface FocusSubject {
+  /** 主題代號；組合是兩個代號用逗號接起來（換對象時讀數回到最近一個完整年度用它判斷）。 */
+  key: string;
+  /** 篇數連結的主題條件：一個主題，或組合的兩個主題（找論文「同時符合」）。 */
+  topics: readonly string[];
+  /** 名稱（主圖、表格給報讀器的名稱）：主題名稱；組合是「電子商務 與 AI／資料分析」。 */
+  name: string;
+  /** 照算法算的占比（占比模式畫這條）。 */
+  weighted: TrendSeries;
+  /** 全部論文一起算（原始篇數模式畫它的篇數；讀數的「占 18.3%」是它的占比）。 */
+  pooled: TrendSeries;
+  /** 組合：讀數第三行（pairShareOfTopics）與兩個主題的名稱。一個主題是 null。 */
+  pair: { shares: PairShareYear[]; names: [string, string] } | null;
+}
+
+/** 一個主題的 FocusSubject。 */
+export function topicSubject(view: TrendView, entry: TopicTrend): FocusSubject {
+  return { key: entry.key, topics: [entry.key], name: view.topicName(entry.key), weighted: entry.weighted, pooled: entry.pooled, pair: null };
+}
+
+/** 讀數對著的那一年與報讀器要不要唸（TopicFocus 與主題交集共用）。 */
+export interface FocusYear {
+  /** 讀數對著的那一年（從 0 數）；null 是不標（沒有符合的論文）。 */
+  selected: number | null;
+  /** 滑過（hover）、釘住（pinned）的年份換了；null 是清掉。 */
+  onSelect: (change: { hover?: number | null; pinned?: number | null }) => void;
+  /** 讀數要不要唸（aria-live）：只有鍵盤換年份時唸，滑鼠滑過、手指點時不唸（審查 P10）。 */
+  live: boolean;
+  onLive: (live: boolean) => void;
+}
+
+/**
+ * 讀數對著的那一年：滑鼠滑著的（hover）優先，其次是點了釘住的（pinned），都沒有是最近一個完整年度。
+ * 換對象（`key`）時兩個都清掉（不論從哪裡換：上面一排、手機的下拉、組合清單、網址；審查 P14）。
+ * 選的期刊整段都沒有論文（`noPapers`）時不標年份（State Patterns；審查 P11）。
+ */
+export function useFocusYear(view: TrendView, key: string, noPapers: boolean): FocusYear {
+  const { lastFull } = lastIndexes(view);
+  const last = view.model.years.years.length - 1;
+  const [pick, setPick] = useState<{ key: string; hover: number | null; pinned: number | null }>({ key, hover: null, pinned: null });
+  if (pick.key !== key) setPick({ key, hover: null, pinned: null });
+  const chosen = pick.key === key ? (pick.hover ?? pick.pinned) : null;
+  const [live, setLive] = useState(false);
+  return {
+    selected: noPapers ? null : chosen === null ? lastFull : Math.min(chosen, last),
+    onSelect: (change) => setPick((now) => ({ ...now, key, ...change })),
+    live,
+    onLive: setLive,
+  };
 }
 
 export function TopicFocus({
@@ -71,23 +130,14 @@ export function TopicFocus({
   onByJournal: (open: boolean) => void;
 }) {
   const { t } = useTranslation("trend");
-  const { model, count, phone } = view;
+  const { model, phone } = view;
   const entry = model.topics.find((item) => item.key === topic) ?? model.topics[0]!;
-  const name = view.topicName(entry.key);
-  const { lastFull } = lastIndexes(view);
-  const last = model.years.years.length - 1;
-  // 讀數對著的那一年：滑鼠滑著的（hover）優先，其次是點了釘住的（pinned），都沒有是最近一個完整年度。
-  // 換主題時兩個都清掉（不論從哪裡換：上面一排、手機的下拉、網址）。
-  const [pick, setPick] = useState<{ topic: string; hover: number | null; pinned: number | null }>({ topic: entry.key, hover: null, pinned: null });
-  if (pick.topic !== entry.key) setPick({ topic: entry.key, hover: null, pinned: null });
-  const chosen = pick.topic === entry.key ? (pick.hover ?? pick.pinned) : null;
-  const selected = chosen === null ? lastFull : Math.min(chosen, last);
+  const subject = topicSubject(view, entry);
   // 選的期刊整段都沒有論文：「沒有符合的論文」優先，不顯示讀數、不標年份（State Patterns；審查 P11）。
   const noPapers = entry.pooled.reason === "no_papers";
+  const year = useFocusYear(view, entry.key, noPapers);
   const titleId = useId();
-  const expandId = useId();
-  // 讀數要不要唸（aria-live）：只有鍵盤換年份時唸，滑鼠滑過、手指點時不唸（審查 P10）。
-  const [live, setLive] = useState(false);
+  const readout = table || noPapers || year.selected === null ? null : <Readout view={view} subject={subject} index={year.selected} live={year.live} placement={phone ? "phone" : "side"} />;
   return (
     <div data-trend-focus={entry.key}>
       {phone ? (
@@ -109,43 +159,79 @@ export function TopicFocus({
           <div className="mt-[6px]">
             <TopicTitleMenu view={view} current={entry.key} onTopic={onTopic} titleId={titleId} />
           </div>
-          {table || noPapers ? null : <Readout view={view} entry={entry} index={selected} live={live} />}
+          {readout}
         </>
       ) : (
         <div className="mt-[18px] flex items-end justify-between gap-[24px]">
           <div className="min-w-[0px]">
             {/* tabIndex：放大之後焦點移到這裡（TrendPage 的 useMoveFocus；審查 P7）。 */}
             <h2 id={titleId} data-trend-title tabIndex={-1} className={TITLE_CLASS}>
-              {name}
+              {subject.name}
             </h2>
           </div>
-          {table || noPapers ? null : <Readout view={view} entry={entry} index={selected} live={live} />}
+          {readout}
         </div>
       )}
+      <FocusMain view={view} data={data} subject={subject} year={year} noPapers={noPapers} table={table} byJournal={byJournal} onByJournal={onByJournal} titleId={titleId} />
+    </div>
+  );
+}
+
+/**
+ * 標題與讀數下面那一段（主題趨勢放大後與主題交集共用）：主圖或表格、原始篇數的圖例行（只有一個主題）、「沒有符合的論文」、
+ * 「展開各期刊」與它的表格。
+ */
+export function FocusMain({
+  view,
+  data,
+  subject,
+  year,
+  noPapers,
+  table,
+  byJournal,
+  onByJournal,
+  titleId,
+  swipe = false,
+}: {
+  view: TrendView;
+  data: FocusData;
+  subject: FocusSubject;
+  year: FocusYear;
+  noPapers: boolean;
+  table: boolean;
+  byJournal: boolean;
+  onByJournal: (open: boolean) => void;
+  /** 標題的 id（展開各期刊的表格名稱用標題與「展開各期刊」兩段字）。 */
+  titleId: string;
+  /**
+   * 展開各期刊在桌機也用手機的排法（期刊欄固定、年份欄固定寬、左右滑）。主題交集的右欄太窄，照設計稿桌機的平分欄
+   * 每格只剩 24～39px，字互相壓到、可點範圍重疊（ADR-0037；B-P1）。
+   */
+  swipe?: boolean;
+}) {
+  const { t } = useTranslation("trend");
+  const expandId = useId();
+  // 對照與它的圖例行只有一個主題的原始篇數有（主題交集沒有，第 125 項）。
+  const reference = view.count && subject.pair === null;
+  return (
+    <>
       {table ? (
         <>
           <div className="mt-[24px] max-w-[820px]">
-            <DetailTable view={view} entry={entry} />
+            <DetailTable view={view} subject={subject} />
           </div>
-          {count ? (
+          {reference ? (
             <div className="mt-[16px] split:mt-[18px]">
-              <ReferenceNote view={view} series={entry.pooled} scope="this" table />
+              <ReferenceNote view={view} series={subject.pooled} scope="this" table />
             </div>
           ) : null}
         </>
       ) : (
         <>
-          <MainChart
-            view={view}
-            entry={entry}
-            name={name}
-            selected={noPapers ? null : selected}
-            onSelect={(change) => setPick((now) => ({ ...now, topic: entry.key, ...change }))}
-            onLive={setLive}
-          />
-          {count ? (
+          <MainChart view={view} subject={subject} year={year} />
+          {reference ? (
             <div className="mt-[16px] split:mt-[18px]">
-              <ReferenceNote view={view} series={entry.pooled} scope="this" table={false} />
+              <ReferenceNote view={view} series={subject.pooled} scope="this" table={false} />
             </div>
           ) : null}
         </>
@@ -166,13 +252,13 @@ export function TopicFocus({
           </span>
         </button>
       </div>
-      {byJournal ? <JournalsTable view={view} data={data} topic={entry.key} labelledBy={`${titleId} ${expandId}`} /> : null}
-    </div>
+      {byJournal ? <JournalsTable view={view} data={data} subject={subject} labelledBy={`${titleId} ${expandId}`} swipe={swipe} /> : null}
+    </>
   );
 }
 
 /** 標題（設計稿 H2S：宋體 300、28px（手機 24）、行高 1.35、字距 0.04em）。 */
-const TITLE_CLASS = "m-[0px] font-title-zh text-section-title-zh text-s24 leading-135 tracking-004 text-text-primary split:text-s28";
+export const TITLE_CLASS = "m-[0px] font-title-zh text-section-title-zh text-s24 leading-135 tracking-004 text-text-primary split:text-s28";
 
 /** 「← 六個主題」（設計稿 a.back：連結，14px、字距 0.04em、第二層字色，滑過變亮；至少 44 高）。 */
 function BackLink({ back }: { back: (children: ReactNode, className: string) => ReactNode }) {
@@ -238,23 +324,39 @@ function TopicTitleMenu({ view, current, onTopic, titleId }: { view: TrendView; 
 /**
  * 讀數（設計稿 readout()）：第一行年份（金色）與大數字（各期刊平均時後面「14 本期刊平均」）；第二行把分子、分母寫成一句，
  * 篇數是連結（0 篇不是）。對著當年度時年份寫「2026（到 11/12）」；那一年沒有論文時寫「這一年沒有論文」（State Patterns）。
+ * 主題交集多第三行「占電子商務論文的 13.3%，占 AI／資料分析論文的 4.0%」（pairShareOfTopics）；一個主題那一年 0 篇
+ * （`topic_empty_year`）時那一半寫「那一年沒有電子商務的論文」，不寫 0%。
  * 鍵盤換年份時報讀器唸整段新的讀數（aria-live＋aria-atomic；滑鼠滑過時不唸，審查 P10）。
+ * `placement`：`side` 是桌機主題趨勢（標題右邊、兩行靠右）；`below` 是桌機主題交集（標題下面 14px、靠左）；`phone` 是手機（標題下面 10px）。
  */
-function Readout({ view, entry, index, live }: { view: TrendView; entry: TopicTrend; index: number; live: boolean }) {
+export function Readout({
+  view,
+  subject,
+  index,
+  live,
+  placement,
+}: {
+  view: TrendView;
+  subject: FocusSubject;
+  index: number;
+  live: boolean;
+  placement: "side" | "below" | "phone";
+}) {
   const { t } = useTranslation("trend");
-  const { count, equal, phone } = view;
+  const { count, equal } = view;
   const { current } = lastIndexes(view);
-  const pooled = entry.pooled.points[index]!;
-  const weighted = entry.weighted.points[index]!;
+  const pooled = subject.pooled.points[index]!;
+  const weighted = subject.weighted.points[index]!;
   const yearText = index === current ? t("trend.readout.partialYear", { year: pooled.year, date: view.partial }) : String(pooled.year);
   const unit = t("trend.readout.unit");
   const big = "font-mono text-s24 leading-100 tracking-n001 text-text-primary split:text-s28";
   const small = "font-mono tracking-002 text-text-reading";
   // 0 篇不是連結：等寬字、字色跟著這一行（設計稿 L(0)）。
   const zero = "font-mono tracking-002";
-  const link = (topic: string | null) => (text: string) => view.link(countTarget(view, pooled.year, topic), text, `${TREND_LINK_CLASS} ${TREND_READOUT_LINE_CLASS} ${small}`);
+  const link = (topics: readonly string[]) => (text: string) => view.link(countTarget(view, pooled.year, topics), text, `${TREND_LINK_CLASS} ${TREND_READOUT_LINE_CLASS} ${small}`);
   let first: ReactNode;
   let second: ReactNode = null;
+  let third: ReactNode = null;
   if (pooled.share === null) {
     first = <span className="text-s14 tracking-002 text-text-secondary">{t("trend.readout.emptyYear")}</span>;
   } else if (count) {
@@ -263,13 +365,13 @@ function Readout({ view, entry, index, live }: { view: TrendView; entry: TopicTr
         {pooled.count === 0 ? (
           <span className={big}>0</span>
         ) : (
-          view.link(countTarget(view, pooled.year, entry.key), <LinkText>{formatCount(pooled.count)}</LinkText>, `${TREND_BIG_LINK_CLASS} ${big}`)
+          view.link(countTarget(view, pooled.year, subject.topics), <LinkText>{formatCount(pooled.count)}</LinkText>, `${TREND_BIG_LINK_CLASS} ${big}`)
         )}
         <span className="pl-[6px] font-body text-s14 tracking-0 text-text-secondary">{unit}</span>
       </span>
     );
     second = sentence(t("trend.readout.countLine"), unit, {
-      total: { text: formatCount(pooled.total), link: pooled.total === 0 ? null : link(null), className: small },
+      total: { text: formatCount(pooled.total), link: pooled.total === 0 ? null : link([]), className: small },
       share: { text: shareText(pooled.share), link: null, className: small },
     });
   } else {
@@ -284,55 +386,67 @@ function Readout({ view, entry, index, live }: { view: TrendView; entry: TopicTr
         ) : null}
       </>
     );
-    second = sentence(t("trend.readout.shareLine"), unit, {
-      count: { text: formatCount(pooled.count), link: pooled.count === 0 ? null : link(entry.key), className: zero },
-      total: { text: formatCount(pooled.total), link: pooled.total === 0 ? null : link(null), className: zero },
+    second = sentence(subject.pair === null ? t("trend.readout.shareLine") : t("trend.readout.pairShareLine"), unit, {
+      count: { text: formatCount(pooled.count), link: pooled.count === 0 ? null : link(subject.topics), className: zero },
+      total: { text: formatCount(pooled.total), link: pooled.total === 0 ? null : link([]), className: zero },
     });
   }
+  const pair = subject.pair;
+  const shares = pair?.shares[index];
+  if (pair !== null && shares !== undefined && pooled.share !== null) {
+    // 算不出來（這個主題那一年 0 篇，topic_empty_year）寫那一句，不寫 0%；比例只用 formatPercent1，寫法同第二行的「占 0.7%」。
+    const [left, right] = shares.sides.map((side, at) => {
+      const topic: SentenceSlot = { text: spaced(pair.names[at] ?? side.key), link: null, className: null };
+      // 看原因代碼（ADR-0011）：這個主題那一年 0 篇才寫「那一年沒有X的論文」；其他算不出來的寫「–」（shareText）。
+      return side.reason === "topic_empty_year"
+        ? sentence(t("trend.readout.pairSideEmpty"), unit, { topic })
+        : sentence(t("trend.readout.pairSide"), unit, { topic, share: { text: shareText(side.share), link: null, className: small } });
+    });
+    third = splitTemplate(t("trend.readout.pairLine")).map((part, at) =>
+      part.slot === null ? part.text : <Fragment key={`side-${at}`}>{part.slot === "first" ? left : right}</Fragment>,
+    );
+  }
+  const layout =
+    placement === "phone"
+      ? "mt-[10px] gap-[6px]"
+      : placement === "below"
+        ? "mt-[14px] gap-[12px] desktop:gap-[8px]"
+        : "items-end gap-[12px] whitespace-nowrap desktop:gap-[8px]";
+  const row = "text-s13 leading-150 tracking-002 text-text-secondary";
   return (
-    <div
-      data-trend-readout
-      aria-live={live ? "polite" : "off"}
-      aria-atomic="true"
-      className={`flex flex-col ${phone ? "mt-[10px] gap-[6px]" : "items-end gap-[12px] whitespace-nowrap desktop:gap-[8px]"}`}
-    >
+    <div data-trend-readout aria-live={live ? "polite" : "off"} aria-atomic="true" className={`flex flex-col ${layout}`}>
       <div className="flex items-baseline gap-[14px]">
         <Mono className="text-s13 text-accent-gold">{yearText}</Mono>
         {first}
       </div>
-      {second === null ? null : <div className="text-s13 leading-150 tracking-002 text-text-secondary">{second}</div>}
+      {second === null ? null : <div className={row}>{second}</div>}
+      {third === null ? null : (
+        <div data-trend-pair-share className={row}>
+          {third}
+        </div>
+      )}
     </div>
   );
 }
 
-/** 主圖（設計稿 bigChart()）：桌機 392 高、手機 252 高；原始篇數時桌機右邊留 98 寫線尾兩行字。 */
-function MainChart({
-  view,
-  entry,
-  name,
-  selected,
-  onSelect,
-  onLive,
-}: {
-  view: TrendView;
-  entry: TopicTrend;
-  name: string;
-  /** 讀數對著的那一年；null 是不標（沒有符合的論文）。 */
-  selected: number | null;
-  /** 滑過（hover）、釘住（pinned）的年份換了；null 是清掉。 */
-  onSelect: (change: { hover?: number | null; pinned?: number | null }) => void;
-  /** 讀數要不要唸：鍵盤聚焦、換年份時唸；滑鼠、手指時不唸。 */
-  onLive: (live: boolean) => void;
-}) {
+/**
+ * 主圖（設計稿 bigChart()）：桌機 392 高、手機 252 高；一個主題的原始篇數時桌機右邊留 98 寫線尾兩行字。
+ * 主題交集：原始篇數不畫對照；縱軸下限是篇數 10、占比 2%（刻度照樣從候選值挑：把下限當成一個值放進去比最大值）。
+ */
+function MainChart({ view, subject, year }: { view: TrendView; subject: FocusSubject; year: FocusYear }) {
   const { t } = useTranslation("trend");
   const { model, count, phone } = view;
+  const { selected, onSelect, onLive } = year;
+  const name = subject.name;
+  const pair = subject.pair !== null;
   const [ref, width] = useWidth<HTMLDivElement>();
-  const series = count ? entry.pooled : entry.weighted;
+  const series = count ? subject.pooled : subject.weighted;
   const values = chartValues(series, count);
-  const references = count ? referenceValues(entry.pooled) : null;
-  const axis = axisTick([...values, ...(references ?? [])], count);
+  const references = count && !pair ? referenceValues(subject.pooled) : null;
+  const floor = pair ? [count ? PAIR_COUNT_FLOOR : PAIR_SHARE_FLOOR] : [];
+  const axis = axisTick([...values, ...(references ?? []), ...floor], count);
   const years = model.years.years;
-  const labelled = !phone && count;
+  const labelled = !phone && count && !pair;
   const box: ChartBox = {
     width,
     height: phone ? 252 : 392,
@@ -454,7 +568,7 @@ function YearCell({ view, year, current }: { view: TrendView; year: number; curr
  * 對照篇數用 formatBaselineCount，算不出來（含 baseline_all_empty）寫「–」；不是連結、沒有底線。
  * 篇數與全部論文是連結（0 篇寫「0」、不是連結）；空年的占比與有摘要寫「–」；有摘要未滿門檻的格子用次要文字色（Kevin 2026-12-11）。
  */
-function DetailTable({ view, entry }: { view: TrendView; entry: TopicTrend }) {
+function DetailTable({ view, subject }: { view: TrendView; subject: FocusSubject }) {
   const { t } = useTranslation("trend");
   const { model, count, equal, phone } = view;
   const { current } = lastIndexes(view);
@@ -464,12 +578,12 @@ function DetailTable({ view, entry }: { view: TrendView; entry: TopicTrend }) {
   const mono = (text: string, color: string) => <Mono className={`text-s13 ${color}`}>{text}</Mono>;
   // 篇數連結的行高也固定（leading-130：13px 的字一行 16.9，連結 44.9 高）：normal 跟著字型變，沒有 DM Mono 的電腦（CI 的 Linux）
   // 一行 17～18、連結 45～46 高，和固定 43 的列距一比就蓋到 3px（fix4）。字在格子裡的位置照樣對齊基線，看得到的字不動。
-  const linkCell = (value: number, year: number, topic: string | null) =>
+  const linkCell = (value: number, year: number, topics: readonly string[]) =>
     value === 0
       ? mono("0", "text-text-tertiary")
-      : view.link(countTarget(view, year, topic), <LinkText>{formatCount(value)}</LinkText>, `${TREND_CELL_LINK_CLASS} -my-[14px] py-[14px] font-mono text-s13 leading-130 tracking-004 text-text-primary`);
-  const papers: Column = { head: t("trend.detail.papers"), cell: (point) => linkCell(point.count, point.year, entry.key) };
-  const total: Column = { head: totalHead, cell: (point) => linkCell(point.total, point.year, null) };
+      : view.link(countTarget(view, year, topics), <LinkText>{formatCount(value)}</LinkText>, `${TREND_CELL_LINK_CLASS} -my-[14px] py-[14px] font-mono text-s13 leading-130 tracking-004 text-text-primary`);
+  const papers: Column = { head: t("trend.detail.papers"), cell: (point) => linkCell(point.count, point.year, subject.topics) };
+  const total: Column = { head: totalHead, cell: (point) => linkCell(point.total, point.year, []) };
   const share: Column = {
     head: count ? t("trend.detail.share") : shareHead,
     cell: (point, weighted) => {
@@ -492,7 +606,9 @@ function DetailTable({ view, entry }: { view: TrendView; entry: TopicTrend }) {
       return text === null ? mono(MISSING, "text-text-tertiary") : mono(text, "text-text-secondary");
     },
   };
-  const columns: Column[] = count ? (phone ? [papers, baseline, total] : [papers, baseline, share, total, abstracts]) : phone ? [share, papers, total] : [share, papers, total, abstracts];
+  // 主題交集的原始篇數沒有「對照篇數」欄（第 125 項）：設計稿 dataTable() 沒有對照時手機也留占比。
+  const countColumns = subject.pair === null ? (phone ? [papers, baseline, total] : [papers, baseline, share, total, abstracts]) : phone ? [papers, share, total] : [papers, share, total, abstracts];
+  const columns: Column[] = count ? countColumns : phone ? [share, papers, total] : [share, papers, total, abstracts];
   const grid: CSSProperties = { gridTemplateColumns: `${phone ? "64px" : "132px"} repeat(${columns.length}, 1fr)` };
   const head = (text: string, left = false) => (
     <div role="columnheader" className={left ? "text-left" : "text-right"}>
@@ -500,7 +616,7 @@ function DetailTable({ view, entry }: { view: TrendView; entry: TopicTrend }) {
     </div>
   );
   return (
-    <div role="table" aria-label={view.topicName(entry.key)} data-trend-table="detail" className="border-b border-hairline">
+    <div role="table" aria-label={subject.name} data-trend-table="detail" className="border-b border-hairline">
       <div role="row" className="grid gap-x-[16px] pb-[10px]" style={grid}>
         {head(t("trend.detail.year"), true)}
         {/* 欄頭直接放在列裡（不多包一層；審查 P15）。 */}
@@ -510,14 +626,14 @@ function DetailTable({ view, entry }: { view: TrendView; entry: TopicTrend }) {
       </div>
       {/* 列高固定 43（設計稿：髮線 1＋上下 11＋一行 20，20 是蘋方 14px 的 normal 行高）：沒有蘋方的電腦（CI 的 Linux）一行只有 16～17，
           列距變 39～40，上下兩列 44 高的篇數連結就蓋到 5px（CI 失敗；決定 D1 只容許 2px，fix4）。手機當年度那一列兩行，照樣撐高。 */}
-      {entry.pooled.points.map((point, index) => (
+      {subject.pooled.points.map((point, index) => (
         <div role="row" key={point.year} className="grid min-h-[43px] items-baseline gap-x-[16px] border-t border-hairline py-[11px]" style={grid}>
           <div role="rowheader">
             <YearCell view={view} year={point.year} current={index === current} />
           </div>
           {columns.map((column) => (
             <div role="cell" key={column.head} className="text-right">
-              {column.cell(point, entry.weighted.points[index]!, index)}
+              {column.cell(point, subject.weighted.points[index]!, index)}
             </div>
           ))}
         </div>
@@ -529,44 +645,94 @@ function DetailTable({ view, entry }: { view: TrendView; entry: TopicTrend }) {
 /**
  * 展開各期刊（設計稿 journalsTable()）：每本選的期刊一列（縮寫與全名），每一年一格。占比時兩行（上面占比、下面篇數連結），
  * 原始篇數一行篇數連結；那本期刊那一年有論文但這個主題 0 篇寫暗一階的「0」，那一年沒有論文寫「–」；
- * 有摘要不到一半的格子前面一個空心小圈（次要文字色）。手機：期刊固定在左邊、年份左右滑，一打開捲到最右邊。
+ * 有摘要不到一半的格子前面一個空心小圈（次要文字色）。手機（與主題交集的桌機，`swipe`）：期刊固定在左邊、年份欄固定寬、
+ * 左右滑；手機一打開捲到最右邊，主題交集的桌機停在最左。
+ * 桌機的左右滑只在真的放不下時才有：「左右滑看其他年份」、捲軸、框本身可以用鍵盤聚焦（Tab 停一下、左右鍵捲；
+ * 名稱同表格）；放得下時都沒有（審查 Q3）。手機照 PR 1：一定有那一行字、不顯示捲軸、框不另外聚焦。
+ * 捲動留白左邊等於期刊欄寬：用 Tab 走到左邊的格子時，瀏覽器把它捲到期刊欄右邊，不會被固定的期刊欄蓋住（審查 Q4）。
  */
-function JournalsTable({ view, data, topic, labelledBy }: { view: TrendView; data: FocusData; topic: string; labelledBy: string }) {
+function JournalsTable({
+  view,
+  data,
+  subject,
+  labelledBy,
+  swipe: swipeWanted,
+}: {
+  view: TrendView;
+  data: FocusData;
+  subject: FocusSubject;
+  labelledBy: string;
+  swipe: boolean;
+}) {
   const { t } = useTranslation("trend");
   const { model, count, phone } = view;
+  const swipe = phone || swipeWanted;
   const wide = useWide();
   const years = model.years.years;
   const { current } = lastIndexes(view);
-  // 讀數換年份時不重算（審查 P16）。選的期刊每次重畫是新的陣列，用接起來的字當依據。
+  // 讀數換年份時不重算（審查 P16）。選的期刊、對象的主題每次重畫是新的陣列，用接起來的字當依據。
   const picked = view.journals.join(",");
-  const rows = useMemo(
-    () => journalTrends({ rows: data.rows, params: data.params, asOf: data.asOf, journals: picked.split(",") }, topic),
-    [data.rows, data.params, data.asOf, picked, topic],
-  );
+  const key = subject.key;
+  const topics = subject.topics.join(",");
+  const rows = useMemo(() => {
+    const [first, second] = topics.split(",");
+    return journalTrends(
+      { rows: data.rows, params: data.params, asOf: data.asOf, journals: picked.split(",") },
+      second === undefined ? first! : [first!, second],
+    );
+  }, [data.rows, data.params, data.asOf, picked, topics]);
   const scrollRef = useRef<HTMLDivElement>(null);
-  // 一打開（換主題、換成手機的版面）時捲到最右邊；之後重畫（例如讀數換年份）不動（審查 P6）。
+  // 左右滑的框放不下表格（要滑才看得到全部）：框或表格的寬度變了就重量。
+  const [overflow, setOverflow] = useState(false);
   useLayoutEffect(() => {
     const element = scrollRef.current;
-    if (element !== null) element.scrollLeft = element.scrollWidth;
-  }, [phone, topic]);
+    if (element === null) return undefined;
+    const measure = () => setOverflow(element.scrollWidth > element.clientWidth);
+    measure();
+    if (typeof ResizeObserver === "undefined") return undefined;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    if (element.firstElementChild !== null) observer.observe(element.firstElementChild);
+    return () => observer.disconnect();
+  }, [swipe, key]);
+  // 手機一打開（換主題或組合、換成左右滑的版面）時捲到最右邊；之後重畫（例如讀數換年份）不動（審查 P6）。
+  // 主題交集的桌機停在最左（設計稿桌機沒有捲動；捲到最右時固定的期刊欄蓋住捲出去的格子。fix5 決定選項二）。
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (element !== null) element.scrollLeft = phone ? element.scrollWidth : 0;
+  }, [phone, swipe, key]);
   if (rows === null) return null;
   const anyLow = rows.some((row) => row.coverage.cells.some((cell) => cell.low));
   const grid: CSSProperties = {
     // 900–1199（審查 P13）：期刊欄 160（全名照樣一行、太長截斷）、當年度那一欄 1.2 倍寬，「100.0」加小圈與「到 11/12」
     // 不壓到隔壁、不超出表格；1200 以上照設計稿。
-    gridTemplateColumns: phone
+    // 左右滑：設計稿手機的 108／58／64（年份欄 58 扣掉右內距 8 還有 50，44 寬的篇數連結和隔壁隔 6）。
+    gridTemplateColumns: swipe
       ? `108px ${years.length > 1 ? `repeat(${years.length - 1}, 58px) ` : ""}64px`
       : wide
         ? `300px repeat(${years.length}, minmax(0, 1fr))`
         : `160px ${years.length > 1 ? `repeat(${years.length - 1}, minmax(0, 1fr)) ` : ""}minmax(0, 1.2fr)`,
   };
-  const gap = phone ? "" : "gap-x-[8px]";
-  const stick = phone ? "sticky left-[0px] z-[2] self-stretch border-r border-hairline bg-background" : "";
-  const pad = phone ? "pr-[8px]" : "";
+  const gap = swipe ? "" : "gap-x-[8px]";
+  // 桌機的框真的要滑時才能聚焦（Tab 停一下、左右鍵捲；axe scrollable-region-focusable、WCAG 2.1.1）。
+  const focusable = swipe && !phone && overflow;
+  // 框本身聚焦時左右鍵一次捲一個年份欄（58）、Home／End 捲到頭尾：WebKit 不會用方向鍵捲聚焦的框（fix6 實測），自己捲，
+  // 三種引擎一樣。焦點在框裡的連結上、或按著修飾鍵時不處理。
+  const onScrollKey = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.target !== event.currentTarget || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    const element = event.currentTarget;
+    const left =
+      event.key === "ArrowRight" ? element.scrollLeft + 58 : event.key === "ArrowLeft" ? element.scrollLeft - 58 : event.key === "Home" ? 0 : event.key === "End" ? element.scrollWidth : null;
+    if (left === null) return;
+    event.preventDefault();
+    element.scrollLeft = left;
+  };
+  const stick = swipe ? "sticky left-[0px] z-[2] self-stretch border-r border-hairline bg-background" : "";
+  const pad = swipe ? "pr-[8px]" : "";
   const name = (key: string) => view.allJournals.find((journal) => journal.key === key)?.name ?? key;
   const table = (
     // 名稱用標題與「展開各期刊」兩段看得到的字（和放大後的表格分得出來；審查 P15）。
-    <div role="table" aria-labelledby={labelledBy} data-trend-table="journals" className={`border-b border-hairline ${phone ? "w-max" : ""}`}>
+    <div role="table" aria-labelledby={labelledBy} data-trend-table="journals" className={`border-b border-hairline ${swipe ? "w-max" : ""}`}>
       <div role="row" className={`grid items-end pb-[10px] ${gap}`} style={grid}>
         {/* 左上角看不到字，給報讀器的名稱「期刊」（審查 P15）。 */}
         <div role="columnheader" aria-label={t("trend.journals.head")} className={stick} />
@@ -587,14 +753,14 @@ function JournalsTable({ view, data, topic, labelledBy }: { view: TrendView; dat
             <Mono className="text-s12 text-text-reading">{journalAbbreviation(row.journal)}</Mono>
             <div
               title={name(row.journal)}
-              className={`mt-[2px] text-s11 leading-140 text-text-tertiary ${phone ? "line-clamp-2 break-words" : "truncate"}`}
+              className={`mt-[2px] text-s11 leading-140 text-text-tertiary ${swipe ? "line-clamp-2 break-words" : "truncate"}`}
             >
               {name(row.journal)}
             </div>
           </div>
           {row.series.points.map((point, index) => (
             <div role="cell" key={point.year} className={`py-[10px] text-right leading-140 whitespace-nowrap ${pad}`}>
-              <JournalCell view={view} row={row} point={point} index={index} current={index === current} topic={topic} />
+              <JournalCell view={view} row={row} point={point} index={index} current={index === current} topics={subject.topics} />
             </div>
           ))}
         </div>
@@ -613,10 +779,20 @@ function JournalsTable({ view, data, topic, labelledBy }: { view: TrendView; dat
           </span>
         ) : null}
       </div>
-      {phone ? (
+      {swipe ? (
         <>
-          <p className="mb-[8px] text-s12 leading-160 text-text-tertiary">{t("trend.table.swipe")}</p>
-          <div ref={scrollRef} data-trend-scroll className="overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          {phone || overflow ? <p className="mb-[8px] text-s12 leading-160 text-text-tertiary">{t("trend.table.swipe")}</p> : null}
+          {/* 桌機要滑時：框可以聚焦（名稱同表格：標題與「展開各期刊」）、顯示捲軸。手機照 PR 1（捲軸藏起來、框不另外聚焦）。
+              捲動留白左邊 108 是期刊欄寬（gridTemplateColumns 的第一欄）。 */}
+          <div
+            ref={scrollRef}
+            data-trend-scroll
+            tabIndex={focusable ? 0 : undefined}
+            role={focusable ? "region" : undefined}
+            aria-labelledby={focusable ? labelledBy : undefined}
+            onKeyDown={focusable ? onScrollKey : undefined}
+            className={`overflow-x-auto scroll-pl-[108px] ${phone ? "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : ""}`}
+          >
             {table}
           </div>
         </>
@@ -633,14 +809,14 @@ function JournalCell({
   point,
   index,
   current,
-  topic,
+  topics,
 }: {
   view: TrendView;
   row: JournalTrend;
   point: TrendPoint;
   index: number;
   current: boolean;
-  topic: string;
+  topics: readonly string[];
 }) {
   const { t } = useTranslation("trend");
   if (point.total === 0) return <Mono className="text-s12 text-text-tertiary">{MISSING}</Mono>;
@@ -657,7 +833,7 @@ function JournalCell({
     );
   }
   const color = current ? "text-text-secondary" : "text-text-reading";
-  const target = countTarget(view, point.year, topic, [row.journal]);
+  const target = countTarget(view, point.year, topics, [row.journal]);
   if (view.count) {
     // 小圈放進連結裡（照原本的行內對齊）：連結的盒子往左撐到 44，小圈在外面會被推開。
     return view.link(
