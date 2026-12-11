@@ -287,6 +287,49 @@ export async function moveReadoutTo(page: Page, from: number, index: number): Pr
   for (let step = 0; step < Math.abs(index - from); step += 1) await chart.press(key);
 }
 
+// ── 鍵盤與主圖的座標（trend-interaction.spec.ts、trend-review.spec.ts 共用） ─────────
+
+/** WebKit 預設 Tab 不走連結與按鈕，用 Alt+Tab（同 a11y-floor.spec.ts、site-wide-1210.spec.ts）。 */
+export function tabKey(browserName: string, back = false): string {
+  const tab = back ? "Shift+Tab" : "Tab";
+  return browserName === "webkit" ? `Alt+${tab}` : tab;
+}
+
+/** 焦點移回頁面最上面（下一個 Tab 從頭走）。 */
+export async function fromTop(page: Page): Promise<void> {
+  await page.locator("body").evaluate((body) => {
+    (document.activeElement as HTMLElement | null)?.blur();
+    body.focus();
+  });
+}
+
+/** 一直按 Tab（WebKit 是 Alt+Tab）直到 `target` 拿到焦點；走不到就失敗。 */
+export async function tabTo(page: Page, browserName: string, target: Locator, what: string): Promise<void> {
+  // 已經在它上面（例如選單打開時焦點先落在第一個快選）就不用再按。
+  for (let step = 0; step <= 250; step += 1) {
+    if (step > 0) await page.keyboard.press(tabKey(browserName));
+    if (await target.evaluate((element) => element === document.activeElement)) {
+      expect(await target.evaluate((element) => element.matches(":focus-visible")), `${what}: focus is visible`).toBe(true);
+      return;
+    }
+  }
+  throw new Error(`${what}: not reachable with the keyboard`);
+}
+
+/** 只按一次 Tab（`back` 是 Shift+Tab）：焦點一定落在 `target`（驗 Tab 的順序，審查 T5）。 */
+export async function tabNext(page: Page, browserName: string, target: Locator, what: string, back = false): Promise<void> {
+  await page.keyboard.press(tabKey(browserName, back));
+  await expect(target, `${what}: next in the tab order`).toBeFocused();
+  expect(await target.evaluate((element) => element.matches(":focus-visible")), `${what}: focus is visible`).toBe(true);
+}
+
+/** 主圖上某一年的年份字的中心（螢幕座標；y 是圖的正中間）。 */
+export async function yearCenter(page: Page, year: number): Promise<{ x: number; y: number }> {
+  const box = (await page.locator(`[data-trend-main-chart] text[data-year-label='${year}']`).boundingBox())!;
+  const chart = (await page.locator("[data-trend-main-chart] svg").boundingBox())!;
+  return { x: box.x + box.width / 2, y: chart.y + chart.height / 2 };
+}
+
 // ── 量算出來的顏色（同 site-wide-1210.spec.ts 的做法：canvas 換成 RGBA） ─────────
 
 export type Rgba = [number, number, number, number];

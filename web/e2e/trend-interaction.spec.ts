@@ -26,6 +26,7 @@ import {
   expectedModel,
   expectedReadout,
   expectedJournals,
+  fromTop,
   goldenCube,
   journalQuery,
   moveReadoutTo,
@@ -33,41 +34,25 @@ import {
   readoutText,
   sameRgb,
   searchOf,
+  tabNext,
+  tabTo,
   tokenColor,
   topicName,
   topicOf,
   tr,
   trendReady,
+  yearCenter,
 } from "./trend-helpers.ts";
 
 const MODEL = expectedModel(TREND_CUBE_FIXTURE);
 const TOPIC = "ai_data_analytics";
 
-/** 焦點移回頁面最上面（下一個 Tab 從頭走）。 */
-async function fromTop(page: Page): Promise<void> {
-  await page.locator("body").evaluate((body) => {
-    (document.activeElement as HTMLElement | null)?.blur();
-    body.focus();
-  });
-}
-
-/** 一直按 Tab（WebKit 是 Alt+Tab）直到 `target` 拿到焦點；走不到就失敗。 */
-async function tabTo(page: Page, browserName: string, target: Locator, what: string): Promise<void> {
-  const key = browserName === "webkit" ? "Alt+Tab" : "Tab";
-  // 已經在它上面（例如選單打開時焦點先落在第一個快選）就不用再按。
-  for (let step = 0; step <= 250; step += 1) {
-    if (step > 0) await page.keyboard.press(key);
-    if (await target.evaluate((element) => element === document.activeElement)) {
-      expect(await target.evaluate((element) => element.matches(":focus-visible")), `${what}: focus is visible`).toBe(true);
-      return;
-    }
-  }
-  throw new Error(`${what}: not reachable with the keyboard`);
-}
-
 // ── 只用鍵盤走一遍（TASK 第 3 點；9.3「圖表的兩項」） ─────────────────────
 
-test("keyboard only: every filter control, the six cards, zooming, switching topics, the main chart's arrow keys, and the count links in the readout, the table and the by-journal table", async ({ page, browserName }) => {
+// 審查 T5：原本一條長測試拆成三條（CI 的 WebKit 逾時風險）；相鄰的控制之間只按一次 Tab（tabNext），順便驗 Tab 的順序。
+// 只有換到新的一段（例如從頁首走到篩選列、點了連結又按返回）時才從頁面最上面走（fromTop＋tabTo）。
+
+test("keyboard only, filters and cards: the journal menu, every filter control in screen order (Tab and Shift+Tab), the weight tip, the growth tip, the six cards in growth order, Enter zooms", async ({ page, browserName }) => {
   await openTrend(page);
   const bar = page.locator("[data-trend-filters]");
   // 期刊選單：Enter 打開，Tab 到「AIS 核心」快選、Enter；Esc 關掉，焦點回到按鈕。
@@ -95,55 +80,88 @@ test("keyboard only: every filter control, the six cards, zooming, switching top
   await page.keyboard.press("Enter");
   await page.keyboard.press("Escape");
   await expect(chip).toHaveText(tr("journal.all", { count: ALL_JOURNALS.length }));
+  await expect(chip).toBeFocused();
 
-  for (const [name, param, value] of [
-    [tr("mode.count"), "mode", "count"],
-    [tr("mode.share"), "mode", null],
-    [tr("weight.equal"), "weight", "equal"],
-    [tr("weight.pooled"), "weight", null],
-    [tr("view.table"), "view", "table"],
-    [tr("view.chart"), "view", null],
-  ] as const) {
-    const button = bar.getByRole("button", { name, exact: true });
-    await fromTop(page);
-    await tabTo(page, browserName, button, name);
-    await page.keyboard.press("Enter");
-    await expect(button).toHaveAttribute("aria-pressed", "true");
-    expect(searchOf(page).get(param)).toBe(value);
-  }
-  // 算法的說明圖示：Enter 打開、Esc 關掉。
+  // 篩選列照畫面的順序：期刊 → 占比 → 原始篇數 → 全部論文一起算 → 各期刊平均 → 說明圖示 → 圖 → 表格。
+  const button = (name: string) => bar.getByRole("button", { name, exact: true });
+  const share = button(tr("mode.share"));
+  const raw = button(tr("mode.count"));
+  const pooled = button(tr("weight.pooled"));
+  const equal = button(tr("weight.equal"));
   const weightTip = bar.getByRole("button", { name: tr("weight.tipLabel") });
-  await fromTop(page);
-  await tabTo(page, browserName, weightTip, "weight tip");
+  const chart = button(tr("view.chart"));
+  const table = button(tr("view.table"));
+  const order: [Locator, string][] = [
+    [share, "share"],
+    [raw, "raw counts"],
+    [pooled, "all papers together"],
+    [equal, "journal average"],
+    [weightTip, "weight tip"],
+    [chart, "chart"],
+    [table, "table"],
+  ];
+  for (const [target, what] of order) await tabNext(page, browserName, target, what);
+  // 倒著走回來，一個一個按 Enter（每按一個，網址跟著換）。
+  const press = async (target: Locator, param: string, value: string | null) => {
+    await page.keyboard.press("Enter");
+    await expect(target).toHaveAttribute("aria-pressed", "true");
+    expect(searchOf(page).get(param)).toBe(value);
+  };
+  await press(table, "view", "table");
+  await tabNext(page, browserName, chart, "chart (back)", true);
+  await press(chart, "view", null);
+  // 算法的說明圖示：Enter 打開、Esc 關掉、焦點回到圖示。
+  await tabNext(page, browserName, weightTip, "weight tip (back)", true);
   await page.keyboard.press("Enter");
   await expect(page.getByText(tr("weight.tipDiffer"), { exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.getByText(tr("weight.tipDiffer"), { exact: true })).toBeHidden();
+  await expect(weightTip).toBeFocused();
+  await tabNext(page, browserName, equal, "journal average (back)", true);
+  await press(equal, "weight", "equal");
+  await tabNext(page, browserName, pooled, "all papers together (back)", true);
+  await press(pooled, "weight", null);
+  await tabNext(page, browserName, raw, "raw counts (back)", true);
+  await press(raw, "mode", "count");
+  // 原始篇數時算法那一組收起來：往回一格是「占比」。
+  await tabNext(page, browserName, share, "share (back)", true);
+  await press(share, "mode", null);
 
-  // 六張小圖都走得到；Enter 放大。
+  // 篩選列後面：成長怎麼算 → 六張小圖（照成長由多到少）；Enter 放大最後一張。
   await trendReady(page);
-  for (const entry of MODEL.topics) {
-    await fromTop(page);
-    await tabTo(page, browserName, page.locator(`[data-trend-card='${entry.key}'] button`), `card ${entry.key}`);
-  }
+  for (const [target, what] of order.slice(1)) await tabNext(page, browserName, target, `${what} (again)`);
+  await tabNext(page, browserName, page.getByRole("button", { name: tr("growth.tipLabel") }), "growth tip");
+  for (const entry of MODEL.topics) await tabNext(page, browserName, page.locator(`[data-trend-card='${entry.key}'] button`), `card ${entry.key}`);
   await page.keyboard.press("Enter");
   const last = MODEL.topics.at(-1)!.key;
   await expect(page.locator(`[data-trend-focus='${last}']`)).toBeVisible();
   await trendReady(page);
+});
 
-  // 換主題。
-  const other = page.getByRole("group", { name: tr("focus.switch") }).getByRole("button", { name: topicName(TOPIC), exact: true });
+test("keyboard only, zoomed: back link, the six topic names in order (Enter switches), the readout's two count links, the main chart's arrow keys, then the by-journal button; Shift+Tab back to the readout link and Enter opens search", async ({ page, browserName }) => {
+  const last = MODEL.topics.at(-1)!.key;
+  await openTrend(page, `topic=${last}`);
   await fromTop(page);
-  await tabTo(page, browserName, other, "topic switch");
-  await page.keyboard.press("Enter");
-  await expect(page.locator(`[data-trend-focus='${TOPIC}']`)).toBeVisible();
-  await trendReady(page);
-
-  // 主圖：Tab 進圖、左右鍵換年份（讀數跟著換）、再 Tab 離開。
+  await tabTo(page, browserName, page.locator("[data-trend-back]"), "back to six topics");
+  // 換主題：六個名稱照總覽的順序，一個接一個；在 AI 上按 Enter。
+  const names = page.getByRole("group", { name: tr("focus.switch") }).getByRole("button");
+  for (const [at, entry] of MODEL.topics.entries()) {
+    await tabNext(page, browserName, names.nth(at), `topic ${entry.key}`);
+    if (entry.key === TOPIC) {
+      await page.keyboard.press("Enter");
+      await expect(page.locator(`[data-trend-focus='${TOPIC}']`)).toBeVisible();
+      await trendReady(page);
+      await expect(names.nth(at)).toBeFocused();
+    }
+  }
+  // 讀數的兩個篇數連結（在主圖前面：讀數在標題那一行的右邊）。
+  const readoutLinks = page.locator("[data-trend-readout] a");
+  await tabNext(page, browserName, readoutLinks.first(), "readout topic count");
+  await tabNext(page, browserName, readoutLinks.last(), "readout total");
+  // 主圖：Tab 進圖、左右鍵換年份（讀數跟著換）、再 Tab 到「展開各期刊」。
   const chart = page.locator("[data-trend-main-chart]");
   await expect(chart).toHaveAccessibleName(tr("focus.chartName", { topic: topicName(TOPIC) }));
-  await fromTop(page);
-  await tabTo(page, browserName, chart, "main chart");
+  await tabNext(page, browserName, chart, "main chart");
   expect(await readoutText(page)).toBe(expectedReadout(MODEL, TOPIC, MODEL.lastFull, "pooled"));
   await page.keyboard.press("ArrowLeft");
   expect(await readoutText(page)).toBe(expectedReadout(MODEL, TOPIC, MODEL.lastFull - 1, "pooled"));
@@ -153,37 +171,42 @@ test("keyboard only: every filter control, the six cards, zooming, switching top
   // 已經在最後一年：再按右鍵不動。
   await page.keyboard.press("ArrowRight");
   await expect(page.locator("[data-trend-readout]")).toHaveText(expectedReadout(MODEL, TOPIC, MODEL.current, "pooled"));
-  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
-  expect(await chart.evaluate((element) => element === document.activeElement)).toBe(false);
-
-  // 讀數的篇數連結：Enter 到找論文。
-  const readoutLink = page.locator("[data-trend-readout] a").first();
-  await fromTop(page);
-  await tabTo(page, browserName, readoutLink, "readout count link");
+  await tabNext(page, browserName, page.getByRole("button", { name: tr("journals.expand") }), "expand journals");
+  // Shift+Tab 回到讀數的篇數連結：Enter 到找論文。
+  await tabNext(page, browserName, chart, "main chart (back)", true);
+  await tabNext(page, browserName, readoutLinks.last(), "readout total (back)", true);
+  await tabNext(page, browserName, readoutLinks.first(), "readout topic count (back)", true);
   await page.keyboard.press("Enter");
   await expect(page).toHaveURL(/\/search\?/);
   await page.goBack();
   await trendReady(page);
+});
 
-  // 展開各期刊：Enter 展開；格子裡的篇數連結走得到。
+test("keyboard only, tables: the by-journal button then its first count link, the zoomed table's links right after the topic names, and the back link to the overview", async ({ page, browserName }) => {
+  await openTrend(page, `topic=${TOPIC}`);
+  const bar = page.locator("[data-trend-filters]");
+  // 展開各期刊：Enter 展開；下一個 Tab 就是格子裡的第一個篇數連結。
   const expand = page.getByRole("button", { name: tr("journals.expand") });
   await fromTop(page);
   await tabTo(page, browserName, expand, "expand journals");
   await page.keyboard.press("Enter");
   await expect(expand).toHaveAttribute("aria-expanded", "true");
-  const journalLink = page.locator("[data-trend-table='journals'] a").first();
-  await tabTo(page, browserName, journalLink, "journal cell link");
+  await tabNext(page, browserName, page.locator("[data-trend-table='journals'] a").first(), "journal cell link");
   await page.keyboard.press("Enter");
   await expect(page).toHaveURL(/\/search\?/);
   await page.goBack();
   await trendReady(page);
 
-  // 放大後的表格的篇數連結。
+  // 放大後的表格：「表格」→「← 六個主題」→ 六個主題名稱 → 表格的第一個篇數連結。
+  const table = bar.getByRole("button", { name: tr("view.table"), exact: true });
   await fromTop(page);
-  await tabTo(page, browserName, bar.getByRole("button", { name: tr("view.table"), exact: true }), "table view");
+  await tabTo(page, browserName, table, "table view");
   await page.keyboard.press("Enter");
-  const tableLink = page.locator("[data-trend-table='detail'] a").first();
-  await tabTo(page, browserName, tableLink, "zoomed table link");
+  await expect(page.locator("[data-trend-table='detail']")).toBeVisible();
+  await tabNext(page, browserName, page.locator("[data-trend-back]"), "back to six topics");
+  const names = page.getByRole("group", { name: tr("focus.switch") }).getByRole("button");
+  for (const [at, entry] of MODEL.topics.entries()) await tabNext(page, browserName, names.nth(at), `topic ${entry.key}`);
+  await tabNext(page, browserName, page.locator("[data-trend-table='detail'] a").first(), "zoomed table link");
   await page.keyboard.press("Enter");
   await expect(page).toHaveURL(/\/search\?/);
 
@@ -216,13 +239,6 @@ test("keyboard only, raw counts: the card counts and the overview table counts a
 });
 
 // ── 主圖換年份：滑鼠、手機點與拖 ─────────────────────────────────
-
-/** 主圖上某一年的年份字的中心（螢幕座標）。 */
-async function yearCenter(page: Page, year: number): Promise<{ x: number; y: number }> {
-  const box = (await page.locator(`[data-trend-main-chart] text[data-year-label='${year}']`).boundingBox())!;
-  const chart = (await page.locator("[data-trend-main-chart] svg").boundingBox())!;
-  return { x: box.x + box.width / 2, y: chart.y + chart.height / 2 };
-}
 
 test("desktop: hovering a year moves the readout and the gold rule there; leaving the chart goes back to the last full year", async ({ page }) => {
   await openTrend(page, `topic=${TOPIC}`);
@@ -440,8 +456,8 @@ test("count links have the resting underline (card, readout, overview table, zoo
   await expectNoUnderline(page.locator("[data-trend-table='journals'] [data-journal='isr'] [role=cell]").first().locator(":scope > .font-mono"), "[role=cell]", "journal share");
 });
 
-/** 可點的元素（同 a11y-floor.spec.ts）。 */
-const INTERACTIVE = "a[href], button, [role=button], summary, input, select, textarea";
+/** 可點的元素（同 a11y-floor.spec.ts；審查 T6 加分頁 `[role=tab]`：分頁不一定是 button）。 */
+const INTERACTIVE = "a[href], button, [role=button], [role=tab], summary, input, select, textarea";
 
 /** 看得到的可點元素，可點範圍（連結加上看不見的 ::after）小於 44×44 的。 */
 async function smallTargets(page: Page): Promise<string[]> {
@@ -469,6 +485,10 @@ for (const [name, query, size] of [
   ["zoomed, share, by journal", `topic=${TOPIC}&by_journal=true`, DESKTOP],
   ["zoomed table, raw counts, by journal", `topic=${TOPIC}&mode=count&topic_view=table&by_journal=true`, DESKTOP],
   ["phone zoomed, raw counts", `topic=${TOPIC}&mode=count&by_journal=true`, PHONE],
+  // 審查 T6：手機總覽（兩排的篩選列、手機的算法按鈕、成長怎麼算、手機總覽表）。
+  ["phone overview", "", PHONE],
+  ["phone overview, raw counts", "mode=count", PHONE],
+  ["phone overview table, raw counts", "mode=count&view=table", PHONE],
 ] as const) {
   test(`every clickable thing is at least 44×44, counting the invisible area around count links (${name})`, async ({ page }) => {
     await openTrend(page, query, size);

@@ -528,46 +528,64 @@ for (const mode of ["pooled", "equal", "count"] as const) {
   });
 }
 
-test("chart and table agree for the by-journal table: with one journal picked, every readout year = that journal's row = the zoomed table (share and count)", async ({ page }) => {
-  const journal = "misq";
-  const model = expectedModel(TREND_CUBE_FIXTURE, [journal]);
-  const topic = "ai_data_analytics";
-  for (const mode of ["share", "count"] as const) {
-    await openTrend(page, `journal=${journal}&topic=${topic}&by_journal=true${mode === "count" ? "&mode=count" : ""}`);
+// 審查 T1：三種看法都比（原本少了各期刊平均）；讀數、展開各期刊的格子都逐字等於放大後表格的同一列（原本用 toContain，
+// 「18 篇」會被「8 篇」當成相同）；0 篇的格子與讀數的 0 不是連結。
+for (const mode of ["pooled", "equal", "count"] as const) {
+  test(`chart and table agree for the by-journal table (${mode}): with one journal picked, every readout year = that journal's row = the zoomed table, word for word; 0 is never a link`, async ({ page }) => {
+    const journal = "misq";
+    const topic = "ai_data_analytics";
+    const model = expectedModel(TREND_CUBE_FIXTURE, [journal], mode === "equal" ? "journal_equal" : "pooled");
+    const query = mode === "pooled" ? "" : mode === "equal" ? "&weight=equal" : "&mode=count";
+    await openTrend(page, `journal=${journal}&topic=${topic}&by_journal=true${query}`);
     const cells = await journalCells(page, journal);
     expect(cells).toHaveLength(model.years.years.length);
+    // 這份資料 misq 有「有論文、這個主題 0 篇」的年：0 的那一格才驗得到。
+    expect(cells.some((cell) => cell.number === "0")).toBe(true);
     await moveReadoutTo(page, model.lastFull, 0);
     const readouts: string[] = [];
+    const readoutLinks: number[] = [];
     for (let index = 0; index < model.years.years.length; index += 1) {
       if (index > 0) await page.locator("[data-trend-main-chart]").press("ArrowRight");
       await expect(page.locator("[data-trend-readout] > div").first()).toContainText(String(model.years.years[index]));
       readouts.push(await readoutText(page));
+      readoutLinks.push(await page.locator("[data-trend-readout] a").count());
     }
     await page.locator("[data-trend-filters]").getByRole("button", { name: tr("view.table"), exact: true }).click();
     const { rows } = await detailColumns(page);
     // 換成表格後，展開各期刊那一張不變。
     expect(await journalCells(page, journal)).toEqual(cells);
+    const shareHead = mode === "equal" ? tr("detail.equalShare") : tr("detail.share");
+    const entry = topicOf(model, topic);
     cells.forEach((cell, index) => {
       const row = rows[index]!;
+      const year = model.years.years[index]!;
+      const yearText = index === model.current ? tr("readout.partialYear", { year, date: model.partial }) : String(year);
       const papers = row[tr("detail.papers")]!;
-      if (row[tr("detail.share")] === DASH) {
-        expect(cell, `${index}: empty year`).toEqual({ number: DASH, link: null, ring: false });
+      const total = row[tr("detail.allPapers")]!;
+      if (row[shareHead] === DASH) {
+        expect(cell, `${year}: empty year`).toEqual({ number: DASH, link: null, ring: false });
+        expect(readouts[index], `${year}: readout`).toBe(`${yearText}${tr("readout.emptyYear")}`);
+        expect(readoutLinks[index], `${year}: no links`).toBe(0);
         return;
       }
-      const shown = cell.link ?? cell.number;
-      if (mode === "count") {
-        expect(shown, `${index}: count`).toBe(papers);
-        expect(readouts[index]).toContain(`${papers}${tr("readout.unit")}`);
-      } else if (papers === "0") {
-        expect(cell.number).toBe("0");
+      const readout =
+        mode === "count"
+          ? `${yearText}${papers}${tr("readout.unit")}${tr("readout.countLine", { total, share: row[tr("detail.share")]! })}`
+          : `${yearText}${row[shareHead]}${mode === "equal" ? tr("readout.journals", { count: entry.weighted.points[index]!.journalsAveraged! }) : ""}${tr("readout.shareLine", { count: papers, total })}`;
+      expect(readouts[index], `${year}: readout = table row`).toBe(readout);
+      // 讀數的連結：這個主題的篇數（0 篇不是連結）與全部。
+      expect(readoutLinks[index], `${year}: readout links`).toBe((papers === "0" ? 0 : 1) + (total === "0" ? 0 : 1));
+      if (papers === "0") {
+        expect(cell, `${year}: 0 is dim text, not a link`).toEqual({ number: "0", link: null, ring: cell.ring });
+      } else if (mode === "count") {
+        expect(cell, `${year}: count`).toEqual({ number: null, link: papers, ring: cell.ring });
       } else {
-        expect(`${cell.number}%`, `${index}: share`).toBe(row[tr("detail.share")]);
-        expect(cell.link, `${index}: count`).toBe(papers);
-        expect(readouts[index]).toContain(row[tr("detail.share")]!);
+        expect(`${cell.number}%`, `${year}: share`).toBe(row[shareHead]);
+        expect(cell.link, `${year}: count`).toBe(papers);
       }
     });
-  }
-});
+  });
+}
 
 // ── 放大後的表格與展開各期刊（9.4；TASK 第 2 點、補充的對照篇數欄） ─────────
 
