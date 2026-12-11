@@ -329,7 +329,7 @@ development_status:
   9-2-計數方塊補主題組合-點數字列出論文: done  # PR 219 已合併；四種列一起補、示範站只算標籤公開的論文（ADR-0074）
   9-3-主題趨勢-成長最快-六張小圖-主圖: in-progress  # epic-9d PR 1 審查中（分支 feat/trend-topics）
   9-4-原始篇數與對照-用表格看-展開各期刊: in-progress  # epic-9d PR 1 審查中（分支 feat/trend-topics）
-  9-5-主題交叉: backlog
+  9-5-主題交叉: in-progress  # epic-9d PR 2 審查中（分支 feat/trend-pairs，疊在 PR 1 上面）
   9-6-示範站預覽的趨勢與接上入口: backlog
   9-7-部署到試用主機並跑冒煙測試: backlog
   epic-9-retrospective: optional
