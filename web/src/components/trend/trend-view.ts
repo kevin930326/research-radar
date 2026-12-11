@@ -4,7 +4,7 @@ import { formatCount } from "../../pages/paper-format";
 import type { TrendModel } from "../../pages/trend-model";
 import { formatPercent, formatPercent1 } from "../../stats/format";
 import type { TrendSeries } from "../../stats/trend-types";
-import { COUNT_TICKS, SHARE_TICKS, pickTick, type TickCandidate } from "./chart-geometry";
+import { SHARE_TICKS, countTicks, pickTick, type TickCandidate } from "./chart-geometry";
 import type { CountLink, CountTarget } from "./trend-ui";
 
 /** 算不出來的格子（State Patterns「某一年沒有論文」：寫「–」，不寫 0）。 */
@@ -56,7 +56,7 @@ export function referenceValues(series: TrendSeries): (number | null)[] | null {
 export function axisTick(values: readonly (number | null)[], count: boolean): { tick: TickCandidate; half: string; top: string } {
   let max = 0;
   for (const value of values) if (value !== null && value > max) max = value;
-  const tick = pickTick(max, count ? COUNT_TICKS : SHARE_TICKS);
+  const tick = pickTick(max, count ? countTicks(max) : SHARE_TICKS);
   const label = (value: number, kind: "whole" | "tenth") =>
     count ? formatCount(value) : ((kind === "whole" ? formatPercent(value) : formatPercent1(value)) ?? MISSING);
   return { tick, half: label(tick.half, tick.halfFormat), top: label(tick.top, tick.topFormat) };
@@ -72,7 +72,7 @@ export function splitPercent(text: string): [string, string] {
   return text.endsWith("%") ? [text.slice(0, -1), "%"] : [text, ""];
 }
 
-/** 年份軸上最後一年（當年度）與最近一個完整年度的位置（從 0 數）。 */
+/** 年份軸上最後一年（當年度）與最近一個完整年度的位置（從 0 數；只有一年時兩個都是 0）。 */
 export function lastIndexes(view: TrendView): { current: number; lastFull: number } {
   const current = view.model.years.years.length - 1;
   return { current, lastFull: Math.max(0, current - 1) };

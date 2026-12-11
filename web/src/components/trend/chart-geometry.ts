@@ -13,11 +13,13 @@ export interface TickCandidate {
 }
 
 /**
- * 占比（0～1 的比例）的候選值：設計稿的 0.5、1、2、4、5、10、20、30、40、50、60、80、100（%）。
- * 0.5% 的一半是 0.25%：formatPercent1 只有一位小數，寫成「0.3%」（設計稿寫「0.25%」；impl1-decisions 記下）。
+ * 占比（0～1 的比例）的候選值：設計稿的 1、2、4、5、10、20、30、40、50、60、80、100（%），最小的一級換成 0.4% 與 0.6%。
+ * 設計稿最小一級是 0.5%，它的一半 0.25% 要兩位小數；formatPercent1 只有一位，會寫成「0.3%」，字和格線的位置對不上
+ * （審查 P2）。換成一半剛好是一位小數的 0.4%（0.2%）、0.6%（0.3%）：刻度字一定是格線真正的位置。
  */
 export const SHARE_TICKS: readonly TickCandidate[] = [
-  { top: 0.005, half: 0.0025, topFormat: "tenth", halfFormat: "tenth" },
+  { top: 0.004, half: 0.002, topFormat: "tenth", halfFormat: "tenth" },
+  { top: 0.006, half: 0.003, topFormat: "tenth", halfFormat: "tenth" },
   { top: 0.01, half: 0.005, topFormat: "whole", halfFormat: "tenth" },
   { top: 0.02, half: 0.01, topFormat: "whole", halfFormat: "whole" },
   { top: 0.04, half: 0.02, topFormat: "whole", halfFormat: "whole" },
@@ -32,7 +34,10 @@ export const SHARE_TICKS: readonly TickCandidate[] = [
   { top: 1, half: 0.5, topFormat: "whole", halfFormat: "whole" },
 ];
 
-/** 篇數的候選值（設計稿：4、10、20、40、50、100、200、400、500、1000）。 */
+/**
+ * 篇數的候選值（設計稿：4、10、20、40、50、100、200、400、500、1000）。比 1000 大時用 countTicks 往上接
+ * （2、4、5、10 乘 10 的次方：2000、4000、5000、10000…），最大值一定在最上面一條格線以內（審查 P2）。
+ */
 export const COUNT_TICKS: readonly TickCandidate[] = [
   { top: 4, half: 2, topFormat: "whole", halfFormat: "whole" },
   { top: 10, half: 5, topFormat: "whole", halfFormat: "whole" },
@@ -46,9 +51,24 @@ export const COUNT_TICKS: readonly TickCandidate[] = [
   { top: 1000, half: 500, topFormat: "whole", halfFormat: "whole" },
 ];
 
+/** 篇數的候選值，往上接到不小於 `max`（整數乘法，沒有除法；一半也是寫死的倍數）。 */
+export function countTicks(max: number): readonly TickCandidate[] {
+  const list = [...COUNT_TICKS];
+  const steps: readonly [number, number][] = [
+    [2, 1],
+    [4, 2],
+    [5, 2.5],
+    [10, 5],
+  ];
+  for (let decade = 1000; list[list.length - 1]!.top < max && Number.isFinite(decade); decade *= 10) {
+    for (const [top, half] of steps) list.push({ top: top * decade, half: half * decade, topFormat: "whole", halfFormat: "whole" });
+  }
+  return list;
+}
+
 /**
- * 最上面一條格線：第一個不小於最大值的候選（設計稿 top()）；最大值是 0（或沒有值）時用最小的那個，
- * 比最大的候選還大時用最大的（超出的部分貼在圖的上緣，設計稿同一個做法）。
+ * 最上面一條格線：第一個不小於最大值的候選（設計稿 top()）；最大值是 0（或沒有值）時用最小的那個。
+ * 篇數的候選由 countTicks 接到夠大，所以不會比最大的候選還大；占比最大是 100%。
  */
 export function pickTick(max: number, candidates: readonly TickCandidate[]): TickCandidate {
   const wanted = max > 0 ? max : candidates[0]!.top;
@@ -93,9 +113,10 @@ export function chartScale(box: ChartBox, years: number, bars: boolean, top: num
     innerHeight,
     band,
     barWidth: Math.max(3, Math.min(26, band * 0.46)),
-    x: (index) => (bars ? box.left + band * (index + 0.5) : box.left + (innerWidth * index) / last),
+    // 線圖只有一年（追蹤起始年就是當年度，ADR-0080 的邊界）時，那一點放在正中間（不能除以 0；審查 P3）。
+    x: (index) => (bars ? box.left + band * (index + 0.5) : last === 0 ? box.left + innerWidth / 2 : box.left + (innerWidth * index) / last),
     y: (value) => box.top + innerHeight * (1 - Math.min(value, ceiling) / ceiling),
-    indexAt: (px) => clamp(bars ? Math.floor((px - box.left) / band) : Math.round(((px - box.left) / innerWidth) * last)),
+    indexAt: (px) => (last === 0 ? 0 : clamp(bars ? Math.floor((px - box.left) / band) : Math.round(((px - box.left) / innerWidth) * last))),
   };
 }
 
