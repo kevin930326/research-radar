@@ -106,10 +106,9 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
   const noJournals = shown === "ready" && journals.length === 0;
   const table = pairTab || focus === null ? params.view === "table" : params.topic_view === "table";
   const update = (change: Partial<TrendSearch>) => onUpdate({ ...params, ...change });
-  // 主題交集清單的第一名（當下期刊篩選後；網址上寫它等於沒寫，審查 Q2）。還沒算出來時是 null。
-  const firstPair = pairs?.ranking.entries[0]?.keys ?? null;
-  // 對過顯示名稱之後，網址上不認得的期刊與主題、等於第一名的組合拿掉（審查 P5、Q2；換掉這一筆紀錄，不多一筆）。
-  const canonical = canonicalTrendParams(params, known, topics, firstPair);
+  // 對過顯示名稱之後，網址上不認得的期刊、主題與組合拿掉（審查 P5；換掉這一筆紀錄，不多一筆）。認得的組合留著，是清單的
+  // 第一名也留著（epic-9d 決定 9 B）。
+  const canonical = canonicalTrendParams(params, known, topics);
   const stale = (Object.keys(canonical) as (keyof TrendSearch)[]).some((key) => canonical[key] !== params[key]);
   const sent = useRef<string | null>(null);
   useEffect(() => {
@@ -232,7 +231,7 @@ export function TrendPage({ state, snapshot, data, names, params, onUpdate, link
                 pairs={pairs}
                 table={table}
                 byJournal={params.by_journal === true}
-                onPair={(keys) => update({ pair: pairParam(keys, firstPair) })}
+                onPair={(keys) => update({ pair: pairParam(keys) })}
                 onByJournal={(open) => update({ by_journal: open ? true : undefined })}
               />
             )
