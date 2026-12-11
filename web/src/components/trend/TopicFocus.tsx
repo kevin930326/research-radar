@@ -648,14 +648,28 @@ function DetailTable({ view, subject }: { view: TrendView; subject: FocusSubject
  */
 const SWIPE_JOURNAL_COLUMN = 108;
 const SWIPE_CURRENT_COLUMN = 64;
-/** 手機的年份欄：設計稿手機的 58（扣掉右內距 8 還有 50，44 寬的篇數連結和隔壁隔 6）。 */
+/**
+ * 手機的年份欄：設計稿手機的 58。扣掉右內距 8 還有 50：44 寬的篇數連結離自己那一格的左緣 6、和左邊那一格的連結隔 14。
+ */
 const SWIPE_YEAR_COLUMN_PHONE = 58;
 /**
- * 主題交集桌機的年份欄（epic-9d 決定 8 D，Kevin 2026-12-12）：右欄 1280 寬以上是 704，108＋10×53＋64＝702 放得下、不用滑。
- * 53 是放得下 704 的最大整數（54 要 712）；扣掉右內距 8 還有 45，44 寬的篇數連結和隔壁隔 9，不重疊（ADR-0037）。
- * 1232～1279（右欄 656）與 1231 以下照樣放不下、左右滑。
+ * 主題交集桌機的年份欄（epic-9d 決定 8 D，Kevin 2026-12-12）：108＋10×53＋64＝702。53 是右欄 704（1280 寬以上）放得下的最大整數
+ * （54 要 712）。扣掉右內距 8 還有 45：44 寬的篇數連結離自己那一格的左緣 1、和左邊那一格的連結隔 9，不重疊（ADR-0037）。
+ * 實際量到（epic-9e，chromium 900～1600 每 1px）：1118～1231、1278 以上放得下；900～1117、1232～1277（右欄 656～701）放不下、左右滑。
+ * 這是頁面捲軸不佔寬度時的數字；捲軸佔寬度的電腦右欄少約 15，照實際量的退回左右滑。
  */
 const SWIPE_YEAR_COLUMN_DESKTOP = 53;
+/**
+ * 鍵盤焦點框往外伸的寬度再多 1：ADR-0037 的焦點框是 1px 外框＋外擴 4px（styles.css 的 :focus-visible），共 5。
+ * 主題交集桌機用鍵盤走到框裡的篇數連結時，連結左右各留這麼多，焦點框不被固定的期刊欄蓋住、不被框的左右緣切掉（審查 T1）。
+ */
+const FOCUS_RING_ROOM = 6;
+/**
+ * 主題交集桌機要滑時，第一個年份欄（最早那一年）多出來的寬：53＋5＝58，篇數連結離期刊欄 1＋5＝6（FOCUS_RING_ROOM），
+ * 捲到最左時焦點框也不被期刊欄蓋住（和手機的 58 一樣）。只在要滑時加：放得下時期刊欄不固定（不蓋東西），焦點框伸進期刊欄的右內距
+ * （12，沒有字），不用加；加了 1280 寬就放不下了。打開時捲到最右，看得到的部分和不加時一樣。
+ */
+const SWIPE_FIRST_YEAR_ROOM = 5;
 
 /**
  * 展開各期刊（設計稿 journalsTable()）：每本選的期刊一列（縮寫與全名），每一年一格。占比時兩行（上面占比、下面篇數連結），
@@ -699,41 +713,50 @@ function JournalsTable({
     );
   }, [data.rows, data.params, data.asOf, picked, topics]);
   const scrollRef = useRef<HTMLDivElement>(null);
-  // 左右滑的框放不下表格（要滑才看得到全部）：框或表格的寬度變了就重量。
+  // 左右滑的框放不下表格（要滑才看得到全部）：框的寬度變了就重量。表格要的寬照欄寬算（不量表格）：要滑時第一個年份欄會多
+  // SWIPE_FIRST_YEAR_ROOM，量表格的話加寬之後就永遠「放不下」。
+  const need = SWIPE_JOURNAL_COLUMN + (years.length - 1) * yearColumn + SWIPE_CURRENT_COLUMN;
   const [overflow, setOverflow] = useState(false);
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (element === null) return undefined;
-    const measure = () => setOverflow(element.scrollWidth > element.clientWidth);
+    const measure = () => setOverflow(need > element.clientWidth);
     measure();
     if (typeof ResizeObserver === "undefined") return undefined;
     const observer = new ResizeObserver(measure);
     observer.observe(element);
-    if (element.firstElementChild !== null) observer.observe(element.firstElementChild);
     return () => observer.disconnect();
-  }, [swipe, key]);
+  }, [swipe, key, need]);
   // 一打開（換主題或組合、換成左右滑的版面）時捲到最右邊（看得到當年度）；之後重畫（例如讀數換年份）不動（審查 P6）。
-  // 主題交集的桌機也是（epic-9d 決定 8 D；原本停在最左）。捲出去的格子在固定的期刊欄下面：期刊欄有底色、疊在上面（z-[2]），
-  // 點不到；用 Tab 走到那裡時，捲動留白（期刊欄寬）讓瀏覽器把它捲到期刊欄右邊（審查 Q4）。放得下時沒有可以捲的，停在 0。
+  // 主題交集的桌機也是（epic-9d 決定 8 D；原本停在最左）。捲出去的格子在固定的期刊欄下面：期刊欄是 sticky（有定位）、有底色，
+  // 畫在沒有定位的格子上面，點不到（epic-9e 故意改壞 M11：和 z-[2] 無關）；用 Tab 走到那裡時，捲動留白（期刊欄寬）與
+  // onCellFocus 把它捲到期刊欄右邊（審查 Q4、T1）。放得下時沒有可以捲的，停在 0。
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (element !== null) element.scrollLeft = element.scrollWidth;
   }, [phone, swipe, key]);
+  // 主題交集的桌機從放得下變成放不下（例如把視窗改窄）的那一刻，也捲到最右（看得到當年度；審查 T2）。只在那一刻：
+  // 之後讀者自己捲過、視窗再變，不搶回來。放不下 → 放得下時瀏覽器自己回到 0。
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (element !== null && overflow && swipe && !phone) element.scrollLeft = element.scrollWidth;
+  }, [overflow, swipe, phone]);
   if (rows === null) return null;
+  // 桌機的框真的要滑時才能聚焦（Tab 停一下、左右鍵捲；axe scrollable-region-focusable、WCAG 2.1.1）。
+  const focusable = swipe && !phone && overflow;
   const anyLow = rows.some((row) => row.coverage.cells.some((cell) => cell.low));
   const grid: CSSProperties = {
     // 900–1199（審查 P13）：期刊欄 160（全名照樣一行、太長截斷）、當年度那一欄 1.2 倍寬，「100.0」加小圈與「到 11/12」
     // 不壓到隔壁、不超出表格；1200 以上照設計稿。
     // 左右滑：期刊欄 108、年份欄（手機 58、主題交集的桌機 53）、當年度那一欄 64（常數的註解）。
+    // 主題交集桌機要滑時，第一個年份欄多 SWIPE_FIRST_YEAR_ROOM（常數的註解）。
     gridTemplateColumns: swipe
-      ? `${SWIPE_JOURNAL_COLUMN}px ${years.length > 1 ? `repeat(${years.length - 1}, ${yearColumn}px) ` : ""}${SWIPE_CURRENT_COLUMN}px`
+      ? `${SWIPE_JOURNAL_COLUMN}px ${years.slice(0, -1).map((_, index) => `${index === 0 && focusable ? yearColumn + SWIPE_FIRST_YEAR_ROOM : yearColumn}px `).join("")}${SWIPE_CURRENT_COLUMN}px`
       : wide
         ? `300px repeat(${years.length}, minmax(0, 1fr))`
         : `160px ${years.length > 1 ? `repeat(${years.length - 1}, minmax(0, 1fr)) ` : ""}minmax(0, 1.2fr)`,
   };
   const gap = swipe ? "" : "gap-x-[8px]";
-  // 桌機的框真的要滑時才能聚焦（Tab 停一下、左右鍵捲；axe scrollable-region-focusable、WCAG 2.1.1）。
-  const focusable = swipe && !phone && overflow;
   // 框本身聚焦時左右鍵一次捲一個年份欄（yearColumn）、Home／End 捲到頭尾：WebKit 不會用方向鍵捲聚焦的框（fix6 實測），自己捲，
   // 三種引擎一樣。焦點在框裡的連結上、或按著修飾鍵時不處理。
   const onScrollKey = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -745,20 +768,25 @@ function JournalsTable({
     event.preventDefault();
     element.scrollLeft = left;
   };
-  // 用鍵盤走到框裡的篇數連結時，整個連結（含焦點框）捲到固定的期刊欄右邊、框的右緣左邊。捲動留白只管整個被蓋住的：
-  // 一半被蓋住的格子瀏覽器當成看得到、不捲（打開捲到最右之後，左邊那一格常常這樣；epic-9e 在 chromium 實測）。
-  // 只管鍵盤（:focus-visible）：滑鼠按下去就捲的話，放開時指標下面換了別的東西，點不到。
+  // 主題交集桌機要滑時，用鍵盤走到框裡的篇數連結：連結左右各留 FOCUS_RING_ROOM，捲到固定的期刊欄右邊、框的右緣左邊，
+  // 焦點框整個看得到（審查 T1）。捲動留白只管整個被蓋住的：一半被蓋住的格子瀏覽器當成看得到、不捲（打開捲到最右之後，
+  // 左邊那一格常常這樣；epic-9e 在 chromium 實測），右邊也只捲到連結本身。
+  // 只管鍵盤（:focus-visible）：滑鼠按下去就捲的話，放開時指標下面換了別的東西，點不到。手機與放得下時不掛（審查 T7）。
   const onCellFocus = (event: FocusEvent<HTMLDivElement>) => {
     const element = event.currentTarget;
     const target = event.target;
     if (target === element || !target.matches(":focus-visible")) return;
     const frame = element.getBoundingClientRect();
     const box = target.getBoundingClientRect();
-    const hidden = frame.left + SWIPE_JOURNAL_COLUMN - box.left;
+    const hidden = frame.left + SWIPE_JOURNAL_COLUMN + FOCUS_RING_ROOM - box.left;
+    const past = box.right + FOCUS_RING_ROOM - (frame.left + element.clientWidth);
     if (hidden > 0) element.scrollLeft -= hidden;
-    else if (box.right > frame.left + element.clientWidth) element.scrollLeft += box.right - frame.left - element.clientWidth;
+    else if (past > 0) element.scrollLeft += past;
   };
-  const stick = swipe ? "sticky left-[0px] z-[2] self-stretch border-r border-hairline bg-background" : "";
+  // 期刊欄固定在左邊（蓋住捲出去的格子）只在真的要滑時：放得下時沒有東西會捲到它下面，不固定、不疊在上面，
+  // 最早那一年的焦點框伸進期刊欄的右內距也看得到（審查 T1）。底色和頁面一樣，看得到的樣子不變。
+  const covering = phone || overflow;
+  const stick = swipe ? `self-stretch border-r border-hairline ${covering ? "sticky left-[0px] z-[2] bg-background" : ""}` : "";
   const pad = swipe ? "pr-[8px]" : "";
   const name = (key: string) => view.allJournals.find((journal) => journal.key === key)?.name ?? key;
   const table = (
@@ -822,7 +850,7 @@ function JournalsTable({
             role={focusable ? "region" : undefined}
             aria-labelledby={focusable ? labelledBy : undefined}
             onKeyDown={focusable ? onScrollKey : undefined}
-            onFocus={onCellFocus}
+            onFocus={focusable ? onCellFocus : undefined}
             className={`overflow-x-auto scroll-pl-[108px] ${phone ? "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : ""}`}
           >
             {table}
