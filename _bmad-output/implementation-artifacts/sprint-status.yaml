@@ -212,7 +212,7 @@ actual_hours:
   - {round: "4.6 冒煙測試", stories: "4.6（不開 PR，主機 9b58d49）", estimate_h: null, elapsed_h: 1, kevin_h_low: 0.25, kevin_h_high: 0.25, rough: true}
 
 generated: 11-14-2026 03:46
-last_updated: 12-10-2026 17:45
+last_updated: 12-12-2026 02:03
 project: research-radar
 project_key: NOKEY
 tracking_system: file-system
@@ -327,10 +327,10 @@ development_status:
   epic-9: in-progress
   9-1-趨勢的計算模組與-23-個答案檔: done  # PR 216 已合併
   9-2-計數方塊補主題組合-點數字列出論文: done  # PR 219 已合併；四種列一起補、示範站只算標籤公開的論文（ADR-0074）
-  9-3-主題趨勢-成長最快-六張小圖-主圖: in-progress  # epic-9d PR 1 審查中（分支 feat/trend-topics）
-  9-4-原始篇數與對照-用表格看-展開各期刊: in-progress  # epic-9d PR 1 審查中（分支 feat/trend-topics）
-  9-5-主題交叉: in-progress  # epic-9d PR 2 審查中（分支 feat/trend-pairs，疊在 PR 1 上面）
-  9-6-示範站預覽的趨勢與接上入口: backlog
+  9-3-主題趨勢-成長最快-六張小圖-主圖: done  # PR 235 已合併（epic-9d PR 1，分支 feat/trend-topics）；12-12 epic-9d 的九題 Kevin 回了，文件補記在 epic-9e PR 1
+  9-4-原始篇數與對照-用表格看-展開各期刊: done  # PR 235 已合併（epic-9d PR 1，和 9.3 合成一個 PR）
+  9-5-主題交叉: done  # PR 236 已合併（epic-9d PR 2，分支 feat/trend-pairs）；主題交集兩項修正（展開各期刊的欄寬與捲動、讀者選的組合留在網址；epic-9d 決定 8、9）在 epic-9e PR 1
+  9-6-示範站預覽的趨勢與接上入口: backlog  # 12-12 現況：成員版導覽列的「趨勢」9.3 已做、示範站 cube.json 的列 9.2 已有；示範站那一半 epic-9e 做中（PR 2，分支 feat/demo-trend）；系統首頁第二步等三步版設計稿定案後另一輪做；問答的計數題導流搬到 5.4（Kevin 2026-12-12 決定）
   9-7-部署到試用主機並跑冒煙測試: backlog
   epic-9-retrospective: optional
 
