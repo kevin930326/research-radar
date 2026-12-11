@@ -1,0 +1,187 @@
+import { useId, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+
+import { DataDateBar } from "../components/DataDateBar";
+import { ErrorBar } from "../components/search/ListParts";
+import { COUNT_TICKS, SHARE_TICKS } from "../components/trend/chart-geometry";
+import { TopicFocus } from "../components/trend/TopicFocus";
+import { TopicOverview } from "../components/trend/TopicOverview";
+import { TrendChart } from "../components/trend/TrendChart";
+import { TrendFilters } from "../components/trend/TrendFilters";
+import { TrendNotes } from "../components/trend/TrendNotes";
+import { everyIndex, sparseIndexes, type TrendView } from "../components/trend/trend-view";
+import { usePhone, useWidth, TrendMessage, type CountLink } from "../components/trend/trend-ui";
+import type { DisplayNames } from "../datasource/types";
+import type { CubeRow, SnapshotRef, TrendParams } from "../generated/model";
+import { formatPercent } from "../stats/format";
+import { FOCUS_TOPICS } from "./focus-topics";
+import { TRACKING_START_YEAR, currentTaipeiYear } from "./search-filters";
+import { trendModel } from "./trend-model";
+import { focusTopic, journalParam, selectedJournals, type TrendSearch } from "./trend-params";
+
+// 趨勢頁（Story 9.3、9.4；EXPERIENCE 畫面 5、State Patterns「5. 趨勢」；設計稿 docs/ux/reference/screens/trend.html 第五版）。
+// 路由讀資料（計數方塊、顯示名稱），這裡只吃 props（routes/member.tsx；9.6 接示範站時同一個頁面）。
+// 由上到下：資料日期列、「趨勢」、分頁列（這一輪只有「主題趨勢」；「主題交集」Story 9.5、爆紅關鍵字 Epic 12）、篩選列、
+// 總覽（六張小圖或總覽表）或放大一個主題、頁尾說明。看的狀態都在網址（trend-params.ts）。
+// 狀態：載入中是篩選列照常、圖的位置是座標軸與格線（沒有線與長條）；沒有載入成功是「沒有載入成功」＋「重新整理」，篩選列留著；
+// 一本期刊都沒選是「至少選一本期刊」＋「選回全部 14 本」。
+
+export interface TrendData {
+  rows: readonly CubeRow[];
+  params: TrendParams;
+  names: DisplayNames;
+  snapshot: SnapshotRef;
+}
+
+export interface TrendPageProps {
+  state: "loading" | "error" | "ready";
+  /** 資料日期列用的快照（還不知道時是 null：整列不顯示）。 */
+  snapshot: SnapshotRef | null;
+  data: TrendData | null;
+  params: TrendSearch;
+  /** 換看的狀態（路由換掉網址，不多一筆瀏覽紀錄）。 */
+  onUpdate: (next: TrendSearch) => void;
+  /** 篇數連結（成員版連到找論文）。 */
+  link: CountLink;
+  /** 連到這一頁的另一個狀態（「← 六個主題」；換掉這一筆瀏覽紀錄，同 onUpdate）。 */
+  stateLink: (next: TrendSearch, children: ReactNode, className: string) => ReactNode;
+  onRetry: () => void;
+}
+
+/** 資料截止日（YYYY-MM-DD）的「月/日」：「到 11/12」的 11/12（月與日不補 0）。 */
+function monthDay(date: string): string {
+  const [, month, day] = date.split("-");
+  return `${Number(month)}/${Number(day)}`;
+}
+
+export function TrendPage({ state, snapshot, data, params, onUpdate, link, stateLink, onRetry }: TrendPageProps) {
+  const { t } = useTranslation("trend");
+  const { t: tc } = useTranslation("common");
+  const phone = usePhone();
+  const tabId = useId();
+  const allJournals = data?.names.journals ?? [];
+  const known = allJournals.map((journal) => journal.key);
+  const journals = selectedJournals(params, known);
+  const topics = FOCUS_TOPICS.filter((key) => data === null || data.names.topics.some((topic) => topic.key === key));
+  const count = params.mode === "count";
+  const equal = params.weight === "equal" && !count;
+  const focus = focusTopic(params, topics);
+  const model =
+    state === "ready" && data !== null && journals.length > 0
+      ? trendModel({ rows: data.rows, params: data.params, asOf: data.snapshot.as_of, journals, topics, weight: params.weight === "equal" ? "journal_equal" : "pooled" })
+      : null;
+  // 計數壞掉（stats 丟 RangeError）：整頁當成「沒有載入成功」。
+  const shown = state === "ready" && journals.length > 0 && model === null ? "error" : state;
+  const noJournals = shown === "ready" && journals.length === 0;
+  const table = focus === null ? params.view === "table" : params.topic_view === "table";
+  const update = (change: Partial<TrendSearch>) => onUpdate({ ...params, ...change });
+  const view: TrendView | null =
+    model === null || data === null
+      ? null
+      : {
+          model,
+          topicName: (key) => data.names.topics.find((topic) => topic.key === key)?.name ?? key,
+          journals,
+          allJournals,
+          count,
+          equal,
+          partial: monthDay(model.years.asOfDate),
+          phone,
+          link,
+          baselineSpan: [data.params.tracking_start_year, data.params.tracking_start_year + data.params.baseline_years - 1],
+          lowCoverage: data.params.low_coverage_threshold,
+        };
+  return (
+    <div data-page="trend" data-state={shown} className="text-s14 leading-normal tracking-0 text-text-primary">
+      <DataDateBar snapshot={snapshot} />
+      <h1 className="mt-[14px] font-title-zh text-page-title-zh text-balance text-text-primary split:mt-[18px]">{t("trend.page.title")}</h1>
+      <div role="tablist" className="mt-[28px] flex gap-x-[24px] border-b border-hairline split:mt-[36px] split:gap-x-[40px]">
+        <button
+          type="button"
+          role="tab"
+          id={tabId}
+          aria-selected="true"
+          className="relative -mb-px cursor-default border-b border-accent-gold bg-transparent p-[0px] pb-[13px] font-title-zh text-section-title-zh text-s17 leading-normal tracking-004 text-text-primary after:absolute after:inset-x-[0px] after:-top-[4px] after:bottom-[0px] split:text-s20 split:tracking-006"
+        >
+          {t("trend.page.topicTab")}
+        </button>
+      </div>
+      <div role="tabpanel" aria-labelledby={tabId}>
+        <TrendFilters
+          phone={phone}
+          values={{ journals, allJournals, count, equal, table, showView: shown === "ready" && !noJournals }}
+          actions={{
+            setJournals: (next) => update({ journal: journalParam(next, known) }),
+            setCount: (next) => update({ mode: next ? "count" : undefined }),
+            setEqual: (next) => update({ weight: next ? "equal" : undefined }),
+            setTable: (next) => update(focus === null ? { view: next ? "table" : undefined } : { topic_view: next ? "table" : undefined }),
+          }}
+        />
+        <div className="mt-[36px] split:mt-[48px]">
+          {shown === "error" ? (
+            // 設計稿的訊息條在這一塊裡再往下 48px（手機也是）；ErrorBar 手機是 36，補 12。
+            <div className="mt-[12px] split:mt-[0px]">
+              <ErrorBar message={tc("states.loadFailed.message")} action={tc("states.loadFailed.action")} onRetry={onRetry} />
+            </div>
+          ) : noJournals ? (
+            <TrendMessage text={t("trend.state.noJournals")} action={t("trend.state.selectAll", { count: known.length })} onAction={() => update({ journal: undefined })} />
+          ) : shown === "loading" || view === null || data === null ? (
+            <TrendSkeleton phone={phone} count={count} />
+          ) : focus === null ? (
+            <TopicOverview view={view} table={table} onZoom={(topic) => update({ topic, topic_view: undefined, by_journal: undefined })} />
+          ) : (
+            <TopicFocus
+              view={view}
+              data={{ rows: data.rows, params: data.params, asOf: data.snapshot.as_of }}
+              topic={focus}
+              table={table}
+              byJournal={params.by_journal === true}
+              onTopic={(topic) => update({ topic })}
+              back={(children, className) => stateLink({ ...params, topic: undefined, topic_view: undefined, by_journal: undefined }, children, className)}
+              onByJournal={(open) => update({ by_journal: open ? true : undefined })}
+            />
+          )}
+        </div>
+        {view !== null && data !== null && !noJournals ? <TrendNotes view={view} topicCount={data.names.topics.length} /> : null}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 載入中（設計稿 skeleton()）：一條 150×14 的髮線色長條，下面是座標軸與格線（線與長條還沒畫）；報讀器的名稱「載入中」。
+ * 還沒讀到資料，年份軸用追蹤起始年到今年（台北），「到 11/12」不知道日期所以不寫（impl1-decisions）。
+ */
+function TrendSkeleton({ phone, count }: { phone: boolean; count: boolean }) {
+  const { t } = useTranslation("trend");
+  const [ref, width] = useWidth<HTMLDivElement>();
+  const years: number[] = [];
+  for (let year = TRACKING_START_YEAR; year <= currentTaipeiYear(); year += 1) years.push(year);
+  const tick = (count ? COUNT_TICKS : SHARE_TICKS).find((candidate) => candidate.top === (count ? 20 : 0.2))!;
+  const label = (value: number) => (count ? String(value) : (formatPercent(value) ?? ""));
+  const height = phone ? 240 : 360;
+  return (
+    <div role="status" aria-label={t("trend.state.loading")} data-trend-skeleton>
+      <div className="flex h-[32px] items-center split:h-[38px]">
+        <div className="h-[14px] w-[150px] max-w-full bg-hairline" />
+      </div>
+      <div ref={ref} className="mt-[22px]" style={{ minHeight: height }}>
+        {width > 0 ? (
+          <TrendChart
+            box={{ width: Math.min(width, 1088), height, left: 46, right: 20, top: 16, bottom: 34 }}
+            years={years}
+            bars={count}
+            values={null}
+            references={null}
+            tick={tick}
+            labels={{ half: label(tick.half), top: label(tick.top), partial: "", reference: null }}
+            yearIndexes={phone ? sparseIndexes(years.length) : everyIndex(years.length)}
+            short={false}
+            small={false}
+            selected={null}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}
