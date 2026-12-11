@@ -5,7 +5,9 @@
 import AxeBuilder from "@axe-core/playwright";
 import type { Locator, Page } from "@playwright/test";
 
-import { gate } from "./api-mock.ts";
+import { journalTrends } from "../src/pages/trend-model.ts";
+import { canonicalTrendParams, journalParam } from "../src/pages/trend-params.ts";
+import { CUBE_FIXTURE, gate } from "./api-mock.ts";
 import { axeSourceFor } from "./axe-source.ts";
 import { expect, test } from "./fixtures.ts";
 import {
@@ -14,6 +16,7 @@ import {
   AXE_TAGS,
   DEMO,
   DESKTOP,
+  FOCUS,
   MEMBER,
   PHONE,
   TREND_CUBE_FIXTURE,
@@ -25,6 +28,7 @@ import {
   expectedJournals,
   goldenCube,
   journalQuery,
+  moveReadoutTo,
   openTrend,
   readoutText,
   sameRgb,
@@ -689,4 +693,387 @@ test("axe: loading and error", async ({ page, apiMock }) => {
   await page.goto(TREND_URL);
   await expect(page.locator("[data-page='trend']")).toHaveAttribute("data-state", "error");
   expect(await axe(page)).toEqual([]);
+});
+
+// ── 審查修正（epic-9d PR 1 fix3：pr1-triage.md 的 P1～P16） ─────────────────────
+
+test("P1: counts that break the stats show the error, and the retry button reads the cube again", async ({ page, apiMock }) => {
+  // 第一列的篇數改成負的：stats 丟 RangeError，頁面當成「沒有載入成功」。
+  apiMock.cubeBody = { ...TREND_CUBE_FIXTURE, rows: TREND_CUBE_FIXTURE.rows.map((row, at) => (at === 0 ? { ...row, n: -1 } : row)) };
+  await page.setViewportSize(DESKTOP);
+  await page.goto(TREND_URL);
+  await expect(page.locator("[data-page='trend']")).toHaveAttribute("data-state", "error");
+  const before = apiMock.requests.filter((request) => request.path === "/api/v1/cube").length;
+  apiMock.cubeBody = CUBE_FIXTURE;
+  await page.getByRole("button", { name: tr("states.loadFailed.action", {}, "common") }).click();
+  await trendReady(page);
+  expect(apiMock.requests.filter((request) => request.path === "/api/v1/cube").length).toBeGreaterThan(before);
+});
+
+/** 主圖左邊的三個刻度：格線的 y 與刻度字（0、一半、最上面）。 */
+async function gridTicks(page: Page): Promise<{ y: number; label: string }[]> {
+  return page.locator("[data-trend-main-chart] svg > g").evaluateAll((groups) =>
+    groups
+      .filter((group) => group.querySelector(":scope > line") !== null && group.querySelector(":scope > text") !== null)
+      .map((group) => ({ y: Number(group.querySelector("line")!.getAttribute("y1")), label: (group.querySelector("text")!.textContent ?? "").trim() })),
+  );
+}
+
+/** 刻度字的數值（測試這邊讀字用；「0.4%」→ 0.4、「2,000」→ 2000）。 */
+function tickValue(label: string): number {
+  return Number(label.replace(/[%,]/g, ""));
+}
+
+test("P2: the half tick label is exactly half the top one (tiny shares), and raw counts above 1000 stay under the top grid line", async ({ page, apiMock }) => {
+  // 一個主題只剩一本期刊每年 1 篇：占比遠小於 0.5%。
+  const tiny = {
+    ...TREND_CUBE_FIXTURE,
+    rows: TREND_CUBE_FIXTURE.rows.map((row) => (row.dim === "topic" && row.key_a === TOPIC ? { ...row, n: row.journal === "misq" && row.n > 0 ? 1 : 0 } : row)),
+  };
+  apiMock.cubeBody = tiny;
+  await openTrend(page, `topic=${TOPIC}`);
+  const share = await gridTicks(page);
+  expect(share.map((tick) => tick.label)[0]).toBe("0");
+  const [, half, top] = share;
+  expect(tickValue(half!.label) * 2).toBeCloseTo(tickValue(top!.label), 9);
+  expect(half!.y).toBeCloseTo((share[0]!.y + top!.y) / 2, 6);
+  // 每一格乘 10：最多的一年超過 1000 篇，最上面的刻度要不小於它。
+  const big = { ...TREND_CUBE_FIXTURE, rows: TREND_CUBE_FIXTURE.rows.map((row) => ({ ...row, n: row.n * 10 })) };
+  apiMock.cubeBody = big;
+  const model = expectedModel(big);
+  const most = Math.max(...topicOf(model, TOPIC).pooled.points.map((point) => point.count));
+  expect(most).toBeGreaterThan(1000);
+  await openTrend(page, `topic=${TOPIC}&mode=count`);
+  const counts = await gridTicks(page);
+  expect(tickValue(counts[2]!.label)).toBeGreaterThanOrEqual(most);
+  expect(tickValue(counts[1]!.label) * 2).toBe(tickValue(counts[2]!.label));
+});
+
+test("P3: one tracked year (tracking starts this year) — no NaN in any chart, and the phone tables keep their columns", async ({ page, apiMock }) => {
+  const year = MODEL.years.currentYear;
+  apiMock.cubeBody = {
+    ...TREND_CUBE_FIXTURE,
+    params: { ...TREND_CUBE_FIXTURE.params, tracking_start_year: year },
+    rows: TREND_CUBE_FIXTURE.rows.filter((row) => row.year === year),
+  };
+  const nan = (page: Page) =>
+    page.evaluate(() =>
+      [...document.querySelectorAll("[data-trend-overview] svg *, [data-trend-main-chart] svg *")].flatMap((element) =>
+        [...element.attributes].filter((attribute) => attribute.value.includes("NaN")).map((attribute) => `${element.tagName} ${attribute.name}`),
+      ),
+    );
+  for (const query of ["", `topic=${TOPIC}`, `topic=${TOPIC}&mode=count`]) {
+    await openTrend(page, query);
+    expect(await nan(page), query).toEqual([]);
+  }
+  const columns = (table: string) =>
+    page.locator(`[data-trend-table='${table}'] [role=row]`).evaluateAll((rows) => rows.map((row) => getComputedStyle(row).gridTemplateColumns));
+  await openTrend(page, "view=table", PHONE);
+  expect((await columns("overview")).filter((value) => value === "none")).toEqual([]);
+  await openTrend(page, `topic=${TOPIC}&by_journal=true`, PHONE);
+  expect(await nan(page)).toEqual([]);
+  expect((await columns("journals")).filter((value) => value === "none")).toEqual([]);
+});
+
+/**
+ * 可點範圍（含 44×44 撐出來的內距）互相蓋住的配對。黏在左邊的欄（手機表格）蓋在捲動的格子上面是正常的，不算；
+ * 放大表格上下兩列的篇數連結列距 42px、各撐到 44 高，互相蓋 2px 是 fix3-decisions 決定 D1（超過 2px 才算）。
+ */
+async function overlappingTargets(page: Page): Promise<string[]> {
+  return page.evaluate((selector) => {
+    const sticky = (element: Element) => {
+      for (let node: Element | null = element; node !== null; node = node.parentElement) if (getComputedStyle(node).position === "sticky") return node;
+      return null;
+    };
+    const boxes = [...document.querySelectorAll<HTMLElement>(selector)]
+      .filter((element) => !element.hasAttribute("data-base-ui-focus-guard") && getComputedStyle(element).visibility !== "hidden")
+      .map((element) => ({ element, rect: element.getBoundingClientRect(), sticky: sticky(element) }))
+      .filter(({ rect }) => rect.width > 0 && rect.height > 0);
+    const name = (element: HTMLElement) => `${element.tagName.toLowerCase()} "${(element.getAttribute("aria-label") ?? element.textContent ?? "").trim().slice(0, 24)}"`;
+    const found: string[] = [];
+    for (let i = 0; i < boxes.length; i += 1) {
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        const a = boxes[i]!;
+        const b = boxes[j]!;
+        if (a.element.contains(b.element) || b.element.contains(a.element) || a.sticky !== b.sticky) continue;
+        const width = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
+        const height = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
+        const detail = a.element.closest("[data-trend-table='detail']") !== null && b.element.closest("[data-trend-table='detail']") !== null;
+        if (width > 0.5 && height > (detail ? 2.01 : 0.5)) found.push(`${name(a.element)} × ${name(b.element)} ${width.toFixed(1)}×${height.toFixed(1)}`);
+      }
+    }
+    return found;
+  }, INTERACTIVE);
+}
+
+for (const size of [DESKTOP, { width: 1000, height: 900 }, PHONE]) {
+  test(`P4: no two clickable areas cover each other at ${size.width}px (filters, cards, tables, zoomed, by journal, tips)`, async ({ page }) => {
+    for (const query of [
+      "",
+      "mode=count",
+      "weight=equal",
+      "view=table",
+      "mode=count&view=table",
+      `topic=${TOPIC}&by_journal=true`,
+      `topic=${TOPIC}&mode=count&by_journal=true`,
+      `topic=${TOPIC}&mode=count&topic_view=table`,
+    ]) {
+      await openTrend(page, query, size);
+      expect(await overlappingTargets(page), query).toEqual([]);
+    }
+  });
+}
+
+test("P5: unknown journal codes never push out known ones, 'none' mixed with other values is ignored, and unknown values leave the url", async ({ page }) => {
+  // 60 個不認得的代號後面才是 misq：只選 misq，網址只留 misq。
+  const unknown = Array.from({ length: 60 }, (_, at) => `zz${at}`).join(",");
+  await openTrend(page, `journal=${unknown},misq`);
+  await expect(page.locator("[data-filter-chip]").first()).toHaveText(tr("journal.some", { count: 1 }));
+  await expect.poll(() => searchOf(page).get("journal")).toBe("misq");
+  // none 和別的值寫在一起：當成沒寫（全部期刊），網址拿掉。
+  await openTrend(page, "journal=none,INVALID!");
+  await expect(page.locator("[data-filter-chip]").first()).toHaveText(tr("journal.all", { count: ALL_JOURNALS.length }));
+  await expect.poll(() => searchOf(page).has("journal")).toBe(false);
+  // 不認得的主題連同放大的參數一起拿掉；不認得的期刊也拿掉。
+  await openTrend(page, "topic=nope&topic_view=table&by_journal=true&journal=zz,isr");
+  await expect.poll(() => [...searchOf(page).entries()]).toEqual([["journal", "isr"]]);
+  // 顯示名稱還沒讀到（不知道有哪些期刊）時，選期刊不會寫成「一本都沒有」。
+  expect(journalParam([], [])).toBeUndefined();
+  expect(canonicalTrendParams({ journal: "zz", topic: "nope" }, [], [...FOCUS])).toEqual({ journal: "zz", topic: "nope" });
+});
+
+/** 表格（手機）左右捲的那一層。 */
+function scroller(page: Page, table: string): Locator {
+  return page.locator(`[data-trend-scroll]:has([data-trend-table='${table}']), [data-trend-table='${table}'] [data-trend-scroll]`).first();
+}
+
+test("P6: phone tables scroll to the right end only when they open; a redraw keeps where the reader scrolled to", async ({ page }) => {
+  await openTrend(page, "view=table", PHONE);
+  const overview = scroller(page, "overview");
+  expect(await overview.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
+  await overview.evaluate((element) => {
+    element.scrollLeft = 0;
+  });
+  await page.getByRole("button", { name: tr("mode.count"), exact: true }).click();
+  await expect(page.locator("[data-trend-table='overview'] a").first()).toBeVisible();
+  expect(await overview.evaluate((element) => element.scrollLeft)).toBe(0);
+  await openTrend(page, `topic=${TOPIC}&by_journal=true`, PHONE);
+  const journals = scroller(page, "journals");
+  expect(await journals.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
+  await journals.evaluate((element) => {
+    element.scrollLeft = 0;
+  });
+  // 點主圖換年份：整塊重畫。
+  const chart = page.locator("[data-trend-main-chart]");
+  const tap = await yearCenter(page, MODEL.years.years[3]!);
+  await chart.dispatchEvent("pointerdown", { pointerType: "touch", isPrimary: true, clientX: tap.x, clientY: tap.y, bubbles: true });
+  await chart.dispatchEvent("pointerup", { pointerType: "touch", isPrimary: true, clientX: tap.x, clientY: tap.y, bubbles: true });
+  await expect(page.locator("[data-trend-readout]")).toHaveText(expectedReadout(MODEL, TOPIC, 3, "pooled"));
+  expect(await journals.evaluate((element) => element.scrollLeft)).toBe(0);
+});
+
+test("P7: after zoom, back to six topics, and select all, the focus lands on the new view (title, the same card or row, the page heading)", async ({ page }) => {
+  for (const [size, table] of [
+    [DESKTOP, false],
+    [DESKTOP, true],
+    [PHONE, false],
+  ] as const) {
+    await openTrend(page, table ? "view=table" : "", size);
+    const zoom = table ? page.locator(`[data-trend-table='overview'] [data-topic='${TOPIC}'] button`) : page.locator(`[data-trend-card='${TOPIC}'] button[data-zoom]`);
+    await zoom.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator(`[data-trend-focus='${TOPIC}'] [data-trend-title]`)).toBeFocused();
+    await page.getByRole("link", { name: tr("focus.back") }).focus();
+    await page.keyboard.press("Enter");
+    await expect(zoom).toBeFocused();
+  }
+  await page.setViewportSize(DESKTOP);
+  await page.goto(`${TREND_URL}?journal=none`);
+  await page.getByRole("button", { name: tr("state.selectAll", { count: ALL_JOURNALS.length }) }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("main h1")).toBeFocused();
+  await trendReady(page);
+});
+
+test("P8: raw counts sort and show growth the same way whatever the hidden weight is; the url keeps weight for when share comes back", async ({ page }) => {
+  const pooled = expectedModel(TREND_CUBE_FIXTURE);
+  const equal = expectedModel(TREND_CUBE_FIXTURE, ALL_JOURNALS, "journal_equal");
+  // 兩種算法的成長在這份資料不一樣（測試才看得出來）。
+  expect(equal.topics.map((entry) => entry.growth.growth)).not.toEqual(pooled.topics.map((entry) => entry.growth.growth));
+  const cards = (page: Page) => page.locator("[data-trend-card]").evaluateAll((all) => all.map((card) => `${card.getAttribute("data-trend-card")} ${card.textContent}`));
+  await openTrend(page, "mode=count");
+  const plain = await cards(page);
+  expect(plain.map((text) => text.split(" ")[0])).toEqual(pooled.topics.map((entry) => entry.key));
+  await openTrend(page, "mode=count&weight=equal");
+  expect(await cards(page)).toEqual(plain);
+  expect(searchOf(page).get("weight")).toBe("equal");
+  await page.getByRole("button", { name: tr("mode.share"), exact: true }).click();
+  await trendReady(page);
+  await expect(page.getByRole("button", { name: tr("weight.equal"), exact: true })).toHaveAttribute("aria-pressed", "true");
+  expect((await cards(page)).map((text) => text.split(" ")[0])).toEqual(equal.topics.map((entry) => entry.key));
+});
+
+test("P9: desktop — a click pins the year, so the mouse can reach the readout's count link; leaving goes back to the pinned year", async ({ page }) => {
+  await openTrend(page, `topic=${TOPIC}`);
+  const pinned = MODEL.years.years[3]!;
+  const point = await yearCenter(page, pinned);
+  await page.mouse.click(point.x, point.y);
+  // 滑過別的年份：讀數跟著；離開圖回到點的那一年。
+  const other = await yearCenter(page, MODEL.years.years[6]!);
+  await page.mouse.move(other.x, other.y);
+  await expect(page.locator("[data-trend-readout]")).toHaveText(expectedReadout(MODEL, TOPIC, 6, "pooled"));
+  const link = page.locator("[data-trend-readout] a").first();
+  await link.hover();
+  await expect(page.locator("[data-trend-readout]")).toHaveText(expectedReadout(MODEL, TOPIC, 3, "pooled"));
+  const url = new URL((await link.getAttribute("href"))!, MEMBER.baseURL);
+  expect([url.searchParams.get("from"), url.searchParams.get("to")]).toEqual([String(pinned), String(pinned)]);
+  await link.click();
+  await expect(page).toHaveURL(url.href);
+});
+
+test("P10: the readout is read as a whole, only when the year changes by keyboard; the phone topic drop-down has a name", async ({ page }) => {
+  await openTrend(page, `topic=${TOPIC}`);
+  const readout = page.locator("[data-trend-readout]");
+  await expect(readout).toHaveAttribute("aria-atomic", "true");
+  const point = await yearCenter(page, MODEL.years.years[2]!);
+  await page.mouse.move(point.x, point.y);
+  await expect(readout).toHaveText(expectedReadout(MODEL, TOPIC, 2, "pooled"));
+  await expect(readout).toHaveAttribute("aria-live", "off");
+  await page.mouse.move(2, 2);
+  await moveReadoutTo(page, MODEL.lastFull, MODEL.lastFull - 1);
+  await expect(readout).toHaveText(expectedReadout(MODEL, TOPIC, MODEL.lastFull - 1, "pooled"));
+  await expect(readout).toHaveAttribute("aria-live", "polite");
+  await openTrend(page, `topic=${TOPIC}`, PHONE);
+  await page.locator("main h2 button").click();
+  await expect(page.getByRole("dialog", { name: tr("focus.switch") })).toBeVisible();
+});
+
+test("P11: when the picked journals have no papers at all, the zoomed view shows only the message — no readout, no gold rule", async ({ page }) => {
+  for (const size of [DESKTOP, PHONE]) {
+    await openTrend(page, `journal=jes&topic=${TOPIC}`, size);
+    await expect(page.getByText(tr("state.noPapers"), { exact: true })).toBeVisible();
+    await expect(page.locator("[data-trend-readout]")).toHaveCount(0);
+    await expect(page.locator("[data-trend-main-chart] [data-chart-selected]")).toHaveCount(0);
+  }
+});
+
+test("P12: keyboard focus underlines the card name and the overview table's topic name, like hovering does", async ({ page, browserName }) => {
+  const underlined = (locator: Locator) => locator.evaluate((element) => getComputedStyle(element).textDecorationLine);
+  await openTrend(page);
+  await fromTop(page);
+  const card = page.locator(`[data-trend-card='${TOPIC}'] button[data-zoom]`);
+  await tabTo(page, browserName, card, "card");
+  expect(await underlined(card.getByText(topicName(TOPIC), { exact: true }))).toBe("underline");
+  await openTrend(page, "view=table");
+  await fromTop(page);
+  const row = page.locator(`[data-trend-table='overview'] [data-topic='${TOPIC}'] button`);
+  await tabTo(page, browserName, row, "table row");
+  expect(await underlined(row.getByText(topicName(TOPIC), { exact: true }))).toBe("underline");
+});
+
+/** 表格每一列：相鄰格子的字（含小圈）有沒有疊在一起、字有沒有跑出自己那一格的左邊、「到 11/12」有沒有跨過虛線。 */
+async function crowdedCells(page: Page, table: string): Promise<string[]> {
+  return page.locator(`[data-trend-table='${table}']`).evaluate((element) => {
+    const found: string[] = [];
+    const textBoxes = (cell: Element) => {
+      const boxes: DOMRect[] = [];
+      const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+        if ((node.textContent ?? "").trim() === "") continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        boxes.push(...range.getClientRects());
+      }
+      for (const ring of cell.querySelectorAll("[role=img]")) boxes.push(ring.getBoundingClientRect());
+      return boxes;
+    };
+    for (const row of element.querySelectorAll("[role=row]")) {
+      const cells = [...row.children].map((cell) => {
+        const boxes = textBoxes(cell);
+        if (boxes.length === 0) return null;
+        const own = cell.getBoundingClientRect();
+        // 列頭（期刊名稱、主題名稱）太長時本來就截掉，右緣算到格子為止。
+        const right = Math.max(...boxes.map((box) => box.right));
+        return {
+          text: (cell.textContent ?? "").trim().slice(0, 16),
+          left: Math.min(...boxes.map((box) => box.left)),
+          right: cell.getAttribute("role") === "rowheader" ? Math.min(own.right, right) : right,
+          cell: own.left,
+        };
+      });
+      cells.forEach((a, at) => {
+        if (a === null) return;
+        if (a.left < a.cell - 0.5) found.push(`left of its cell: ${a.text}`);
+        const next = cells.slice(at + 1).find((cell) => cell !== null);
+        if (next !== undefined && next !== null && next.left < a.right - 0.5) found.push(`${a.text} runs into ${next.text}`);
+      });
+    }
+    const dash = element.querySelector("[role=columnheader] span.border-dashed");
+    if (dash !== null) {
+      const range = document.createRange();
+      range.selectNodeContents(dash.parentElement!);
+      const left = Math.min(...[...range.getClientRects()].filter((box) => box.width > 2).map((box) => box.left));
+      if (left < dash.getBoundingClientRect().left) found.push("the current-year head crosses the dashed line");
+    }
+    return found;
+  });
+}
+
+for (const width of [900, 1000, 1100]) {
+  test(`P13: at ${width}px no table cell runs into its neighbour (overview table, by journal; share, raw counts, journal-equal)`, async ({ page }) => {
+    const size = { width, height: 900 };
+    for (const [query, table] of [
+      ["view=table", "overview"],
+      ["view=table&mode=count", "overview"],
+      ["view=table&weight=equal", "overview"],
+      [`topic=${TOPIC}&by_journal=true`, "journals"],
+      [`topic=${TOPIC}&by_journal=true&mode=count`, "journals"],
+    ] as const) {
+      await openTrend(page, query, size);
+      expect(await crowdedCells(page, table), query).toEqual([]);
+    }
+  });
+}
+
+test("P14: switching to another topic puts the readout back on the last full year", async ({ page }) => {
+  await openTrend(page, `topic=${TOPIC}`);
+  await moveReadoutTo(page, MODEL.lastFull, 3);
+  await expect(page.locator("[data-trend-readout]")).toHaveText(expectedReadout(MODEL, TOPIC, 3, "pooled"));
+  await page.getByRole("group", { name: tr("focus.switch") }).getByRole("button", { name: topicName("erp"), exact: true }).click();
+  await expect(page.locator("[data-trend-focus='erp']")).toBeVisible();
+  await expect(page.locator("[data-trend-readout]")).toHaveText(expectedReadout(MODEL, "erp", MODEL.lastFull, "pooled"));
+});
+
+test("P15: table and tab semantics — named corner header, headers sit right in the row, the two tables have different names, the tab controls its panel", async ({ page, apiMock }) => {
+  await openTrend(page, `topic=${TOPIC}&topic_view=table&by_journal=true`);
+  await expect(page.locator("[data-trend-table='journals'] [role=columnheader]").first()).toHaveAccessibleName(tr("journals.head"));
+  expect(
+    await page.locator("[data-trend-table='detail'] [role=columnheader]").evaluateAll((heads) => heads.filter((head) => head.parentElement?.getAttribute("role") !== "row").length),
+  ).toBe(0);
+  const detail = page.getByRole("table", { name: topicName(TOPIC), exact: true });
+  await expect(detail).toHaveCount(1);
+  await expect(page.locator("[data-trend-table='journals']")).toHaveAccessibleName(`${topicName(TOPIC)} ${tr("journals.expand")}`);
+  await expect(page.getByRole("tablist")).toHaveAccessibleName(tr("page.title"));
+  const panel = await page.getByRole("tab").getAttribute("aria-controls");
+  await expect(page.locator(`[id='${panel}']`)).toHaveAttribute("role", "tabpanel");
+  // 載入中：骨架只有「載入中」這個名稱，座標軸的字不唸。
+  const [cubeGate, release] = gate();
+  apiMock.cubeGate = cubeGate;
+  try {
+    await page.goto(TREND_URL);
+    const skeleton = page.getByRole("status", { name: tr("state.loading") });
+    await expect(skeleton.locator("svg")).toHaveCount(1);
+    await expect(skeleton).toMatchAriaSnapshot(`- status "${tr("state.loading")}"`);
+  } finally {
+    release();
+  }
+});
+
+test("P16: by-journal rows pair each journal with its own coverage row (matched by code, duplicates once)", () => {
+  const body = TREND_CUBE_FIXTURE;
+  const rows = journalTrends({ rows: body.rows, params: body.params, asOf: body.snapshot!.as_of, journals: ["isr", "misq", "isr"] }, TOPIC);
+  expect(rows?.map((row) => [row.journal, row.coverage.journal])).toEqual([
+    ["isr", "isr"],
+    ["misq", "misq"],
+  ]);
 });
