@@ -327,8 +327,8 @@ development_status:
   epic-9: in-progress
   9-1-趨勢的計算模組與-23-個答案檔: done  # PR 216 已合併
   9-2-計數方塊補主題組合-點數字列出論文: done  # PR 219 已合併；四種列一起補、示範站只算標籤公開的論文（ADR-0074）
-  9-3-主題趨勢-成長最快-六張小圖-主圖: backlog
-  9-4-原始篇數與對照-用表格看-展開各期刊: backlog
+  9-3-主題趨勢-成長最快-六張小圖-主圖: in-progress  # epic-9d PR 1（分支 feat/trend-topics）：頁面完成，trend.spec 由下一個子代理寫
+  9-4-原始篇數與對照-用表格看-展開各期刊: in-progress  # epic-9d PR 1（分支 feat/trend-topics）：頁面完成，trend.spec 由下一個子代理寫
   9-5-主題交叉: backlog
   9-6-示範站預覽的趨勢與接上入口: backlog
   9-7-部署到試用主機並跑冒煙測試: backlog
