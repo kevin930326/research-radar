@@ -1,6 +1,6 @@
 // 顯示位數只由這裡決定（AD-19、ADR-0011 規則 7）：統計函式回傳不四捨五入的比例，畫面要顯示時才經過這裡。
 // 圖、表格、說明框的數字因此一致。驗收情境在 tests/golden/stats/format-percent.json（format.test.ts 讀）；
-// formatPercent1、formatPoints 的在 v5-format.json（v5.test.ts 讀）；formatBaselineCount 的在 v5-baseline-count.json（v5-baseline-count.test.ts 讀）。
+// formatPercent1、formatPoints 的在 v5-format.json（v5.test.ts 讀）；formatBaselineCount 的在 baseline-count.json（baseline-count.test.ts 讀；不用 v5- 開頭，因為 v5.test.ts 鎖住 v5- 開頭只有那五個檔）。
 
 /**
  * 0 到 1 的比例 → 整數百分比的文字（例如 0.725 → "73%"）。

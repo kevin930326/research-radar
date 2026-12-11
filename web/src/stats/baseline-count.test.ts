@@ -1,4 +1,4 @@
-// 對照篇數的整數格式（formatBaselineCount）的驗收情境：tests/golden/stats/v5-baseline-count.json，
+// 對照篇數的整數格式（formatBaselineCount）的驗收情境：tests/golden/stats/baseline-count.json，
 // 預期值由沒看過實作的人手算寫死（D2 合約）。形狀同 v5-format.json：每個案例有 name、call（一律 "baselineCount"）、input，
 // 以及 expected（畫面上的字或 null）或 error（只會有一個）。
 import { readFileSync } from "node:fs";
@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 
 import { formatBaselineCount } from "./format";
 
-const FILE = fileURLToPath(new URL("../../../tests/golden/stats/v5-baseline-count.json", import.meta.url));
+const FILE = fileURLToPath(new URL("../../../tests/golden/stats/baseline-count.json", import.meta.url));
 const ERRORS: Record<string, new (...args: never[]) => Error> = { RangeError };
 
 interface BaselineCase {
@@ -31,7 +31,7 @@ function run(item: BaselineCase): string | null {
 
 const golden = JSON.parse(readFileSync(FILE, "utf-8")) as BaselineFile;
 
-describe("formatBaselineCount scenarios (tests/golden/stats/v5-baseline-count.json)", () => {
+describe("formatBaselineCount scenarios (tests/golden/stats/baseline-count.json)", () => {
   it("has cases", () => {
     expect(golden.cases.length).toBeGreaterThan(0);
   });
