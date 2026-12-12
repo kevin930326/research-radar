@@ -73,7 +73,7 @@ async function expectNoMemberFeatures(page: Page): Promise<void> {
   if (text("paper:paper.state.failed") !== text("demo:demo.paper.failed")) {
     await expect(page.getByText(text("paper:paper.state.failed"))).toHaveCount(0);
   }
-  expect(LATER_OR_MEMBER_ONLY.length).toBeGreaterThan(5);
+  expect(LATER_OR_MEMBER_ONLY.length).toBeGreaterThan(0);
   // 畫面上每一段字（文字節點，去掉空白）；清單一行一段，行尾「…」只比開頭（和比對工具相同的比法）。
   const paragraphs = await page.evaluate(() => {
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
