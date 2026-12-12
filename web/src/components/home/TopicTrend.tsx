@@ -46,7 +46,6 @@ export function TopicTrend({ topic, name, trend }: { topic: string; name: string
   const height = phone ? CHART_HEIGHT.phone : CHART_HEIGHT.desktop;
   // 最近一個完整年度（和趨勢頁 lastIndexes 一樣是當年度的前一年；年份軸只有一年時就是那一年）。
   const full = series.points[Math.max(0, years.length - 2)]!;
-  const chartName = tt("trend.card.chartShare", { topic: name });
   return (
     <div
       data-home-trend={topic}
@@ -66,11 +65,12 @@ export function TopicTrend({ topic, name, trend }: { topic: string; name: string
                 formatCount(0)
               ) : (
                 // 可點範圍至少 44×44（ADR-0037），負外距抵掉；下緣離「看完整趨勢」的可點範圍至少 1px。
+                // 手機左邊只推 14（右邊補成 22）：寬度 320 時這一段會折到第二行、貼齊左緣，焦點外框（往外 5px）才不會超出畫面。
                 <Link
                   key={at}
                   to="/search"
                   search={{ from: full.year, to: full.year, topic }}
-                  className={`${TREND_LINK_LOOK} -mx-[18px] -mt-[17px] -mb-[11px] inline-block min-h-tap-target min-w-tap-target px-[18px] pt-[17px] pb-[11px] text-text-reading`}
+                  className={`${TREND_LINK_LOOK} -mx-[18px] -mt-[17px] -mb-[11px] inline-block min-h-tap-target min-w-tap-target px-[18px] pt-[17px] pb-[11px] text-text-reading max-split:-mr-[22px] max-split:-ml-[14px] max-split:pr-[22px] max-split:pl-[14px]`}
                 >
                   <LinkText>{formatCount(full.count)}</LinkText>
                 </Link>
@@ -94,17 +94,14 @@ export function TopicTrend({ topic, name, trend }: { topic: string; name: string
               short={false}
               small
               selected={null}
-              name={chartName}
+              name={tt("trend.card.chartShare", { topic: name })}
             />
           ) : null}
         </div>
-        <p data-home-trend-partial className="mt-3 text-s13 leading-160 text-balance text-text-secondary">
-          {t(PARTIAL_KEY[currentYearStatus], { year: currentYear, month, day })}
-        </p>
-        {/* 外面包一層：表格自己不能縮成 1×1（表格的寬度照內容撐）。 */}
+        {/* 緊接在圖後面：圖唸出名稱，接著就是它的逐年數字，表格不再唸一次同樣的名稱。
+            外面包一層：表格自己不能縮成 1×1（表格的寬度照內容撐）。 */}
         <div className="sr-only">
           <table data-home-trend-table>
-            <caption>{chartName}</caption>
             <thead>
               <tr>
                 <th scope="col">{tt("trend.detail.year")}</th>
@@ -131,6 +128,9 @@ export function TopicTrend({ topic, name, trend }: { topic: string; name: string
             </tbody>
           </table>
         </div>
+        <p data-home-trend-partial className="mt-3 text-s13 leading-160 text-balance text-text-secondary">
+          {t(PARTIAL_KEY[currentYearStatus], { year: currentYear, month, day })}
+        </p>
       </div>
       <div className="mt-2 desktop:col-start-2 desktop:row-start-2 desktop:mt-[18px]">
         {/* 看得到的 32px 高（設計稿），連結本身 44px（ADR-0037），負外距抵掉。 */}

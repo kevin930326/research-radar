@@ -33,7 +33,7 @@ import { trendModel } from "./trend-model";
 //   第一步六個領域（決定第 7 點，順序照設計稿；名稱用顯示名稱），一次一個、再點一次取消。沒選時第二、三步只有標題、暗一階。
 //   第二步「看它這幾年的變化」（2026-12-12；components/home/TopicTrend.tsx）：那個領域的小趨勢圖、最近一個完整年度的讀數、
 //   當年度那一行、「看完整趨勢」。用「資料現況」同一份計數方塊（和趨勢頁同一個 cubeQuery），不多發請求；數字由趨勢頁同一個模型算。
-//   計數方塊讀不到或算不出來時，這一步與「資料現況」各自顯示訊息條、一起恢復；不是成員專屬的資料，換人時不變骨架。
+//   計數方塊讀不到或沒有快照時，這一步與「資料現況」各自顯示訊息條、一起恢復；只有主題的篇數對不上時只有這一步顯示；不是成員專屬的資料，換人時不變骨架。
 //   第三步：那個領域有摘要的論文前 5 篇（GET /api/v1/papers?topic=X&has_abstract=true）。每篇：標題、期刊全名 · 年份、
 //   「AI 整理」＋中文重點的研究問題（論文列的 summary_research_question；沒有的那一篇不畫這一行，決定第 2 點）、
 //   「加入我的文獻庫」「開啟全文」。研究問題是模型產生的文字：只經 AiText（行內，只留粗體）顯示。
@@ -383,7 +383,8 @@ function TrendStep({ topic, cube, names }: { topic: string; cube: UseQueryResult
     [data, names, topic],
   );
   if (data === null && !cube.isError) return <TopicTrendSkeleton />;
-  if (trend === null) return <BlockError onRetry={() => void cube.refetch()} />;
+  // 沒有快照、計數對不上時讀取本身是成功的，重讀期間按鈕還在：連按只送一個請求（同資料涵蓋範圍，routes/member.tsx）。
+  if (trend === null) return <BlockError onRetry={() => void cube.refetch({ cancelRefetch: false })} />;
   return <TopicTrend topic={topic} name={names.topics.find((entry) => entry.key === topic)?.name ?? topic} trend={trend} />;
 }
 

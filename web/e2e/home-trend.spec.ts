@@ -56,6 +56,8 @@ async function openHome(page: Page, size = DESKTOP): Promise<void> {
   await page.setViewportSize(size);
   await page.goto(`${MEMBER.baseURL}/`);
   await expect(chip(page, AI)).toBeVisible();
+  // 文獻庫讀到有論文時會排到「還沒有題目？」上面、整塊往下移：等它就位，之後量位置、按鍵才不會落在移動中。
+  await expect(library(page).locator("[data-library-row]").first()).toBeVisible();
 }
 
 /** 選一個領域，等第二步的圖畫好（量到寬度之後才有 SVG）。 */
@@ -122,6 +124,10 @@ test.describe("home step 2: how the topic changed", () => {
     expect(await reading(page).textContent()).not.toBe(before);
     await expect(seeAll(page)).toHaveAttribute("href", "/trend?topic=erp");
 
+    // 換領域時內容淡入 0.25 秒（和設計稿一樣；沿用既有的 match-fade）。
+    await expect(trend(page).locator("xpath=..")).toHaveCSS("animation-name", "match-fade");
+    await expect(trend(page).locator("xpath=..")).toHaveCSS("animation-duration", "0.25s");
+
     // 再點一次取消：內容收起來、暗一階。
     await chip(page, "erp").click();
     await onlyTitles();
@@ -176,6 +182,9 @@ test.describe("home step 2: how the topic changed", () => {
   test("the papers link opens search with that topic and that one year; see-all opens the trend page zoomed in on the topic", async ({ page }) => {
     await openHome(page);
     await pick(page, AI);
+    // 篇數有常駐的細底線（和趨勢頁的篇數同一種）。
+    await expect(papers(page).getByRole("link")).toHaveCSS("text-decoration-line", "underline");
+    await expect(papers(page).getByRole("link")).toHaveCSS("text-decoration-thickness", "1px");
     await papers(page).getByRole("link").click();
     await expect(page).toHaveURL(/\/search\?/);
     const search = new URL(page.url()).searchParams;
@@ -219,6 +228,12 @@ test.describe("home step 2: how the topic changed", () => {
       const empty = model.topics[0]!.pooled.points[model.current]!.share === null;
       await expect(chart(page).locator("circle.fill-background")).toHaveCount(empty ? 0 : 1);
       await expect(chart(page).locator("path[stroke-dasharray='3 4']")).toHaveCount(empty ? 0 : 1);
+      // 完整年度是一條實線，走過每一個完整年度。
+      const solid = chart(page).locator("path:not([stroke-dasharray])");
+      await expect(solid).toHaveCount(1);
+      expect((await solid.getAttribute("d"))!.match(/[ML]/g)).toHaveLength(model.lastFull + 1);
+      await expect(solid).not.toHaveCSS("stroke", "none");
+      await expect(solid).toHaveCSS("opacity", "1");
     });
   }
 
@@ -229,6 +244,7 @@ test.describe("home step 2: how the topic changed", () => {
     await expect(area.locator("a, button, [tabindex], [role='button'], [role='link'], title")).toHaveCount(0);
     expect(await area.evaluate((element) => [element, ...element.querySelectorAll("*")].some((node) => (node as HTMLElement).tabIndex >= 0))).toBe(false);
     // Tab：篇數 → 看完整趨勢 → 第三步的第一個連結，中間沒有別的停留點。
+    await expect(rows(page).first()).toBeVisible();
     await fromTop(page);
     await tabTo(page, browserName, papers(page).getByRole("link"), "papers link");
     await tabNext(page, browserName, seeAll(page), "see all");
@@ -238,6 +254,7 @@ test.describe("home step 2: how the topic changed", () => {
     await trend(page).evaluate((element) => Promise.all(element.parentElement!.getAnimations({ subtree: true }).map((animation) => animation.finished)));
     const state = () => step(page, 2).evaluate((element) => element.innerHTML);
     const before = await state();
+    await chart(page).scrollIntoViewIfNeeded();
     const dots = await chart(page).locator("circle").all();
     expect(dots.length).toBeGreaterThan(5);
     for (const dot of dots) {
@@ -257,7 +274,12 @@ test.describe("home step 2: how the topic changed", () => {
     apiMock.cubeBody = cubeAt(TREND_CUBE_FIXTURE.snapshot!.as_of, 2019);
     await openHome(page);
     await pick(page, AI);
-    const table = trend(page).getByRole("table", { name: tr("card.chartShare", { topic: topicName(AI) }), exact: true });
+    // 圖唸出名稱，緊接著就是表格；同樣的名稱不唸第二次。
+    const table = trend(page).getByRole("table");
+    await expect(table).toHaveCount(1);
+    await expect(trend(page).getByRole("img")).toHaveAccessibleName(tr("card.chartShare", { topic: topicName(AI) }));
+    await expect(table).toHaveAccessibleName("");
+    expect(await chart(page).evaluate((svg) => svg.parentElement!.nextElementSibling!.querySelector("table") !== null)).toBe(true);
     const cells = await table.locator("tr").evaluateAll((lines) => lines.map((line) => [...line.children].map((cell) => cell.textContent)));
     const model = expectedModel(apiMock.cubeBody);
     expect(cells).toEqual([
@@ -304,8 +326,13 @@ test.describe("home step 2: states", () => {
     expect(cubeReads(apiMock)).toBe(1);
   });
 
-  for (const failure of ["the read fails", "there is no snapshot"] as const) {
-    test(`error: ${failure}; step 2 and the data block each show the bar and recover together from step 2's button, which only reads the counts`, async ({ page, apiMock }) => {
+  for (const [failure, from] of [
+    ["the read fails", "step 2"],
+    ["there is no snapshot", "step 2"],
+    ["the read fails", "the data block"],
+    ["there is no snapshot", "the data block"],
+  ] as const) {
+    test(`error: ${failure}; step 2 and the data block each show the bar and recover together from the button in ${from}, which only reads the counts`, async ({ page, apiMock }) => {
       if (failure === "the read fails") apiMock.cube = "failed";
       else apiMock.cubeBody = { ...TREND_CUBE_FIXTURE, snapshot: null };
       await openHome(page);
@@ -322,7 +349,7 @@ test.describe("home step 2: states", () => {
       apiMock.cube = "ok";
       apiMock.cubeBody = TREND_CUBE_FIXTURE;
       const before = apiMock.requests.length;
-      await reload(step(page, 2)).click();
+      await reload(from === "step 2" ? step(page, 2) : dataBlock(page)).click();
       await expect(chart(page)).toHaveCount(1);
       await expect(dataBlock(page).locator("[data-reading]").first()).toBeVisible();
       await expect(errorBar(page.locator("main"))).toHaveCount(0);
@@ -335,11 +362,21 @@ test.describe("home step 2: states", () => {
     apiMock.cubeBody = { ...TREND_CUBE_FIXTURE, rows: TREND_CUBE_FIXTURE.rows.map((row) => (row === bad ? { ...row, n: 999_999 } : row)) };
     await openHome(page);
     await chip(page, AI).click();
+    // 只有主題的篇數對不上：「資料現況」的總篇數沒問題，照常顯示。
+    await expect(errorBar(page.locator("main"))).toHaveCount(1);
     await expect(errorBar(step(page, 2))).toBeVisible();
+    await expect(dataBlock(page).locator("[data-reading]").first()).toBeVisible();
     await expect(rows(page)).toHaveCount(paperRows(apiMock, AI));
     apiMock.cubeBody = TREND_CUBE_FIXTURE;
     const before = apiMock.requests.length;
-    await reload(step(page, 2)).click();
+    // 重讀還沒回來時按鈕還在（上一次讀取是成功的）：連按也只送一個請求。
+    const [cubeGate, release] = gate();
+    apiMock.cubeGate = cubeGate;
+    try {
+      for (let press = 0; press < 3; press += 1) await reload(step(page, 2)).click();
+    } finally {
+      release();
+    }
     await expect(chart(page)).toHaveCount(1);
     expect(pathsSince(apiMock, before)).toEqual(["/api/v1/cube"]);
   });
@@ -393,6 +430,13 @@ test.describe("home step 2: states", () => {
   });
 });
 
+interface Frame {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 /** 第二步看得到的每一段字的框（每一行一個）：比有沒有疊在一起。 */
 async function textBoxes(page: Page) {
   return step(page, 2).evaluate((root) => {
@@ -418,8 +462,13 @@ test.describe("home step 2: layout", () => {
       await openHome(page, { width, height: 900 });
       for (const topic of [AI, "information_economics"]) {
         await pick(page, topic);
-        const box = async (target: Locator) => (await target.boundingBox())!;
-        const [read, svg, line, all, area] = [await box(reading(page)), await box(chart(page)), await box(partial(page)), await box(seeAll(page)), await box(step(page, 2))];
+        // 五個框在同一個瞬間量。
+        const [read, svg, line, all, area] = await step(page, 2).evaluate((root) =>
+          ["[data-home-trend-reading]", "svg[data-trend-chart]", "[data-home-trend-partial]", "[data-home-trend-all]", null].map((selector) => {
+            const { x, y, width, height } = (selector === null ? root : root.querySelector(selector)!).getBoundingClientRect();
+            return { x, y, width, height };
+          }),
+        ) as [Frame, Frame, Frame, Frame, Frame];
         const phone = width < 900;
         expect(svg.height).toBeCloseTo(phone ? 162 : 168, 0);
         const room = phone ? area.width : area.width - 40;
@@ -457,6 +506,9 @@ test.describe("home step 2: layout", () => {
         const mine = taps.filter((tap) => tap.mine);
         expect(mine).toHaveLength(2);
         for (const tap of mine) {
+          // 焦點外框往外 5px（ADR-0037：外擴 4px、線寬 1px），左右都要在畫面裡。
+          expect(tap.left).toBeGreaterThanOrEqual(5);
+          expect(tap.right).toBeLessThanOrEqual(width - 5);
           expect(tap.right - tap.left).toBeGreaterThanOrEqual(44);
           expect(tap.bottom - tap.top).toBeGreaterThanOrEqual(44);
           for (const other of taps) {
