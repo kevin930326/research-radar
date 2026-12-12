@@ -38,6 +38,18 @@ WEB_SCRIPTS = {
     "generate:api": ("orval",),
 }
 
+# 這一步用指令替換與 if 檢查未追蹤檔，直接比完整 run。
+WEB_GENERATED_DRIFT_RUN = """set -euo pipefail
+npm run generate:api
+git diff --exit-code -- src/generated
+changed=$(git status --porcelain --untracked-files=all -- src/generated)
+if [ -n "${changed}" ]; then echo "${changed}" >&2; exit 1; fi"""
+WEB_GENERATED_DRIFT_CHANGED = (
+    "web-generated-drift 的 run 是整段鎖定的。"
+    "要改 CI 的這一步，請先和 Kevin 確認，再同步更新這個測試檔裡鎖定的內容。"
+)
+
+
 # 保留引號裡的符號；把 2>&1 這類重新導向和指令的字分開。
 TOKEN = re.compile(
     r"""(?P<skip>[^\S\n]+|\#[^\n]*|\\\n)
@@ -258,6 +270,17 @@ def _problems(workflow: dict[str, Any], scripts: dict[str, str]) -> dict[str, st
             found[target] = reason
     for step_id in CHECKS.keys() - seen:
         found[f"checks/{step_id}"] = "缺少對應的 run 步驟"
+    drift_runs = [
+        step.get("run")
+        for step in workflow["jobs"]["web"]["steps"]
+        if step.get("id") == "web-generated-drift"
+    ]
+    if (
+        len(drift_runs) != 1
+        or not isinstance(drift_runs[0], str)
+        or drift_runs[0].removesuffix("\n") != WEB_GENERATED_DRIFT_RUN
+    ):
+        found["web/web-generated-drift"] = WEB_GENERATED_DRIFT_CHANGED
     for name, prefixes in WEB_SCRIPTS.items():
         # npm 的 /bin/sh 沒帶 -e，獨立的前段指令要自己開啟遇錯即停。
         reason = _problem(scripts.get(name, ""), prefixes, fail_fast=False)
@@ -270,8 +293,50 @@ def test_current_ci_checks_do_not_swallow_failures() -> None:
     assert _problems(*_configuration()) == {}
 
 
-def _check_step(workflow: dict[str, Any], step_id: str) -> dict[str, Any]:
-    return next(step for step in workflow["jobs"]["checks"]["steps"] if step.get("id") == step_id)
+def _check_step(workflow: dict[str, Any], step_id: str, *, job: str = "checks") -> dict[str, Any]:
+    return next(step for step in workflow["jobs"][job]["steps"] if step.get("id") == step_id)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param(
+            "git diff --exit-code -- src/generated",
+            "git diff --exit-code -- src/generated || true",
+            id="ignore-git-diff",
+        ),
+        pytest.param("exit 1", "exit 0", id="ignore-untracked-files"),
+        pytest.param(None, "echo skip", id="replace-entire-run"),
+        pytest.param(
+            'if [ -n "${changed}" ]; then echo "${changed}" >&2; exit 1; fi',
+            "",
+            id="remove-untracked-file-check",
+        ),
+        pytest.param(
+            "npm run generate:api\ngit diff",
+            "npm run generate:api \ngit diff",
+            id="change-whitespace",
+        ),
+    ],
+)
+def test_web_generated_drift_requires_the_full_run(before: str | None, after: str) -> None:
+    workflow, scripts = _configuration()
+    step = _check_step(workflow, "web-generated-drift", job="web")
+    if before is None:
+        step["run"] = after
+    else:
+        assert step["run"].count(before) == 1
+        step["run"] = step["run"].replace(before, after, 1)
+
+    assert _problems(workflow, scripts) == {"web/web-generated-drift": WEB_GENERATED_DRIFT_CHANGED}
+
+
+def test_web_generated_drift_allows_missing_final_newline() -> None:
+    workflow, scripts = _configuration()
+    step = _check_step(workflow, "web-generated-drift", job="web")
+    step["run"] = step["run"].removesuffix("\n")
+
+    assert _problems(workflow, scripts) == {}
 
 
 @pytest.mark.parametrize(

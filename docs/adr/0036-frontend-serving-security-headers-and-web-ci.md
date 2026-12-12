@@ -134,3 +134,4 @@ Story 3.1 建好 `web/`（React＋Vite，成員版與示範站兩種建置）。
 - 鏡像站順序那一段腳本有兩份，要一起改。
 - `tests/arch/test_ci_no_swallowed_failures.py` 要求 `checks` 的每個 `run` 都列入檢查或明列為準備步驟，並確認受管的 11 個步驟與 `web/package.json` 的六個指令有執行指定的檢查，擋住用 `||`、關掉遇錯即停、背景執行或沒有 `pipefail` 的管線蓋掉失敗的寫法。
 - 這份測試擋不小心或圖方便加進去的寫法，刻意繞過由審查把關。不檢查工具自己的旗標（例如 `--exit-zero`、`--passWithNoTests`）、npm script 轉呼叫的另一個 script、自動執行的 `pre`／`post` script，以及名單以外的 npm script。
+- `web-generated-drift` 另在同一個測試檔比對完整的 `run`，讓比對產生檔差異與檢查未追蹤檔的現有指令都受到保護。要修改這一步，先和 Kevin 確認，再同步更新測試裡的內容。
