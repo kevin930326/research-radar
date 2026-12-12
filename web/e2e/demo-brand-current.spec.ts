@@ -57,7 +57,8 @@ for (const [where, size] of [
     await expect(page).toHaveURL(`${DEMO.baseURL}/papers`);
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect(page.locator("html")).toHaveAttribute("data-same-document", "");
-    // 換頁之後品牌一樣不標成目前頁。
+    // 換頁之後品牌一樣不標成目前頁（先等導覽連結標好，畫面才真的更新完；手機時它看不到但在）。
+    await expect(page.locator("header nav a", { hasText: PAGES[0].link })).toHaveAttribute("aria-current", "page");
     await expect(page.locator("header a[data-brand]")).not.toHaveAttribute("aria-current");
   });
 }

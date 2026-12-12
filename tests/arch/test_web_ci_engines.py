@@ -255,6 +255,10 @@ BREAKAGES: dict[str, tuple[str, Change]] = {
         "web-engines: step passes variables on",
         _set(*FIRST_STEP, "run", value='echo "CI=" >> "${{ github.env }}"'),
     ),
+    "npm replaced halfway": (
+        "web-engines: step passes variables on",
+        _set(*FIRST_STEP, "run", value='echo /tmp/fake-npm >> "$GITHUB_PATH"'),
+    ),
     "tests another revision": (
         "web-engines: checkout ref",
         _set(*FIRST_STEP, "with", "ref", value="main"),
