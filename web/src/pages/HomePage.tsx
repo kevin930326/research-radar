@@ -616,7 +616,8 @@ function DataBlock({
     body = (
       <BlockError
         onRetry={() => {
-          if (broken) void cube.refetch();
+          // 連按只送一個請求（同第二步的「重新整理」）。
+          if (broken) void cube.refetch({ cancelRefetch: false });
           retry(broken ? [thisWeek] : [cube, thisWeek]);
         }}
       />

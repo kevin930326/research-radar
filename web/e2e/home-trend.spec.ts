@@ -118,6 +118,7 @@ test.describe("home step 2: how the topic changed", () => {
 
     // 換領域：內容跟著換（圖的名稱、讀數、連結）。
     const before = await reading(page).textContent();
+    await trend(page).locator("xpath=..").evaluate((element) => element.setAttribute("data-before", "true"));
     await pick(page, "erp");
     await expect(trend(page)).toHaveCount(1);
     await expect(chart(page)).toHaveAttribute("aria-label", tr("card.chartShare", { topic: topicName("erp") }));
@@ -127,6 +128,8 @@ test.describe("home step 2: how the topic changed", () => {
     // 換領域時內容淡入 0.25 秒（和設計稿一樣；沿用既有的 match-fade）。
     await expect(trend(page).locator("xpath=..")).toHaveCSS("animation-name", "match-fade");
     await expect(trend(page).locator("xpath=..")).toHaveCSS("animation-duration", "0.25s");
+    // 換領域就是換一個新的元素，淡入才會再跑一次。
+    await expect(step(page, 2).locator("[data-before]")).toHaveCount(0);
 
     // 再點一次取消：內容收起來、暗一階。
     await chip(page, "erp").click();
@@ -349,7 +352,17 @@ test.describe("home step 2: states", () => {
       apiMock.cube = "ok";
       apiMock.cubeBody = TREND_CUBE_FIXTURE;
       const before = apiMock.requests.length;
-      await reload(from === "step 2" ? step(page, 2) : dataBlock(page)).click();
+      const button = reload(from === "step 2" ? step(page, 2) : dataBlock(page));
+      const [cubeGate, release] = gate();
+      apiMock.cubeGate = cubeGate;
+      try {
+        await button.click();
+        // 沒有快照時讀取本身是成功的，重讀期間按鈕還在：連按也只送一個請求。讀取失敗時按下去就變骨架。
+        if (failure === "there is no snapshot") for (let press = 0; press < 2; press += 1) await button.click();
+        else await expect(skeleton(step(page, 2))).toBeVisible();
+      } finally {
+        release();
+      }
       await expect(chart(page)).toHaveCount(1);
       await expect(dataBlock(page).locator("[data-reading]").first()).toBeVisible();
       await expect(errorBar(page.locator("main"))).toHaveCount(0);
@@ -369,14 +382,7 @@ test.describe("home step 2: states", () => {
     await expect(rows(page)).toHaveCount(paperRows(apiMock, AI));
     apiMock.cubeBody = TREND_CUBE_FIXTURE;
     const before = apiMock.requests.length;
-    // 重讀還沒回來時按鈕還在（上一次讀取是成功的）：連按也只送一個請求。
-    const [cubeGate, release] = gate();
-    apiMock.cubeGate = cubeGate;
-    try {
-      for (let press = 0; press < 3; press += 1) await reload(step(page, 2)).click();
-    } finally {
-      release();
-    }
+    await reload(step(page, 2)).click();
     await expect(chart(page)).toHaveCount(1);
     expect(pathsSince(apiMock, before)).toEqual(["/api/v1/cube"]);
   });
