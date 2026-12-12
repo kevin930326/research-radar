@@ -1,11 +1,12 @@
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { AiLabel } from "../components/AiBadge";
 import { AiText } from "../components/AiText";
 import { DataDateBar } from "../components/DataDateBar";
+import { TopicTrend, TopicTrendSkeleton } from "../components/home/TopicTrend";
 import { NewTabNote } from "../components/ExternalArrow";
 import { PaperTitle } from "../components/PaperText";
 import { LibraryToggle, Meta, OpenFullText, RowTitle } from "../components/search/PaperRows";
@@ -19,34 +20,38 @@ import { coverageTable } from "../stats/coverage";
 import { journalAbbreviation } from "./CoveragePage";
 import { FOCUS_TOPICS as HOME_TOPICS } from "./focus-topics";
 import { externalUrl, formatCount } from "./paper-format";
+import { trendModel } from "./trend-model";
 
-// 系統首頁：兩步版（Story 4.5；EXPERIENCE.md 畫面 11、State Patterns「11. 系統首頁」；
-// 設計稿 docs/ux/reference/screens/home-member-two-step.html，Kevin 2026-12-02 確認、2026-12-10 排版修正版同一天定案；
-// 決定以 epic-4h TASK「Kevin 2026-12-02 的決定」與 home-fix-1210 TASK「Kevin 已經決定的事」為準）。
-// - 排版（2026-12-10）：三個兩欄區塊 900px 以上左欄 220、間距 40（資料現況左欄的日期列不換行）；第二步每篇論文 1200px 以上
+// 系統首頁：三步版（Story 4.5 的兩步版，加上 Story 9.6 接回來的第二步；EXPERIENCE.md 畫面 11、State Patterns「11. 系統首頁」；
+// 設計稿 docs/ux/reference/screens/home-member-three-step.html，Kevin 2026-12-12 定案，以 2026-12-10 的兩步版為底；
+// 決定以 epic-4h TASK「Kevin 2026-12-02 的決定」、home-fix-1210 與 epic-9f TASK「Kevin 已經決定的事」為準）。
+// - 排版（2026-12-10）：三個兩欄區塊 900px 以上左欄 220、間距 40（資料現況左欄的日期列不換行）；第三步每篇論文 1200px 以上
 //   文字最寬 600、右邊 168 的動作欄（間距 48，兩個動作上下疊、靠右）；期刊 · 年份和找論文、我的文獻庫同一種排法。
 // - 畫面上沒有大標題：只給螢幕報讀器的 h1「系統首頁」（決定第 10 點），四個區塊的標題是 h2。
 // - 找論文：搜尋框與三個例句（SearchBox 的首頁樣子），送出與按例句都到 /search?q=…；不等任何資料就可以用。空著送出不動。
-// - 還沒有題目？從這裡開始（兩步；畫面 11 的三步與趨勢圖照 AR-67 先不放）：
-//   第一步六個領域（決定第 7 點，順序照設計稿；名稱用顯示名稱），一次一個、再點一次取消。沒選時第二步只有標題、暗一階。
-//   第二步：那個領域有摘要的論文前 5 篇（GET /api/v1/papers?topic=X&has_abstract=true）。每篇：標題、期刊全名 · 年份、
+// - 還沒有題目？從這裡開始（三步）：
+//   第一步六個領域（決定第 7 點，順序照設計稿；名稱用顯示名稱），一次一個、再點一次取消。沒選時第二、三步只有標題、暗一階。
+//   第二步「看它這幾年的變化」（2026-12-12；components/home/TopicTrend.tsx）：那個領域的小趨勢圖、最近一個完整年度的讀數、
+//   當年度那一行、「看完整趨勢」。用「資料現況」同一份計數方塊（和趨勢頁同一個 cubeQuery），不多發請求；數字由趨勢頁同一個模型算。
+//   計數方塊讀不到或沒有快照時，這一步與「資料現況」各自顯示訊息條、一起恢復；只有主題的篇數對不上時只有這一步顯示；不是成員專屬的資料，換人時不變骨架。
+//   第三步：那個領域有摘要的論文前 5 篇（GET /api/v1/papers?topic=X&has_abstract=true）。每篇：標題、期刊全名 · 年份、
 //   「AI 整理」＋中文重點的研究問題（論文列的 summary_research_question；沒有的那一篇不畫這一行，決定第 2 點）、
 //   「加入我的文獻庫」「開啟全文」。研究問題是模型產生的文字：只經 AiText（行內，只留粗體）顯示。
 //   沒有論文：「這個領域最近沒有有摘要的論文」＋「到找論文看這個領域全部的論文」（/search?topic=X；決定第 5 點）。
 // - 我的文獻庫：篇數（連到 /library）、最近加入的 3 篇（期刊縮寫 · 年份）、「看全部」。空的只有一句（決定第 3 點，沒有上傳區）。
 //   文獻庫有論文時這一區排在「還沒有題目？」上面（決定第 4 點）；還沒讀到篇數時照空的排（先放「還沒有題目？」）。
-//   排在哪裡在第一次讀到文獻庫時定下，停留期間不換位置；在第二步加入或移出之後，這一區的篇數與最近加入重讀（審查 O-H1）。
+//   排在哪裡在第一次讀到文獻庫時定下，停留期間不換位置；在第三步加入或移出之後，這一區的篇數與最近加入重讀（審查 O-H1）。
 // - 資料現況：資料日期列（EXPERIENCE「資料日期列」：首頁的日期不是連結）；收錄、有摘要、本週新增三個讀數。
 //   只有第一個快照（本週新增的篇數等於收錄、而且收錄大於 0）時不畫本週新增：桌機那一格的位置空著、手機少一列（Kevin 2026-12-10）。
 //   收錄不是連結；有摘要連到 /search?has_abstract=true、本週新增連到 /search?this_week=true；0 篇不是連結（決定第 5、6 點）。
 //   篇數用計數方塊（/cube，和資料涵蓋範圍同一份）與「本週新增」的清單總篇數，不另開首頁專用的端點。
 // - 每個區塊各自載入、各自出錯：載入中是那一區自己的骨架，錯誤只有那一區顯示「沒有載入成功」＋「重新整理」。
 // - 任何一個 API 回 401：照登入過期處理（路由清快取、回登入頁）；成員專屬的讀取回 409：照「發現換人」處理（ADR-0055）。
-//   換人進行中（paused）或這一頁看過成員專屬的讀取回 409（到重新掛上為止）：「我的文獻庫」與第二步都畫骨架，不留上一位的資料
+//   換人進行中（paused）或這一頁看過成員專屬的讀取回 409（到重新掛上為止）：「我的文獻庫」與第三步都畫骨架，不留上一位的資料
 //   （ADR-0055「讀取 409 期間清單是骨架」；審查 G-s1-H、D 補審 #1）。
-// 「看完整趨勢」、小趨勢圖、上傳區、問答、關係排行表照 AR-67 不放。
+// 上傳區、問答、關係排行表照 AR-67 不放。
 
-/** 第二步最多幾篇（EXPERIENCE.md 畫面 11）。 */
+/** 第三步最多幾篇（EXPERIENCE.md 畫面 11）。 */
 export const HOME_TOPIC_ROWS = 5;
 
 /**
@@ -130,7 +135,7 @@ export function HomePage({ memberId, paused = false, onSearch, onSignedOut, onMe
 
   // 換人進行中，或成員專屬的讀取回過 409（路由還沒換成新的人重新掛上）：成員專屬的區塊畫骨架（ADR-0055）。
   // 看過一次 409 就記住，直到這一頁因 key 重新掛上（換人流程做完一定會 noteMemberSwap 或回登入頁）：只看目前訂閱的查詢的話，
-  // 「我是誰」回來之前取消或換領域，第二步的查詢換了鍵、沒有 409，快取裡上一位的「我的文獻庫」會又出現（D 補審 #1）。
+  // 「我是誰」回來之前取消或換領域，第三步的查詢換了鍵、沒有 409，快取裡上一位的「我的文獻庫」會又出現（D 補審 #1）。
   const [sawMemberChanged, setSawMemberChanged] = useState(false);
   if (!sawMemberChanged && memberChanged !== "") setSawMemberChanged(true);
   const switching = paused || sawMemberChanged || memberChanged !== "";
@@ -148,6 +153,7 @@ export function HomePage({ memberId, paused = false, onSearch, onSignedOut, onMe
       key="start"
       names={names}
       topic={topic}
+      cube={cube}
       list={topicList}
       switching={switching}
       onTopic={(key) => setTopic((current) => (current === key ? null : key))}
@@ -238,14 +244,17 @@ function retry(queries: readonly UseQueryResult<unknown>[]) {
 function StartBlock({
   names,
   topic,
+  cube,
   list,
   switching,
   onTopic,
 }: {
   names: UseQueryResult<DisplayNamesResult>;
   topic: string | null;
+  /** 第二步用的計數方塊（和「資料現況」同一份）。 */
+  cube: UseQueryResult<CubeResult>;
   list: UseQueryResult<PaperListResult>;
-  /** 換人進行中：第二步畫骨架（ADR-0055）。 */
+  /** 換人進行中：第三步畫骨架（ADR-0055）。 */
   switching: boolean;
   onTopic: (key: string) => void;
 }) {
@@ -272,7 +281,15 @@ function StartBlock({
             ))}
           </div>
         </Step>
-        <Step number={2} title={t("home.start.read")} dim={topic === null} first={false}>
+        <Step number={2} title={t("home.start.trend")} dim={topic === null} first={false}>
+          {topic === null ? null : (
+            // 換領域時淡入（設計稿 .fade：0.25 秒）：換領域就是換一個元素。減少動態時 styles.css 全站關掉動畫。
+            <div key={topic} className="mt-[18px] animate-[match-fade_250ms_ease-out] split:pl-[40px]">
+              <TrendStep topic={topic} cube={cube} names={namesData} />
+            </div>
+          )}
+        </Step>
+        <Step number={3} title={t("home.start.read")} dim={topic === null} first={false}>
           {topic === null ? null : (
             <div data-topic-rows={topic} className="mt-[6px] split:pl-[40px]">
               <TopicRows topic={topic} list={list} names={namesData} switching={switching} />
@@ -304,7 +321,7 @@ const START_SKELETON = [
   [420, 22],
 ] as const;
 
-/** 一步：大的襯線編號＋標題（設計稿 .step）。第一步上面沒有髮線、沒有上內距。`dim`：還沒選領域時第二步暗一階。 */
+/** 一步：大的襯線編號＋標題（設計稿 .step）。第一步上面沒有髮線、沒有上內距。`dim`：還沒選領域時第二、三步暗一階。 */
 function Step({ number, title, dim, first, children }: { number: number; title: string; dim: boolean; first: boolean; children: ReactNode }) {
   return (
     <div
@@ -342,6 +359,33 @@ function TopicChip({ topicKey, label, pressed, onPress }: { topicKey: string; la
       </span>
     </button>
   );
+}
+
+/**
+ * 第二步的內容：計數方塊還沒到是骨架；讀不到、沒有快照、或計數壞掉（trendModel 回 null，和趨勢頁同一個判斷）是訊息條，
+ * 「重新整理」只重讀計數方塊（和「資料現況」同一個查詢，兩塊一起恢復）。
+ * 全部期刊、全部論文一起算：和趨勢頁打開時的預設一樣，同一份計數方塊算出來的數字也一樣。
+ */
+function TrendStep({ topic, cube, names }: { topic: string; cube: UseQueryResult<CubeResult>; names: DisplayNames }) {
+  const data = cube.data?.kind === "found" ? cube.data.cube : null;
+  const trend = useMemo(
+    () =>
+      data === null || data.snapshot === null
+        ? null
+        : trendModel({
+            rows: data.rows,
+            params: data.params,
+            asOf: data.snapshot.as_of,
+            journals: names.journals.map((journal) => journal.key),
+            topics: [topic],
+            weight: "pooled",
+          }),
+    [data, names, topic],
+  );
+  if (data === null && !cube.isError) return <TopicTrendSkeleton />;
+  // 沒有快照、計數對不上時讀取本身是成功的，重讀期間按鈕還在：連按只送一個請求（同資料涵蓋範圍，routes/member.tsx）。
+  if (trend === null) return <BlockError onRetry={() => void cube.refetch({ cancelRefetch: false })} />;
+  return <TopicTrend topic={topic} name={names.topics.find((entry) => entry.key === topic)?.name ?? topic} trend={trend} />;
 }
 
 function TopicRows({
@@ -398,7 +442,7 @@ function TopicRows({
 }
 
 /**
- * 第二步的一篇（設計稿 .prow）：標題、期刊全名 · 年份、「AI 整理」＋研究問題（有才畫）；「加入我的文獻庫」「開啟全文」。
+ * 第三步的一篇（設計稿 .prow）：標題、期刊全名 · 年份、「AI 整理」＋研究問題（有才畫）；「加入我的文獻庫」「開啟全文」。
  * 1200px 以上兩欄（設計稿 2026-12-10 版；Kevin 同一天定案）：文字最寬 600、右邊動作欄寬 168、間距 48；兩個動作上下疊放、靠右，
  * 「加入」在上、「開啟全文」在下，看得到的框之間 10px、頂端對齊標題。兩個可點範圍各 44px 高（ADR-0037；負外距各抵掉 5px），
  * 間距 10 時剛好相鄰、不重疊。沒有 DOI 的只有一顆；按了加入是「● 已加入＋移出」，整塊靠右，「移出」的框右緣與字的右緣
@@ -572,7 +616,8 @@ function DataBlock({
     body = (
       <BlockError
         onRetry={() => {
-          if (broken) void cube.refetch();
+          // 連按只送一個請求（同第二步的「重新整理」）。
+          if (broken) void cube.refetch({ cancelRefetch: false });
           retry(broken ? [thisWeek] : [cube, thisWeek]);
         }}
       />
