@@ -5,8 +5,7 @@
 # 不在這裡列論文的字（同 search-no-box.txt、papers-demo.txt 的做法）。
 
 # 導覽列的連結（同 search-no-box.txt、papers-demo.txt）：目的地還沒做（AR-67），各自做好時接上
-# 「趨勢」：Epic 9
-趨勢
+# 「趨勢」：成員版 Story 9.3、示範站 Story 9.6 做好了，不再列（2026-12-12 epic-9e）
 # 「關係排行表」：Epic 10
 關係排行表
 # 「問答」（成員版）：Epic 5

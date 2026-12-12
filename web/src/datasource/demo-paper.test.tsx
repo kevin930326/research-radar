@@ -238,7 +238,7 @@ function matchesLine(paragraph: string, line: string): boolean {
 }
 
 function expectNoMemberFeatures(html: string) {
-  expect(LATER_OR_MEMBER_ONLY.length).toBeGreaterThan(5);
+  expect(LATER_OR_MEMBER_ONLY.length).toBeGreaterThan(0);
   for (const key of MEMBER_ONLY) expect(html, key).not.toContain(t(key));
   expect(html).not.toContain(MEMBER_FAILED_KEY);
   // 兩句之後又不同字時，照原本用字比對（直接寫 t(...)、沒標 key 的也抓得到）。

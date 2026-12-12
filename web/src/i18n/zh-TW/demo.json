@@ -2,6 +2,7 @@
   "demo": {
     "header": {
       "scope": "示範站",
+      "trend": "趨勢",
       "papers": "論文"
     },
     "papers": {

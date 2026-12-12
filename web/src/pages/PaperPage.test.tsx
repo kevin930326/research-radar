@@ -151,7 +151,7 @@ describe("paper page: three AI blocks with content", () => {
       .split(/<[^>]+>/)
       .map((segment) => segment.replace(/\s+/g, ""))
       .filter((segment) => segment !== "");
-    expect(LATER_STORIES.length).toBeGreaterThan(5);
+    expect(LATER_STORIES.length).toBeGreaterThan(0);
     for (const text of LATER_STORIES) {
       expect(segments).not.toContain(text);
     }

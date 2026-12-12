@@ -303,3 +303,19 @@ Kevin 2026-12-10 決定（ADR-0080；EXPERIENCE 第 137、138、124 項）。程
 - `screens/trend.html`：第五版的篇數連結用設計稿自己的寫法，程式照這條規則。
 
 **3. 資料涵蓋範圍的「不到一半」改灰。** 空心小圓、那一格的百分比、表格下面那一條圖例的小圓與文字，三樣都從金色改成次要文字色 `#A8A294`（`text-secondary`）。金色在全站只留給「選中」與「可以點」。趨勢頁展開各期刊的小圈同一條規則。關係排行表的「資料可能不全」（`DESIGN.md` 的 `coverage-mark`）還沒決定，這一輪不動。**Kevin 2026-12-11 決定，實作關係排行表時照這個做**：改成次要文字色（EXPERIENCE 第 146 項）；設計稿 `screens/relations.html` 的這個標記 2026-12-11 已改成 `#A8A294`。
+
+## 2026-12-12 示範站的趨勢頁（沒有自己的設計稿）
+
+示範站的趨勢頁（Story 9.6 的示範站那一半，epic-9e）和成員版是**同一個頁面**，只有頁首與頁尾不同，所以**沒有自己的設計稿**。比對分三塊：
+
+1. **內文和 `screens/trend.html` 比**（清單 `expect-missing/trend.txt`）。示範站讀的是匯出的 `cube.json`、`taxonomy.json`，範例匯出（`web/e2e/fixtures/demo-preview/`）的數字和設計稿不同；比對時另外準備一份資料夾，把這兩個檔換成 `web/e2e/fixtures/trend-cube.json` 的列、`params` 與期刊名稱（快照也換成它的，日期才一樣），用 `DEMO_PREVIEW_DIR` 指給示範站的 `vite preview`。repo 裡的範例匯出不改。同一份資料再跑一次成員版（`scripts/mock-api.mjs --cube-file e2e/fixtures/trend-cube.json`），**兩站報告的差別只能在頁首與頁尾**。
+2. **頁首和 `screens/papers-demo.html` 比**（清單 `expect-missing/demo-header.txt`）：`--within header`（手機 390 用 `--within ".v-mobile header"`：設計稿第一個 `header` 是桌機版，手機時藏起來）。畫面那一邊是整頁，報告的「設計稿沒有這段文字」是內文，不看；只看頁首那幾段。
+3. **手機選單和 `screens/login-account.html` 的 `.mmenu` 比**（390；設計稿點「使用須知（已登入）」再點「選單」）。示範站的選單只有導覽連結那一塊、沒有帳號那一塊（2026-12-12 Kevin 決定 3），所以帳號那幾項與成員版才有的連結是「設計稿有、畫面上沒有」；上方多範圍標示「示範站」。
+
+比對時**不算差異**的（示範站頁面共通）：
+
+- **頁首**：「趨勢」「論文」以外的連結還沒做（清單 `demo-header.txt`，各寫哪個 Epic）；連帶「趨勢」「論文」的左邊位置不同。設計稿的「趨勢」量到的是整個連結（61，含左右 16px；設計稿只有目前頁「論文」的字包了一層），畫面量到字（29）。品牌是連結（Story 3.14 起連到論文清單，設計稿不是連結）。
+- **手機頁首比成員版高 2px**：品牌下面多一行範圍標示「示範站」（`papers-demo.html` 手機版），整頁往下移 2px；同一份資料的兩站截圖對齊這 2px 之後，頁首以下逐像素相同（頁尾除外）。
+- 和成員版一樣的「不算差異」照上面「2026-12-10 趨勢頁第五版」一節。
+
+`expect-missing/` 底下列著「趨勢」的 10 份清單（`paper.txt`、`paper-demo.txt`、`coverage.txt`……）一起拿掉「趨勢」：成員版在 Story 9.3、示範站在這一輪都有了。`demo-paper.spec.ts` 拿 `paper.txt` 當「示範站不得出現」的清單，沒拿掉會紅。
