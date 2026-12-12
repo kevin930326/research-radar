@@ -3,6 +3,7 @@
 - 狀態：已接受（Kevin 2026-11-14）
 - 日期：2026-11-14
 - 更新：2026-12-08（決定 5 的第三方 action 清單少了 `actions/setup-node`，就地加註；程式總審查 12B-L5）
+- 更新：2026-12-12（決定 2 就地加註：前端檢查的工作見 ADR-0036）
 - 對應：PRD NFR-6、NFR-15、NFR-18；epics Story 1.2；架構文件 AD-17、AD-18、AD-29；ADR-0003（多架構映像）
 
 ## 背景
@@ -55,7 +56,7 @@ Story 1.1 之前沒有 CI：檢查只在 Kevin 的 Mac 手動跑，映像只在 
 全部選 B。
 
 1. **觸發**：所有分支的 `push`，以及所有 `pull_request`。（2026-11-15 改成 `push` 只看 `main`，見最後的「補充」。）
-2. **三個 job**
+2. **三個 job**（**2026-12-12 註**：之後多了和 `checks` 平行的前端工作，三種瀏覽器引擎各一個，見 ADR-0036；`image` 仍只等 `checks`，`manifest` 仍只等 `image`）
    - `checks`（`ubuntu-24.04`）：依序跑 ruff（風格、排版）、mypy、import-linter、pytest（`unit`、`integration`、`arch` 分三次）、gitleaks、pip-audit；任何一步失敗，整個 job 就失敗。前面的檢查失敗時，後面的檢查一般就不跑，但 gitleaks 與 pip-audit 例外（`if: ${{ !cancelled() }}`）：秘密外洩與有漏洞的套件不能因為別的檢查先失敗而沒被回報。
    - `image`（matrix：`ubuntu-24.04` 建 amd64、`ubuntu-24.04-arm` 建 arm64）：`needs: checks`。建映像 → `.github/scripts/smoke.sh` 冒煙 → push 事件才登入並以 `<完整 commit SHA>-<架構>` 推 GHCR。
    - `manifest`（只在 push 事件）：`needs: image`，用 `docker buildx imagetools create` 合併成 `<完整 commit SHA>` 一個多架構標籤，並確認 linux/amd64 與 linux/arm64 都在。

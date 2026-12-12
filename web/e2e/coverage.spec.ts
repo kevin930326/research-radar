@@ -379,7 +379,7 @@ test.describe("demo coverage page", () => {
     await open(page, demo.baseURL);
     const error = page.locator("[role='alert'][data-state='error']");
     await expect(error).toContainText(text("common:states.loadFailed.message"));
-    // 日期列的快照（manifest 已經讀到）就是範例的快照。
+    // 名詞說明照常（manifest 已經讀到）。日期列的快照編號（「· #N」）2026-12-10 起不顯示，這裡不再比。
     await expectTerms(page);
     fail = false;
     await error.getByRole("button", { name: text("common:states.loadFailed.action") }).click();

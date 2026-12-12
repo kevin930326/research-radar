@@ -88,7 +88,8 @@ async function backGeometry(page: Page) {
     const header = Array.from(document.querySelectorAll("header")).find((element) => element.getBoundingClientRect().height > 0)!;
     const main = document.querySelector("main")!;
     const mainStyle = getComputedStyle(main);
-    // 會擋到的可點範圍：資料日期的連結與「· #N」說明按鈕（往上伸 14；審查 Opus 低 5）、標題裡的連結、頁首所有的連結與按鈕。
+    // 會擋到的可點範圍：資料日期的連結（往上伸 24）、標題裡的連結、頁首所有的連結與按鈕。資料日期列的「· #N」說明按鈕
+    // 2026-12-10 拿掉了（審查 Opus 低 5 當時量的是它）；下一行的 `[data-data-date] button` 留著，日期列再有按鈕時照樣量。
     const others = [
       ...Array.from(document.querySelectorAll("[data-data-date-link], [data-data-date] button, main h1 a")),
       ...Array.from(header.querySelectorAll("a[href], button")),

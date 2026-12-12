@@ -1,6 +1,7 @@
 // 趨勢頁（Story 9.3～9.5）看的狀態寫進網址（AR-24；epic-9d TASK 決定 13）：參數的寫法照 search-filters.ts。
-// - 預設值不寫進網址（主題趨勢分頁、主題趨勢的占比與主題交集的原始篇數、全部論文一起算、圖、沒有放大、沒有展開、全部期刊、
-//   主題交集的第一名組合）。
+// - 預設值不寫進網址（主題趨勢分頁、主題趨勢的占比與主題交集的原始篇數、全部論文一起算、圖、沒有放大、沒有展開、全部期刊）。
+//   主題交集的組合例外：讀者點過的（含清單的第一名）寫進網址，換期刊、占比或原始篇數、圖或表格都不拿掉；網址上沒寫時選
+//   當下清單的第一名、網址照樣不寫（epic-9d 決定 9 B，Kevin 2026-12-12；原本「第一名不寫」是審查 Q2）。
 // - 兩個分頁各有自己的參數：主題趨勢是 view、topic、topic_view、by_journal；主題交集是 pair、view、by_journal。
 //   換分頁時只留期刊與算法（TrendPage），其他回到那個分頁的預設。
 // - 網址上不認得的值當成沒寫（路由的 validateSearch 先丟掉格式不對的；期刊與主題代號在頁面上再對顯示名稱與六個重點主題，
@@ -44,7 +45,7 @@ export interface TrendSearch {
   topic_view?: "table";
   /** 放大後、主題交集「展開各期刊」。 */
   by_journal?: true;
-  /** 主題交集選的組合：兩個主題代號，照六個主題的設定順序、逗號分隔；省略是清單的第一名。 */
+  /** 主題交集選的組合：兩個主題代號，照六個主題的設定順序、逗號分隔；省略是清單的第一名（讀者點過的一律寫，含第一名）。 */
   pair?: string;
 }
 
@@ -123,11 +124,11 @@ export function pairKeys(params: TrendSearch, topics: readonly string[]): [strin
 }
 
 /**
- * 組合寫回網址（照設定的順序、逗號分隔）。是清單的第一名（`first`：當下期刊篩選後 pairRanking 的第一名）時是預設值，
- * 不寫（決定 13；審查 Q2）。
+ * 組合寫回網址（照設定的順序、逗號分隔）。讀者點的組合一律寫，是清單的第一名也寫：換期刊之後第一名可能換人，
+ * 不寫的話讀者選的組合會被換掉（epic-9d 決定 9 B，Kevin 2026-12-12；原本第一名不寫，決定 13、審查 Q2）。
  */
-export function pairParam(keys: readonly [string, string], first: readonly [string, string] | null = null): string | undefined {
-  return first !== null && keys[0] === first[0] && keys[1] === first[1] ? undefined : keys.join(",");
+export function pairParam(keys: readonly [string, string]): string {
+  return keys.join(",");
 }
 
 /**
@@ -161,21 +162,20 @@ export function focusTopic(params: TrendSearch, topics: readonly string[]): stri
 /**
  * 對過顯示名稱之後的網址（審查 P5：不認得的值當成沒寫，也不留在網址上）：期刊只留認得的（照 `known` 的順序；
  * 一本都不認得是全部期刊），主題不是六個重點主題之一時拿掉（連同 `topic_view`、`by_journal`）。
- * 主題交集：組合不是兩個不同的重點主題時拿掉（選清單的第一名），寫反了的照設定的順序寫回去；是清單的第一名（`firstPair`，
- * 還不知道時是 null）時也拿掉（預設值不寫，審查 Q2）。
+ * 主題交集：組合不是兩個不同的重點主題時拿掉（選清單的第一名），寫反了的照設定的順序寫回去；認得的組合都留著，
+ * 是清單的第一名也留著（epic-9d 決定 9 B：讀者點過的組合換期刊不拿掉）。
  * `known` 是空的（顯示名稱還沒讀到）時原樣回傳。
  */
 export function canonicalTrendParams(
   params: TrendSearch,
   known: readonly string[],
   topics: readonly string[],
-  firstPair: readonly [string, string] | null = null,
 ): TrendSearch {
   if (known.length === 0) return params;
   const journal = params.journal === NO_JOURNALS ? NO_JOURNALS : journalParam(selectedJournals(params, known), known);
   if (params.tab === PAIR_TAB) {
     const keys = pairKeys(params, topics);
-    return { ...params, journal, pair: keys === null ? undefined : pairParam(keys, firstPair) };
+    return { ...params, journal, pair: keys === null ? undefined : pairParam(keys) };
   }
   const topic = focusTopic(params, topics) ?? undefined;
   return {

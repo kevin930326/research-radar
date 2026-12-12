@@ -251,7 +251,6 @@ components:
     typography: '{typography.label-mono}'
   data-date-line:
     color: '{colors.text-secondary}'
-    snapshotColor: '{colors.text-tertiary}'
     typography: '{typography.label-mono}'
   readout:
     numberTypography: '{typography.readout-number}'
@@ -263,7 +262,7 @@ components:
     typography: '{typography.label-mono}'
   coverage-mark:
     color: '{colors.text-secondary}'
-    warningColor: '{colors.accent-gold}'
+    warningColor: '{colors.text-secondary}'
     typography: '{typography.label-mono}'
   status-tag:
     color: '{colors.text-secondary}'
@@ -549,10 +548,10 @@ v1 的 Must 畫面裡只有示範站首頁是探索類。之後的 2D 鄰居圖�
 | **文字連結**（`text-link`） | 金色字，沒有底線，滑過出現 1px 底線。可點範圍高度至少 `{spacing.tap-target}`。內文裡的連結固定有底線 |
 | **導覽列**（`nav-bar`） | 左邊金色雷達圖示加品牌名；右邊是導覽連結（`{colors.text-secondary}`，目前所在頁是 `{colors.text-primary}` 加一條 1px 金色底線）、帳號或「成員登入」外框按鈕（高 `{spacing.tap-target}`）。主題切換圖示在淺色主題做好之前不放；做好之後放在導覽連結和帳號或「成員登入」之間。手機上連結收進選單按鈕 |
 | **範圍標示**（`scope-label`） | 品牌名右邊的一行 DM Mono 小字，例如「示範站 · 靜態快照」。`{colors.text-tertiary}` |
-| **資料日期列**（`data-date-line`） | 金色實心小圓點＋「資料截至 2026-11-12」＋第三層文字色的「· #12」。樣式同首頁（首頁規格 §4.2）。2026-12-10 改，見 ADR-0080：「· #12」與它的說明框拿掉，只有小圓點與「資料截至 2026-11-12」；快照編號留在資料與 API。上面 YAML 的 `snapshotColor` 先不動（沒有東西用它了），之後整理代幣時再拿掉 |
+| **資料日期列**（`data-date-line`） | 金色實心小圓點＋「資料截至 2026-11-12」＋第三層文字色的「· #12」。樣式同首頁（首頁規格 §4.2）。2026-12-10 改，見 ADR-0080：「· #12」與它的說明框拿掉，只有小圓點與「資料截至 2026-11-12」；快照編號留在資料與 API。上面 YAML 的 `snapshotColor` 先不動（沒有東西用它了），之後整理代幣時再拿掉（2026-12-12 已從 YAML 拿掉） |
 | **讀數**（`readout`） | 小標籤（編號＋名稱）、大數字＋「篇」、一行說明。多個讀數並排時，上緣一條髮線、欄與欄之間一條直的髮線。數字是連結，但平常看起來和一般數字一樣（`{colors.text-primary}`、沒有底線）；滑過或鍵盤聚焦時，數字與「篇」下方淡入一條 1px、`{colors.text-primary}`、不透明度 70% 的底線（0.2 秒），游標變成手指。數值以首頁原型的 `.rr-num` 為準。2026-12-10 改，見 ADR-0080：可以點的篇數（讀數與全站其他地方）平常就有一條 1px 底線，`{colors.text-primary}` 的 38%（`rgba(239,234,224,0.38)`），和字的距離 6px；滑過或鍵盤聚焦時變成 `{colors.text-primary}`，0.2 秒。程式用 `decoration-text-primary/38`，沒有新代幣。數字是 0、百分比、不是連結的數字不加 |
 | **AI 標章**（`ai-badge`） | 空心菱形 ◇＋「AI 整理」是未經人工核對；實心菱形 ◆＋「已核對」是人工核對過。DM Mono 小字，`{colors.text-secondary}`。預設寫「AI 整理」，清單、表格、問答都是。只有論文頁例外：頁面上第一個未核對的標章寫全文「AI 生成・未經人工核對」，之後的寫「AI 整理」（`EXPERIENCE.md` 論文頁）。已核對的一律是「◆ 已核對」，在哪個畫面、是不是第一個都一樣 |
-| **覆蓋率標記**（`coverage-mark`） | 「摘要覆蓋率 98%」。前面一個小圓：50% 以上是實心，未滿 50% 是 `text-secondary` 空心並加一個 `text-secondary` 空心三角 △（2026-12-10：資料涵蓋範圍頁與趨勢頁的低覆蓋率已改 `text-secondary`，見 ADR-0080；這個元件用在關係排行表的「資料可能不全」，要不要跟著改灰還沒決定。原本是金色空心與金色空心三角；Kevin 2026-12-11 決定，實作關係排行表時照這個做） |
+| **覆蓋率標記**（`coverage-mark`） | 「摘要覆蓋率 98%」。前面一個小圓：50% 以上是實心，未滿 50% 是 `text-secondary` 空心並加一個 `text-secondary` 空心三角 △（2026-12-10：資料涵蓋範圍頁與趨勢頁的低覆蓋率已改 `text-secondary`，見 ADR-0080；這個元件用在關係排行表的「資料可能不全」，要不要跟著改灰還沒決定。原本是金色空心與金色空心三角；Kevin 2026-12-11 決定，實作關係排行表時照這個做；2026-12-12 上面 YAML 的 `warningColor` 跟著從 `accent-gold` 改成 `text-secondary`） |
 | **狀態標記**（`status-tag`） | 1px 框、直角、DM Mono 小字，高 22px。例如「追蹤範圍外」「只有你看得到」「少見」「構面未核對」「資料不足」。全部同一個樣式，不用顏色區分種類 |
 | **分類標籤**（`classification-tag`） | 論文頁上的主題與方法標籤，可以點，帶入這個分類當條件：成員版到找論文，示範站到論文清單（找論文是成員功能）。一篇可以有多個主題或多個方法（PRD FR-15 多標籤），每個標籤各自可以點，放不下就換行。全圓角、1px 框、高 26px、`{typography.label-mono-reading}`、`{colors.text-reading}`，字後面一個小箭頭 ›。滑過：框與字變成 `{colors.text-primary}`，沒有底線；提示文字「看全部『電子商務』的論文」。「未分類」不是一個分類，不能點：直角、`{colors.hairline}` 的框、`{colors.text-tertiary}` 的字，沒有箭頭 |
 | **警語列**（`caution-line`） | 一行 `{typography.caption}`、`{colors.text-tertiary}` 的字，前面一個空心圓圈 i 圖示。固定在它說明的圖表或表格正下方 |
