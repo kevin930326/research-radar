@@ -4,6 +4,7 @@
 - 日期：2026-11-15
 - 更新：2026-12-08（「2026-11-19 更新」記的 CI 時限過時，就地加註 2026-11-29 都調到 40 分鐘；程式總審查 12C-L3）
 - 更新：2026-12-10（就地加註：Kevin 2026-12-10 決定 `checks`、`web` 的 CI 時限 40 → 55 分鐘）
+- 更新：2026-12-12（Kevin 決定三種瀏覽器引擎拆成平行的工作，見文末「2026-12-12 更新」）
 - 對應：epics Story 3.1；NFR-2、NFR-13；架構文件 AD-21、AD-22、AD-24；ADR-0010（前端）、ADR-0017（CI）；AR-67（入口規則）
 
 ## 背景
@@ -58,7 +59,7 @@ Story 3.1 建好 `web/`（React＋Vite，成員版與示範站兩種建置）。
    - `create_app(readiness_check, *, web_dist=None)` 可以直接掛；但 `main.py` 是先 `create_app(readiness_check=...)` 再另外呼叫 `mount_web(app, Path("web/dist"))`：關機的整合測試會把 `create_app` 換成只收 `readiness_check` 的版本、再加自己的路由，分開掛，那些路由才排在「其餘路徑」之前。
    - 映像多一段 `FROM --platform=$BUILDPLATFORM node:26-trixie-slim AS web`：`npm ci`、`npm run build:member`，最後一段 `COPY --from=web /web/dist ./web/dist`。前端產物是靜態檔、和映像架構無關，所以在建置機的原生架構上建。
 4. **HSTS 不在應用程式設**：本機與冒煙測試是 http，設了也沒有作用，還可能讓瀏覽器記住錯的設定；正式機的 https 由 Cloudflare 負責，HSTS 在 Cloudflare 那邊開（Story 3.19／Epic 11 部署時確認）。
-5. **CI 另開 `web` job**（選項 B），`ubuntu-24.04`、和 `checks` 平行：`npm ci` → ESLint → 型別檢查 → Vitest → 成員版建置 → 示範站建置 → `npx playwright install --with-deps chromium firefox webkit` → Playwright＋axe（三種引擎）。`actions/setup-node` 釘 40 碼 SHA，Node 版本照 `web/.nvmrc`（26）。步驟不得有 `if`／`continue-on-error`（`tests/arch/test_web_ci.py`）。本機的 Playwright 只跑 chromium。
+5. **CI 另開 `web` job**（選項 B），`ubuntu-24.04`、和 `checks` 平行：`npm ci` → ESLint → 型別檢查 → Vitest → 成員版建置 → 示範站建置 → `npx playwright install --with-deps chromium firefox webkit` → Playwright＋axe（三種引擎）。`actions/setup-node` 釘 40 碼 SHA，Node 版本照 `web/.nvmrc`（26）。步驟不得有 `if`／`continue-on-error`（`tests/arch/test_web_ci.py`）。本機的 Playwright 只跑 chromium。**2026-12-12 註**：三種引擎拆成三個平行的工作，見文末。
 6. **示範站的「找不到這一頁」不放回首頁的連結**：示範站首頁在 Epic 13 才有，照 AR-67「目的地不存在的入口整個不放」。由 `datasource.siteKind()` 判斷是哪一個站。示範站目前沒有任何頁面，所有網址都是「找不到這一頁」；Epic 13 做好首頁時接上這個連結。
 7. **狀態的測法**：Stack 表沒有 jsdom 與 Testing Library，不為了測試另加。元件輸出的文字用 `react-dom/server` 靜態渲染測（Vitest）；互動（離線事件、找不到頁面、點回首頁）交給 Playwright（`context.setOffline`、直接打不存在的網址）。路由設定的 `defaultPendingMs: 300` 與三個共用元件由 Vitest 檢查。
 
@@ -92,7 +93,7 @@ Story 3.1 建好 `web/`（React＋Vite，成員版與示範站兩種建置）。
 **做法（PR #101，2026-11-19 合併）。**
 
 - 裝瀏覽器那一步在 `playwright install` 之前，改寫執行機的鏡像站清單 `/etc/apt/apt-mirrors.txt`：Ubuntu 官方主站 `archive.ubuntu.com` 設 `priority:1`，原本清單裡的站照原來的順序排在後面當備用（每一站都寫 priority；沒寫的站 apt 會隨機排）。之後照原樣執行 `npx playwright install --with-deps chromium firefox webkit`：步驟、順序、三種引擎、axe 都沒變。
-- `checks` 的時限 20 → 30 分鐘（`web` 維持 20 分鐘）。**2026-12-08 註**：Kevin 2026-11-29 決定再調：`checks`、`web` 現在都是 40 分鐘（`.github/workflows/ci.yml` 的註解寫了原因）。**2026-12-10 註**：併了上傳與問答的測試後，`checks` 的 integration 平常約 25～31 分鐘、`web` 約 35～37 分鐘，排到慢的機器 `checks` 被切過一次（run 48329713589）；Kevin 2026-12-10 決定兩個都調到 55 分鐘。
+- `checks` 的時限 20 → 30 分鐘（`web` 維持 20 分鐘）。**2026-12-08 註**：Kevin 2026-11-29 決定再調：`checks`、`web` 現在都是 40 分鐘（`.github/workflows/ci.yml` 的註解寫了原因）。**2026-12-10 註**：併了上傳與問答的測試後，`checks` 的 integration 平常約 25～31 分鐘、`web` 約 35～37 分鐘，排到慢的機器 `checks` 被切過一次（run 48329713589）；Kevin 2026-12-10 決定兩個都調到 55 分鐘。**2026-12-12 註**：前端拆成三個工作，各 40 分鐘；`checks` 仍是 55 分鐘。
 - 結果：PR #101 最後一個 commit 的 run 44497876349，裝瀏覽器那一步 1 分 47 秒（126 MB 全部從主站下載），`web` 8 分 54 秒、`checks` 13 分 36 秒；合併後 main 的 run 44500378238，`web` 6 分 54 秒、`checks` 17 分 24 秒。
 
 **考慮過但沒採用的做法。**
@@ -106,3 +107,26 @@ Story 3.1 建好 `web/`（React＋Vite，成員版與示範站兩種建置）。
 - Kevin 2026-11-19 決定：先不改。一週內再發生，就換成 Playwright 官方容器的做法（那時一起更新決定 5 與 `tests/arch/test_web_ci.py`）。
 - `checks` 在 main 上 2026-11-19 的三次 run 是 15 分 58 秒～19 分 51 秒、PR #100 約 20 分鐘（整合測試佔 15 分 45 秒），離 30 分鐘還有空間，但整合測試一直在增加，之後要留意。
 - 執行機上找不到 `/etc/apt/apt-mirrors.txt` 時（GitHub 改了執行機的設定方式），這一步只印一條警告、照執行機預設的來源安裝，換順序的做法會悄悄沒作用；要看 CI 紀錄裡有沒有那條警告才知道。
+
+## 2026-12-12 更新：三種瀏覽器引擎拆成平行的工作（PR #237）
+
+**發生什麼事。** 三種引擎原本在同一個 `web` 工作裡一種接一種跑。測試一直增加，時限調過 30 → 40 → 55 分鐘；2026-12-12 PR #237 的 3,687 條測試連續兩次在 55 分鐘被切掉（run 48870393054），沒有任何一條失敗。
+
+**考慮過的選項。**
+
+- A. 時限再往上調：改一行，但等更久，測試再增加又要調。
+- B. 三種引擎各一個平行的工作：總時間變成最慢的那一種；多裝幾次套件與瀏覽器。
+- C. 不改，等機器快的時候重跑：不可靠。
+
+**決定（Kevin 2026-12-12 選 B）。**
+
+- `web (chromium)`：原本的 `web` 工作。不分引擎的檢查（orval、ESLint、型別、Vitest、兩種建置）只在這裡跑一次，接著只跑 chromium。
+- `web (firefox)`、`web (webkit)`：新的 `web-engines` 工作（matrix，`fail-fast: false`），只裝、只跑自己那一種。
+- 每個工作的時限 40 分鐘。CI 的 workers、重試、鏡像站順序、帶 CSP 的建置結果都照舊，測試一條都沒少。
+- 引擎用環境變數 `E2E_BROWSER` 挑（`web/playwright.config.ts`）：沒設就三種都跑；名字寫錯直接失敗，不會變成少跑。
+
+**取捨。**
+
+- 沒有把三種引擎都放進同一個 matrix：`tests/arch/test_web_ci.py` 要求九個步驟都在 `web` 這個工作裡、`web` 的指令剛好是 `npm run e2e`、安裝那一步要裝齊三種瀏覽器。這一輪不改那個測試，所以 chromium 留在 `web`，而且那個工作仍裝三種瀏覽器（多約一分鐘）。
+- 那個測試還看不到 `web-engines`：之後有人把 firefox 或 webkit 從 matrix 拿掉，測試不會紅。要補的話是改架構測試，列給 Kevin 決定。
+- 鏡像站順序那一段腳本有兩份，要一起改。

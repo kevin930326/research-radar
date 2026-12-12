@@ -1,5 +1,6 @@
 # CI（ADR-0017）：固定檢查 → 兩種架構各自建映像並冒煙 → 合併成多架構標籤推到 GHCR。
-# 前端檢查是另一個和 checks 平行的 web job（ADR-0036）；映像的建置本身也會建前端。
+# 前端檢查和 checks 平行（ADR-0036），三種瀏覽器引擎各一個工作：web（不分引擎的檢查＋chromium）
+# 與 web-engines（firefox、webkit）；映像的建置本身也會建前端。
 # - 不用任何 repo secret；推 GHCR 用內建的 github.token。
 # - 第三方 action 一律釘 40 碼 commit SHA，註解寫版本。
 # - 只有 push 事件推映像：pull_request 的 github.sha 是 GitHub 暫時產生的合併 commit。
@@ -155,13 +156,17 @@ jobs:
             --requirement "${RUNNER_TEMP}/requirements.txt"
 
   # 前端（Story 3.1、ADR-0036）：和 checks 平行；步驟和本機 web/ 的 npm scripts 同一組。
-  # Playwright 在 CI 跑 chromium、firefox、webkit 三種引擎（CI=true 時 playwright.config.ts 會打開）。
+  # Kevin 2026-12-12 決定：三種引擎拆成平行的工作。原本在同一個工作裡一種接一種跑，時限調過兩次
+  # （30 → 40 → 55）還是在 55 分鐘被切掉兩次（run 48870393054，沒有任何一條測試失敗）。
+  # 這個工作：不分引擎的檢查（orval、ESLint、型別、Vitest、兩種建置）＋ chromium；
+  # firefox、webkit 在下面的 web-engines。三個工作合起來才是全部的 Playwright 測試，任一個紅整次就是紅的。
+  # 引擎由 E2E_BROWSER 挑（playwright.config.ts）。
   web:
-    name: web
+    name: web (chromium)
     runs-on: ubuntu-24.04
-    # 30 → 40：理由同 checks（Kevin 2026-11-29 決定）。
-    # 40 → 55：最近兩次跑了 35.6、37.1 分鐘，快碰頂（Kevin 2026-12-10 決定，和 checks 一起調）。
-    timeout-minutes: 55
+    timeout-minutes: 40
+    env:
+      E2E_BROWSER: chromium
     defaults:
       run:
         working-directory: web
@@ -219,6 +224,7 @@ jobs:
       # 撞 20 分鐘時限。apt 只在「連不上」時才換下一個站，「很慢」不會換，所以把 Ubuntu 官方主站
       # 改成 priority:1，原本清單裡的站照原來的順序排在後面當備用（沒寫 priority 的站，apt 會隨機排）。
       # 只換 Ubuntu 官方的站，套件仍由 apt 用 Ubuntu 的金鑰驗簽；逾時與重試沿用執行機本來的設定。
+      # 這個工作只用 chromium，仍裝三種：tests/arch/test_web_ci.py 鎖著這一步要裝齊三種。
       - id: web-playwright-install
         name: 安裝 Playwright 的三種瀏覽器
         run: |
@@ -237,7 +243,59 @@ jobs:
           npx playwright install --with-deps chromium firefox webkit
 
       - id: web-e2e
-        name: Playwright＋axe（三種引擎，帶 CSP 的建置結果）
+        name: Playwright＋axe（chromium，帶 CSP 的建置結果）
+        run: npm run e2e
+
+  # firefox、webkit 各一個工作，只裝、只跑自己那一種（理由見上面 web 的註解）。
+  # 不分引擎的檢查只在 web 跑一次，這裡不重複；e2e 自己會先建兩種建置（playwright.config.ts 的 webServer）。
+  web-engines:
+    name: web (${{ matrix.browser }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      # 一種引擎失敗時，另一種仍跑完，才知道是不是兩種都壞。
+      fail-fast: false
+      matrix:
+        browser: [firefox, webkit]
+    env:
+      E2E_BROWSER: ${{ matrix.browser }}
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: 取出程式碼
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 安裝 Node.js（版本照 web/.nvmrc）
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: npm ci（照 package-lock.json）
+        run: npm ci --no-audit --no-fund
+
+      # 鏡像站順序的理由見上面 web 的同一步；兩段要一起改。
+      - name: 安裝 Playwright 的瀏覽器（只裝這一種）
+        run: |
+          set -euo pipefail
+          mirrors=/etc/apt/apt-mirrors.txt
+          if [ -f "${mirrors}" ]; then
+            # 主站已在清單裡的話不重複（http 與 https 都算）。
+            awk 'BEGIN { print "http://archive.ubuntu.com/ubuntu/\tpriority:1"; n = 1 }
+                 $1 != "" && $1 !~ /^#/ && $1 !~ /^https?:\/\/archive\.ubuntu\.com\// { n++; print $1 "\tpriority:" n }' \
+              "${mirrors}" > "${RUNNER_TEMP}/apt-mirrors.txt"
+            sudo install --mode 0644 "${RUNNER_TEMP}/apt-mirrors.txt" "${mirrors}"
+            cat "${mirrors}"
+          else
+            echo "::warning::找不到 ${mirrors}，鏡像站順序沒有改，照執行機預設的來源安裝"
+          fi
+          npx playwright install --with-deps "${E2E_BROWSER}"
+
+      - name: Playwright＋axe（帶 CSP 的建置結果）
         run: npm run e2e
 
   image:
