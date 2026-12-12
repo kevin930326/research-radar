@@ -124,7 +124,7 @@ Story 3.1 建好 `web/`（React＋Vite，成員版與示範站兩種建置）。
 - 例外是建置：每個工作的 Playwright 啟動網站前會自己再建一次成員版與示範站（`webServer` 原本就這樣寫），各約一兩秒。
 - `web (firefox)`、`web (webkit)`：新的 `web-engines` 工作（matrix，`fail-fast: false`），只裝、只跑自己那一種。
 - 每個工作的時限 40 分鐘。CI 的 workers、重試、鏡像站順序、帶 CSP 的建置結果都照舊，測試一條都沒少。
-- 引擎用環境變數 `E2E_BROWSER` 挑（`web/playwright.config.ts`）：沒設就三種都跑；名字寫錯直接失敗，不會變成少跑。
+- CI 時用環境變數 `E2E_BROWSER` 挑引擎（`web/playwright.config.ts`；本機沒設 `CI` 時不看它，照舊只跑 chromium）：沒設就三種都跑；名字寫錯直接失敗，不會變成少跑。
 
 **取捨。**
 
