@@ -129,6 +129,6 @@ Story 3.1 建好 `web/`（React＋Vite，成員版與示範站兩種建置）。
 **取捨。**
 
 - 沒有把三種引擎都放進同一個 matrix：`tests/arch/test_web_ci.py` 要求九個步驟都在 `web` 這個工作裡、`web` 的指令剛好是 `npm run e2e`、安裝那一步要裝齊三種瀏覽器。這一輪不改那個測試，所以 chromium 留在 `web`，而且那個工作仍裝三種瀏覽器（多約一分鐘）。
-- 架構測試還擋不住兩種改壞：把 firefox 或 webkit 從 matrix 拿掉；把 `web` 的 `E2E_BROWSER` 改成別的引擎。兩種都會少跑一種引擎，CI 還是綠的。要補的話是加架構測試，列給 Kevin 決定。
+- 架構測試還擋不住這幾種改壞，每一種都會少跑引擎而 CI 還是綠的：把 firefox 或 webkit 從 matrix 拿掉、把 `web-engines` 整個刪掉或在整個工作上加 `if`、在它的 e2e 指令後面加 `|| true`、把 `web` 的 `E2E_BROWSER` 改成別的引擎。要補的話是加架構測試，列給 Kevin 決定。
 - 檢查的名稱從 `web` 變成 `web (chromium)`、`web (firefox)`、`web (webkit)`。2026-12-12 查過 main 的保護規則，沒有設必過的檢查，不受影響；之後要設的話三個都要列。
 - 鏡像站順序那一段腳本有兩份，要一起改。
