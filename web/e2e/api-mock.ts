@@ -156,7 +156,7 @@ export function filterListRows(
           )) &&
         (methods.length === 0 || methods[methodMatch === "all" ? "every" : "some"]((method) => (entry.methods ?? []).includes(method))) &&
         (query.get("this_week") !== "true" || entry.this_week) &&
-        // 系統首頁第二步與「有摘要 N 篇」（Story 4.5）：has_abstract=true 只留有摘要的、false 只留沒有的（同後端）。
+        // 系統首頁第三步與「有摘要 N 篇」（Story 4.5）：has_abstract=true 只留有摘要的、false 只留沒有的（同後端）。
         (!query.has("has_abstract") || entry.row.has_abstract === (query.get("has_abstract") === "true")) &&
         (scope === "tracked" || (scope === "lab" ? entry.lab : (library?.includes(entry.row.id) ?? entry.personal))) &&
         entry.row.id !== similarTo,

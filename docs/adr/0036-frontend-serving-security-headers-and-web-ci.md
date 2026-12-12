@@ -132,3 +132,4 @@ Story 3.1 建好 `web/`（React＋Vite，成員版與示範站兩種建置）。
 - 架構測試還擋不住這幾種改壞，每一種都會少跑引擎而 CI 還是綠的：把 firefox 或 webkit 從 matrix 拿掉、把 `web-engines` 整個刪掉或在整個工作上加 `if`、在它的 e2e 指令後面加 `|| true`、把 `web` 的 `E2E_BROWSER` 改成別的引擎。要補的話是加架構測試，列給 Kevin 決定。（2026-12-12 Kevin 選補上，`tests/arch/test_web_ci_engines.py`：三種引擎各有一個工作在跑、`E2E_BROWSER` 對得上、跑 e2e 的工作與步驟沒有吞掉失敗或會被跳過的寫法、每個工作都有時限，`web/package.json` 的 `e2e` 指令剛好是 `playwright test`；上面四種改壞都會紅。不檢查 `web/playwright.config.ts` 裡面怎麼挑引擎。）
 - 檢查的名稱從 `web` 變成 `web (chromium)`、`web (firefox)`、`web (webkit)`。2026-12-12 查過 main 的保護規則，沒有設必過的檢查，不受影響；之後要設的話三個都要列。
 - 鏡像站順序那一段腳本有兩份，要一起改。
+- `tests/arch/test_ci_no_swallowed_failures.py` 檢查 `checks` 的 11 個指令與 `web/package.json` 的五個檢查指令，擋住用 `||`、關掉遇錯即停、背景執行或管線蓋掉失敗的寫法。
