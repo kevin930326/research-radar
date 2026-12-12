@@ -1,12 +1,12 @@
-// 系統首頁：兩步版（Story 4.5；EXPERIENCE.md 畫面 11、State Patterns「11. 系統首頁」；設計稿 home-member-two-step.html；
+// 系統首頁：三步版（Story 4.5；EXPERIENCE.md 畫面 11、State Patterns「11. 系統首頁」；設計稿 home-member-three-step.html；
 // epic-4h TASK「Kevin 2026-12-02 的決定」）。State Patterns 的五種狀態（文獻庫是空的、選的領域沒有最近的論文、載入中時搜尋框可以用、
-// 只有失敗的區塊顯示訊息條、本週新增 0 篇）各一個測試；另外：領域選取與取消、第二步只畫有研究問題的那一行、文獻庫有論文時的區塊順序、
+// 只有失敗的區塊顯示訊息條、本週新增 0 篇）各一個測試；另外：領域選取與取消、第三步只畫有研究問題的那一行、文獻庫有論文時的區塊順序、
 // 讀數的連結與不是連結、送出搜尋、品牌與登入後到 /、品牌的「目前這一頁」、找論文的「有摘要」標籤可以移除；三種寬度的整頁截圖（AR-69）。
 // 資料是 fixtures/paper-list.json 的假清單與 fixtures/cube.json（自己編的）；預期的篇數用替身同一套規則算，不另寫一份數字。
-// 審查後修正（fix1）補：409 換人（讀取、第二步清單、第二步加入）、各區塊 401 只跳一次、重新整理只重讀那一塊、第二步加入後
+// 審查後修正（fix1）補：409 換人（讀取、第三步清單、第三步加入）、各區塊 401 只跳一次、重新整理只重讀那一塊、第三步加入後
 // 「我的文獻庫」跟著更新而位置不變、研究問題不在找論文與我的文獻庫、文獻庫 4 篇以上、找論文不能自己加「有摘要」、
 // 模型文字與查詢字只當純文字、首頁沒有 AR-67 不放的入口。
-// Codex 補審後（D-fix3）補：第二步 409 之後、「我是誰」回來之前取消或換領域也不露出上一位的文獻庫；加入後重讀文獻庫失敗時
+// Codex 補審後（D-fix3）補：第三步 409 之後、「我是誰」回來之前取消或換領域也不露出上一位的文獻庫；加入後重讀文獻庫失敗時
 // 只有那一區顯示訊息條、按「重新整理」恢復；主控台檢查也比對研究問題的原始字。
 import { fileURLToPath } from "node:url";
 
@@ -141,7 +141,7 @@ function withQuestions(state: ApiMockState, questions: string[]): ListFixtureRow
 }
 
 test.describe("home page", () => {
-  test("screen-reader h1, h2 blocks; a library with papers comes before the two steps (decision 4)", async ({ page }) => {
+  test("screen-reader h1, h2 blocks; a library with papers comes before the three steps (decision 4)", async ({ page }) => {
     await openHome(page);
     // h1 只給螢幕報讀器（決定第 10 點）：只有一個、在無障礙樹裡（審查 G-t2-H5）、畫面上 1×1；不在「找論文」那一區裡（審查 O-L4）。
     await expect(page.locator("h1")).toHaveCount(1);
@@ -186,16 +186,16 @@ test.describe("home page", () => {
     ]);
   });
 
-  test("step 1: six topics, one at a time, pressing again cancels; step 2 is dimmed until one is picked", async ({ page, apiMock }) => {
+  test("step 1: six topics, one at a time, pressing again cancels; step 3 is dimmed until one is picked", async ({ page, apiMock }) => {
     await openHome(page);
     const start = block(page, "start");
     await expect(start.locator("button[data-topic]")).toHaveText(TOPICS.map(topicName));
-    await expect(start.locator("[data-step='2']")).toHaveAttribute("data-dim", "true");
+    await expect(start.locator("[data-step='3']")).toHaveAttribute("data-dim", "true");
     await expect(rows(page)).toHaveCount(0);
 
     await chip(page, "erp").click();
     await expect(chip(page, "erp")).toHaveAttribute("aria-pressed", "true");
-    await expect(start.locator("[data-step='2']")).not.toHaveAttribute("data-dim", "true");
+    await expect(start.locator("[data-step='3']")).not.toHaveAttribute("data-dim", "true");
     const erp = expectedRows(apiMock.listRows, "topic=erp&has_abstract=true");
     await expect(rows(page)).toHaveCount(erp.length);
     const sent = listRequests(apiMock.requests).find((query) => query.get("topic") === "erp")!;
@@ -208,14 +208,14 @@ test.describe("home page", () => {
     expect(expectedRows(apiMock.listRows, "topic=e_commerce&has_abstract=true").length).toBeGreaterThan(5);
     await expect(rows(page)).toHaveCount(5);
 
-    // 再點一次取消：第二步只剩標題、暗一階。
+    // 再點一次取消：第三步只剩標題、暗一階。
     await chip(page, "e_commerce").click();
     await expect(chip(page, "e_commerce")).toHaveAttribute("aria-pressed", "false");
     await expect(rows(page)).toHaveCount(0);
-    await expect(start.locator("[data-step='2']")).toHaveAttribute("data-dim", "true");
+    await expect(start.locator("[data-step='3']")).toHaveAttribute("data-dim", "true");
   });
 
-  test("step 2: only rows with a research question draw the AI line, as plain text (decision 2)", async ({ page, apiMock }) => {
+  test("step 3: only rows with a research question draw the AI line, as plain text (decision 2)", async ({ page, apiMock }) => {
     const erp = withQuestions(apiMock, [QUESTIONS.markdown, QUESTIONS.html, QUESTIONS.symbols]);
     expect(erp.length).toBeGreaterThan(3);
     const logged = consoleLines(page);
@@ -238,7 +238,7 @@ test.describe("home page", () => {
     for (const question of [QUESTIONS.markdown, QUESTIONS.html, QUESTIONS.htmlPlain, QUESTIONS.symbols, QUESTIONS.markdownPlain]) {
       expect(logged.filter((line) => line.includes(question))).toEqual([]);
     }
-    // 展開第二步只讀清單，不為每篇另外讀論文頁（決定第 1 點；審查 G-t2-M1）。
+    // 展開第三步只讀清單，不為每篇另外讀論文頁（決定第 1 點；審查 G-t2-M1）。
     expect(pathsSince(apiMock, before).filter((path) => path.startsWith("/api/v1/papers/"))).toEqual([]);
     for (let index = 3; index < erp.length; index += 1) {
       await expect(rows(page).nth(index).locator("[data-research-question]")).toHaveCount(0);
@@ -314,7 +314,7 @@ test.describe("home page", () => {
     await expect(errorBar(block(page, "data"))).toHaveCount(0);
     await expect(block(page, "start").locator("button[data-topic]")).toHaveCount(6);
     await expect(reading(page, "total").locator("[data-reading-number]")).toBeVisible();
-    // 還不知道文獻庫有沒有論文：照空的排（兩步在上面；第一個 h2 是「找論文」那一區只給螢幕報讀器的標題）。
+    // 還不知道文獻庫有沒有論文：照空的排（三步在上面；第一個 h2 是「找論文」那一區只給螢幕報讀器的標題）。
     await expect(page.locator("main h2").nth(1)).toHaveText(`${text("home:home.start.titleLead")}${text("home:home.start.titleRest")}`);
     // 「重新整理」只重讀那一塊：前後比較送出的請求，只多一個文獻庫的讀取（審查 O-M5）。
     apiMock.library = "ok";
@@ -336,13 +336,13 @@ test.describe("home page", () => {
     expect(pathsSince(apiMock, before)).toEqual(["/api/v1/cube"]);
   });
 
-  test("error: step 2's list fails after a topic is picked; only step 2 shows the bar and retrying reads only the list", async ({ page, apiMock }) => {
+  test("error: step 3's list fails after a topic is picked; only step 3 shows the bar and retrying reads only the list", async ({ page, apiMock }) => {
     await openHome(page);
     await expect(block(page, "data").locator("[data-reading]")).toHaveCount(3);
     await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(2);
     apiMock.list = "failed";
     await chip(page, "erp").click();
-    const step2 = block(page, "start").locator("[data-step='2']");
+    const step2 = block(page, "start").locator("[data-step='3']");
     await expect(errorBar(step2)).toBeVisible();
     await expect(errorBar(block(page, "start"))).toHaveCount(1);
     await expect(block(page, "start").locator("button[data-topic]")).toHaveCount(6);
@@ -356,7 +356,7 @@ test.describe("home page", () => {
     expect(pathsSince(apiMock, before)).toEqual(["/api/v1/papers"]);
   });
 
-  test("error: the display names fail; only the two steps show the bar and retrying reads only the names", async ({ page, apiMock }) => {
+  test("error: the display names fail; only the three steps show the bar and retrying reads only the names", async ({ page, apiMock }) => {
     apiMock.displayNames = "failed";
     await openHome(page);
     await expect(errorBar(block(page, "start"))).toBeVisible();
@@ -503,18 +503,20 @@ test.describe("home page", () => {
     }
   });
 
-  test("no way in to what AR-67 leaves out: upload, ask, trends, relation ranking (and no step 3)", async ({ page, apiMock }) => {
+  test("no way in to what AR-67 leaves out: upload, ask, relation ranking; the three steps add only the link to the trend page", async ({ page, apiMock }) => {
     apiMock.libraryIds = [];
     await openHome(page);
     await chip(page, "erp").click();
     await expect(rows(page).first()).toBeVisible();
     await expect(block(page, "data").locator("[data-reading]")).toHaveCount(3);
     await expect(page.locator("input[type='file']")).toHaveCount(0);
-    await expect(page.locator("[data-step]")).toHaveCount(2);
-    // 首頁主要區域的每一個連結只到找論文、我的文獻庫、論文頁與全文（DOI）。
+    await expect(page.locator("[data-step]")).toHaveCount(3);
+    await expect(block(page, "start").locator("[data-step='2']").getByRole("link", { name: text("home:home.trend.seeAll"), exact: true })).toBeVisible();
+    // 首頁主要區域的每一個連結只到找論文、我的文獻庫、論文頁、全文（DOI），與選的那個領域的趨勢頁（Story 9.6；剛好一個）。
     const hrefs = await page.locator("main a[href]").evaluateAll((links) => links.map((link) => link.getAttribute("href") ?? ""));
     expect(hrefs.length).toBeGreaterThan(0);
-    const allowed = /^(\/search(\?.*)?|\/library|\/papers\/[0-9a-f-]+|https:\/\/doi\.org\/.+)$/;
+    expect(hrefs.filter((href) => href.startsWith("/trend"))).toEqual(["/trend?topic=erp"]);
+    const allowed = /^(\/search(\?.*)?|\/library|\/papers\/[0-9a-f-]+|\/trend\?topic=erp|https:\/\/doi\.org\/.+)$/;
     expect(hrefs.filter((href) => !allowed.test(href))).toEqual([]);
   });
 
@@ -531,7 +533,7 @@ test.describe("home page", () => {
     }
   });
 
-  test("step 2 add and remove: the PUT carries the member, the row turns 'added', my library follows and stays where it was (O-H1)", async ({ page, apiMock }) => {
+  test("step 3 add and remove: the PUT carries the member, the row turns 'added', my library follows and stays where it was (O-H1)", async ({ page, apiMock }) => {
     apiMock.libraryIds = [];
     await openHome(page);
     const library = block(page, "library");
@@ -547,7 +549,7 @@ test.describe("home page", () => {
     expect(await added).toEqual({ expected: A.member_id, status: 200 });
     await expect(row.locator("[data-library='added']")).toBeVisible();
     expect(idsOf(apiMock, A.member_id)).toEqual([target.id]);
-    // 「我的文獻庫」跟著更新：篇數、最近加入那一篇；位置不變（第一次讀到時是空的，排在兩步下面）。
+    // 「我的文獻庫」跟著更新：篇數、最近加入那一篇；位置不變（第一次讀到時是空的，排在三步下面）。
     await expect(library.locator("[data-library-count] a")).toHaveText("1");
     await expect(library.locator("[data-library-row]")).toHaveCount(1);
     await expect(library.locator("[data-library-row]").getByRole("link", { name: target.title })).toHaveAttribute("href", `/papers/${target.id}`);
@@ -564,7 +566,7 @@ test.describe("home page", () => {
   });
 
   // D 補審 #4：react-query 重讀失敗時留著上一次的資料（空的），不能一邊「已加入」一邊「還沒有論文」、又沒有「重新整理」。
-  test("step 2 add succeeds but re-reading my library fails: only my library shows the bar, and retrying it shows the new count", async ({ page, apiMock }) => {
+  test("step 3 add succeeds but re-reading my library fails: only my library shows the bar, and retrying it shows the new count", async ({ page, apiMock }) => {
     apiMock.libraryIds = [];
     await openHome(page);
     const library = block(page, "library");
@@ -584,7 +586,7 @@ test.describe("home page", () => {
     expect(await reread).toEqual({ expected: A.member_id, status: 500 });
     expect((await listReread).status).toBe(200);
     await expect(row.locator("[data-library='added']")).toBeVisible();
-    // 只有「我的文獻庫」有訊息條：不留空的那一句、也沒有篇數；兩步與資料現況照舊。
+    // 只有「我的文獻庫」有訊息條：不留空的那一句、也沒有篇數；三步與資料現況照舊。
     await expect(errorBar(library)).toBeVisible();
     await expect(library.locator("[data-library-empty]")).toHaveCount(0);
     await expect(library.locator("[data-library-count]")).toHaveCount(0);
@@ -604,12 +606,12 @@ test.describe("home page", () => {
   });
 });
 
-// 登入過期（401）：五個讀取（文獻庫、第二步清單、顯示名稱、計數方塊、本週新增）任一個回 401 → 回登入頁、帶 next=/ 與 expired，
-// 而且只跳一次（審查 O-M4）。第二步清單要先點領域；本週新增和第二步是同一個端點，所以清單一開始就回 401 的是本週新增。
+// 登入過期（401）：五個讀取（文獻庫、第三步清單、顯示名稱、計數方塊、本週新增）任一個回 401 → 回登入頁、帶 next=/ 與 expired，
+// 而且只跳一次（審查 O-M4）。第三步清單要先點領域；本週新增和第三步是同一個端點，所以清單一開始就回 401 的是本週新增。
 const EXPIRED: { name: string; setup: (state: ApiMockState) => void; afterLoad?: (page: Page, state: ApiMockState) => Promise<void> }[] = [
   { name: "library", setup: (state) => void (state.library = "expired") },
   {
-    name: "list (step 2)",
+    name: "list (step 3)",
     setup: () => {},
     afterLoad: async (page, state) => {
       await expect(block(page, "data").locator("[data-reading]")).toHaveCount(3);
@@ -650,7 +652,7 @@ test.describe("home page: an expired login", () => {
 });
 
 // 換人（ADR-0055）：另一個分頁換成乙登入之後，首頁成員專屬的讀取與寫入帶的是甲，替身回 409；畫面換成乙的資料、不顯示甲的，
-// 乙的文獻庫不變（審查 O-M3）。換人還沒處理完時「我的文獻庫」與第二步都是骨架（審查 G-s1-H）。
+// 乙的文獻庫不變（審查 O-M3）。換人還沒處理完時「我的文獻庫」與第三步都是骨架（審查 G-s1-H）。
 test.describe("home page: another tab signs in as someone else (409, ADR-0055)", () => {
   const ROWS = LIST_FIXTURES.rows;
   const libraryRow = (page: Page, id: string) => block(page, "library").locator(`[data-library-row='${id}']`);
@@ -672,7 +674,7 @@ test.describe("home page: another tab signs in as someone else (409, ADR-0055)",
     expect(idsOf(state, B.member_id)).toEqual([bOnly]);
   });
 
-  test("step 2's list is read as A after B signed in: refused; until the swap is done my library is a skeleton, then the page becomes B's", async ({ page, apiMock: state }) => {
+  test("step 3's list is read as A after B signed in: refused; until the swap is done my library is a skeleton, then the page becomes B's", async ({ page, apiMock: state }) => {
     const aIds = idsOf(state, A.member_id);
     const bOnly = ROWS.find((entry) => !aIds.includes(entry.row.id))!.row.id;
     libraryOf(state, B.member_id).items = [{ id: bOnly, addedAt: "2026-11-01T00:00:00.000Z" }];
@@ -687,7 +689,7 @@ test.describe("home page: another tab signs in as someone else (409, ADR-0055)",
     await chip(page, "erp").click();
     expect(await read).toEqual({ expected: A.member_id, status: 409 });
     await expect.poll(() => state.requests.filter((request) => request.path === "/api/v1/me").length).toBeGreaterThan(meAsked);
-    // 換人還沒處理完：甲的文獻庫不留在畫面上（骨架），第二步也是骨架。
+    // 換人還沒處理完：甲的文獻庫不留在畫面上（骨架），第三步也是骨架。
     await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(0);
     await expect(block(page, "library").locator("[data-library-count]")).toHaveCount(0);
     await expect(block(page, "library").locator("[data-state='loading']")).toBeVisible();
@@ -700,7 +702,7 @@ test.describe("home page: another tab signs in as someone else (409, ADR-0055)",
     expect(idsOf(state, B.member_id)).toEqual([bOnly]);
   });
 
-  test("step 2 add after B signed in: refused with 409, nothing goes into B's library, the page becomes B's", async ({ page, apiMock: state }) => {
+  test("step 3 add after B signed in: refused with 409, nothing goes into B's library, the page becomes B's", async ({ page, apiMock: state }) => {
     const aIds = idsOf(state, A.member_id);
     const erp = expectedRows(state.listRows, "topic=erp&has_abstract=true");
     const target = erp.find((entry) => !aIds.includes(entry.row.id))!.row.id;
@@ -721,9 +723,9 @@ test.describe("home page: another tab signs in as someone else (409, ADR-0055)",
     expect(idsOf(state, A.member_id)).toEqual(aIds);
   });
 
-  // 確認意見 C-M1：第二步的列是甲讀到的、清單本身不會 409；只有加入成功後重讀文獻庫時才 409。換人還沒處理完時第二步也要是骨架
+  // 確認意見 C-M1：第三步的列是甲讀到的、清單本身不會 409；只有加入成功後重讀文獻庫時才 409。換人還沒處理完時第三步也要是骨架
   // （只拿掉 TopicRows 的「switching 時畫骨架」那一句，這條會紅）。
-  test("step 2 add succeeds as A, then re-reading my library is refused (B signed in): until the swap is done step 2 is a skeleton too", async ({ page, apiMock: state }) => {
+  test("step 3 add succeeds as A, then re-reading my library is refused (B signed in): until the swap is done step 3 is a skeleton too", async ({ page, apiMock: state }) => {
     const aIds = idsOf(state, A.member_id);
     const erp = expectedRows(state.listRows, "topic=erp&has_abstract=true");
     const target = erp.find((entry) => !aIds.includes(entry.row.id))!.row.id;
@@ -744,7 +746,7 @@ test.describe("home page: another tab signs in as someone else (409, ADR-0055)",
     expect(await write).toEqual({ expected: A.member_id, status: 200 });
     expect(await reread).toEqual({ expected: A.member_id, status: 409 });
     await expect.poll(() => state.requests.filter((request) => request.path === "/api/v1/me").length).toBeGreaterThan(meAsked);
-    // 換人還沒處理完：第二步不留甲讀到的列（含「已加入」），是骨架；文獻庫也是骨架。
+    // 換人還沒處理完：第三步不留甲讀到的列（含「已加入」），是骨架；文獻庫也是骨架。
     try {
       await expect(rows(page)).toHaveCount(0);
       await expect(block(page, "start").locator("[data-state='loading']")).toBeVisible();
@@ -760,9 +762,9 @@ test.describe("home page: another tab signs in as someone else (409, ADR-0055)",
     expect(idsOf(state, B.member_id)).toEqual([bOnly]);
   });
 
-  // D 補審 #1：第二步回 409 之後、「我是誰」回來之前取消領域（或換一個），第二步的查詢換了鍵、沒有 409；
-  // 這時也不能露出快取裡甲的「我的文獻庫」（篇數、標題）與第二步的列。
-  test("after step 2's 409 and before 'who am I' answers, cancelling or changing the topic never brings back A's library", async ({ page, apiMock: state }) => {
+  // D 補審 #1：第三步回 409 之後、「我是誰」回來之前取消領域（或換一個），第三步的查詢換了鍵、沒有 409；
+  // 這時也不能露出快取裡甲的「我的文獻庫」（篇數、標題）與第三步的列。
+  test("after step 3's 409 and before 'who am I' answers, cancelling or changing the topic never brings back A's library", async ({ page, apiMock: state }) => {
     const aIds = idsOf(state, A.member_id);
     expect(aIds.length).toBeGreaterThan(0);
     const aTitles = aIds.map((id) => ROWS.find((entry) => entry.row.id === id)!.row.title);
@@ -789,14 +791,14 @@ test.describe("home page: another tab signs in as someone else (409, ADR-0055)",
       expect(await read).toEqual({ expected: A.member_id, status: 409 });
       await expect.poll(() => state.requests.filter((request) => request.path === "/api/v1/me").length).toBeGreaterThan(meAsked);
       await noAOnScreen();
-      // 再點一次同一個領域：取消（第二步沒有內容），「我的文獻庫」還是骨架。
+      // 再點一次同一個領域：取消（第三步沒有內容），「我的文獻庫」還是骨架。
       await chip(page, "erp").click();
       await expect(chip(page, "erp")).toHaveAttribute("aria-pressed", "false");
       await noAOnScreen();
-      // 換一個領域：第二步是骨架，「我的文獻庫」還是骨架。
+      // 換一個領域：第三步是骨架，「我的文獻庫」還是骨架。
       await chip(page, "supply_chain").click();
       await expect(chip(page, "supply_chain")).toHaveAttribute("aria-pressed", "true");
-      await expect(block(page, "start").locator("[data-step='2'] [data-state='loading']")).toBeVisible();
+      await expect(block(page, "start").locator("[data-step='3'] [data-state='loading']")).toBeVisible();
       await noAOnScreen();
     } finally {
       state.meGate = null;
@@ -972,13 +974,13 @@ async function shootAll(page: Page, shot: (typeof SHOTS)[number], browserName: s
 }
 
 // --- 2026-12-10 排版修正（home-fix-1210；Kevin 同一天看過預覽頁定案；設計稿 home-member-two-step.html 2026-12-10 版） ---------
-// 三個兩欄區塊左欄 220、間距 40；資料現況左欄的日期不換行；第二步 1200px 以上文字最寬 600、右邊 168 的動作欄上下疊放靠右，
+// 三個兩欄區塊左欄 220、間距 40；資料現況左欄的日期不換行；第三步 1200px 以上文字最寬 600、右邊 168 的動作欄上下疊放靠右，
 // 1199px 以下動作在文字下面一行；期刊 · 年份和找論文同一種排法；只有第一個快照（本週新增＝收錄）不畫本週新增。
 // 既有的測試、SHOTS、shootAll 都沒有動；這一段是另外寫的。
 
 type Rect = { left: number; right: number; top: number; bottom: number; width: number; height: number };
 
-/** 第二步每一篇的文字欄、動作欄、各個可以點的東西（按鈕與連結的框＝可點範圍）。 */
+/** 第三步每一篇的文字欄、動作欄、各個可以點的東西（按鈕與連結的框＝可點範圍）。 */
 async function rowGeometry(page: Page) {
   return rows(page).evaluateAll((elements) =>
     elements.map((row) => {
@@ -1006,7 +1008,7 @@ const overlaps = (a: Rect, b: Rect) => Math.min(a.right, b.right) - Math.max(a.l
 /** 畫面沒有橫向捲動（用不含捲軸的寬度比；審查 Codex）。 */
 const noSideScroll = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
 
-/** 第二步每一篇應該有幾個動作：有 DOI 的兩個（加入、開啟全文），沒有的一個。 */
+/** 第三步每一篇應該有幾個動作：有 DOI 的兩個（加入、開啟全文），沒有的一個。 */
 const actionCount = (state: ApiMockState) => new Map(state.listRows.map((entry) => [entry.row.id, entry.row.doi_url ? 2 : 1]));
 
 /** 1200px 以上：動作欄 168、在文字右邊至少 48、頂端對齊；每個可點範圍至少 44 高、右緣對齊列的右緣、上下相鄰不重疊（看得到的框距 10）。 */
@@ -1067,7 +1069,7 @@ async function readingBoxes(page: Page) {
 
 test.describe("home page layout (2026-12-10)", () => {
   for (const width of [1440, 1231, 1200]) {
-    test(`${width}: step 2 rows keep text at most 600 wide and stack the actions on the right without overlapping tap areas`, async ({ page, apiMock }) => {
+    test(`${width}: step 3 rows keep text at most 600 wide and stack the actions on the right without overlapping tap areas`, async ({ page, apiMock }) => {
       const expected = withQuestions(apiMock, QUESTIONS.design);
       await openHome(page, { width, height: 900 });
       await chip(page, "erp").click();
@@ -1103,7 +1105,7 @@ test.describe("home page layout (2026-12-10)", () => {
   }
 
   for (const width of [1199, 1000]) {
-    test(`${width}: step 2 rows put the actions under the text, side by side`, async ({ page, apiMock }) => {
+    test(`${width}: step 3 rows put the actions under the text, side by side`, async ({ page, apiMock }) => {
       withQuestions(apiMock, QUESTIONS.design);
       const counts = actionCount(apiMock);
       await openHome(page, { width, height: 900 });
@@ -1315,7 +1317,7 @@ test.describe("home page layout (2026-12-10)", () => {
 });
 
 // --- 2026-12-10「移出」對齊（back-link-1210；Kevin 同一天決定第 8 點） ----------------------------------------------------
-// 系統首頁第二步 1200px 以上，加入之後「● 已加入＋移出」整塊靠右；「移出」最小寬 44、字靠右、右邊沒有內距與負外距：
+// 系統首頁第三步 1200px 以上，加入之後「● 已加入＋移出」整塊靠右；「移出」最小寬 44、字靠右、右邊沒有內距與負外距：
 // 按鈕的框右緣＝那一列的右緣＝下面「開啟全文」的右緣，字也貼齊。找論文、我的文獻庫、首頁 1199px 以下排法不變。
 // 既有的測試、SHOTS、shootAll、上面幾段的函式都沒有動；這一段是另外寫的。
 
@@ -1348,7 +1350,7 @@ async function removeGeometry(row: ReturnType<Page["locator"]>) {
   });
 }
 
-/** 首頁第二步：把一篇有 DOI 的 ERP 論文放進文獻庫、點 ERP，回傳那一列。 */
+/** 首頁第三步：把一篇有 DOI 的 ERP 論文放進文獻庫、點 ERP，回傳那一列。 */
 async function openAddedRow(page: Page, apiMock: ApiMockState, width: number) {
   const expected = withQuestions(apiMock, QUESTIONS.design);
   const target = expected.find((entry) => entry.row.doi_url)!.row;

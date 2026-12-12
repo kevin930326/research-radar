@@ -11,7 +11,16 @@
       "titleLead": "還沒有題目？",
       "titleRest": "從這裡開始",
       "pick": "選一個有興趣的領域",
+      "trend": "看它這幾年的變化",
       "read": "先讀這幾篇的中文重點"
+    },
+    "trend": {
+      "share": "{{year}} 年占比",
+      "papers": "{{count}}／{{total}} 篇",
+      "partialIncluded": "{{year}} 年只到 {{month}} 月 {{day}} 日，未滿一年",
+      "partialBeforeCutoff": "{{year}} 年只到 {{month}} 月 {{day}} 日，未滿 6 個月",
+      "partialCurrentEmpty": "{{year}} 年只到 {{month}} 月 {{day}} 日，今年還沒有論文",
+      "seeAll": "看完整趨勢"
     },
     "topic": {
       "none": "這個領域最近沒有有摘要的論文",
