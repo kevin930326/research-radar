@@ -121,6 +121,7 @@ Story 3.1 建好 `web/`（React＋Vite，成員版與示範站兩種建置）。
 **決定（Kevin 2026-12-12 選 B）。**
 
 - `web (chromium)`：原本的 `web` 工作。不分引擎的檢查（orval、ESLint、型別、Vitest、兩種建置）只在這裡跑一次，接著只跑 chromium。
+- 例外是建置：每個工作的 Playwright 啟動網站前會自己再建一次成員版與示範站（`webServer` 原本就這樣寫），各約一兩秒。
 - `web (firefox)`、`web (webkit)`：新的 `web-engines` 工作（matrix，`fail-fast: false`），只裝、只跑自己那一種。
 - 每個工作的時限 40 分鐘。CI 的 workers、重試、鏡像站順序、帶 CSP 的建置結果都照舊，測試一條都沒少。
 - 引擎用環境變數 `E2E_BROWSER` 挑（`web/playwright.config.ts`）：沒設就三種都跑；名字寫錯直接失敗，不會變成少跑。
@@ -128,5 +129,6 @@ Story 3.1 建好 `web/`（React＋Vite，成員版與示範站兩種建置）。
 **取捨。**
 
 - 沒有把三種引擎都放進同一個 matrix：`tests/arch/test_web_ci.py` 要求九個步驟都在 `web` 這個工作裡、`web` 的指令剛好是 `npm run e2e`、安裝那一步要裝齊三種瀏覽器。這一輪不改那個測試，所以 chromium 留在 `web`，而且那個工作仍裝三種瀏覽器（多約一分鐘）。
-- 那個測試還看不到 `web-engines`：之後有人把 firefox 或 webkit 從 matrix 拿掉，測試不會紅。要補的話是改架構測試，列給 Kevin 決定。
+- 架構測試還擋不住兩種改壞：把 firefox 或 webkit 從 matrix 拿掉；把 `web` 的 `E2E_BROWSER` 改成別的引擎。兩種都會少跑一種引擎，CI 還是綠的。要補的話是加架構測試，列給 Kevin 決定。
+- 檢查的名稱從 `web` 變成 `web (chromium)`、`web (firefox)`、`web (webkit)`。2026-12-12 查過 main 的保護規則，沒有設必過的檢查，不受影響；之後要設的話三個都要列。
 - 鏡像站順序那一段腳本有兩份，要一起改。
