@@ -1,4 +1,4 @@
-import { Link } from "@tanstack/react-router";
+import { Link, useLinkProps } from "@tanstack/react-router";
 import { useRef } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -28,20 +28,24 @@ const DEMO_NAV_LINKS = [
 ] as const;
 const ACTIVE_OPTIONS = { exact: true, includeSearch: false } as const;
 
-/** 品牌與範圍標示（導覽列與手機選單上方共用，選單的「關閉選單」才會在「選單」按鈕原本的位置）。 */
+/**
+ * 品牌與範圍標示（導覽列與手機選單上方共用，選單的「關閉選單」才會在「選單」按鈕原本的位置）。
+ * 品牌連到論文清單，但「目前頁」由導覽連結標示，品牌不標，報讀器才不會念兩次。`Link` 在目前頁時一定會加上
+ * aria-current、從外面蓋不掉，所以用 `useLinkProps` 拿出同一份屬性再清掉這一個。
+ */
 function DemoBrand({ onClick }: { onClick?: () => void }) {
   const { t } = useTranslation("demo");
+  const brandProps = useLinkProps({
+    to: "/papers",
+    onClick,
+    className: "flex min-h-tap-target items-center gap-[10px] no-underline max-split:-my-[8px] split:gap-3",
+  });
   return (
     <div className="flex flex-col gap-[2px] split:flex-row split:flex-wrap split:items-center split:gap-x-3 split:gap-y-[2px]">
-      <Link
-        to="/papers"
-        data-brand
-        onClick={onClick}
-        className="flex min-h-tap-target items-center gap-[10px] no-underline max-split:-my-[8px] split:gap-3"
-      >
+      <a {...brandProps} aria-current={undefined} data-brand>
         <RadarIcon className="size-[22px]" />
         <BrandName className="text-s21 tracking-001 split:text-brand" />
-      </Link>
+      </a>
       <span className="ml-8 font-mono text-s11 leading-normal tracking-008 whitespace-nowrap text-text-tertiary split:ml-2 split:pt-[5px] split:text-s12">
         {t("demo.header.scope")}
       </span>
