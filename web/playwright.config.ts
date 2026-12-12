@@ -1,19 +1,28 @@
 // Playwright（ADR-0010）：瀏覽器測試跑在帶 CSP 的建置結果上（vite preview 讀同一份安全標頭）。
 // 元件示範頁只在開發環境，所以另開一個成員版的開發伺服器（沒有 CSP，不放進 e2e/pages.ts 的 SITES）。
-// 本機只跑 chromium；CI 跑 chromium、firefox、webkit 三種引擎。
+// 本機只跑 chromium；CI 跑 chromium、firefox、webkit 三種引擎，每種一個平行的工作，用 E2E_BROWSER 挑（ADR-0036）。
 import { defineConfig, devices } from "@playwright/test";
 
 import { DEMO_PORT, DEV_PORT, MEMBER_PORT } from "./e2e/sites.ts";
 
 const isCI = Boolean(process.env.CI);
 
-const browsers = isCI
-  ? [
-      { name: "chromium", use: { ...devices["Desktop Chrome"] } },
-      { name: "firefox", use: { ...devices["Desktop Firefox"] } },
-      { name: "webkit", use: { ...devices["Desktop Safari"] } },
-    ]
-  : [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }];
+const engines = [
+  { name: "chromium", use: { ...devices["Desktop Chrome"] } },
+  { name: "firefox", use: { ...devices["Desktop Firefox"] } },
+  { name: "webkit", use: { ...devices["Desktop Safari"] } },
+];
+
+/** CI 時跑哪幾種引擎：E2E_BROWSER 沒設就三種都跑；寫錯名字直接丟錯，不會變成少跑。 */
+function ciBrowsers() {
+  const wanted = process.env.E2E_BROWSER;
+  if (wanted === undefined) return engines;
+  const picked = engines.filter((engine) => engine.name === wanted);
+  if (picked.length === 0) throw new Error(`E2E_BROWSER is not a known engine: "${wanted}"`);
+  return picked;
+}
+
+const browsers = isCI ? ciBrowsers() : engines.filter((engine) => engine.name === "chromium");
 
 export default defineConfig({
   testDir: "e2e",
