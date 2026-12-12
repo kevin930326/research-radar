@@ -146,6 +146,7 @@ for (const site of A11Y_SITES) {
     test(`${site.name} ${path}: visible buttons and links are at least 44×44`, async ({ page }) => {
       await page.goto(url);
       await waitForPage(page, missing);
+      await page.evaluate(() => document.fonts.ready);
       const small = await page.evaluate(
         ({ selector, min }) => {
           return [...document.querySelectorAll<HTMLElement>(selector)]

@@ -1,0 +1,532 @@
+"""架構測試讀取 CI 設定，確認受管的檢查會執行且保留失敗狀態（ADR-0036）。"""
+
+import json
+import re
+import shlex
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+# 每一條都必須出現在指令位置。列的是指令開頭，工具本身的旗標由審查確認。
+CHECKS = {
+    "ruff": ("ruff check",),
+    "ruff-format": ("ruff format",),
+    "mypy": ("mypy",),
+    "import-linter": ("lint-imports",),
+    "pytest-unit": ("pytest",),
+    "openapi-drift": ("radar export-schema", "git diff"),
+    "pytest-integration": ("pytest",),
+    "pytest-arch": ("pytest",),
+    "alembic-check": ("radar migrate", "alembic check"),
+    "gitleaks": ("gitleaks", "sha256sum --check"),
+    "pip-audit": ("uv export", "pip-audit"),
+}
+UNCHECKED_SETUP_NAMES = {
+    "安裝相依套件",  # 照鎖定檔準備 Python 套件。
+    "起 compose 的 db（測試資料庫與 alembic check 用）",  # 只啟動後面測試需要的資料庫。
+    "裝 PostgreSQL 18 的用戶端與 age（備份與還原的整合測試用）",  # 準備外部工具。
+}
+WEB_SCRIPTS = {
+    "lint": ("eslint",),
+    "typecheck": ("tsc",),
+    "test": ("vitest run",),
+    "build:member": ("vite build",),
+    "build:demo": ("vite build",),
+    "generate:api": ("orval",),
+}
+
+# 這一步用指令替換與 if 檢查未追蹤檔，直接比完整 run。
+WEB_GENERATED_DRIFT_RUN = """set -euo pipefail
+npm run generate:api
+git diff --exit-code -- src/generated
+changed=$(git status --porcelain --untracked-files=all -- src/generated)
+if [ -n "${changed}" ]; then echo "${changed}" >&2; exit 1; fi"""
+WEB_GENERATED_DRIFT_CHANGED = (
+    "web-generated-drift 的 run 是整段鎖定的。"
+    "要改 CI 的這一步，請先和 Kevin 確認，再同步更新這個測試檔裡鎖定的內容。"
+)
+
+
+# 保留引號裡的符號；把 2>&1 這類重新導向和指令的字分開。
+TOKEN = re.compile(
+    r"""(?P<skip>[^\S\n]+|\#[^\n]*|\\\n)
+      | (?P<unsupported_redirect>[0-9]*(?:<<|>\||<>))
+      | (?P<redirect>[0-9]*(?:[<>]&|>>?|<)|&>>?)
+      | (?P<operator>\|\||&&|\|&|[\n;|&])
+      | (?P<word>(?:'[^']*'|"(?:\\.|[^"\\])*"|\\[\s\S]|[^\s;&|<>()'"`\\])+)
+      | (?P<unknown>.)""",
+    re.VERBOSE,
+)
+QUOTING = re.compile(r"""(?P<ansi>\$')|(?P<single>'[^']*')|(?P<double>"(?:\\.|[^"\\])*")|\\.""")
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+COMPOUND = {"!", "if", "for", "while", "until", "case", "select", "function", "{", "}"}
+WRAPPERS = {
+    "trap",
+    "eval",
+    "bash",
+    "sh",
+    "zsh",
+    "shopt",
+    "command",
+    "exec",
+    "coproc",
+    "builtin",
+    "time",
+}
+PIPES = {"|", "|&"}
+REVIEW_HINT = "請改成平鋪的指令，或和 Kevin 確認後在這個測試檔加案例"
+
+
+def _unsupported(detail: str) -> ValueError:
+    return ValueError(f"這份測試判斷不了{detail}。{REVIEW_HINT}")
+
+
+def _command_words(words: list[str]) -> list[str]:
+    if not words:
+        return words
+    return [words[0].rsplit("/", 1)[-1], *words[1:]]
+
+
+def _commands(script: str) -> list[tuple[list[str], str]]:
+    """切出平鋪的指令與分隔符，重新導向和它的目標不算指令的字。"""
+    commands: list[tuple[list[str], str]] = []
+    words: list[str] = []
+    has_prefix = needs_target = False
+    for match in TOKEN.finditer(script):
+        token = match[0]
+        match match.lastgroup:
+            case "skip":
+                continue
+            case "operator":
+                if needs_target:
+                    raise _unsupported("沒有目標的重新導向")
+                if words or has_prefix:
+                    commands.append((_command_words(words), token))
+                    words = []
+                    has_prefix = False
+                elif token != "\n":
+                    raise _unsupported("缺少指令的分隔符")
+            case "word":
+                if any(part.lastgroup == "ansi" for part in QUOTING.finditer(token)):
+                    raise _unsupported(" $'…' 引號")
+                unquoted_or_double = QUOTING.sub(lambda part: part["double"] or "", token)
+                if re.search(r"""\$\(|`""", unquoted_or_double):
+                    raise _unsupported("巢狀指令")
+                if needs_target:
+                    needs_target = False
+                elif not words and ASSIGNMENT.match(token):
+                    has_prefix = True
+                else:
+                    words.extend(shlex.split(token.replace("\\\n", "")))
+            case "redirect":
+                if needs_target:
+                    raise _unsupported("沒有目標的重新導向")
+                has_prefix = needs_target = True
+            case "unsupported_redirect":
+                raise _unsupported(f" {token} 重新導向")
+            case _:
+                raise _unsupported("複合指令或引號")
+    if needs_target:
+        raise _unsupported("沒有目標的重新導向")
+    if words or has_prefix:
+        commands.append((_command_words(words), ""))
+    return commands
+
+
+def _set_options(args: list[str], fail_fast: bool, pipefail: bool) -> tuple[bool, bool]:
+    if any("$" in arg for arg in args):
+        raise _unsupported(" set 的變數參數")
+    options = iter(args)
+    for arg in options:
+        if arg == "--" or not arg.startswith(("-", "+")):
+            break
+        enabled = arg.startswith("-")
+        for flag in arg[1:]:
+            option = next(options, "") if flag == "o" else flag
+            match option:
+                case "e" | "errexit":
+                    fail_fast = enabled
+                    if not fail_fast:
+                        raise ValueError("set 關掉遇錯即停")
+                case "pipefail":
+                    pipefail = enabled
+                case "n" | "noexec" | "t" | "onecmd" if enabled:
+                    raise _unsupported(" set 讓後續指令不執行的選項")
+    return fail_fast, pipefail
+
+
+def _command_problem(words: list[str]) -> str | None:
+    if not words:
+        return None
+    name = words[0]
+    if name in {"true", ":"}:
+        return f"{name} 明確回報成功"
+    if words[:2] == ["exit", "0"]:
+        return "exit 0 明確回報成功"
+    if name in COMPOUND | WRAPPERS | {"exit"}:
+        return str(_unsupported(f" {name} 指令"))
+    return None
+
+
+def _executed_check(words: list[str]) -> list[str]:
+    # 同一個檢查可以直接跑或透過 uv run。只比真正要執行的指令，不搜尋參數的文字。
+    if words[:2] == ["uv", "run"]:
+        start = 3 if words[2:3] == ["--no-sync"] else 2
+        return _command_words(words[start:])
+    return words
+
+
+def _problem(
+    script: str, prefixes: tuple[str, ...], *, fail_fast: bool, pipefail: bool = False
+) -> str | None:
+    try:
+        commands = _commands(script)
+        if not commands:
+            return "缺少指令"
+        for words, _ in commands:
+            if reason := _command_problem(words):
+                return reason
+
+        in_pipeline = in_and_list = False
+        for index, (words, after) in enumerate(commands):
+            if after == "||":
+                return "|| 接手原指令的失敗"
+            if after == "&":
+                return "& 把指令放到背景"
+            if words[:1] == ["set"]:
+                if in_pipeline or after in PIPES:
+                    return str(_unsupported("管線中的 set 設定會不會留在目前的 shell"))
+                fail_fast, pipefail = _set_options(words[1:], fail_fast, pipefail)
+            in_pipeline = after in PIPES
+            if in_pipeline:
+                if not pipefail:
+                    return "管線沒有 pipefail，前段失敗可能被蓋掉"
+                continue
+            if after == "&&":
+                in_and_list = True
+                continue
+            if index < len(commands) - 1 and (not fail_fast or in_and_list):
+                return "後面的指令可能蓋掉前段失敗"
+            in_and_list = False
+        if in_pipeline or in_and_list:
+            return "缺少接續的指令"
+    except ValueError as error:
+        return str(error)
+
+    executed = [_executed_check(words) for words, _ in commands]
+    for prefix in prefixes:
+        expected = prefix.split()
+        if not any(words[: len(expected)] == expected for words in executed):
+            return f"缺少實際執行的指令：{prefix}"
+    return None
+
+
+def _configuration() -> tuple[dict[str, Any], dict[str, str]]:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    package = json.loads((ROOT / "web/package.json").read_text(encoding="utf-8"))
+    return workflow, package["scripts"]
+
+
+def _shell_default(scope: dict[str, Any], fallback: str | None = None) -> str | None:
+    defaults = (scope.get("defaults") or {}).get("run") or {}
+    shell: str | None = defaults.get("shell")
+    return shell or fallback
+
+
+def _problems(workflow: dict[str, Any], scripts: dict[str, str]) -> dict[str, str]:
+    job = workflow["jobs"]["checks"]
+    job_shell = _shell_default(job, _shell_default(workflow))
+    found: dict[str, str] = {}
+    seen: set[str] = set()
+    for index, step in enumerate(job["steps"], start=1):
+        if "run" not in step:
+            continue
+        step_id = step.get("id")
+        if step_id is None and step.get("name") in UNCHECKED_SETUP_NAMES:
+            continue
+        if step_id not in CHECKS:
+            label = step_id or step.get("name") or f"第 {index} 步（沒有 id 或名稱）"
+            found[f"checks/{label}"] = (
+                "新 run 步驟需用 id 加入 CHECKS；純準備步驟則用名稱加入 UNCHECKED_SETUP_NAMES"
+            )
+            continue
+        target = f"checks/{step_id}"
+        if step_id in seen:
+            found[target] = "重複的步驟 id"
+            continue
+        seen.add(step_id)
+        shell = step.get("shell") or job_shell
+        reason = (
+            _problem(
+                step.get("run") or "", CHECKS[step_id], fail_fast=True, pipefail=shell == "bash"
+            )
+            if shell in (None, "bash", "sh")
+            else str(_unsupported("自訂 shell 是否保留失敗"))
+        )
+        if reason:
+            found[target] = reason
+    for step_id in CHECKS.keys() - seen:
+        found[f"checks/{step_id}"] = "缺少對應的 run 步驟"
+    drift_runs = [
+        step.get("run")
+        for step in workflow["jobs"]["web"]["steps"]
+        if step.get("id") == "web-generated-drift"
+    ]
+    if (
+        len(drift_runs) != 1
+        or not isinstance(drift_runs[0], str)
+        or drift_runs[0].removesuffix("\n") != WEB_GENERATED_DRIFT_RUN
+    ):
+        found["web/web-generated-drift"] = WEB_GENERATED_DRIFT_CHANGED
+    for name, prefixes in WEB_SCRIPTS.items():
+        # npm 的 /bin/sh 沒帶 -e，獨立的前段指令要自己開啟遇錯即停。
+        reason = _problem(scripts.get(name, ""), prefixes, fail_fast=False)
+        if reason:
+            found[f"web/{name}"] = reason
+    return found
+
+
+def test_current_ci_checks_do_not_swallow_failures() -> None:
+    assert _problems(*_configuration()) == {}
+
+
+def _check_step(workflow: dict[str, Any], step_id: str, *, job: str = "checks") -> dict[str, Any]:
+    return next(step for step in workflow["jobs"][job]["steps"] if step.get("id") == step_id)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param(
+            "git diff --exit-code -- src/generated",
+            "git diff --exit-code -- src/generated || true",
+            id="ignore-git-diff",
+        ),
+        pytest.param("exit 1", "exit 0", id="ignore-untracked-files"),
+        pytest.param(None, "echo skip", id="replace-entire-run"),
+        pytest.param(
+            'if [ -n "${changed}" ]; then echo "${changed}" >&2; exit 1; fi',
+            "",
+            id="remove-untracked-file-check",
+        ),
+        pytest.param(
+            "npm run generate:api\ngit diff",
+            "npm run generate:api \ngit diff",
+            id="change-whitespace",
+        ),
+    ],
+)
+def test_web_generated_drift_requires_the_full_run(before: str | None, after: str) -> None:
+    workflow, scripts = _configuration()
+    step = _check_step(workflow, "web-generated-drift", job="web")
+    if before is None:
+        step["run"] = after
+    else:
+        assert step["run"].count(before) == 1
+        step["run"] = step["run"].replace(before, after, 1)
+
+    assert _problems(workflow, scripts) == {"web/web-generated-drift": WEB_GENERATED_DRIFT_CHANGED}
+
+
+def test_web_generated_drift_allows_missing_final_newline() -> None:
+    workflow, scripts = _configuration()
+    step = _check_step(workflow, "web-generated-drift", job="web")
+    step["run"] = step["run"].removesuffix("\n")
+
+    assert _problems(workflow, scripts) == {}
+
+
+@pytest.mark.parametrize(
+    "target",
+    [*(f"checks/{name}" for name in CHECKS), *(f"web/{name}" for name in WEB_SCRIPTS)],
+)
+def test_each_target_is_checked(target: str) -> None:
+    workflow, scripts = _configuration()
+    scope, name = target.split("/")
+    if scope == "checks":
+        step = _check_step(workflow, name)
+        step["run"] = step["run"].rstrip() + " || true"
+    else:
+        scripts[name] += " || true"
+
+    assert _problems(workflow, scripts) == {target: "true 明確回報成功"}
+
+
+@pytest.mark.parametrize(
+    ("fields", "label"),
+    [
+        pytest.param({"id": "extra-check"}, "extra-check", id="new-id"),
+        pytest.param({"name": "新增的檢查"}, "新增的檢查", id="name-without-id"),
+        pytest.param({}, None, id="no-id-or-name"),
+    ],
+)
+def test_every_new_run_needs_a_list_entry(fields: dict[str, str], label: str | None) -> None:
+    workflow, scripts = _configuration()
+    steps = workflow["jobs"]["checks"]["steps"]
+    steps.append({**fields, "run": "echo done"})
+    name = label or f"第 {len(steps)} 步（沒有 id 或名稱）"
+
+    assert _problems(workflow, scripts) == {
+        f"checks/{name}": (
+            "新 run 步驟需用 id 加入 CHECKS；純準備步驟則用名稱加入 UNCHECKED_SETUP_NAMES"
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    ("scope", "target", "script", "missing"),
+    [
+        ("checks", "ruff", "echo skip", "ruff check"),
+        ("checks", "ruff", 'echo "uv run --no-sync ruff check ."', "ruff check"),
+        ("checks", "ruff", "echo uv run --no-sync ruff check .", "ruff check"),
+        ("checks", "ruff", "echo ok > ruff check", "ruff check"),
+        ("checks", "ruff", '"X=1" ruff check .', "ruff check"),
+        ("checks", "openapi-drift", "uv run --no-sync radar export-schema", "git diff"),
+        ("web", "generate:api", "echo orval", "orval"),
+    ],
+)
+def test_the_expected_command_must_actually_run(
+    scope: str, target: str, script: str, missing: str
+) -> None:
+    workflow, scripts = _configuration()
+    if scope == "checks":
+        _check_step(workflow, target)["run"] = script
+    else:
+        scripts[target] = script
+
+    assert _problems(workflow, scripts) == {f"{scope}/{target}": f"缺少實際執行的指令：{missing}"}
+
+
+def test_yaml_folding_cannot_turn_checks_into_set_arguments() -> None:
+    workflow, scripts = _configuration()
+    folded = yaml.safe_load(
+        "run: >\n"
+        "  set -euo pipefail\n"
+        "  uv run --no-sync radar export-schema\n"
+        "  git diff --exit-code -- openapi.json\n"
+    )
+    _check_step(workflow, "openapi-drift")["run"] = folded["run"]
+
+    assert _problems(workflow, scripts) == {
+        "checks/openapi-drift": "缺少實際執行的指令：radar export-schema"
+    }
+
+
+@pytest.mark.parametrize(
+    ("script", "scope", "expected"),
+    [
+        ("{run} || :", "checks", ": 明確回報成功"),
+        ("{run} || exit 0", "web", "exit 0 明確回報成功"),
+        ("{run} || echo failed", "checks", "|| 接手原指令的失敗"),
+        ("{run}; true", "checks", "true 明確回報成功"),
+        ("{run}; exit 0", "web", "exit 0 明確回報成功"),
+        ("{run}\nexit 0", "checks", "exit 0 明確回報成功"),
+        ("{run}\n:", "checks", ": 明確回報成功"),
+        ("{run}; /bin/true", "checks", "true 明確回報成功"),
+        ("{run}; >/dev/null true", "checks", "true 明確回報成功"),
+        ("{run}; true >/dev/null ignored", "checks", "true 明確回報成功"),
+        ("{run}; exit >/dev/null 0", "checks", "exit 0 明確回報成功"),
+        ("set +e\n{run}\necho done", "checks", "set 關掉遇錯即停"),
+        ("set +o errexit\n{run}\necho done", "checks", "set 關掉遇錯即停"),
+        ("X=1 set +e\n{run}", "checks", "set 關掉遇錯即停"),
+        (">/dev/null set +e\n{run}", "checks", "set 關掉遇錯即停"),
+        ("set >/dev/null +e\n{run}", "checks", "set 關掉遇錯即停"),
+        ("{run}\necho done", "web", "後面的指令可能蓋掉前段失敗"),
+        ("{run}; echo done", "web", "後面的指令可能蓋掉前段失敗"),
+        ("{run} && echo done\necho end", "checks", "後面的指令可能蓋掉前段失敗"),
+        ("{run} & echo done", "checks", "& 把指令放到背景"),
+        ("{run} &", "web", "& 把指令放到背景"),
+        ("{run} | tee report", "checks", "管線沒有 pipefail，前段失敗可能被蓋掉"),
+        ("{run} | tee report", "web", "管線沒有 pipefail，前段失敗可能被蓋掉"),
+        ("printf '' | {run}", "checks", "管線沒有 pipefail，前段失敗可能被蓋掉"),
+        (
+            "set -euo pipefail\nset +o pipefail\n{run} | tee report",
+            "checks",
+            "管線沒有 pipefail，前段失敗可能被蓋掉",
+        ),
+    ],
+)
+def test_each_failure_pattern_is_caught(script: str, scope: str, expected: str) -> None:
+    workflow, scripts = _configuration()
+    step = _check_step(workflow, "ruff")
+    if scope == "checks":
+        step["run"] = script.format(run=step["run"])
+        target = "checks/ruff"
+    else:
+        scripts["lint"] = script.format(run=scripts["lint"])
+        target = "web/lint"
+
+    assert _problems(workflow, scripts) == {target: expected}
+
+
+def test_pipefail_is_required_even_if_the_last_command_matches() -> None:
+    workflow, scripts = _configuration()
+    step = _check_step(workflow, "pytest-unit")
+    step["run"] += " | pytest --version"
+
+    assert _problems(workflow, scripts) == {
+        "checks/pytest-unit": "管線沒有 pipefail，前段失敗可能被蓋掉"
+    }
+
+
+@pytest.mark.parametrize(
+    ("snippet", "detail"),
+    [
+        ("trap 'exit 0' EXIT", "trap 指令"),
+        ("eval 'echo done'", "eval 指令"),
+        ("bash -c 'echo done'", "bash 指令"),
+        ("sh -ec 'echo done'", "sh 指令"),
+        ("zsh -c 'echo done'", "zsh 指令"),
+        ("shopt -uo errexit", "shopt 指令"),
+        ("command set +e", "command 指令"),
+        ("exec echo done", "exec 指令"),
+        ("coproc echo done", "coproc 指令"),
+        ("echo $'done'", "$'…' 引號"),
+        ("builtin set +e", "builtin 指令"),
+        ("time echo done", "time 指令"),
+        ("set $opt", "set 的變數參數"),
+        ("set -- $opt", "set 的變數參數"),
+        ("set -n", "set 讓後續指令不執行的選項"),
+        ("if true; then echo done; fi", "if 指令"),
+        ('echo "$(date)"', "巢狀指令"),
+        ("command -v uv || exit 1", "command 指令"),
+        ("cat <<EOF\n內容\nEOF", "<< 重新導向"),
+        ("echo done >|report", ">| 重新導向"),
+    ],
+)
+def test_unsupported_shell_syntax_explains_next_step(snippet: str, detail: str) -> None:
+    workflow, scripts = _configuration()
+    step = _check_step(workflow, "ruff")
+    step["run"] = f"{snippet}\n{step['run']}"
+
+    reason = _problems(workflow, scripts)["checks/ruff"]
+    assert detail in reason
+    assert reason.endswith(REVIEW_HINT)
+
+
+@pytest.mark.parametrize("defaults", [None, {"run": None}])
+def test_null_shell_defaults_use_the_actions_default(defaults: dict[str, None] | None) -> None:
+    workflow, scripts = _configuration()
+    workflow["defaults"] = defaults
+    workflow["jobs"]["checks"]["defaults"] = defaults
+
+    assert _problems(workflow, scripts) == {}
+
+
+def test_harmless_changes_stay_green() -> None:
+    workflow, scripts = _configuration()
+    _check_step(workflow, "ruff")["run"] = (
+        "# 這些符號只是文字：|| true & |\n"
+        'echo "|| true ; true" 2>&1\n'
+        ">/dev/null uv run --no-sync ruff check . # set +e\n"
+    )
+    _check_step(workflow, "ruff-format")["run"] += " \\\n  | cat\n"
+    _check_step(workflow, "ruff-format")["shell"] = "bash"
+    _check_step(workflow, "mypy")["run"] = "set -euo pipefail && uv run --no-sync mypy | cat\n"
+    scripts["lint"] = "set -e && eslint ."
+    scripts["typecheck"] += ' && echo "done"'
+
+    assert _problems(workflow, scripts) == {}
