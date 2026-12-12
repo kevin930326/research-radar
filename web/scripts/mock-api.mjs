@@ -740,7 +740,7 @@ function searchIndex() {
 function homeIndex() {
   const base = `http://127.0.0.1:${args.port}`;
   return [
-    { label: "home", url: `${base}/`, note: "系統首頁：文獻庫有論文（「我的文獻庫」排在「還沒有題目？」上面）；點一個領域看第二步" },
+    { label: "home", url: `${base}/`, note: "系統首頁：文獻庫有論文（「我的文獻庫」排在「還沒有題目？」上面）；點一個領域看第二、三步" },
     { label: "lib-empty", url: `${base}/__mock?libraryEmpty=1`, note: "先打開這個，再開 /：文獻庫是空的（「你的文獻庫還沒有論文。」）；libraryEmpty=0 回到一開始" },
     { label: "loading", url: `${base}/__mock?namesDelay=600000&libraryDelay=600000&cubeDelay=600000`, note: "先打開這個，再開 /：三個區塊的骨架（搜尋框照樣可以用）；各自設 0 回來" },
     { label: "lib-error", url: `${base}/__mock?library=failed`, note: "先打開這個，再開 /：只有「我的文獻庫」沒有載入成功；ok 回來" },
