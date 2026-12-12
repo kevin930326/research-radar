@@ -342,8 +342,8 @@ test.describe("home page", () => {
     await expect(block(page, "library").locator("[data-library-row]")).toHaveCount(2);
     apiMock.list = "failed";
     await chip(page, "erp").click();
-    const step2 = block(page, "start").locator("[data-step='3']");
-    await expect(errorBar(step2)).toBeVisible();
+    const step3 = block(page, "start").locator("[data-step='3']");
+    await expect(errorBar(step3)).toBeVisible();
     await expect(errorBar(block(page, "start"))).toHaveCount(1);
     await expect(block(page, "start").locator("button[data-topic]")).toHaveCount(6);
     await expect(chip(page, "erp")).toHaveAttribute("aria-pressed", "true");
@@ -351,7 +351,7 @@ test.describe("home page", () => {
     await expect(errorBar(block(page, "data"))).toHaveCount(0);
     apiMock.list = "ok";
     const before = apiMock.requests.length;
-    await step2.getByRole("button", { name: text("common:states.loadFailed.action") }).click();
+    await step3.getByRole("button", { name: text("common:states.loadFailed.action") }).click();
     await expect(rows(page)).toHaveCount(expectedRows(apiMock.listRows, "topic=erp&has_abstract=true").length);
     expect(pathsSince(apiMock, before)).toEqual(["/api/v1/papers"]);
   });

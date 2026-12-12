@@ -27,7 +27,6 @@ CHECKS = {
 UNCHECKED_SETUP_NAMES = {
     "安裝相依套件",  # 照鎖定檔準備 Python 套件。
     "起 compose 的 db（測試資料庫與 alembic check 用）",  # 只啟動後面測試需要的資料庫。
-    "裝 PostgreSQL 18 的用戶端與 age（備份與還原的整合測試用）",  # 準備外部工具。
 }
 WEB_SCRIPTS = {
     "lint": ("eslint",),
@@ -37,6 +36,31 @@ WEB_SCRIPTS = {
     "build:demo": ("vite build",),
     "generate:api": ("orval",),
 }
+
+# 安裝用戶端前會驗證 PGDG 金鑰，直接比完整 run。
+POSTGRES_TOOLS_NAME = "裝 PostgreSQL 18 的用戶端與 age（備份與還原的整合測試用）"
+POSTGRES_TOOLS_RUN = (
+    r"""set -euo pipefail
+key="${RUNNER_TEMP}/pgdg.asc"
+curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+  --output "${key}" https://www.postgresql.org/media/keys/ACCC4CF8.asc
+gpg --show-keys --with-colons "${key}" > "${RUNNER_TEMP}/pgdg-keys.txt"
+test "$(grep -c '^pub:' "${RUNNER_TEMP}/pgdg-keys.txt")" = 1
+test "$(awk -F: '$1 == "fpr" { print $10; exit }' "${RUNNER_TEMP}/pgdg-keys.txt")" \
+  = "${PGDG_SIGNER_FPR}"
+sudo install -D --mode 0644 "${key}" /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+"""
+    'echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] '
+    'https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \\\n'
+    r'''  | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+sudo apt-get update
+sudo apt-get install --yes --no-install-recommends postgresql-client-18 age
+echo "/usr/lib/postgresql/18/bin" >> "${GITHUB_PATH}"'''
+)
+POSTGRES_TOOLS_CHANGED = (
+    f"{POSTGRES_TOOLS_NAME}的 run 是整段鎖定的。"
+    "要改 CI 的這一步，請先和 Kevin 確認，再同步更新這個測試檔裡鎖定的內容。"
+)
 
 # 這一步用指令替換與 if 檢查未追蹤檔，直接比完整 run。
 WEB_GENERATED_DRIFT_RUN = """set -euo pipefail
@@ -90,9 +114,9 @@ def _command_words(words: list[str]) -> list[str]:
     return [words[0].rsplit("/", 1)[-1], *words[1:]]
 
 
-def _commands(script: str) -> list[tuple[list[str], str]]:
+def _commands(script: str) -> list[tuple[list[str], str, bool]]:
     """切出平鋪的指令與分隔符，重新導向和它的目標不算指令的字。"""
-    commands: list[tuple[list[str], str]] = []
+    commands: list[tuple[list[str], str, bool]] = []
     words: list[str] = []
     has_prefix = needs_target = False
     for match in TOKEN.finditer(script):
@@ -104,7 +128,8 @@ def _commands(script: str) -> list[tuple[list[str], str]]:
                 if needs_target:
                     raise _unsupported("沒有目標的重新導向")
                 if words or has_prefix:
-                    commands.append((_command_words(words), token))
+                    plain_set = not has_prefix and words[:1] == ["set"]
+                    commands.append((_command_words(words), token, plain_set))
                     words = []
                     has_prefix = False
                 elif token != "\n":
@@ -132,7 +157,7 @@ def _commands(script: str) -> list[tuple[list[str], str]]:
     if needs_target:
         raise _unsupported("沒有目標的重新導向")
     if words or has_prefix:
-        commands.append((_command_words(words), ""))
+        commands.append((_command_words(words), "", False))
     return commands
 
 
@@ -156,6 +181,26 @@ def _set_options(args: list[str], fail_fast: bool, pipefail: bool) -> tuple[bool
                 case "n" | "noexec" | "t" | "onecmd" if enabled:
                     raise _unsupported(" set 讓後續指令不執行的選項")
     return fail_fast, pipefail
+
+
+def _plain_set_options(args: list[str]) -> bool:
+    """只認得可確定有效的選項，讓未知寫法保留原本的判定。"""
+    options = iter(args)
+    for arg in options:
+        if not re.fullmatch(r"[+-][aCefuvx]+|[+-][aCefuvx]*o", arg):
+            return False
+        if arg.endswith("o") and next(options, "") not in {
+            "allexport",
+            "errexit",
+            "noclobber",
+            "noglob",
+            "nounset",
+            "pipefail",
+            "verbose",
+            "xtrace",
+        }:
+            return False
+    return bool(args)
 
 
 def _command_problem(words: list[str]) -> str | None:
@@ -186,12 +231,12 @@ def _problem(
         commands = _commands(script)
         if not commands:
             return "缺少指令"
-        for words, _ in commands:
+        for words, _, _ in commands:
             if reason := _command_problem(words):
                 return reason
 
         in_pipeline = in_and_list = False
-        for index, (words, after) in enumerate(commands):
+        for index, (words, after, plain_set) in enumerate(commands):
             if after == "||":
                 return "|| 接手原指令的失敗"
             if after == "&":
@@ -206,7 +251,11 @@ def _problem(
                     return "管線沒有 pipefail，前段失敗可能被蓋掉"
                 continue
             if after == "&&":
-                in_and_list = True
+                if index == len(commands) - 1:
+                    return "缺少接續的指令"
+                # set 的有效選項本身不會失敗，但前面的指令仍可能失敗。
+                if not (plain_set and _plain_set_options(words[1:])):
+                    in_and_list = True
                 continue
             if index < len(commands) - 1 and (not fail_fast or in_and_list):
                 return "後面的指令可能蓋掉前段失敗"
@@ -216,10 +265,12 @@ def _problem(
     except ValueError as error:
         return str(error)
 
-    executed = [_executed_check(words) for words, _ in commands]
+    executed = [_executed_check(words) for words, _, _ in commands]
     for prefix in prefixes:
         expected = prefix.split()
         if not any(words[: len(expected)] == expected for words in executed):
+            if any(words and words[0] in {"timeout", "--", "--frozen"} for words in executed):
+                return str(_unsupported(f"這種指令包法是否有實際執行 {prefix}"))
             return f"缺少實際執行的指令：{prefix}"
     return None
 
@@ -241,16 +292,27 @@ def _problems(workflow: dict[str, Any], scripts: dict[str, str]) -> dict[str, st
     job_shell = _shell_default(job, _shell_default(workflow))
     found: dict[str, str] = {}
     seen: set[str] = set()
-    for index, step in enumerate(job["steps"], start=1):
+    steps = job["steps"]
+    postgres_steps = [step for step in steps if step.get("name") == POSTGRES_TOOLS_NAME]
+    if len(postgres_steps) != 1 or postgres_steps[0].get("id") is not None:
+        found[f"checks/{POSTGRES_TOOLS_NAME}"] = POSTGRES_TOOLS_CHANGED
+    else:
+        run = postgres_steps[0].get("run")
+        if not isinstance(run, str) or run.removesuffix("\n") != POSTGRES_TOOLS_RUN:
+            found[f"checks/{POSTGRES_TOOLS_NAME}"] = POSTGRES_TOOLS_CHANGED
+    for index, step in enumerate(steps, start=1):
         if "run" not in step:
             continue
         step_id = step.get("id")
-        if step_id is None and step.get("name") in UNCHECKED_SETUP_NAMES:
+        name = step.get("name")
+        if step_id is None and (name in UNCHECKED_SETUP_NAMES or name == POSTGRES_TOOLS_NAME):
             continue
         if step_id not in CHECKS:
-            label = step_id or step.get("name") or f"第 {index} 步（沒有 id 或名稱）"
+            label = step_id or name or f"第 {index} 步（沒有 id 或名稱）"
             found[f"checks/{label}"] = (
-                "新 run 步驟需用 id 加入 CHECKS；純準備步驟則用名稱加入 UNCHECKED_SETUP_NAMES"
+                "準備步驟不要有 id；或把這個 id 加進 CHECKS"
+                if name in UNCHECKED_SETUP_NAMES
+                else "新 run 步驟需用 id 加入 CHECKS；純準備步驟則用名稱加入 UNCHECKED_SETUP_NAMES"
             )
             continue
         target = f"checks/{step_id}"
@@ -295,6 +357,53 @@ def test_current_ci_checks_do_not_swallow_failures() -> None:
 
 def _check_step(workflow: dict[str, Any], step_id: str, *, job: str = "checks") -> dict[str, Any]:
     return next(step for step in workflow["jobs"][job]["steps"] if step.get("id") == step_id)
+
+
+@pytest.mark.parametrize(
+    ("line", "replacement"),
+    [
+        pytest.param(
+            '  = "${PGDG_SIGNER_FPR}"',
+            '  = "${PGDG_SIGNER_FPR}" || echo skipped',
+            id="ignore-fingerprint",
+        ),
+        pytest.param(
+            """test "$(grep -c '^pub:' "${RUNNER_TEMP}/pgdg-keys.txt")" = 1\n""",
+            "",
+            id="remove-key-count-check",
+        ),
+        pytest.param("set -euo pipefail", "set -uo pipefail", id="disable-fail-fast"),
+        pytest.param(None, "echo skip", id="replace-entire-run"),
+    ],
+)
+def test_postgres_tools_requires_the_full_run(line: str | None, replacement: str) -> None:
+    workflow, scripts = _configuration()
+    step = next(
+        step
+        for step in workflow["jobs"]["checks"]["steps"]
+        if step.get("name") == POSTGRES_TOOLS_NAME
+    )
+    if line is None:
+        step["run"] = replacement
+    else:
+        assert step["run"].count(line) == 1
+        step["run"] = step["run"].replace(line, replacement, 1)
+
+    assert _problems(workflow, scripts) == {f"checks/{POSTGRES_TOOLS_NAME}": POSTGRES_TOOLS_CHANGED}
+
+
+@pytest.mark.parametrize("remove", [True, False], ids=["remove-step", "rename-step"])
+def test_postgres_tools_requires_the_named_step(remove: bool) -> None:
+    workflow, scripts = _configuration()
+    steps = workflow["jobs"]["checks"]["steps"]
+    step = next(step for step in steps if step.get("name") == POSTGRES_TOOLS_NAME)
+    if remove:
+        steps.remove(step)
+    else:
+        step["name"] = "安裝備份與還原工具"
+
+    problems = _problems(workflow, scripts)
+    assert problems[f"checks/{POSTGRES_TOOLS_NAME}"] == POSTGRES_TOOLS_CHANGED
 
 
 @pytest.mark.parametrize(
@@ -376,6 +485,37 @@ def test_every_new_run_needs_a_list_entry(fields: dict[str, str], label: str | N
     }
 
 
+def test_unchecked_setup_name_with_id_explains_next_step() -> None:
+    workflow, scripts = _configuration()
+    step = next(
+        step for step in workflow["jobs"]["checks"]["steps"] if step.get("name") == "安裝相依套件"
+    )
+    step["id"] = "install-dependencies"
+
+    assert _problems(workflow, scripts) == {
+        "checks/install-dependencies": "準備步驟不要有 id；或把這個 id 加進 CHECKS"
+    }
+
+
+@pytest.mark.parametrize(
+    ("step_id", "script", "command"),
+    [
+        ("pytest-unit", "timeout 40m uv run --no-sync python -m pytest -m unit", "pytest"),
+        ("pytest-unit", "uv run --frozen python -m pytest -m unit", "pytest"),
+        ("ruff", "uv run --no-sync -- ruff check .", "ruff check"),
+    ],
+)
+def test_unsupported_check_wrapping_explains_next_step(
+    step_id: str, script: str, command: str
+) -> None:
+    workflow, scripts = _configuration()
+    _check_step(workflow, step_id)["run"] = script
+
+    assert _problems(workflow, scripts) == {
+        f"checks/{step_id}": f"這份測試判斷不了這種指令包法是否有實際執行 {command}。{REVIEW_HINT}"
+    }
+
+
 @pytest.mark.parametrize(
     ("scope", "target", "script", "missing"),
     [
@@ -437,6 +577,19 @@ def test_yaml_folding_cannot_turn_checks_into_set_arguments() -> None:
         ("{run}\necho done", "web", "後面的指令可能蓋掉前段失敗"),
         ("{run}; echo done", "web", "後面的指令可能蓋掉前段失敗"),
         ("{run} && echo done\necho end", "checks", "後面的指令可能蓋掉前段失敗"),
+        ("eslint . && true; echo ok", "web", "true 明確回報成功"),
+        ("set +e && eslint .; echo ok", "web", "set 關掉遇錯即停"),
+        ("set -e >/dev/null && {run}; echo ok", "web", "後面的指令可能蓋掉前段失敗"),
+        ("X=1 set -e && {run}; echo ok", "web", "後面的指令可能蓋掉前段失敗"),
+        (
+            "set -e $options && {run}; echo ok",
+            "web",
+            "這份測試判斷不了 set 的變數參數。" + REVIEW_HINT,
+        ),
+        ("set -eZ && {run}; echo ok", "web", "後面的指令可能蓋掉前段失敗"),
+        ("/tmp/set -e && {run}; echo ok", "web", "後面的指令可能蓋掉前段失敗"),
+        ("{run} && set -e && echo ok; echo end", "web", "後面的指令可能蓋掉前段失敗"),
+        ("{run}; set -e &&", "checks", "缺少接續的指令"),
         ("{run} & echo done", "checks", "& 把指令放到背景"),
         ("{run} &", "web", "& 把指令放到背景"),
         ("{run} | tee report", "checks", "管線沒有 pipefail，前段失敗可能被蓋掉"),
@@ -528,5 +681,13 @@ def test_harmless_changes_stay_green() -> None:
     _check_step(workflow, "mypy")["run"] = "set -euo pipefail && uv run --no-sync mypy | cat\n"
     scripts["lint"] = "set -e && eslint ."
     scripts["typecheck"] += ' && echo "done"'
+
+    assert _problems(workflow, scripts) == {}
+
+
+def test_plain_set_options_can_start_an_and_list_before_more_commands() -> None:
+    workflow, scripts = _configuration()
+    _check_step(workflow, "ruff")["run"] = "set -e && uv run --no-sync ruff check .\necho ok"
+    scripts["lint"] = "set -e && eslint .; echo ok"
 
     assert _problems(workflow, scripts) == {}
