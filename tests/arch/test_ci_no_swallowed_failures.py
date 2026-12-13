@@ -72,6 +72,7 @@ WEB_GENERATED_DRIFT_CHANGED = (
     "web-generated-drift 的 run 是整段鎖定的。"
     "要改 CI 的這一步，請先和 Kevin 確認，再同步更新這個測試檔裡鎖定的內容。"
 )
+PREPARE_CUSTOM_SHELL = "準備步驟不要自訂 shell；請使用未指定時的預設值或 bash"
 
 
 # 保留引號裡的符號；把 2>&1 這類重新導向和指令的字分開。
@@ -119,21 +120,25 @@ def _commands(script: str) -> list[tuple[list[str], str, bool]]:
     commands: list[tuple[list[str], str, bool]] = []
     words: list[str] = []
     has_prefix = needs_target = False
+    literal_words = True
     for match in TOKEN.finditer(script):
         token = match[0]
         match match.lastgroup:
             case "skip":
+                if token == "\\\n":
+                    literal_words = False
                 continue
             case "operator":
                 if needs_target:
                     raise _unsupported("沒有目標的重新導向")
                 if words or has_prefix:
-                    plain_set = not has_prefix and words[:1] == ["set"]
+                    plain_set = literal_words and not has_prefix and words[:1] == ["set"]
                     commands.append((_command_words(words), token, plain_set))
                     words = []
                     has_prefix = False
                 elif token != "\n":
                     raise _unsupported("缺少指令的分隔符")
+                literal_words = True
             case "word":
                 if any(part.lastgroup == "ansi" for part in QUOTING.finditer(token)):
                     raise _unsupported(" $'…' 引號")
@@ -145,6 +150,10 @@ def _commands(script: str) -> list[tuple[list[str], str, bool]]:
                 elif not words and ASSIGNMENT.match(token):
                     has_prefix = True
                 else:
+                    # shlex 會移除引號，這裡先記住原文是否有引號或反斜線。
+                    literal_words = literal_words and not any(
+                        mark in token for mark in ("'", '"', "\\")
+                    )
                     words.extend(shlex.split(token.replace("\\\n", "")))
             case "redirect":
                 if needs_target:
@@ -268,10 +277,19 @@ def _problem(
     executed = [_executed_check(words) for words, _, _ in commands]
     for prefix in prefixes:
         expected = prefix.split()
-        if not any(words[: len(expected)] == expected for words in executed):
-            if any(words and words[0] in {"timeout", "--", "--frozen"} for words in executed):
-                return str(_unsupported(f"這種指令包法是否有實際執行 {prefix}"))
-            return f"缺少實際執行的指令：{prefix}"
+        size = len(expected)
+        if any(words[:size] == expected for words in executed):
+            continue
+        if any(
+            words
+            and words[0] in {"timeout", "--", "--frozen"}
+            and any(
+                words[index : index + size] == expected for index in range(1, len(words) - size + 1)
+            )
+            for words in executed
+        ):
+            return str(_unsupported(f"這種指令包法是否有實際執行 {prefix}"))
+        return f"缺少實際執行的指令：{prefix}"
     return None
 
 
@@ -284,7 +302,7 @@ def _configuration() -> tuple[dict[str, Any], dict[str, str]]:
 def _shell_default(scope: dict[str, Any], fallback: str | None = None) -> str | None:
     defaults = (scope.get("defaults") or {}).get("run") or {}
     shell: str | None = defaults.get("shell")
-    return shell or fallback
+    return fallback if shell is None else shell
 
 
 def _problems(workflow: dict[str, Any], scripts: dict[str, str]) -> dict[str, str]:
@@ -292,27 +310,43 @@ def _problems(workflow: dict[str, Any], scripts: dict[str, str]) -> dict[str, st
     job_shell = _shell_default(job, _shell_default(workflow))
     found: dict[str, str] = {}
     seen: set[str] = set()
+    seen_setup_names: set[str] = set()
     steps = job["steps"]
-    postgres_steps = [step for step in steps if step.get("name") == POSTGRES_TOOLS_NAME]
-    if len(postgres_steps) != 1 or postgres_steps[0].get("id") is not None:
-        found[f"checks/{POSTGRES_TOOLS_NAME}"] = POSTGRES_TOOLS_CHANGED
-    else:
-        run = postgres_steps[0].get("run")
-        if not isinstance(run, str) or run.removesuffix("\n") != POSTGRES_TOOLS_RUN:
-            found[f"checks/{POSTGRES_TOOLS_NAME}"] = POSTGRES_TOOLS_CHANGED
+    postgres_target = f"checks/{POSTGRES_TOOLS_NAME}"
+    if sum(step.get("name") == POSTGRES_TOOLS_NAME for step in steps) != 1:
+        found[postgres_target] = POSTGRES_TOOLS_CHANGED
     for index, step in enumerate(steps, start=1):
+        name = step.get("name")
+        shell = step.get("shell")
+        if shell is None:
+            shell = job_shell
+        if name == POSTGRES_TOOLS_NAME:
+            run = step.get("run")
+            if "id" in step:
+                found[postgres_target] = "這一步不要有 id"
+            elif shell not in (None, "bash"):
+                found.setdefault(postgres_target, PREPARE_CUSTOM_SHELL)
+            elif not isinstance(run, str) or run.removesuffix("\n") != POSTGRES_TOOLS_RUN:
+                found.setdefault(postgres_target, POSTGRES_TOOLS_CHANGED)
+            continue
         if "run" not in step:
             continue
         step_id = step.get("id")
-        name = step.get("name")
-        if step_id is None and (name in UNCHECKED_SETUP_NAMES or name == POSTGRES_TOOLS_NAME):
-            continue
+        if name in UNCHECKED_SETUP_NAMES:
+            if name in seen_setup_names:
+                found[f"checks/{name}"] = "準備步驟名稱重複"
+            elif shell not in (None, "bash"):
+                found[f"checks/{name}"] = PREPARE_CUSTOM_SHELL
+            seen_setup_names.add(name)
+            if step_id is None:
+                continue
         if step_id not in CHECKS:
             label = step_id or name or f"第 {index} 步（沒有 id 或名稱）"
-            found[f"checks/{label}"] = (
+            found.setdefault(
+                f"checks/{label}",
                 "準備步驟不要有 id；或把這個 id 加進 CHECKS"
                 if name in UNCHECKED_SETUP_NAMES
-                else "新 run 步驟需用 id 加入 CHECKS；純準備步驟則用名稱加入 UNCHECKED_SETUP_NAMES"
+                else "新 run 步驟需用 id 加入 CHECKS；純準備步驟則用名稱加入 UNCHECKED_SETUP_NAMES",
             )
             continue
         target = f"checks/{step_id}"
@@ -320,7 +354,6 @@ def _problems(workflow: dict[str, Any], scripts: dict[str, str]) -> dict[str, st
             found[target] = "重複的步驟 id"
             continue
         seen.add(step_id)
-        shell = step.get("shell") or job_shell
         reason = (
             _problem(
                 step.get("run") or "", CHECKS[step_id], fail_fast=True, pipefail=shell == "bash"
@@ -404,6 +437,62 @@ def test_postgres_tools_requires_the_named_step(remove: bool) -> None:
 
     problems = _problems(workflow, scripts)
     assert problems[f"checks/{POSTGRES_TOOLS_NAME}"] == POSTGRES_TOOLS_CHANGED
+
+
+@pytest.mark.parametrize("step_id", ["pg-tools", ""], ids=["named-id", "empty-id"])
+def test_postgres_tools_rejects_an_id_with_one_message(step_id: str) -> None:
+    workflow, scripts = _configuration()
+    step = next(
+        step
+        for step in workflow["jobs"]["checks"]["steps"]
+        if step.get("name") == POSTGRES_TOOLS_NAME
+    )
+    step["id"] = step_id
+
+    assert _problems(workflow, scripts) == {f"checks/{POSTGRES_TOOLS_NAME}": "這一步不要有 id"}
+
+
+@pytest.mark.parametrize(
+    ("name", "shell"),
+    [
+        *((name, "true {0}") for name in sorted(UNCHECKED_SETUP_NAMES)),
+        (POSTGRES_TOOLS_NAME, "true {0}"),
+        (POSTGRES_TOOLS_NAME, "sh"),
+    ],
+)
+def test_prepare_steps_reject_a_custom_shell(name: str, shell: str) -> None:
+    workflow, scripts = _configuration()
+    step = next(step for step in workflow["jobs"]["checks"]["steps"] if step.get("name") == name)
+    step["shell"] = shell
+
+    assert _problems(workflow, scripts) == {f"checks/{name}": PREPARE_CUSTOM_SHELL}
+
+
+@pytest.mark.parametrize("scope", ["job", "workflow"])
+def test_prepare_steps_check_the_inherited_shell(scope: str) -> None:
+    workflow, scripts = _configuration()
+    job = workflow["jobs"]["checks"]
+    selected_scope = job if scope == "job" else workflow
+    selected_scope["defaults"] = {"run": {"shell": "true {0}"}}
+
+    problems = _problems(workflow, scripts)
+    for name in (*UNCHECKED_SETUP_NAMES, POSTGRES_TOOLS_NAME):
+        assert problems[f"checks/{name}"] == PREPARE_CUSTOM_SHELL
+
+    for step in job["steps"]:
+        if step.get("name") in (*UNCHECKED_SETUP_NAMES, POSTGRES_TOOLS_NAME):
+            step["shell"] = "bash"
+    problems = _problems(workflow, scripts)
+    for name in (*UNCHECKED_SETUP_NAMES, POSTGRES_TOOLS_NAME):
+        assert f"checks/{name}" not in problems
+
+
+@pytest.mark.parametrize("name", sorted(UNCHECKED_SETUP_NAMES))
+def test_unchecked_setup_names_must_be_unique(name: str) -> None:
+    workflow, scripts = _configuration()
+    workflow["jobs"]["checks"]["steps"].append({"name": name, "run": "echo extra setup"})
+
+    assert _problems(workflow, scripts) == {f"checks/{name}": "準備步驟名稱重複"}
 
 
 @pytest.mark.parametrize(
@@ -514,6 +603,27 @@ def test_unsupported_check_wrapping_explains_next_step(
     assert _problems(workflow, scripts) == {
         f"checks/{step_id}": f"這份測試判斷不了這種指令包法是否有實際執行 {command}。{REVIEW_HINT}"
     }
+
+
+@pytest.mark.parametrize(
+    ("step_id", "script", "command"),
+    [
+        ("ruff", "timeout 5s echo skip", "ruff check"),
+        ("ruff", "timeout 5s echo ruff skip check", "ruff check"),
+        (
+            "openapi-drift",
+            "uv run --no-sync radar export-schema\ntimeout 1m echo hi",
+            "git diff",
+        ),
+    ],
+)
+def test_wrapper_must_mention_the_missing_check_in_order(
+    step_id: str, script: str, command: str
+) -> None:
+    workflow, scripts = _configuration()
+    _check_step(workflow, step_id)["run"] = script
+
+    assert _problems(workflow, scripts) == {f"checks/{step_id}": f"缺少實際執行的指令：{command}"}
 
 
 @pytest.mark.parametrize(
@@ -691,3 +801,29 @@ def test_plain_set_options_can_start_an_and_list_before_more_commands() -> None:
     scripts["lint"] = "set -e && eslint .; echo ok"
 
     assert _problems(workflow, scripts) == {}
+
+
+@pytest.mark.parametrize("scope", ["checks", "web"])
+@pytest.mark.parametrize(
+    "set_command",
+    [
+        pytest.param("'set\\\n' -e", id="new-line-inside-single-quoted-set"),
+        pytest.param("set '-e\\\n'", id="new-line-inside-single-quoted-option"),
+        pytest.param('"set" -e', id="double-quoted-set"),
+        pytest.param("'set' -e", id="single-quoted-set"),
+        pytest.param("se\\\nt -e", id="line-continuation-in-set"),
+        pytest.param('set "-e"', id="double-quoted-option"),
+    ],
+)
+def test_set_exemption_requires_literal_command_and_options(scope: str, set_command: str) -> None:
+    workflow, scripts = _configuration()
+    if scope == "checks":
+        _check_step(workflow, "ruff")["run"] = (
+            f"{set_command} && uv run --no-sync ruff check .; echo ok"
+        )
+        target = "checks/ruff"
+    else:
+        scripts["lint"] = f"{set_command} && eslint .; echo ok"
+        target = "web/lint"
+
+    assert _problems(workflow, scripts) == {target: "後面的指令可能蓋掉前段失敗"}
