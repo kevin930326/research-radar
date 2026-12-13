@@ -109,36 +109,37 @@ def _unsupported(detail: str) -> ValueError:
     return ValueError(f"這份測試判斷不了{detail}。{REVIEW_HINT}")
 
 
+def _whitespace_problem(script: str) -> str | None:
+    if re.search(r"[^\S \t\n]", script):
+        return str(_unsupported("含有空格、tab、換行以外的空白字元的腳本"))
+    return None
+
+
 def _command_words(words: list[str]) -> list[str]:
     if not words:
         return words
     return [words[0].rsplit("/", 1)[-1], *words[1:]]
 
 
-def _commands(script: str) -> list[tuple[list[str], str, bool]]:
+def _commands(script: str) -> list[tuple[list[str], str]]:
     """切出平鋪的指令與分隔符，重新導向和它的目標不算指令的字。"""
-    commands: list[tuple[list[str], str, bool]] = []
+    commands: list[tuple[list[str], str]] = []
     words: list[str] = []
     has_prefix = needs_target = False
-    literal_words = True
     for match in TOKEN.finditer(script):
         token = match[0]
         match match.lastgroup:
             case "skip":
-                if token == "\\\n":
-                    literal_words = False
                 continue
             case "operator":
                 if needs_target:
                     raise _unsupported("沒有目標的重新導向")
                 if words or has_prefix:
-                    plain_set = literal_words and not has_prefix and words[:1] == ["set"]
-                    commands.append((_command_words(words), token, plain_set))
+                    commands.append((_command_words(words), token))
                     words = []
                     has_prefix = False
                 elif token != "\n":
                     raise _unsupported("缺少指令的分隔符")
-                literal_words = True
             case "word":
                 if any(part.lastgroup == "ansi" for part in QUOTING.finditer(token)):
                     raise _unsupported(" $'…' 引號")
@@ -150,10 +151,6 @@ def _commands(script: str) -> list[tuple[list[str], str, bool]]:
                 elif not words and ASSIGNMENT.match(token):
                     has_prefix = True
                 else:
-                    # shlex 會移除引號，這裡先記住原文是否有引號或反斜線。
-                    literal_words = literal_words and not any(
-                        mark in token for mark in ("'", '"', "\\")
-                    )
                     words.extend(shlex.split(token.replace("\\\n", "")))
             case "redirect":
                 if needs_target:
@@ -166,7 +163,7 @@ def _commands(script: str) -> list[tuple[list[str], str, bool]]:
     if needs_target:
         raise _unsupported("沒有目標的重新導向")
     if words or has_prefix:
-        commands.append((_command_words(words), "", False))
+        commands.append((_command_words(words), ""))
     return commands
 
 
@@ -190,26 +187,6 @@ def _set_options(args: list[str], fail_fast: bool, pipefail: bool) -> tuple[bool
                 case "n" | "noexec" | "t" | "onecmd" if enabled:
                     raise _unsupported(" set 讓後續指令不執行的選項")
     return fail_fast, pipefail
-
-
-def _plain_set_options(args: list[str]) -> bool:
-    """只認得可確定有效的選項，讓未知寫法保留原本的判定。"""
-    options = iter(args)
-    for arg in options:
-        if not re.fullmatch(r"[+-][aCefuvx]+|[+-][aCefuvx]*o", arg):
-            return False
-        if arg.endswith("o") and next(options, "") not in {
-            "allexport",
-            "errexit",
-            "noclobber",
-            "noglob",
-            "nounset",
-            "pipefail",
-            "verbose",
-            "xtrace",
-        }:
-            return False
-    return bool(args)
 
 
 def _command_problem(words: list[str]) -> str | None:
@@ -236,16 +213,18 @@ def _executed_check(words: list[str]) -> list[str]:
 def _problem(
     script: str, prefixes: tuple[str, ...], *, fail_fast: bool, pipefail: bool = False
 ) -> str | None:
+    if reason := _whitespace_problem(script):
+        return reason
     try:
         commands = _commands(script)
         if not commands:
             return "缺少指令"
-        for words, _, _ in commands:
+        for words, _ in commands:
             if reason := _command_problem(words):
                 return reason
 
         in_pipeline = in_and_list = False
-        for index, (words, after, plain_set) in enumerate(commands):
+        for index, (words, after) in enumerate(commands):
             if after == "||":
                 return "|| 接手原指令的失敗"
             if after == "&":
@@ -260,11 +239,7 @@ def _problem(
                     return "管線沒有 pipefail，前段失敗可能被蓋掉"
                 continue
             if after == "&&":
-                if index == len(commands) - 1:
-                    return "缺少接續的指令"
-                # set 的有效選項本身不會失敗，但前面的指令仍可能失敗。
-                if not (plain_set and _plain_set_options(words[1:])):
-                    in_and_list = True
+                in_and_list = True
                 continue
             if index < len(commands) - 1 and (not fail_fast or in_and_list):
                 return "後面的指令可能蓋掉前段失敗"
@@ -274,7 +249,7 @@ def _problem(
     except ValueError as error:
         return str(error)
 
-    executed = [_executed_check(words) for words, _, _ in commands]
+    executed = [_executed_check(words) for words, _ in commands]
     for prefix in prefixes:
         expected = prefix.split()
         size = len(expected)
@@ -305,6 +280,14 @@ def _shell_default(scope: dict[str, Any], fallback: str | None = None) -> str | 
     return fallback if shell is None else shell
 
 
+def _locked_run_problem(run: object, expected: str, changed: str) -> str | None:
+    if not isinstance(run, str):
+        return changed
+    if reason := _whitespace_problem(run):
+        return reason
+    return None if run.removesuffix("\n") == expected else changed
+
+
 def _problems(workflow: dict[str, Any], scripts: dict[str, str]) -> dict[str, str]:
     job = workflow["jobs"]["checks"]
     job_shell = _shell_default(job, _shell_default(workflow))
@@ -326,8 +309,8 @@ def _problems(workflow: dict[str, Any], scripts: dict[str, str]) -> dict[str, st
                 found[postgres_target] = "這一步不要有 id"
             elif shell not in (None, "bash"):
                 found.setdefault(postgres_target, PREPARE_CUSTOM_SHELL)
-            elif not isinstance(run, str) or run.removesuffix("\n") != POSTGRES_TOOLS_RUN:
-                found.setdefault(postgres_target, POSTGRES_TOOLS_CHANGED)
+            elif reason := _locked_run_problem(run, POSTGRES_TOOLS_RUN, POSTGRES_TOOLS_CHANGED):
+                found.setdefault(postgres_target, reason)
             continue
         if "run" not in step:
             continue
@@ -370,12 +353,12 @@ def _problems(workflow: dict[str, Any], scripts: dict[str, str]) -> dict[str, st
         for step in workflow["jobs"]["web"]["steps"]
         if step.get("id") == "web-generated-drift"
     ]
-    if (
-        len(drift_runs) != 1
-        or not isinstance(drift_runs[0], str)
-        or drift_runs[0].removesuffix("\n") != WEB_GENERATED_DRIFT_RUN
-    ):
+    if len(drift_runs) != 1:
         found["web/web-generated-drift"] = WEB_GENERATED_DRIFT_CHANGED
+    elif reason := _locked_run_problem(
+        drift_runs[0], WEB_GENERATED_DRIFT_RUN, WEB_GENERATED_DRIFT_CHANGED
+    ):
+        found["web/web-generated-drift"] = reason
     for name, prefixes in WEB_SCRIPTS.items():
         # npm 的 /bin/sh 沒帶 -e，獨立的前段指令要自己開啟遇錯即停。
         reason = _problem(scripts.get(name, ""), prefixes, fail_fast=False)
@@ -795,12 +778,15 @@ def test_harmless_changes_stay_green() -> None:
     assert _problems(workflow, scripts) == {}
 
 
-def test_plain_set_options_can_start_an_and_list_before_more_commands() -> None:
+def test_set_and_list_cannot_be_followed_by_another_command() -> None:
     workflow, scripts = _configuration()
     _check_step(workflow, "ruff")["run"] = "set -e && uv run --no-sync ruff check .\necho ok"
     scripts["lint"] = "set -e && eslint .; echo ok"
 
-    assert _problems(workflow, scripts) == {}
+    assert _problems(workflow, scripts) == {
+        "checks/ruff": "後面的指令可能蓋掉前段失敗",
+        "web/lint": "後面的指令可能蓋掉前段失敗",
+    }
 
 
 @pytest.mark.parametrize("scope", ["checks", "web"])
@@ -815,7 +801,7 @@ def test_plain_set_options_can_start_an_and_list_before_more_commands() -> None:
         pytest.param('set "-e"', id="double-quoted-option"),
     ],
 )
-def test_set_exemption_requires_literal_command_and_options(scope: str, set_command: str) -> None:
+def test_other_set_spellings_cannot_hide_a_failure(scope: str, set_command: str) -> None:
     workflow, scripts = _configuration()
     if scope == "checks":
         _check_step(workflow, "ruff")["run"] = (
@@ -827,3 +813,55 @@ def test_set_exemption_requires_literal_command_and_options(scope: str, set_comm
         target = "web/lint"
 
     assert _problems(workflow, scripts) == {target: "後面的指令可能蓋掉前段失敗"}
+
+
+@pytest.mark.parametrize(
+    "separator",
+    [
+        pytest.param("\u3000", id="ideographic-space"),
+        pytest.param("\u00a0", id="no-break-space"),
+        pytest.param("\r", id="carriage-return"),
+        pytest.param("\v", id="vertical-tab"),
+        pytest.param("\f", id="form-feed"),
+    ],
+)
+def test_rejects_other_whitespace_between_set_and_options(separator: str) -> None:
+    workflow, scripts = _configuration()
+    _check_step(workflow, "ruff")["run"] = (
+        f"set{separator}-e && uv run --no-sync ruff check .; echo ok"
+    )
+    scripts["lint"] = f"set{separator}-e && eslint .; echo ok"
+
+    reason = f"這份測試判斷不了含有空格、tab、換行以外的空白字元的腳本。{REVIEW_HINT}"
+    assert _problems(workflow, scripts) == {"checks/ruff": reason, "web/lint": reason}
+
+
+def test_rejects_other_whitespace_without_and_list() -> None:
+    workflow, scripts = _configuration()
+    _check_step(workflow, "ruff")["run"] = "uv run --no-sync ruff\u3000check ."
+    scripts["lint"] = "set\u3000-e\neslint .\necho ok"
+    scripts["typecheck"] = "set -e\r\ntsc --noEmit -p tsconfig.json\r\n"
+
+    reason = f"這份測試判斷不了含有空格、tab、換行以外的空白字元的腳本。{REVIEW_HINT}"
+    assert _problems(workflow, scripts) == {
+        "checks/ruff": reason,
+        "web/lint": reason,
+        "web/typecheck": reason,
+    }
+
+
+def test_rejects_other_whitespace_in_locked_runs() -> None:
+    workflow, scripts = _configuration()
+    postgres_step = next(
+        step
+        for step in workflow["jobs"]["checks"]["steps"]
+        if step.get("name") == POSTGRES_TOOLS_NAME
+    )
+    postgres_step["run"] += "\u3000"
+    _check_step(workflow, "web-generated-drift", job="web")["run"] += "\u00a0"
+
+    reason = f"這份測試判斷不了含有空格、tab、換行以外的空白字元的腳本。{REVIEW_HINT}"
+    assert _problems(workflow, scripts) == {
+        f"checks/{POSTGRES_TOOLS_NAME}": reason,
+        "web/web-generated-drift": reason,
+    }
