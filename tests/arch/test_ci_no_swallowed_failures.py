@@ -27,7 +27,6 @@ CHECKS = {
 UNCHECKED_SETUP_NAMES = {
     "安裝相依套件",  # 照鎖定檔準備 Python 套件。
     "起 compose 的 db（測試資料庫與 alembic check 用）",  # 只啟動後面測試需要的資料庫。
-    "裝 PostgreSQL 18 的用戶端與 age（備份與還原的整合測試用）",  # 準備外部工具。
 }
 WEB_SCRIPTS = {
     "lint": ("eslint",),
@@ -37,6 +36,31 @@ WEB_SCRIPTS = {
     "build:demo": ("vite build",),
     "generate:api": ("orval",),
 }
+
+# 安裝用戶端前會驗證 PGDG 金鑰，直接比完整 run。
+POSTGRES_TOOLS_NAME = "裝 PostgreSQL 18 的用戶端與 age（備份與還原的整合測試用）"
+POSTGRES_TOOLS_RUN = (
+    r"""set -euo pipefail
+key="${RUNNER_TEMP}/pgdg.asc"
+curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+  --output "${key}" https://www.postgresql.org/media/keys/ACCC4CF8.asc
+gpg --show-keys --with-colons "${key}" > "${RUNNER_TEMP}/pgdg-keys.txt"
+test "$(grep -c '^pub:' "${RUNNER_TEMP}/pgdg-keys.txt")" = 1
+test "$(awk -F: '$1 == "fpr" { print $10; exit }' "${RUNNER_TEMP}/pgdg-keys.txt")" \
+  = "${PGDG_SIGNER_FPR}"
+sudo install -D --mode 0644 "${key}" /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+"""
+    'echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] '
+    'https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \\\n'
+    r'''  | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+sudo apt-get update
+sudo apt-get install --yes --no-install-recommends postgresql-client-18 age
+echo "/usr/lib/postgresql/18/bin" >> "${GITHUB_PATH}"'''
+)
+POSTGRES_TOOLS_CHANGED = (
+    f"{POSTGRES_TOOLS_NAME}的 run 是整段鎖定的。"
+    "要改 CI 的這一步，請先和 Kevin 確認，再同步更新這個測試檔裡鎖定的內容。"
+)
 
 # 這一步用指令替換與 if 檢查未追蹤檔，直接比完整 run。
 WEB_GENERATED_DRIFT_RUN = """set -euo pipefail
@@ -48,6 +72,7 @@ WEB_GENERATED_DRIFT_CHANGED = (
     "web-generated-drift 的 run 是整段鎖定的。"
     "要改 CI 的這一步，請先和 Kevin 確認，再同步更新這個測試檔裡鎖定的內容。"
 )
+PREPARE_CUSTOM_SHELL = "準備步驟不要自訂 shell；請使用未指定時的預設值或 bash"
 
 
 # 保留引號裡的符號；把 2>&1 這類重新導向和指令的字分開。
@@ -82,6 +107,12 @@ REVIEW_HINT = "請改成平鋪的指令，或和 Kevin 確認後在這個測試�
 
 def _unsupported(detail: str) -> ValueError:
     return ValueError(f"這份測試判斷不了{detail}。{REVIEW_HINT}")
+
+
+def _whitespace_problem(script: str) -> str | None:
+    if re.search(r"[^\S \t\n]", script):
+        return str(_unsupported("含有空格、tab、換行以外的空白字元的腳本"))
+    return None
 
 
 def _command_words(words: list[str]) -> list[str]:
@@ -182,6 +213,8 @@ def _executed_check(words: list[str]) -> list[str]:
 def _problem(
     script: str, prefixes: tuple[str, ...], *, fail_fast: bool, pipefail: bool = False
 ) -> str | None:
+    if reason := _whitespace_problem(script):
+        return reason
     try:
         commands = _commands(script)
         if not commands:
@@ -219,8 +252,19 @@ def _problem(
     executed = [_executed_check(words) for words, _ in commands]
     for prefix in prefixes:
         expected = prefix.split()
-        if not any(words[: len(expected)] == expected for words in executed):
-            return f"缺少實際執行的指令：{prefix}"
+        size = len(expected)
+        if any(words[:size] == expected for words in executed):
+            continue
+        if any(
+            words
+            and words[0] in {"timeout", "--", "--frozen"}
+            and any(
+                words[index : index + size] == expected for index in range(1, len(words) - size + 1)
+            )
+            for words in executed
+        ):
+            return str(_unsupported(f"這種指令包法是否有實際執行 {prefix}"))
+        return f"缺少實際執行的指令：{prefix}"
     return None
 
 
@@ -233,7 +277,15 @@ def _configuration() -> tuple[dict[str, Any], dict[str, str]]:
 def _shell_default(scope: dict[str, Any], fallback: str | None = None) -> str | None:
     defaults = (scope.get("defaults") or {}).get("run") or {}
     shell: str | None = defaults.get("shell")
-    return shell or fallback
+    return fallback if shell is None else shell
+
+
+def _locked_run_problem(run: object, expected: str, changed: str) -> str | None:
+    if not isinstance(run, str):
+        return changed
+    if reason := _whitespace_problem(run):
+        return reason
+    return None if run.removesuffix("\n") == expected else changed
 
 
 def _problems(workflow: dict[str, Any], scripts: dict[str, str]) -> dict[str, str]:
@@ -241,16 +293,43 @@ def _problems(workflow: dict[str, Any], scripts: dict[str, str]) -> dict[str, st
     job_shell = _shell_default(job, _shell_default(workflow))
     found: dict[str, str] = {}
     seen: set[str] = set()
-    for index, step in enumerate(job["steps"], start=1):
+    seen_setup_names: set[str] = set()
+    steps = job["steps"]
+    postgres_target = f"checks/{POSTGRES_TOOLS_NAME}"
+    if sum(step.get("name") == POSTGRES_TOOLS_NAME for step in steps) != 1:
+        found[postgres_target] = POSTGRES_TOOLS_CHANGED
+    for index, step in enumerate(steps, start=1):
+        name = step.get("name")
+        shell = step.get("shell")
+        if shell is None:
+            shell = job_shell
+        if name == POSTGRES_TOOLS_NAME:
+            run = step.get("run")
+            if "id" in step:
+                found[postgres_target] = "這一步不要有 id"
+            elif shell not in (None, "bash"):
+                found.setdefault(postgres_target, PREPARE_CUSTOM_SHELL)
+            elif reason := _locked_run_problem(run, POSTGRES_TOOLS_RUN, POSTGRES_TOOLS_CHANGED):
+                found.setdefault(postgres_target, reason)
+            continue
         if "run" not in step:
             continue
         step_id = step.get("id")
-        if step_id is None and step.get("name") in UNCHECKED_SETUP_NAMES:
-            continue
+        if name in UNCHECKED_SETUP_NAMES:
+            if name in seen_setup_names:
+                found[f"checks/{name}"] = "準備步驟名稱重複"
+            elif shell not in (None, "bash"):
+                found[f"checks/{name}"] = PREPARE_CUSTOM_SHELL
+            seen_setup_names.add(name)
+            if step_id is None:
+                continue
         if step_id not in CHECKS:
-            label = step_id or step.get("name") or f"第 {index} 步（沒有 id 或名稱）"
-            found[f"checks/{label}"] = (
-                "新 run 步驟需用 id 加入 CHECKS；純準備步驟則用名稱加入 UNCHECKED_SETUP_NAMES"
+            label = step_id or name or f"第 {index} 步（沒有 id 或名稱）"
+            found.setdefault(
+                f"checks/{label}",
+                "準備步驟不要有 id；或把這個 id 加進 CHECKS"
+                if name in UNCHECKED_SETUP_NAMES
+                else "新 run 步驟需用 id 加入 CHECKS；純準備步驟則用名稱加入 UNCHECKED_SETUP_NAMES",
             )
             continue
         target = f"checks/{step_id}"
@@ -258,7 +337,6 @@ def _problems(workflow: dict[str, Any], scripts: dict[str, str]) -> dict[str, st
             found[target] = "重複的步驟 id"
             continue
         seen.add(step_id)
-        shell = step.get("shell") or job_shell
         reason = (
             _problem(
                 step.get("run") or "", CHECKS[step_id], fail_fast=True, pipefail=shell == "bash"
@@ -275,12 +353,12 @@ def _problems(workflow: dict[str, Any], scripts: dict[str, str]) -> dict[str, st
         for step in workflow["jobs"]["web"]["steps"]
         if step.get("id") == "web-generated-drift"
     ]
-    if (
-        len(drift_runs) != 1
-        or not isinstance(drift_runs[0], str)
-        or drift_runs[0].removesuffix("\n") != WEB_GENERATED_DRIFT_RUN
-    ):
+    if len(drift_runs) != 1:
         found["web/web-generated-drift"] = WEB_GENERATED_DRIFT_CHANGED
+    elif reason := _locked_run_problem(
+        drift_runs[0], WEB_GENERATED_DRIFT_RUN, WEB_GENERATED_DRIFT_CHANGED
+    ):
+        found["web/web-generated-drift"] = reason
     for name, prefixes in WEB_SCRIPTS.items():
         # npm 的 /bin/sh 沒帶 -e，獨立的前段指令要自己開啟遇錯即停。
         reason = _problem(scripts.get(name, ""), prefixes, fail_fast=False)
@@ -295,6 +373,109 @@ def test_current_ci_checks_do_not_swallow_failures() -> None:
 
 def _check_step(workflow: dict[str, Any], step_id: str, *, job: str = "checks") -> dict[str, Any]:
     return next(step for step in workflow["jobs"][job]["steps"] if step.get("id") == step_id)
+
+
+@pytest.mark.parametrize(
+    ("line", "replacement"),
+    [
+        pytest.param(
+            '  = "${PGDG_SIGNER_FPR}"',
+            '  = "${PGDG_SIGNER_FPR}" || echo skipped',
+            id="ignore-fingerprint",
+        ),
+        pytest.param(
+            """test "$(grep -c '^pub:' "${RUNNER_TEMP}/pgdg-keys.txt")" = 1\n""",
+            "",
+            id="remove-key-count-check",
+        ),
+        pytest.param("set -euo pipefail", "set -uo pipefail", id="disable-fail-fast"),
+        pytest.param(None, "echo skip", id="replace-entire-run"),
+    ],
+)
+def test_postgres_tools_requires_the_full_run(line: str | None, replacement: str) -> None:
+    workflow, scripts = _configuration()
+    step = next(
+        step
+        for step in workflow["jobs"]["checks"]["steps"]
+        if step.get("name") == POSTGRES_TOOLS_NAME
+    )
+    if line is None:
+        step["run"] = replacement
+    else:
+        assert step["run"].count(line) == 1
+        step["run"] = step["run"].replace(line, replacement, 1)
+
+    assert _problems(workflow, scripts) == {f"checks/{POSTGRES_TOOLS_NAME}": POSTGRES_TOOLS_CHANGED}
+
+
+@pytest.mark.parametrize("remove", [True, False], ids=["remove-step", "rename-step"])
+def test_postgres_tools_requires_the_named_step(remove: bool) -> None:
+    workflow, scripts = _configuration()
+    steps = workflow["jobs"]["checks"]["steps"]
+    step = next(step for step in steps if step.get("name") == POSTGRES_TOOLS_NAME)
+    if remove:
+        steps.remove(step)
+    else:
+        step["name"] = "安裝備份與還原工具"
+
+    problems = _problems(workflow, scripts)
+    assert problems[f"checks/{POSTGRES_TOOLS_NAME}"] == POSTGRES_TOOLS_CHANGED
+
+
+@pytest.mark.parametrize("step_id", ["pg-tools", ""], ids=["named-id", "empty-id"])
+def test_postgres_tools_rejects_an_id_with_one_message(step_id: str) -> None:
+    workflow, scripts = _configuration()
+    step = next(
+        step
+        for step in workflow["jobs"]["checks"]["steps"]
+        if step.get("name") == POSTGRES_TOOLS_NAME
+    )
+    step["id"] = step_id
+
+    assert _problems(workflow, scripts) == {f"checks/{POSTGRES_TOOLS_NAME}": "這一步不要有 id"}
+
+
+@pytest.mark.parametrize(
+    ("name", "shell"),
+    [
+        *((name, "true {0}") for name in sorted(UNCHECKED_SETUP_NAMES)),
+        (POSTGRES_TOOLS_NAME, "true {0}"),
+        (POSTGRES_TOOLS_NAME, "sh"),
+    ],
+)
+def test_prepare_steps_reject_a_custom_shell(name: str, shell: str) -> None:
+    workflow, scripts = _configuration()
+    step = next(step for step in workflow["jobs"]["checks"]["steps"] if step.get("name") == name)
+    step["shell"] = shell
+
+    assert _problems(workflow, scripts) == {f"checks/{name}": PREPARE_CUSTOM_SHELL}
+
+
+@pytest.mark.parametrize("scope", ["job", "workflow"])
+def test_prepare_steps_check_the_inherited_shell(scope: str) -> None:
+    workflow, scripts = _configuration()
+    job = workflow["jobs"]["checks"]
+    selected_scope = job if scope == "job" else workflow
+    selected_scope["defaults"] = {"run": {"shell": "true {0}"}}
+
+    problems = _problems(workflow, scripts)
+    for name in (*UNCHECKED_SETUP_NAMES, POSTGRES_TOOLS_NAME):
+        assert problems[f"checks/{name}"] == PREPARE_CUSTOM_SHELL
+
+    for step in job["steps"]:
+        if step.get("name") in (*UNCHECKED_SETUP_NAMES, POSTGRES_TOOLS_NAME):
+            step["shell"] = "bash"
+    problems = _problems(workflow, scripts)
+    for name in (*UNCHECKED_SETUP_NAMES, POSTGRES_TOOLS_NAME):
+        assert f"checks/{name}" not in problems
+
+
+@pytest.mark.parametrize("name", sorted(UNCHECKED_SETUP_NAMES))
+def test_unchecked_setup_names_must_be_unique(name: str) -> None:
+    workflow, scripts = _configuration()
+    workflow["jobs"]["checks"]["steps"].append({"name": name, "run": "echo extra setup"})
+
+    assert _problems(workflow, scripts) == {f"checks/{name}": "準備步驟名稱重複"}
 
 
 @pytest.mark.parametrize(
@@ -376,6 +557,58 @@ def test_every_new_run_needs_a_list_entry(fields: dict[str, str], label: str | N
     }
 
 
+def test_unchecked_setup_name_with_id_explains_next_step() -> None:
+    workflow, scripts = _configuration()
+    step = next(
+        step for step in workflow["jobs"]["checks"]["steps"] if step.get("name") == "安裝相依套件"
+    )
+    step["id"] = "install-dependencies"
+
+    assert _problems(workflow, scripts) == {
+        "checks/install-dependencies": "準備步驟不要有 id；或把這個 id 加進 CHECKS"
+    }
+
+
+@pytest.mark.parametrize(
+    ("step_id", "script", "command"),
+    [
+        ("pytest-unit", "timeout 40m uv run --no-sync python -m pytest -m unit", "pytest"),
+        ("pytest-unit", "uv run --frozen python -m pytest -m unit", "pytest"),
+        ("ruff", "uv run --no-sync -- ruff check .", "ruff check"),
+    ],
+)
+def test_unsupported_check_wrapping_explains_next_step(
+    step_id: str, script: str, command: str
+) -> None:
+    workflow, scripts = _configuration()
+    _check_step(workflow, step_id)["run"] = script
+
+    assert _problems(workflow, scripts) == {
+        f"checks/{step_id}": f"這份測試判斷不了這種指令包法是否有實際執行 {command}。{REVIEW_HINT}"
+    }
+
+
+@pytest.mark.parametrize(
+    ("step_id", "script", "command"),
+    [
+        ("ruff", "timeout 5s echo skip", "ruff check"),
+        ("ruff", "timeout 5s echo ruff skip check", "ruff check"),
+        (
+            "openapi-drift",
+            "uv run --no-sync radar export-schema\ntimeout 1m echo hi",
+            "git diff",
+        ),
+    ],
+)
+def test_wrapper_must_mention_the_missing_check_in_order(
+    step_id: str, script: str, command: str
+) -> None:
+    workflow, scripts = _configuration()
+    _check_step(workflow, step_id)["run"] = script
+
+    assert _problems(workflow, scripts) == {f"checks/{step_id}": f"缺少實際執行的指令：{command}"}
+
+
 @pytest.mark.parametrize(
     ("scope", "target", "script", "missing"),
     [
@@ -437,6 +670,19 @@ def test_yaml_folding_cannot_turn_checks_into_set_arguments() -> None:
         ("{run}\necho done", "web", "後面的指令可能蓋掉前段失敗"),
         ("{run}; echo done", "web", "後面的指令可能蓋掉前段失敗"),
         ("{run} && echo done\necho end", "checks", "後面的指令可能蓋掉前段失敗"),
+        ("eslint . && true; echo ok", "web", "true 明確回報成功"),
+        ("set +e && eslint .; echo ok", "web", "set 關掉遇錯即停"),
+        ("set -e >/dev/null && {run}; echo ok", "web", "後面的指令可能蓋掉前段失敗"),
+        ("X=1 set -e && {run}; echo ok", "web", "後面的指令可能蓋掉前段失敗"),
+        (
+            "set -e $options && {run}; echo ok",
+            "web",
+            "這份測試判斷不了 set 的變數參數。" + REVIEW_HINT,
+        ),
+        ("set -eZ && {run}; echo ok", "web", "後面的指令可能蓋掉前段失敗"),
+        ("/tmp/set -e && {run}; echo ok", "web", "後面的指令可能蓋掉前段失敗"),
+        ("{run} && set -e && echo ok; echo end", "web", "後面的指令可能蓋掉前段失敗"),
+        ("{run}; set -e &&", "checks", "缺少接續的指令"),
         ("{run} & echo done", "checks", "& 把指令放到背景"),
         ("{run} &", "web", "& 把指令放到背景"),
         ("{run} | tee report", "checks", "管線沒有 pipefail，前段失敗可能被蓋掉"),
@@ -530,3 +776,92 @@ def test_harmless_changes_stay_green() -> None:
     scripts["typecheck"] += ' && echo "done"'
 
     assert _problems(workflow, scripts) == {}
+
+
+def test_set_and_list_cannot_be_followed_by_another_command() -> None:
+    workflow, scripts = _configuration()
+    _check_step(workflow, "ruff")["run"] = "set -e && uv run --no-sync ruff check .\necho ok"
+    scripts["lint"] = "set -e && eslint .; echo ok"
+
+    assert _problems(workflow, scripts) == {
+        "checks/ruff": "後面的指令可能蓋掉前段失敗",
+        "web/lint": "後面的指令可能蓋掉前段失敗",
+    }
+
+
+@pytest.mark.parametrize("scope", ["checks", "web"])
+@pytest.mark.parametrize(
+    "set_command",
+    [
+        pytest.param("'set\\\n' -e", id="new-line-inside-single-quoted-set"),
+        pytest.param("set '-e\\\n'", id="new-line-inside-single-quoted-option"),
+        pytest.param('"set" -e', id="double-quoted-set"),
+        pytest.param("'set' -e", id="single-quoted-set"),
+        pytest.param("se\\\nt -e", id="line-continuation-in-set"),
+        pytest.param('set "-e"', id="double-quoted-option"),
+    ],
+)
+def test_other_set_spellings_cannot_hide_a_failure(scope: str, set_command: str) -> None:
+    workflow, scripts = _configuration()
+    if scope == "checks":
+        _check_step(workflow, "ruff")["run"] = (
+            f"{set_command} && uv run --no-sync ruff check .; echo ok"
+        )
+        target = "checks/ruff"
+    else:
+        scripts["lint"] = f"{set_command} && eslint .; echo ok"
+        target = "web/lint"
+
+    assert _problems(workflow, scripts) == {target: "後面的指令可能蓋掉前段失敗"}
+
+
+@pytest.mark.parametrize(
+    "separator",
+    [
+        pytest.param("\u3000", id="ideographic-space"),
+        pytest.param("\u00a0", id="no-break-space"),
+        pytest.param("\r", id="carriage-return"),
+        pytest.param("\v", id="vertical-tab"),
+        pytest.param("\f", id="form-feed"),
+    ],
+)
+def test_rejects_other_whitespace_between_set_and_options(separator: str) -> None:
+    workflow, scripts = _configuration()
+    _check_step(workflow, "ruff")["run"] = (
+        f"set{separator}-e && uv run --no-sync ruff check .; echo ok"
+    )
+    scripts["lint"] = f"set{separator}-e && eslint .; echo ok"
+
+    reason = f"這份測試判斷不了含有空格、tab、換行以外的空白字元的腳本。{REVIEW_HINT}"
+    assert _problems(workflow, scripts) == {"checks/ruff": reason, "web/lint": reason}
+
+
+def test_rejects_other_whitespace_without_and_list() -> None:
+    workflow, scripts = _configuration()
+    _check_step(workflow, "ruff")["run"] = "uv run --no-sync ruff\u3000check ."
+    scripts["lint"] = "set\u3000-e\neslint .\necho ok"
+    scripts["typecheck"] = "set -e\r\ntsc --noEmit -p tsconfig.json\r\n"
+
+    reason = f"這份測試判斷不了含有空格、tab、換行以外的空白字元的腳本。{REVIEW_HINT}"
+    assert _problems(workflow, scripts) == {
+        "checks/ruff": reason,
+        "web/lint": reason,
+        "web/typecheck": reason,
+    }
+
+
+def test_rejects_other_whitespace_in_locked_runs() -> None:
+    workflow, scripts = _configuration()
+    postgres_step = next(
+        step
+        for step in workflow["jobs"]["checks"]["steps"]
+        if step.get("name") == POSTGRES_TOOLS_NAME
+    )
+    postgres_step["run"] += "\u3000"
+    _check_step(workflow, "web-generated-drift", job="web")["run"] += "\u00a0"
+
+    reason = f"這份測試判斷不了含有空格、tab、換行以外的空白字元的腳本。{REVIEW_HINT}"
+    assert _problems(workflow, scripts) == {
+        f"checks/{POSTGRES_TOOLS_NAME}": reason,
+        "web/web-generated-drift": reason,
+    }
