@@ -80,7 +80,7 @@ def _task(parts: WorkerParts, name: str) -> Callable[..., None]:
 
 
 def _enable_weekly_planning(monkeypatch: pytest.MonkeyPatch) -> None:
-    """repo 的設定在 Story 2.11 以前關著每週規劃；這裡讀完照樣打開，其他值不變。"""
+    """讓測試明確打開每週規劃，其他設定照 repo 的值。"""
 
     def load_enabled() -> LlmBatchConfig:
         return load_llm_batch_config().model_copy(update={"weekly_planning_enabled": True})
@@ -121,7 +121,7 @@ def test_plan_task_builds_batches_and_enqueues_submit(
     assert execute(db, "SELECT count(*) FROM batch_item") == [(3,)]
 
 
-def test_plan_task_with_the_repo_config_plans_nothing(
+def test_plan_task_when_weekly_planning_is_disabled_plans_nothing(
     db: TestDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     create_paper(Database(db.app_url, connect_timeout=5, pool_size=1))
@@ -131,9 +131,14 @@ def test_plan_task_with_the_repo_config_plans_nothing(
     queue = FakeJobQueue()
     parts, _ = _parts(db, monkeypatch, queue)
 
+    def load_disabled() -> LlmBatchConfig:
+        return load_llm_batch_config().model_copy(update={"weekly_planning_enabled": False})
+
+    monkeypatch.setattr(worker_tasks, "load_llm_batch_config", load_disabled)
+
     _task(parts, PLAN_LLM_BATCHES.name)(weekly_run_id=str(weekly_run_id))
 
-    # weekly_planning_enabled: false（ADR-0041 決定 11）：不寫列、不排送出。
+    # 明確關閉每週規劃時，不寫列、不排送出。
     assert execute(db, "SELECT count(*) FROM batch_submission") == [(0,)]
     assert execute(db, "SELECT count(*) FROM derivation_run") == [(0,)]
     assert queue.queued == []

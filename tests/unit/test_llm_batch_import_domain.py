@@ -195,6 +195,22 @@ def test_poll_row_and_summary_text() -> None:
     assert render_wait_progress(2, 1) == "已結束 2 批、還在跑 1 批"
 
 
+def test_pending_papers_make_poll_unhealthy_and_add_one_summary_line() -> None:
+    empty = LlmBatchPollResult()
+    assert empty.healthy
+    assert render_poll_summary(empty) == [
+        "沒有要查的批次（submitted／ended）",
+        "needs_attention：0 批",
+    ]
+
+    pending = LlmBatchPollResult(pending_paper_ids=[uuid.UUID(int=1), uuid.UUID(int=2)])
+    assert not pending.healthy
+    assert render_poll_summary(pending) == [
+        *render_poll_summary(empty),
+        "等接續的論文：2 篇",
+    ]
+
+
 @pytest.mark.parametrize(
     ("status", "finished"),
     [

@@ -13,12 +13,14 @@ from typing import Self
 import pytest
 
 import radar.entrypoints.worker.tasks as worker_tasks
+import radar.services.llm_gateway as llm_gateway
 from radar.adapters.fake import FakeHeartbeat, FakeLlmProvider
 from radar.adapters.fake.jobs import FakeJobQueue
 from radar.domain.jobs import POLL_BATCHES
 from radar.domain.llm import LlmBatchResult, LlmBatchStatus
+from radar.domain.llm_batches import BatchSubmissionStatus
 from radar.repo.db import Database
-from tests.batch_import_support import batch_items, provider_with, submitted_batch, succeeded
+from tests.batch_import_support import batch_items, poll, provider_with, submitted_batch, succeeded
 from tests.batch_support import BATCH_ID, batch_setup
 from tests.database import TestDatabase, migrate
 from tests.integration.test_llm_batch_tasks import _parts, _task
@@ -113,6 +115,30 @@ def test_poll_task_sends_no_heartbeat_while_a_batch_needs_attention(
     assert _heartbeats(parts) == []
     # 下一次 cron：沒有 submitted／ended 要查，但 needs_attention 還在，照樣不送。
     _task(parts, POLL_BATCHES.name)()
+    assert _heartbeats(parts) == []
+
+
+def test_poll_task_withholds_heartbeat_every_round_while_a_result_is_pending(
+    db: TestDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = Database(db.app_url, connect_timeout=5, pool_size=2)
+    setup = batch_setup()
+    submission_id = submitted_batch(database, setup)
+    provider = provider_with([succeeded(item) for item in batch_items(database, submission_id)])
+
+    def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("寫表頭壞了")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(llm_gateway, "record_batch_llm_result", broken)
+        poll(database, provider, setup)
+    [imported] = poll(database, provider, setup).rows
+    assert imported.status is BatchSubmissionStatus.IMPORTED
+    parts, _ = _parts(db, monkeypatch, FakeJobQueue())
+
+    _task(parts, POLL_BATCHES.name)()
+    _task(parts, POLL_BATCHES.name)()
+
     assert _heartbeats(parts) == []
 
 

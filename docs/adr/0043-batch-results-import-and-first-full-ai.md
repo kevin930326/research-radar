@@ -106,6 +106,7 @@
 4. **一批與整次（`llm_batches.poll_llm_batches`）**：選項 4-A、5、6-A 的處理（含審查後的「批次被改走就停止」「`request_counts` 核對」「過了 29 天還沒結束照過期處理」）；每批的供應商錯誤與非預期錯誤（例如 run 的 prompt 版本讀不出來）記在結果上、繼續下一批（CLI 退出碼 1、工作不送心跳），列批次與最後計數時的資料庫錯誤原樣丟；最後做選項 7-A、讀全庫 `needs_attention` 數。`submitted`→`ended`、`ended`→`imported`（同一句確認沒有 `running` 的 run）、`submitted`／`ended`→`needs_attention`、`needs_attention`→`submitted`／`failed` 都是條件式 UPDATE（`repo/llm_batches.py`）。
 5. **CLI**：`radar batches create`（選項 8-A；審查後只送確認畫面列出的批次）、`poll`、`wait`（`--id` 可重複、`--interval-minutes` 覆蓋 `config/llm_batches.yaml` 的 `poll_interval_minutes`，預設 10）、`resolve`（選項 6-A）、`radar runs report`（選項 9）。只有真的要查或送時才建 provider，缺金鑰時只碰資料庫的路照樣做得完。退出碼：參數錯 2；設定錯、讀不到資料庫、有錯誤、結束時有 `needs_attention`、create 有批次沒送成、沒確認 1；Ctrl-C 130。錯誤只印類別或狀態碼。審查後補（Codex 第 5、6 條）：`wait` 沒有 `submitted`／`ended` 可等時，有 `needs_attention` 就印批次 id 與 `resolve` 指令、退出碼 1（原本直接 0）；結束前查目標批次裡還有沒有寫結果失敗、等接續的 run（`llm_result_pending`），有就印論文 ID 與接續方式（`radar runs trial <論文 ID>…`，用存下的輸出、不再呼叫模型）、退出碼 1（原本只看最後一輪，會以 0 結束）。確認審查後補（D3）：沒有目標時也查全部批次裡等接續的 run，有就印論文 ID 與接續方式、退出碼 1（重跑 `wait` 不會再以 0 結束）；同一篇同一個工作之後已經有更新的平常流程 run 的不列（鍵已經不是現在的，接續不到）。確認審查後補（D1，2.10 的 `radar runs trial`）：預估把每一項分成會呼叫、接續（有可接續的 `llm_result_pending`）、略過（已有結果或正在跑），費用上限只算會呼叫的，接續與略過另列一行；確認時是接續或略過的項目執行時帶 `call_allowed=False` 交給閘門，閘門只接續或略過、不新增 run，所以一定不呼叫模型，總花費仍不超過確認的上限。
 6. **`weekly_planning_enabled` 先維持 false**（保守做法），待 Kevin 決定。
+   - **2026-12-14 補**：第一次全庫 AI 已手動完成，Kevin 決定打開開關。每輪 poll 結束都查全庫待接續的論文，補上 D4 的持續告警後才打開。
 
 ## 理由
 
@@ -134,6 +135,8 @@
 - （確認審查 D2）連續 3 次才交給人：計數一直對不上的批次，要等 cron 約 45 分鐘（`wait` 約 30 分鐘）才會進 `needs_attention`，這段時間每輪都重下載整份結果、不送心跳。次數是「讀到不夠的次數」，不是「輪數」：cron 與 `wait` 同時讀同一批時一輪會算兩次，會早一點進 `needs_attention`（只是早一點交給人，不會寫錯資料）。下載途中斷線不算一次、也不歸零。
 - （確認審查 D3）`wait` 沒有目標時查的是全部批次裡等接續的 run：之前留下、一直沒人接續的也會讓 `wait` 以 1 結束，直到用 `radar runs trial` 接續（或之後重跑過同一篇同一個工作）。
 - （確認審查 D4，這次不改程式）常態運作時 `llm_result_pending` 沒有人接續：cron 的 `poll-batches` 只在寫表頭失敗的那一輪記錯誤、不送心跳；下一輪批次已經 `imported`、不在查詢範圍，心跳恢復。那筆 run 在規劃時是可接續（`RESUMABLE`），Batch 不會重排，也沒有排程去接續，那篇的那項 AI 結果會一直缺著。第一次全庫是 Kevin 用 `wait` 收（D3 之後重跑也會提示），所以不影響這次；開每週自動規劃（2.11-1）之前要補「poll 結束時全庫有等接續的就不送心跳，或排程自動接續」（記在 spec 的 deferred）。
+  - **2026-12-14 補**：`poll_llm_batches` 沿用 `list_batch_pending_paper_ids` 查全庫，後來同篇同工作已有更新紀錄的項目略過。仍有待接續的論文時，每一輪都記錯誤日誌（只記篇數）且不送心跳，`radar batches poll` 退出碼 1 並印論文 ID 與接續方式。用 `radar runs trial <論文 ID>` 接續；`wait` 維持原先的判斷範圍。
+  - 若論文後來被排除，`radar runs trial` 和每週規劃都會略過它；只要該項仍待接續且同篇同工作沒有更新紀錄，`poll-batches` 就會持續停送心跳。處理方式待 Kevin 決定。
 - （確認審查 D1）試跑的預估多讀幾句（每項查一次 running、表頭、可接續），20 篇約 60 個短交易；換來上限只算真的會付錢的項目。
 
 ## 名詞

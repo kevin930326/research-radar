@@ -79,6 +79,7 @@
 9. **批次大小**：選項 5-A，`config/llm_batches.yaml` 的 `max_requests_per_batch`（預設 500，1～1,000）。
 10. **啟動時檢查 AI 設定**：`radar/entrypoints/startup.check_ai_config` 一次檢查 prompt 登記、`models.yaml`、`budget.yaml`、`zh_summary.yaml`（含 `zh_summary_acronyms.yaml`）、分類表、情境值清單、`llm_batches.yaml`，全部問題一起列出；worker 的 `main()` 與 CLI 的 `_root` 呼叫，有問題拒絕啟動。api 不接（不在這個 Story 的範圍，回報主對話決定）。
 11. **每週自動規劃預設關閉（提議，等 Kevin 決定）**：`config/llm_batches.yaml` 的必填欄位 `weekly_planning_enabled`，repo 裡的值是 `false`。Epic 的 Story 2.11 要求第一次整庫 AI 由 Kevin 先試跑 20 篇再手動跑，而且結果要到 2.11 才匯入得進來；這個開關沒開時，每週更新排入的規劃直接回 `DISABLED`（記 info 日誌、不寫任何列）。2.11 做完、Kevin 試跑過再改成 `true`。
+    - **2026-12-14 補**：第一次全庫 AI 已手動完成，Kevin 決定打開 `weekly_planning_enabled`。先依 ADR-0043 的 D4 補上待接續的告警，再讓每週更新自動規劃。
 12. **互動也看 Batch 預留（Codex 主審查第 1 條）**：選項 6-A。
     - `domain/budget.BudgetStatus` 多記 Batch 預留；熔斷（`breaker_tripped`）、功能預算（`task_exhausted`）、可不可以呼叫（`allows`）、離熔斷線（`remaining_usd`）一律用「帳本＋預留」，到達即擋；`ledger_breaker_tripped` 只看帳本。沒有預留時和原本一樣。
     - 讀取只有一個地方：`services/budget.read_budget_status` 用 `repo/llm_batches.list_llm_spending_and_reservations_by_task` 這**一句 SQL** 讀本月帳本與 run 還是 `running` 的預留（同一個快照：2.11 匯入時「記帳＋把 run 改掉」在同一個交易，這裡不會兩邊都沒看到）。原本只讀帳本的 `repo/llm_ledger.list_llm_costs_by_task` 拿掉（ADR-0031 決定 8 提到它，現在由這一句取代，查詢條件相同），免得之後有人只看帳本做預算判斷。
@@ -112,6 +113,7 @@
 - 一批最多 1,000 筆（不是官方的 100,000）：全庫一次至少約 30 批；換來一個交易的鎖數有上限。
 - 送出前再問 `plan_for`：規劃後才到的摘要會讓那筆 `title` 的 run 改 `failed`、這週不送，要等下一次規劃用 `abstract` 重排。
 - 每週自動規劃預設關閉：這個 Story 上線後，每週更新不會自己跑 AI；要等 2.11 與 Kevin 改設定。
+  - **2026-12-14 補**：每週自動規劃已在 repo 設定打開。月初窗口、預算熔斷與改版重跑上限照常檢查。
 - `needs_attention` 的批次裡的 run 停在 `running`、預留也留著，直到 2.11 的處理；這段期間同一組鍵不會再排。
 - 互動呼叫也扣 Batch 預留（決定 12，取代原本「互動看不到預留」的取捨）：有大批 Batch 排著、結果還沒回來時，互動會比較早被擋；保守上限比實際花費高很多，所以實際上還沒花到熔斷線，問答就可能先變成「只檢索」，要等結果匯入（2.11）釋放預留或下個月。要放寬可以改回只看帳本（拿掉 `read_budget_status` 裡的預留即可，資料不用動）。
 - 仍有的超支（Codex 複查 R1 後改寫）：互動不拿全域預算鎖，最後確認**只攔得住在它之前已入帳的花費**。互動通過檢查、模型還在回應時，規劃可能把剩下的全部預留掉、送出的最後確認也可能通過，互動的帳回來後總額會超過熔斷線。超過的量最多是「並行中的互動呼叫數 × 單次費用上限」（ADR-0031 決定 6，約 0.042 美元一次；前提是每次呼叫都有記帳），窗口是一次互動呼叫的時間；互動記帳之後才做最後確認的批次會被延後。Anthropic workspace 上限是第二道。

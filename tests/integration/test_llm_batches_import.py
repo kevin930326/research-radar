@@ -74,6 +74,7 @@ from tests.batch_support import (
     WAIT,
     batch_setup,
     insert_pending_run,
+    insert_run,
     item_cost,
     prepared,
 )
@@ -487,6 +488,21 @@ def test_header_write_failure_marks_run_pending_and_is_not_charged_again(
         "failed",
         ErrorCode.LLM_RESULT_PENDING.value,
     )
+
+    assert not second.healthy
+    assert second.pending_paper_ids == [items[0].key.paper_id]
+
+    third = poll(database, provider_with([]), setup)
+    assert third.rows == []
+    assert not third.healthy
+    assert third.pending_paper_ids == [items[0].key.paper_id]
+
+    newer = dataclasses.replace(items[0].key, prompt_version=items[0].key.prompt_version + 1)
+    insert_run(db, newer, status="succeeded")
+
+    after = poll(database, provider_with([]), setup)
+    assert after.pending_paper_ids == []
+    assert after.healthy
 
 
 def test_one_broken_batch_does_not_stop_the_others(

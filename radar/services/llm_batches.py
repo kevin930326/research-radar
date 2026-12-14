@@ -86,7 +86,7 @@ Batch 價的保守上限。不寫任何列、不建 provider、不看預算。
     同時把它標成 `needs_attention` 時，那句 UPDATE 會等這個交易做完，之後的交易就看到新狀態。
   - 單一批次裡的非預期錯誤（例如 prompt 版本讀不出來）：記錯誤類別、這批留在原狀態、繼續下一批
     （結果的 `errors` 加一）。
-- 最後 `weekly_update.mark_weekly_runs_ai_done`、讀全庫 `needs_attention` 的筆數。
+- 最後 `weekly_update.mark_weekly_runs_ai_done`，再讀全庫的 `needs_attention` 批次數與待接續的論文。
 
 人工確認（`resolve_llm_batch`，`radar batches resolve`）：只對 `needs_attention`。給供應商 batch ID
 → `submitted`（記 ID、清原因；ID 已經是別批的就不改）；`fail` → `failed`
@@ -1295,7 +1295,8 @@ def poll_llm_batches(
     ids: Collection[uuid.UUID] | None = None,
 ) -> LlmBatchPollResult:
     """查 `submitted`／`ended` 的批次（有給 `ids` 時只看這幾筆）、匯入已結束的（見模組說明「結果
-    匯入」）。`open_provider` 只在有要查的批次時呼叫一次。
+    匯入」）。`open_provider` 只在有要查的批次時呼叫一次。每輪結束都查全庫等接續的論文，
+    讓已匯入的批次留下待處理結果時也能持續示警。
 
     Raises:
         PermissionDeniedError: `actor` 不是系統工作（不碰資料庫）。
@@ -1320,7 +1321,7 @@ def poll_llm_batches(
         for row in rows:
             try:
                 polled = _poll_one(actor, database, provider, setup, row, clock)
-            except Exception as exc:  # 一批出錯不擋後面的批次與 ai_done、needs_attention 的計數
+            except Exception as exc:  # 一批出錯不擋後面的批次與最後的檢查
                 log.error(
                     "Batch 匯入時出了非預期的錯，這批先停在原狀態",
                     batch_submission_id=str(row.id),
@@ -1335,6 +1336,7 @@ def poll_llm_batches(
         result.needs_attention = count_batch_submissions(
             viewer, connection, BatchSubmissionStatus.NEEDS_ATTENTION
         )
+        result.pending_paper_ids = list_batch_pending_paper_ids(viewer, connection, None)
     log.info(
         "Batch 結果查詢完成",
         batches=len(result.rows),
@@ -1346,6 +1348,8 @@ def poll_llm_batches(
         log.error(
             "有 Batch 卡在 needs_attention，要人工確認", needs_attention=result.needs_attention
         )
+    if result.pending_paper_ids:
+        log.error("有論文的 AI 結果還沒寫好，等接續", papers=len(result.pending_paper_ids))
     return result
 
 

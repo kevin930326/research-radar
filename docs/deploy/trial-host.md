@@ -662,7 +662,10 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
    | `poll-batches` | 15 分鐘 | 15 分鐘 | `RADAR_HEARTBEAT_URL_POLL_BATCHES` |
    | `weekly-update` | 7 天 | 6 小時 | `RADAR_HEARTBEAT_URL_WEEKLY_UPDATE` |
 
-   - `poll-batches` 在有批次卡在「需要處理」時也不報到（ADR-0004），收到通知時先看 `radar batches` 的狀態。
+   - `poll-batches` 遇到有批次卡在「需要處理」，或有論文的 AI 結果已付費、還沒寫進去時，每一輪都不報到
+     （ADR-0004、ADR-0043）。收到通知後，在主機執行 `cd /opt/research-radar && docker compose exec -T worker radar batches poll`。
+     如果列出待接續的論文，從同一目錄執行 `docker compose exec worker radar runs trial <論文 ID>`，先看預估再確認。
+     待接續的項目會用已保存的結果，同篇其他缺結果的工作仍可能呼叫模型。
    - 2026-12-10 起 sweep 在每小時的 5、20、35、50 分、poll-batches 在 10、25、40、55 分啟動（原本都在 0、15、
      30、45 分；ADR-0004「2026-12-10 更新：排程錯開」）。兩個仍是每 15 分鐘一次、間隔沒變，所以週期與寬限
      不用改。裝新排程表的那一次，前後兩次**預定啟動**最多隔約 25 分鐘（poll-batches：舊的 45 分啟動過、新的

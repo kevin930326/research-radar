@@ -883,7 +883,7 @@
 - **Batch 規劃（`plan_llm_batches`）**：每週更新發佈後跑的工作，找出要做 AI 的論文、排成一個個批次，但不送出（ADR-0041）。
 - **Batch 送出（`submit_llm_batch`）**：把一個排好的批次送給 Anthropic 的工作；不重試，送出結果不確定就停下來等人確認（ADR-0041）。
 - **啟動時檢查 AI 設定（`check_ai_config`）**：worker 與 CLI 一開始就把 prompt 登記與 AI 設定檔全部檢查一遍，有錯就列出來、拒絕啟動（ADR-0041）。
-- **每週自動規劃開關（`weekly_planning_enabled`）**：`config/llm_batches.yaml` 裡決定每週更新後要不要自動排 AI 批次的開關；Story 2.11 Kevin 手動試跑過以前是關的（ADR-0041）。
+- **每週自動規劃開關（`weekly_planning_enabled`）**：`config/llm_batches.yaml` 裡決定每週更新後要不要自動排 AI 批次的開關；第一次全庫 AI 已手動完成，Kevin 於 2026-12-14 決定打開（ADR-0041）。
 - **授權條款（LICENSE）**：放在 repo 根目錄的聲明，告訴別人能不能使用、修改、散布這裡的程式；沒有的話別人依法不能用。
 - **MIT 授權**：最寬鬆常見的開源授權；別人可以自由使用、修改、商用，只要保留著作權與授權聲明。
 - **CC BY-SA**：和 CC BY 一樣要標註原作者，另外規定改作後要用同一種授權釋出。
