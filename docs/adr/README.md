@@ -83,7 +83,7 @@
 | [0078](0078-upload-receive-and-pdf-reader-subprocess.md) | 收檔：一份一個原始內容的 `PUT`、邊收邊檢查（大小、`%PDF-`、SHA-256）串流進暫存區；勾了聲明的寫紀錄時鎖住上傳者查配額，之後照固定順序搬到 `pdf/`、記 `stored_at`、刪暫存、排入；每一步當掉由 sweep 與辨認工作收拾。讀 PDF 開乾淨的子行程（無秘密環境、行程群組、記憶體與時間上限、輸出當使用者輸入驗證）；pypdf 7.3.1 | 已接受（Kevin 2026-12-10，PR #223、#225 合併；Story 6.2、6.3） | AD-4、AD-14、AD-18、AD-24、AD-26、AD-27 |
 | [0079](0079-bench-environment-and-guards.md) | 量測環境：另一個 Compose 專案 `radar-bench`（自己的資料庫、RustFS、volume，不讀 `.env`、api 只綁本機）；`RADAR_ENVIRONMENT=bench` 時 api 與 worker 啟動都檢查三道保護（資料庫名稱 `_bench` 結尾、資料庫裡沒有論文與非測試成員、沒有模型與向量服務的金鑰），量測腳本開始前呼叫同一套；`deploy/bench.sh`、`deploy/bench_measure.py` 只碰 `radar-bench` | 已接受（Kevin 2026-12-10，PR #225 合併；Story 6.3） | AD-18 |
 | [0080](0080-trend-v5-and-sitewide-tweaks.md) | 趨勢頁第五版與全站三項小改：全站不顯示快照編號（資料與 API 照舊）、可以點的篇數常駐細底線、「有摘要不到一半」改次要文字色（金色只留給選中與可以點）；趨勢頁整頁照第五版重訂（主題交集、各期刊平均、小圖照成長排、對照短橫線、已經結束的爆紅用最近一段），分兩輪做，不裝 d3 | 已接受（Kevin 2026-12-10） | AD-5、AD-19、AD-21、AD-31 |
-| [0081](0081-cube-speed-without-cache.md) | 計數方塊加快、不存結果：三種看分類的計數合併成一句查詢、有效分類只算一遍（`repo/stats.list_cube_label_counts`，用 `UNION ALL`＋`GROUP BY`、不用 JOIN，同一個交易關掉 JIT）；遷移 0030 把 `effective_classification` 改成整批算，每一列的值不變；回應內容逐位元不變、大小這一輪不處理；本機端點中位數降到約 1/4，沒達到 1/8 的目標 | 已接受（Kevin 2026-12-16） | AD-3、AD-5、AD-10、AD-19 |
+| [0081](0081-cube-speed-without-cache.md) | 計數方塊加快、不存結果：三種看分類的計數合併成一句查詢、有效分類只算一遍（`repo/stats.list_cube_label_counts`，用 `UNION ALL`＋`GROUP BY`、不用 JOIN，同一個交易關掉 JIT）；遷移 0030 把 `effective_classification` 改成整批算，每一列的值不變；回應內容逐位元不變、大小這一輪不處理；本機端點中位數降到約 1/4，沒達到 1/8 的目標 | 提議（「不存結果」「大小不處理」Kevin 2026-12-16 已決定） | AD-3、AD-5、AD-10、AD-19 |
 
 「提議」表示還沒經過 Kevin 確認；PR 合併後改成「已接受」。
 

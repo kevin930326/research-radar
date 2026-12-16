@@ -265,7 +265,8 @@ def list_cube_label_counts(
     （`GET /api/v1/cube` 用，ADR-0081）。定義與排序同上面各自的函式，逐列相同由
     `tests/integration/test_cube_label_counts.py` 守著。
 
-    先在這個交易裡關掉 JIT（PostgreSQL 先把查詢編譯成機器碼再跑）：這句查詢光編譯就比跑還久。"""
+    先在這個交易裡關掉 JIT（PostgreSQL 先把查詢編譯成機器碼再跑）：這句查詢編譯花的時間
+    比省下的多。"""
     condition = visible_papers(viewer, alias="c")
     connection.execute(text("SELECT set_config('jit', 'off', true)"))
     rows = connection.execute(

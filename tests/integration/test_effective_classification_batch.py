@@ -2,8 +2,8 @@
 
 - 對照值是 0014 那段 view 的原文（`PER_PAPER`，一篇一篇查），和新的 view 在同一份資料上比，每一欄都
   比、欄位的順序與型別也比。先比列出來的每一種情況，再用 Hypothesis 隨機產生資料比。
-- 單篇（`= :id`）與整批（`= ANY(…)`）的讀取，條件要推進 AI 值與人工修正兩邊（走索引，不會整張表
-  算一遍）。
+- 單篇（`= :id`）與幾篇（`= ANY(…)`）的讀取，條件要推進 AI 值與人工修正兩邊、走索引，不會整張表
+  算一遍：寫進 2,000 篇、更新統計資訊，用資料庫的預設設定看執行計畫。
 
 資料直接用 SQL 寫（含正常流程寫不進去的值：沒排序、有重複的修正）。全是測試自己編的。
 """
@@ -229,6 +229,12 @@ CASES: dict[str, Paper] = {
         (Fix(0, "topic", ("ai",)), Fix(1, "topic", ("iot",), 1), Fix(0, "topic", ("iot",), 2)),
     ),
     "修正成空的": Paper((Ai(("erp",), ("survey_sem",)),), (Fix(0, "method", ()),)),
+    "兩位都修正成空的": Paper(
+        (Ai(("erp",), ("survey_sem",)),), (Fix(0, "method", ()), Fix(1, "method", (), 1))
+    ),
+    "一位空的、一位不是": Paper(
+        (Ai(("erp",), ("survey_sem",)),), (Fix(0, "method", ("a_b",)), Fix(1, "method", (), 1))
+    ),
     "修正沒排序、有重複": Paper(
         (Ai(("erp",)),), (Fix(0, "topic", ("ea", "e_z", "ea", "e_commerce")),)
     ),
@@ -239,6 +245,7 @@ CASES: dict[str, Paper] = {
     "標籤的定序": Paper((Ai(("ea", "e_z", "e_commerce")),)),
     "不是 active": Paper((Ai(("erp",), status="candidate"), Ai(("ai",), status="superseded"))),
     "不是 zxx": Paper((Ai(("erp",), lang="en"), Ai(("ai",), lang="zh-Hant"))),
+    "active 的另外有一筆別的語言": Paper((Ai(("erp",), lang="en"), Ai(("ai",), ("a_b",)))),
     "換過一次分類": Paper((Ai(("erp",), ("a_b",), status="superseded"), Ai(("ai",)))),
     "什麼都沒有": Paper(),
 }
@@ -252,7 +259,10 @@ def test_every_case_is_the_same_row_by_row(database: TestDatabase) -> None:
         # 對照的原文真的涵蓋到這些情況（不是兩邊都空的）。
         found = {(row[0], row[1]): row for row in new}
         assert found[ids["修正成空的"], "method"][2:4] == ([], True)
+        assert found[ids["兩位都修正成空的"], "method"][2:6] == ([], True, 2, False)
+        assert found[ids["一位空的、一位不是"], "method"][2:6] == ([], True, 2, True)
         assert found[ids["某一欄沒有標籤"], "method"][2:4] == ([], False)
+        assert found[ids["active 的另外有一筆別的語言"], "topic"][2] == ["ai"]
         assert found[ids["修正沒排序、有重複"], "topic"][2] == ["e_commerce", "e_z", "ea"]
         assert found[ids["標籤的定序"], "topic"][2] == ["e_commerce", "e_z", "ea"]
         assert found[ids["同一位多筆，時間相同看 id"], "topic"][2:6] == (["iot"], True, 1, False)
@@ -308,11 +318,16 @@ _FIX = st.builds(
     Fix, st.integers(0, len(MEMBERS) - 1), st.just("method"), _TOPICS.map(tuple), st.integers(0, 2)
 )
 _PAPER = st.builds(
-    lambda active, others, fixes: Paper((*others, *active), tuple(fixes)),
-    # 一篇最多一筆 `active`＋`zxx`（資料庫的唯一索引）。
+    lambda active, elsewhere, others, fixes: Paper((*others, *elsewhere, *active), tuple(fixes)),
+    # 一篇每種語言最多一筆 `active`（資料庫的唯一索引）；view 只看 `zxx`。
     st.lists(_ai(st.just("active"), st.just("zxx")), max_size=1),
+    st.lists(_ai(st.just("active"), st.just("en")), max_size=1),
     st.lists(
-        _ai(st.sampled_from(("candidate", "superseded", "rejected")), st.just("zxx")), max_size=2
+        _ai(
+            st.sampled_from(("candidate", "superseded", "rejected")),
+            st.sampled_from(("zxx", "en")),
+        ),
+        max_size=2,
     ),
     st.lists(_FIX, max_size=6),
 )
@@ -334,22 +349,55 @@ def test_random_data_is_the_same_row_by_row(
     assert new == old
 
 
-@pytest.mark.parametrize("condition", ["e.paper_id = %s", "e.paper_id = ANY(ARRAY[%s::uuid])"])
+# 寫進 2,000 篇，每篇一筆 AI 分類、一筆人工修正。
+_MANY = (
+    "INSERT INTO paper (origin, title, in_scope, lab_visible)"
+    " SELECT 'expansion', 'Fake paper ' || n, false, true FROM generate_series(1, 2000) AS n",
+    "INSERT INTO derivation_run (paper_id, task, prompt_version, prompt_sha256, model,"
+    " input_sha256, input_kind, params, code_version, call_mode, status, finished_at)"
+    " SELECT id, 'classify', 1, repeat('a', 64), 'model', repeat(md5(id::text), 2), 'title', '{}',"
+    " 'test', 'batch', 'succeeded', now() FROM paper",
+    "INSERT INTO classification (paper_id, run_id, input_kind, input_sha256, lang, status)"
+    " SELECT paper_id, id, 'title', repeat('b', 64), 'zxx', 'active' FROM derivation_run",
+    "INSERT INTO classification_label (classification_id, field, key)"
+    " SELECT id, 'topic', 'erp' FROM classification",
+    "INSERT INTO judgment_event (kind, member_id, actor_role, target_type, target_id, field,"
+    " new_value) SELECT 'classification_fix', (SELECT id FROM member LIMIT 1), 'member', 'paper',"
+    " id, 'topic', '[\"ai\"]' FROM paper",
+    "ANALYZE paper, derivation_run, classification, classification_label, judgment_event",
+)
+
+
+def _nodes(plan: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    yield plan
+    for child in plan.get("Plans", ()):
+        yield from _nodes(child)
+
+
+@pytest.mark.parametrize(
+    ("condition", "count"),
+    [
+        ("e.paper_id = ANY(CAST(%s AS uuid[]))", 1),
+        ("e.paper_id = ANY(CAST(%s AS uuid[]))", 3),
+        ("e.field = 'topic' AND e.paper_id = ANY(CAST(%s AS uuid[]))", 3),
+        ("e.paper_id = %s", 1),
+    ],
+)
 def test_reading_some_papers_uses_the_indexes_on_both_sides(
-    database: TestDatabase, condition: str
+    database: TestDatabase, condition: str, count: int
 ) -> None:
-    """假資料太少時本來就會掃整張表，所以先關掉掃整張表：條件推不進去的話，索引上就不會有它。"""
     with psycopg.connect(database.admin_url) as connection:
-        ids = _write(connection, tuple(CASES.values()))
-        connection.execute("SET LOCAL enable_seqscan = off")
-        connection.execute("SET LOCAL enable_bitmapscan = off")
-        plan = "\n".join(
-            str(row[0])
-            for row in connection.execute(
-                f"EXPLAIN SELECT * FROM effective_classification AS e WHERE {condition}", (ids[0],)
-            )
-        )
+        _write(connection, ())
+        for statement in _MANY:
+            connection.execute(statement)
+        ids = [row[0] for row in connection.execute("SELECT id FROM paper ORDER BY id LIMIT 3")]
+        wanted = ids[:count] if "ANY" in condition else ids[0]
+        ((plan,),) = connection.execute(
+            f"EXPLAIN (FORMAT JSON) SELECT * FROM effective_classification AS e WHERE {condition}",
+            (wanted,),
+        ).fetchall()
         connection.rollback()
-    conditions = [line.strip() for line in plan.splitlines() if "Index Cond:" in line]
-    assert any("paper_id = " in line for line in conditions), plan
-    assert any("target_id = " in line for line in conditions), plan
+    nodes = list(_nodes(plan[0]["Plan"]))
+    for table in ("classification", "judgment_event"):
+        (scan,) = [node for node in nodes if node.get("Relation Name") == table]
+        assert str(ids[0]) in scan.get("Index Cond", scan.get("Recheck Cond", "")), scan

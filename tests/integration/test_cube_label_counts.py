@@ -12,16 +12,17 @@
 """
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, event
+from sqlalchemy import Engine, event, text
 
 from radar.domain.contracts import CubeDim, CubeResponse, SnapshotRef
 from radar.domain.cube import build_cube_rows
 from radar.domain.taxonomy import TaxonomyField
-from radar.domain.viewer import MemberViewer, SystemViewer, Viewer
+from radar.domain.viewer import MemberViewer, PublicViewer, SystemViewer, Viewer
 from radar.repo.db import Database
 from radar.repo.snapshots import find_latest_published_snapshot
 from radar.repo.stats import (
@@ -107,7 +108,7 @@ def test_the_three_counts_are_the_same_row_by_row(
         owner,
         hidden,
     )
-    viewers = (SYSTEM, MemberViewer(member_id=owner, is_admin=False), OTHERS)
+    viewers = (SYSTEM, MemberViewer(member_id=owner, is_admin=False), OTHERS, PublicViewer())
     for viewer in viewers:
         with database.read_only_snapshot_transaction() as connection:
             together = list_cube_label_counts(viewer, connection)
@@ -127,11 +128,14 @@ def test_the_three_counts_are_the_same_row_by_row(
         assert sum(cell.n for cell in topics) == 14
 
 
-def test_the_query_goes_through_the_visibility_condition(
-    database: Database, seeded: dict[str, uuid.UUID]
-) -> None:
-    """算數的論文現在一定全實驗室看得到（檔頭），漏接可見範圍也數得一樣；直接看送出去的查詢有沒有
-    接上（AD-3），資料庫的規定哪天改了才不會漏。"""
+@dataclass
+class _Sent:
+    result: Any
+    statements: list[str]
+
+
+def _statements(call: Callable[[], Any]) -> _Sent:
+    """執行 `call`，連同它送給資料庫的每一句。"""
     sent: list[str] = []
 
     def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
@@ -139,13 +143,42 @@ def test_the_query_goes_through_the_visibility_condition(
 
     event.listen(Engine, "after_cursor_execute", record)
     try:
-        with database.read_only_snapshot_transaction() as connection:
-            list_cube_label_counts(OTHERS, connection)
+        return _Sent(call(), sent)
     finally:
         event.remove(Engine, "after_cursor_execute", record)
-    counted = [statement for statement in sent if "counted_paper" in statement]
+
+
+def _pairs(response: CubeResponse) -> int:
+    """MISQ 2023 同時有 `ea` 與 `erp` 的篇數。"""
+    return sum(
+        row.n
+        for row in response.rows
+        if (row.journal, row.year, row.dim, row.key_a, row.key_b)
+        == ("misq", 2023, CubeDim.TOPIC_PAIR, "ea", "erp")
+    )
+
+
+def test_the_query_goes_through_the_visibility_condition(
+    database: Database, seeded: dict[str, uuid.UUID]
+) -> None:
+    """算數的論文現在一定全實驗室看得到（檔頭），漏接可見範圍也數得一樣；直接看送出去的查詢有沒有
+    接上（AD-3），資料庫的規定哪天改了才不會漏。"""
+    with database.read_only_snapshot_transaction() as connection:
+        sent = _statements(lambda: list_cube_label_counts(OTHERS, connection))
+    counted = [statement for statement in sent.statements if "counted_paper" in statement]
     assert len(counted) == 1
     assert f"FROM counted_paper AS c WHERE {visible_papers(OTHERS, alias='c')}" in counted[0]
+
+
+def test_jit_is_off_only_in_that_transaction(db: TestDatabase) -> None:
+    """連線會放回連線池給別的查詢用：關掉 JIT 不能跟著留下來。"""
+    one = Database(db.app_url, connect_timeout=5, pool_size=1)
+    with one.read_only_snapshot_transaction() as connection:
+        before = connection.execute(text("SHOW jit")).scalar_one()
+        list_cube_label_counts(SYSTEM, connection)
+        assert connection.execute(text("SHOW jit")).scalar_one() == "off"
+    with one.read_only_snapshot_transaction() as connection:
+        assert connection.execute(text("SHOW jit")).scalar_one() == before == "on"
 
 
 def test_nothing_published_yet(database: Database) -> None:
@@ -202,14 +235,26 @@ def test_a_snapshot_published_while_reading_is_not_half_seen(
         )
 
     between_reads.append(publish)
-    during = get_cube(OTHERS, database, journals=setup.journals, params=setup.params)
+    sent = _statements(
+        lambda: get_cube(OTHERS, database, journals=setup.journals, params=setup.params)
+    )
+    during = sent.result
     assert between_reads == []
     assert during == before
+    # 先讀快照編號，再讀計數。
+    reads = [
+        "counted_paper" in statement
+        for statement in sent.statements
+        if "FROM snapshot" in statement or "counted_paper" in statement
+    ]
+    assert reads == [False, True, True]
 
     after = get_cube(OTHERS, database, journals=setup.journals, params=setup.params)
     assert after.snapshot is not None
     assert after.snapshot.number == 3
-    assert after == _separately(OTHERS, database) != before
+    assert after == _separately(OTHERS, database)
+    # 新發佈的那一篇（兩個主題）真的讓計數變了，不是只有快照編號變。
+    assert _pairs(after) == _pairs(before) + 1
 
 
 def test_a_correction_is_counted_the_next_time(
