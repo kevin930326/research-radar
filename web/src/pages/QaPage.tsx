@@ -193,23 +193,38 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
   }, []);
 
   const { refetch: refetchHistory, fetchNextPage } = history;
-  /** 清單正在讀的話先等它讀完：後來的讀取會取消前一次，「再載入」就會蓋掉剛問完的那次重讀（反過來也是）。 */
-  const historySettled = async () => {
-    if (queryClient.isFetching({ queryKey: qaHistoryQuery(memberId).queryKey, exact: true }) > 0) await refetchHistory({ cancelRefetch: false });
-  };
-  /** 從第一頁重讀（問完一題：後端在送 done 之前就存好了；打開「全部刪除」：筆數要是最新的）。 */
-  const rereadHistory = async () => {
-    await historySettled();
-    await refetchHistory();
-  };
+  /**
+   * 這一頁讀清單的動作排隊做，一次一個；切回視窗那種自動重讀正在路上的話也先等它。後來的讀取會取消前一次：
+   * 「再載入」會蓋掉剛問完的重讀，別的重讀會讓「全部刪除」以為筆數讀好了。
+   */
+  const reading = useRef<Promise<unknown>>(Promise.resolve());
+  const inTurn = useCallback(
+    <T,>(read: () => Promise<T>): Promise<T> => {
+      const turn = reading.current.then(async () => {
+        if (queryClient.isFetching({ queryKey: qaHistoryQuery(memberId).queryKey, exact: true }) > 0) await refetchHistory({ cancelRefetch: false });
+        return read();
+      });
+      reading.current = turn.catch(() => undefined);
+      return turn;
+    },
+    [queryClient, memberId, refetchHistory],
+  );
+  /** 從第一頁重讀（問完一題：後端在送 done 之前就存好了；打開「全部刪除」：筆數要是最新的）。讀到了回 true。 */
+  const rereadHistory = useCallback(
+    () =>
+      inTurn(async () => {
+        const { data, isSuccess } = await refetchHistory();
+        return isSuccess && data.pages.every((page) => page.kind === "found");
+      }),
+    [inTurn, refetchHistory],
+  );
   const [loadingMore, setLoadingMore] = useState(false);
   const loadMore = async () => {
     setLoadingMore(true);
-    await historySettled();
-    const { data } = await fetchNextPage();
-    setLoadingMore(false);
+    const { data } = await inTurn(() => fetchNextPage());
     // 每一頁的總數不一樣：別的分頁多了或刪了幾筆，前面幾頁是舊的，整份重讀。
-    if (new Set(data?.pages.map((page) => (page.kind === "found" ? page.page.total : null))).size > 1) await refetchHistory({ cancelRefetch: false });
+    if (new Set(data?.pages.map((page) => (page.kind === "found" ? page.page.total : null))).size > 1) await rereadHistory();
+    setLoadingMore(false);
   };
 
   const openRecord = (item: QaHistoryItem) => {
@@ -235,8 +250,8 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
   // 讀不到（別的分頁刪掉了）：清單也舊了，重讀。
   const recordGone = record.data?.kind === "notFound";
   useEffect(() => {
-    if (recordGone) void refetchHistory();
-  }, [recordGone, refetchHistory]);
+    if (recordGone) void rereadHistory();
+  }, [recordGone, rereadHistory]);
 
   /** 刪一筆（或全部：null）。刪好了回 true；沒刪成回 false，清單不動。 */
   const deletingNow = useRef(false);
@@ -485,7 +500,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
       items={records}
       total={historyTotal}
       failed={history.isError && !switching}
-      onRetry={() => void refetchHistory()}
+      onRetry={() => void rereadHistory()}
       currentId={viewing?.id ?? (run?.state.kind === "done" ? askedRecord : null)}
       onOpen={openRecord}
       hasMore={history.hasNextPage}

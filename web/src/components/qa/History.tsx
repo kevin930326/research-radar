@@ -39,8 +39,8 @@ export interface HistoryProps {
   /** 刪好了回 true（那一列由呼叫端從清單拿掉）。 */
   onDelete: (item: QaHistoryItem) => Promise<boolean>;
   onDeleteAll: () => Promise<boolean>;
-  /** 打開「全部刪除」的視窗：重讀一次，N 才是最新的；讀完（或沒讀成）才能按確定。 */
-  onAskDeleteAll: () => Promise<void>;
+  /** 打開「全部刪除」的視窗：重讀一次，N 才是最新的。讀到了回 true，才能按確定。 */
+  onAskDeleteAll: () => Promise<boolean>;
 }
 
 export function History(props: HistoryProps) {
@@ -62,9 +62,10 @@ export function History(props: HistoryProps) {
   // 「再載入」讀完、按鈕不在了：焦點移到新讀到的第一筆；一筆都沒有（別的分頁刪了）就是最後一筆。
   const moreFrom = useRef<{ at: number; loading: boolean } | null>(null);
   useEffect(() => {
-    if (allOpen.current && items?.length === 0) {
+    if (allOpen.current && (items === null || items.length === 0)) {
       allOpen.current = false;
-      rootRef.current?.focus();
+      // 換人確認中（null）視窗也不在了：只把記號清掉。
+      if (items !== null) rootRef.current?.focus();
     }
     const from = moreFrom.current;
     if (from === null) return;
@@ -245,7 +246,7 @@ function Record({ item, current, confirming, deleting, onOpen, onAsk, onCancel, 
 interface DeleteAllProps {
   total: number;
   deleting: boolean;
-  onAsk: () => Promise<void>;
+  onAsk: () => Promise<boolean>;
   onToggle: (open: boolean) => void;
   onDeleteAll: () => void;
 }
@@ -255,14 +256,25 @@ interface DeleteAllProps {
  * 打開時焦點在「取消」，不放在不能復原的那一個上。
  * 設計稿的模糊背景不做（DESIGN.md「不用毛玻璃」）；右上角沒有「×」，照設計稿用「取消」。
  * 刪除中、刪除沒成功：視窗留著；成功之後清單空了，整塊不在，焦點由 History 接手。
- * 筆數重讀完之前不能按「全部刪除」：不然可能照舊的數字按下去（後端刪的是當下的全部）。
+ * 筆數重讀到了才能按「全部刪除」：不然可能照舊的數字按下去（後端刪的是當下的全部）。沒讀到就不寫筆數，
+ * 寫全站共用的「沒有載入成功」與「重新整理」。
  */
 function DeleteAll({ total, deleting, onAsk, onToggle, onDeleteAll }: DeleteAllProps) {
   const { t } = useTranslation("qa");
   const [open, setOpen] = useState(false);
-  const [counting, setCounting] = useState(false);
-  const waiting = counting || deleting;
+  const { t: tc } = useTranslation("common");
+  const [count, setCount] = useState<"reading" | "read" | "failed">("reading");
+  const waiting = count === "reading" || deleting;
+  const blocked = count !== "read" || deleting;
   const cancelRef = useRef<HTMLButtonElement>(null);
+  // 關掉又打開：只認最後一次打開的那次重讀。
+  const asked = useRef(0);
+  const readCount = async () => {
+    const ticket = ++asked.current;
+    setCount("reading");
+    const read = await onAsk();
+    if (ticket === asked.current) setCount(read ? "read" : "failed");
+  };
   return (
     <div className="mt-[14px] border-t border-hairline pt-3">
       <Dialog.Root
@@ -270,10 +282,7 @@ function DeleteAll({ total, deleting, onAsk, onToggle, onDeleteAll }: DeleteAllP
         onOpenChange={(next) => {
           // 刪除送出之後不能關：關掉也不會停。
           if (deleting) return;
-          if (next) {
-            setCounting(true);
-            void onAsk().finally(() => setCounting(false));
-          }
+          if (next) void readCount();
           onToggle(next);
           setOpen(next);
         }}
@@ -289,17 +298,36 @@ function DeleteAll({ total, deleting, onAsk, onToggle, onDeleteAll }: DeleteAllP
             className="fixed top-[min(200px,25vh)] left-1/2 z-10 w-[420px] max-w-[calc(100%-40px)] -translate-x-1/2 border border-border bg-background px-[28px] pt-[28px] pb-6 split:top-[min(220px,25vh)]"
           >
             <Dialog.Title className="font-title-zh text-section-title-zh text-s22 leading-normal tracking-004 text-text-primary">{t("qa.history.allTitle")}</Dialog.Title>
-            <Dialog.Description className="mt-3 text-s15 leading-180 tracking-0 text-text-reading">{t("qa.history.allText", { count: formatCount(total) })}</Dialog.Description>
+            <Dialog.Description className="mt-3 text-s15 leading-180 tracking-0 text-text-reading">{count === "failed" ? tc("states.loadFailed.message") : t("qa.history.allText", { count: formatCount(total) })}</Dialog.Description>
+            {count === "failed" ? (
+              <button
+                type="button"
+                data-qa-delete-all-retry
+                onClick={() => {
+                  // 按鈕馬上不在了：焦點回到「取消」。
+                  cancelRef.current?.focus();
+                  void readCount();
+                }}
+                className={`${TEXT_BUTTON} mt-1 text-text-primary`}
+              >
+                <span className={TEXT_LABEL}>{tc("states.loadFailed.action")}</span>
+              </button>
+            ) : null}
             <div className="mt-6 flex flex-wrap gap-[10px]">
               <button
                 type="button"
                 data-qa-delete-all-confirm
-                aria-disabled={waiting || undefined}
+                aria-disabled={blocked || undefined}
                 aria-busy={waiting || undefined}
-                onClick={waiting ? undefined : onDeleteAll}
+                onClick={blocked ? undefined : onDeleteAll}
                 className="group -my-[2px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] aria-disabled:cursor-default"
               >
-                <span className="inline-flex h-[40px] items-center rounded-full border border-text-primary bg-text-primary px-6 text-button text-s14 tracking-008 text-on-button">{t("qa.history.deleteAll")}</span>
+                {/* 沒讀到筆數時和停用的「送出」同一個樣子；重讀與刪除只是一下子，不換樣子才不會閃。 */}
+                <span
+                  className={`inline-flex h-[40px] items-center rounded-full border px-6 text-button text-s14 tracking-008 ${count === "failed" ? "border-border bg-transparent text-text-tertiary" : "border-text-primary bg-text-primary text-on-button"}`}
+                >
+                  {t("qa.history.deleteAll")}
+                </span>
               </button>
               <Dialog.Close ref={cancelRef} data-qa-delete-all-cancel aria-disabled={deleting || undefined} className="group -my-[2px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] aria-disabled:cursor-default">
                 <span className="inline-flex h-[40px] items-center rounded-full border border-border px-[22px] text-button text-s14 tracking-006 text-text-primary transition-[border-color] duration-250 group-hover:border-text-primary">

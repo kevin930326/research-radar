@@ -145,6 +145,9 @@ test.describe("'take this sentence to the questions' under the search results", 
     await page.goto(`${member.baseURL}/qa?q=%20&scope=everything&tab=nothing`);
     await expect(input(page)).toHaveValue("");
     await expect(scopeButton(page, "tracked")).toHaveAttribute("aria-pressed", "true");
+    await page.goto(`${member.baseURL}/qa?q=Trust&scope=everything`);
+    await expect(input(page)).toHaveValue("Trust");
+    await expect(scopeButton(page, "tracked")).toHaveAttribute("aria-pressed", "true");
     await page.goto(`${member.baseURL}/qa?q=${"a".repeat(600)}&scope=lab`);
     await expect(input(page)).toHaveValue("a".repeat(500));
     await expect(scopeButton(page, "lab")).toHaveAttribute("aria-pressed", "true");

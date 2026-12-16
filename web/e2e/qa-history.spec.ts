@@ -64,6 +64,10 @@ async function ask(page: Page, words: string): Promise<void> {
 const comeBack = (page: Page) => page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
 const firstIds = (state: ApiMockState, count: number) => recordsOf(state.qa, ME).slice(0, count).map((record) => record.id);
 
+test.beforeEach(({ apiMock: state }) => {
+  state.qa.records[ME] = qaRecords("few");
+});
+
 // --- 清單 ---------------------------------------------------------------------------------------------
 test("the newest 20 first; 'load more' adds the next 20 until all 47 are shown, each once", async ({ page, apiMock: state }) => {
   state.qa.records[ME] = qaRecords("many");
@@ -134,6 +138,18 @@ test("'load more' finds nothing more (deleted elsewhere): the button goes, the f
   await expect(openButton(page, 19)).toBeFocused();
 });
 
+test("the records on the screen were deleted elsewhere: 'load more' ends with what is left, the focus goes on", async ({ page, apiMock: state }) => {
+  state.qa.records[ME] = qaRecords("many");
+  await open(page);
+  await expect(rows(page)).toHaveCount(20);
+  recordsOf(state.qa, ME).splice(0, 20);
+  await more(page).click();
+  await expect(rows(page)).toHaveCount(27);
+  expect(await ids(page)).toEqual(firstIds(state, 27));
+  await expect(more(page)).toHaveCount(0);
+  await expect(openButton(page, 20)).toBeFocused();
+});
+
 test("no records: says so, and still says who can see them, with the way to the notice", async ({ page, apiMock: state }) => {
   state.qa.records[ME] = [];
   await open(page);
@@ -195,6 +211,8 @@ test.describe("opening a record shows the answer of that time", () => {
       // 沒有摘要的那幾篇：回答與找不到照樣顯示，計數題與研究問題不顯示。
       const listed = route === "answer" || route === "not_found" ? Math.min(5, few[index]!.no_abstract.length) : 0;
       await expect(page.locator("[data-qa-no-abstract-paper]")).toHaveCount(listed);
+      // 報讀器知道讀好了。
+      await expect(page.locator("[data-qa-announce]")).not.toBeEmpty();
       // 只是看，沒有再問一次。
       expect(asked(state)).toBe(0);
     });
@@ -430,6 +448,8 @@ test("used up this month: 'organize' from a record looks for papers instead of a
 test.describe("deleting one record", () => {
   test("asks again in place; 'cancel' changes nothing; 'delete' takes that one away", async ({ page, apiMock: state }) => {
     await open(page);
+    // 同一句話問過兩次也分得出來：說明帶日期。
+    await expect(deleteButton(page, 2)).toHaveAccessibleDescription(`${few[2]!.question} 2026-11-09`);
     await deleteButton(page, 2).click();
     const confirming = row(page, 2).locator("[data-qa-record-confirming]");
     await expect(confirming).toContainText(text("qa:qa.history.irreversible"));
@@ -515,10 +535,17 @@ test.describe("deleting one record", () => {
     await openButton(page, 2).click();
     await deleteButton(page, 2).click();
     const refused = page.waitForResponse((response) => response.request().method() === "DELETE");
+    // 卡住重讀：那一列要一直都在，不是拿掉之後又讀回來。
+    const [hold, letGo] = gate();
+    state.qa.historyGate = hold;
+    const before = lists(state);
     await confirmButton(page).click();
     expect((await refused).status()).toBe(500);
     await expect(confirmButton(page)).not.toHaveAttribute("aria-busy");
-    await expect(rows(page)).toHaveCount(5);
+    expect(await ids(page)).toEqual(few.map((record) => record.id));
+    expect(lists(state)).toBe(before);
+    state.qa.historyGate = null;
+    letGo();
     await expect(question(page)).toHaveText(few[2]!.question);
     state.qa.deleteResult = "ok";
     await confirmButton(page).click();
@@ -572,6 +599,9 @@ test.describe("deleting one record", () => {
     letGo();
     // 等舊的那一次真的回來了才看。
     await (await (await old).response())!.finished();
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(await ids(page)).toHaveLength(4);
+    expect(await ids(page)).not.toContain(few[1]!.id);
     await comeBack(page);
     await expect(rows(page)).toHaveCount(4);
     expect(await ids(page)).not.toContain(few[1]!.id);
@@ -611,31 +641,41 @@ test.describe("deleting one record", () => {
     expect(await ids(page)).not.toContain(few[1]!.id);
   });
 
-  test("someone else signed in before it comes back: their records and page are not touched", async ({ page, apiMock: state }) => {
-    const other = MEMBERS[1]!;
-    state.qa.records[other.member_id] = qaRecords("many").slice(0, 3);
-    await open(page);
-    await openButton(page, 1).click();
-    await expect(page.locator("[data-qa-answer]")).toBeVisible();
-    const [hold, letGo] = gate();
-    state.qa.deleteGate = hold;
-    await deleteButton(page, 1).click();
-    const gone = page.waitForResponse((response) => response.request().method() === "DELETE");
-    await confirmButton(page).click();
-    await expect(confirmButton(page)).toHaveAttribute("aria-busy", "true");
-    state.member = other;
-    await comeBack(page);
-    await expect(rows(page)).toHaveCount(3);
-    await openButton(page, 2).click();
-    await expect(question(page)).toHaveText(many[2]!.question);
-    letGo();
-    await (await gone).finished();
-    await comeBack(page);
-    await expect(rows(page)).toHaveCount(3);
-    await expect(question(page)).toHaveText(many[2]!.question);
-    expect(recordsOf(state.qa, other.member_id)).toHaveLength(3);
-    expect(deletes(state)).toHaveLength(1);
-  });
+  for (const [label, start] of [
+    ["one", async (page: Page) => { await deleteButton(page, 1).click(); await confirmButton(page).click(); }],
+    ["all", async (page: Page) => { await deleteAll(page).click(); await page.locator("[data-qa-delete-all-confirm]:not([aria-disabled])").click(); }],
+  ] as const) {
+    test(`someone else signed in before 'delete ${label}' comes back: their records and page are not touched`, async ({ page, apiMock: state }) => {
+      const other = MEMBERS[1]!;
+      // 其中一筆和上一位要刪的同一個 ID（真的不會有）：刪錯人的清單才看得出來。
+      const theirs = [...qaRecords("many").slice(0, 2), few[1]!];
+      state.qa.records[other.member_id] = [...theirs];
+      await open(page);
+      await openButton(page, 2).click();
+      await expect(run(page)).toHaveAttribute("data-qa-route", "not_found");
+      const [hold, letGo] = gate();
+      state.qa.deleteGate = hold;
+      const gone = page.waitForResponse((response) => response.request().method() === "DELETE");
+      await start(page);
+      await expect(page.locator("[data-qa-record-confirm][aria-busy], [data-qa-delete-all-confirm][aria-busy]")).toHaveCount(1);
+      state.member = other;
+      await comeBack(page);
+      await expect(rows(page)).toHaveCount(3);
+      await openButton(page, 1).click();
+      await expect(page.locator("[data-qa-answer]")).toBeVisible();
+      letGo();
+      const answered = await gone;
+      expect(answered.status()).toBe(200);
+      await answered.finished();
+      // 等頁面處理完那個回應（下一次畫面），還沒重讀就看。
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      expect(await ids(page)).toEqual(theirs.map((record) => record.id));
+      await expect(question(page)).toHaveText(theirs[1]!.question);
+      await comeBack(page);
+      await expect(rows(page)).toHaveCount(3);
+      expect(deletes(state)).toHaveLength(1);
+    });
+  }
 });
 
 // --- 全部刪除 -----------------------------------------------------------------------------------------
@@ -702,15 +742,82 @@ test.describe("deleting everything", () => {
     expect(deletes(state)).toEqual([HISTORY_PATH]);
   });
 
-  test("the number cannot be read again: the window still works", async ({ page, apiMock: state }) => {
+  for (const [label, fail] of [
+    ["500", async (_page: Page, state: ApiMockState) => void (state.qa.historyResult = "failed")],
+    ["offline", async (page: Page) => {
+      await page.route(`**${HISTORY_PATH}`, (route) => route.abort("internetdisconnected"));
+      await page.context().setOffline(true);
+    }],
+  ] as const) {
+    test(`the number cannot be read (${label}): no number, nothing to confirm, and it can be read again`, async ({ page, apiMock: state }) => {
+      await open(page);
+      await expect(rows(page)).toHaveCount(5);
+      await fail(page, state);
+      await deleteAll(page).click();
+      await expect(dialog(page)).toContainText(text("common:states.loadFailed.message"));
+      await expect(dialog(page)).not.toContainText(text("qa:qa.history.allText", { count: 5 }));
+      await expect(confirmAll(page)).toHaveAttribute("aria-disabled", "true");
+      await confirmAll(page).click({ force: true });
+      expect(deletes(state)).toEqual([]);
+      // 這時候關掉再打開也一樣，不會因此能按。
+      await page.locator("[data-qa-delete-all-cancel]").click();
+      await deleteAll(page).click();
+      await expect(confirmAll(page)).toHaveAttribute("aria-disabled", "true");
+      if (label === "500") state.qa.historyResult = "ok";
+      else {
+        await page.unroute(`**${HISTORY_PATH}`);
+        await page.context().setOffline(false);
+      }
+      await page.locator("[data-qa-delete-all-retry]").click();
+      await expect(page.locator("[data-qa-delete-all-cancel]")).toBeFocused();
+      await expect(dialog(page)).toContainText(text("qa:qa.history.allText", { count: 5 }));
+      await confirmAll(page).click();
+      await expect(page.locator("[data-state='no-records']")).toBeVisible();
+    });
+  }
+
+  test("closed and opened again: waits for the second read, not the first", async ({ page, apiMock: state }) => {
     await open(page);
     await expect(rows(page)).toHaveCount(5);
-    state.qa.historyResult = "failed";
+    const [first, letFirst] = gate();
+    const [second, letSecond] = gate();
+    const before = lists(state);
+    state.qa.historyGate = first;
     await deleteAll(page).click();
+    await expect.poll(() => lists(state)).toBe(before + 1);
+    await page.locator("[data-qa-delete-all-cancel]").click();
+    await deleteAll(page).click();
+    recordsOf(state.qa, ME).pop();
+    state.qa.historyGate = second;
+    letFirst();
+    await expect.poll(() => lists(state)).toBe(before + 2);
+    await expect(confirmAll(page)).toHaveAttribute("aria-disabled", "true");
+    letSecond();
     await expect(confirmAll(page)).not.toHaveAttribute("aria-disabled");
-    await expect(dialog(page)).toContainText(text("qa:qa.history.allText", { count: 5 }));
-    await confirmAll(page).click();
-    await expect(page.locator("[data-state='no-records']")).toBeVisible();
+    await expect(dialog(page)).toContainText(text("qa:qa.history.allText", { count: 4 }));
+  });
+
+  test("another reread (a record gone in another tab) while the window reads: both are done, the last number counts", async ({ page, apiMock: state }) => {
+    await open(page);
+    await expect(rows(page)).toHaveCount(5);
+    const [record, letRecord] = gate();
+    const [list, letList] = gate();
+    const before = lists(state);
+    state.qa.recordGate = record;
+    recordsOf(state.qa, ME).splice(1, 1);
+    await openButton(page, 1).click();
+    state.qa.historyGate = list;
+    await deleteAll(page).click();
+    await expect.poll(() => lists(state)).toBe(before + 1);
+    const gone = page.waitForResponse((response) => response.url().includes(`${HISTORY_PATH}/`));
+    letRecord();
+    expect((await gone).status()).toBe(404);
+    await expect(confirmAll(page)).toHaveAttribute("aria-disabled", "true");
+    expect(lists(state)).toBe(before + 1);
+    letList();
+    await expect(confirmAll(page)).not.toHaveAttribute("aria-disabled");
+    await expect(dialog(page)).toContainText(text("qa:qa.history.allText", { count: 4 }));
+    await expect.poll(() => lists(state)).toBe(before + 2);
   });
 
   test("all gone already (deleted elsewhere) when the window opens: it closes, the focus is on 'no records yet'", async ({ page, apiMock: state }) => {
@@ -871,6 +978,7 @@ test.describe("signed out or someone else", () => {
 test.describe("phone: two tabs", () => {
   test("'records' shows the number and the list without the box; opening one goes back to 'ask'", async ({ page }) => {
     await open(page, PHONE);
+    await expect(page.getByRole("group", { name: text("qa:qa.page.title"), exact: true }).locator("[data-qa-tab]")).toHaveCount(2);
     await expect(tab(page, "ask")).toHaveAttribute("aria-pressed", "true");
     await expect(tab(page, "history")).toHaveText(`${text("qa:qa.history.tab")}5`);
     await expect(panel(page)).toHaveCount(0);
@@ -959,6 +1067,7 @@ test.describe("every state: 44×44 and axe", () => {
     ["many records", async (page) => expect(more(page)).toBeVisible()],
     ["confirming one", async (page) => deleteButton(page, 1).click()],
     ["the delete-all window", async (page) => { await deleteAll(page).click(); await expect(dialog(page)).toBeVisible(); }],
+    ["the delete-all window, number not read", async (page, state) => { state.qa.historyResult = "failed"; await deleteAll(page).click(); await expect(page.locator("[data-qa-delete-all-retry]")).toBeVisible(); }],
     ["no records", async (page, state) => { state.qa.records[ME] = []; await page.reload(); await expect(page.locator("[data-state='no-records']")).toBeVisible(); }],
     ["not read", async (page, state) => { state.qa.historyResult = "failed"; await page.reload(); await expect(page.locator("[data-state='history-error']")).toBeVisible(); }],
   ];
@@ -971,7 +1080,7 @@ test.describe("every state: 44×44 and axe", () => {
         await expect(rows(page)).toHaveCount(20);
         await prepare(page, state);
         await page.evaluate(() => document.fonts.ready);
-        const scope = label === "the delete-all window" ? dialog(page) : page.locator("main");
+        const scope = label.startsWith("the delete-all window") ? dialog(page) : page.locator("main");
         const small = await scope.evaluate((root) =>
           [...root.querySelectorAll<HTMLElement>("a[href], button, textarea")]
             .map((element) => ({ element, rect: element.getBoundingClientRect() }))

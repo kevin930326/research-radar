@@ -37,7 +37,7 @@ export interface QaMockState {
   askGate: Promise<void> | null;
   /** 這幾篇（論文 ID）讀不到：404。 */
   missingPapers: string[];
-  /** 問答紀錄（member_id → 新到舊）；沒列到的成員是預設的 5 筆（qaRecords("few")）。 */
+  /** 問答紀錄（member_id → 新到舊）；沒列到的成員預設只有 1 筆：links.spec.ts 會逐一按每個按鈕，列太多會超過時間。 */
   records: Record<string, QaHistoryEntry[]>;
   /** 讀清單、讀一筆、刪除各自的結果。 */
   historyResult: QaReadResult;
@@ -79,7 +79,7 @@ function recordOf(id: string, question: string, scope: string, createdAt: string
 
 /** 這一位的紀錄（第一次問到時放進 state，之後的新增與刪除都改它）。 */
 export function recordsOf(state: QaMockState, memberId: string): QaHistoryEntry[] {
-  return (state.records[memberId] ??= qaRecords("few"));
+  return (state.records[memberId] ??= qaRecords("few").slice(0, 1));
 }
 
 export function createQaState(): QaMockState {

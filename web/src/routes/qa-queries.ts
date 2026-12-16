@@ -39,6 +39,9 @@ export const qaHistoryQuery = (memberId: string) =>
     retry: false,
     staleTime: 0,
     refetchOnWindowFocus: true,
+    // 離線時馬上當成沒讀到，不停在等連線（「全部刪除」的視窗才不會一直等）；恢復連線會重讀。
+    networkMode: "always",
+    refetchOnReconnect: true,
   });
 
 /** 一筆紀錄當時的回答。 */
