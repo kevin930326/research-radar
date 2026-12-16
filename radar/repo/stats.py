@@ -12,6 +12,9 @@
   `list_cube_topic_pair_counts`、`list_cube_pending_counts`，「論文有這個主題」一樣用
   `CLASSIFICATION_KEYS`。每個（期刊, 年份）守住：`total` ＝ 至少有一個主題 key 的篇數 ＋
   `pending_classification`。
+- 成員版的端點用 `list_cube_label_counts`：上面三種一句查詢一起算、有效分類只算一遍（ADR-0081）。
+  每一種和各自的函式逐列相同；定義要改時兩邊一起改，
+  `tests/integration/test_cube_label_counts.py` 守著。
 - 示範站（`cube.json`）的主題類四種列只算分類標籤公開的論文（`labels_allowed`：沒有目前的摘要，或
   目前的摘要來源在 `domain/demo_export.DEMO_LABEL_ABSTRACT_SOURCES`；只有這一份清單）：
   `list_demo_cube_key_counts`、`list_demo_cube_topic_pair_counts`、`list_demo_cube_pending_counts`。
@@ -207,6 +210,97 @@ def list_cube_pending_counts(viewer: Viewer, connection: Connection) -> list[Cou
         _pending_params(labels_public_only=False),
     ).all()
     return _pending_cells(rows)
+
+
+def _label_counts_sql(visible: str) -> str:
+    """三種計數的查詢；`visible` 是呼叫的一方用 `visible_papers(viewer, alias="c")` 組好的條件。
+
+    有效分類只展開一次：先湊成一篇一列（`paper_classification`：全部主題、全部方法），存起來，三種計數
+    都從它數。論文與分類用 `UNION ALL` 疊起來再依論文分組，不用 JOIN：大量寫入後統計資訊還沒更新時，
+    規劃器會把 JOIN（含 `NOT EXISTS`）選成巢狀迴圈，拖到超過 `statement_timeout`（ADR-0074、0081）。
+    """
+    return (
+        "WITH paper_classification AS MATERIALIZED ("
+        "SELECT part.id, max(part.journal_issn_l) AS journal_issn_l,"
+        " max(part.publication_year) AS publication_year,"
+        " array_agg(part.key) FILTER (WHERE part.field = :topic) AS topics,"
+        " array_agg(part.key) FILTER (WHERE part.field = :method) AS methods"
+        " FROM ("
+        "SELECT c.id, c.journal_issn_l, c.publication_year, NULL AS field, NULL AS key,"
+        " TRUE AS counted"
+        f" FROM counted_paper AS c WHERE {visible}"
+        " UNION ALL"
+        " SELECT classification_key.paper_id, NULL, NULL, classification_key.field,"
+        " classification_key.key, FALSE"
+        f" FROM ({CLASSIFICATION_KEYS}) AS classification_key"
+        # 只有分類、不是看得到的算數論文的那幾篇不要。
+        ") AS part GROUP BY part.id HAVING bool_or(part.counted))"
+        " SELECT :topic AS dim, p.journal_issn_l, p.publication_year, topic.key AS key_a,"
+        " NULL AS key_b, count(*) AS n"
+        " FROM paper_classification AS p CROSS JOIN LATERAL unnest(p.topics) AS topic(key)"
+        " GROUP BY 2, 3, 4"
+        " UNION ALL"
+        " SELECT :method, p.journal_issn_l, p.publication_year, method.key, NULL, count(*)"
+        " FROM paper_classification AS p CROSS JOIN LATERAL unnest(p.methods) AS method(key)"
+        " GROUP BY 2, 3, 4"
+        " UNION ALL"
+        " SELECT :topic_pair, p.journal_issn_l, p.publication_year, topic_a.key, topic_b.key,"
+        " count(*)"
+        " FROM paper_classification AS p CROSS JOIN LATERAL unnest(p.topics) AS topic_a(key)"
+        " CROSS JOIN LATERAL unnest(p.topics) AS topic_b(key)"
+        ' WHERE topic_a.key COLLATE "C" < topic_b.key COLLATE "C"'
+        " AND topic_a.key <> :unclassified AND topic_b.key <> :unclassified"
+        " GROUP BY 2, 3, 4, 5"
+        " UNION ALL"
+        " SELECT :pending, p.journal_issn_l, p.publication_year, NULL, NULL, count(*)"
+        " FROM paper_classification AS p WHERE p.topics IS NULL"
+        " GROUP BY 2, 3"
+    )
+
+
+def list_cube_label_counts(
+    viewer: Viewer, connection: Connection
+) -> tuple[list[CountedKeyCell], list[CountedPairCell], list[CountedPendingCell]]:
+    """`viewer` 看得到的算數論文的主題與方法、主題組合、還沒分類三種計數，一句查詢、有效分類只算一遍
+    （`GET /api/v1/cube` 用，ADR-0081）。定義與排序同上面各自的函式，逐列相同由
+    `tests/integration/test_cube_label_counts.py` 守著。
+
+    先在這個交易裡關掉 JIT（PostgreSQL 先把查詢編譯成機器碼再跑）：這句查詢光編譯就比跑還久。"""
+    condition = visible_papers(viewer, alias="c")
+    connection.execute(text("SELECT set_config('jit', 'off', true)"))
+    rows = connection.execute(
+        text(_label_counts_sql(condition)),
+        {
+            "topic": CubeDim.TOPIC.value,
+            "method": CubeDim.METHOD.value,
+            "topic_pair": CubeDim.TOPIC_PAIR.value,
+            "pending": CubeDim.PENDING_CLASSIFICATION.value,
+            "unclassified": UNCLASSIFIED,
+        },
+    ).all()
+    keys: list[tuple[str, int, bool, str, int]] = []
+    pairs: list[tuple[str, int, str, str, int]] = []
+    pending: list[tuple[str, int, int]] = []
+    for dim, issn_l, year, key_a, key_b, n in rows:
+        if dim == CubeDim.TOPIC_PAIR:
+            pairs.append((issn_l, year, key_a, key_b, n))
+        elif dim == CubeDim.PENDING_CLASSIFICATION:
+            pending.append((issn_l, year, n))
+        else:
+            keys.append((issn_l, year, dim == CubeDim.METHOD, key_a, n))
+    # 排序在這裡做（Python 的字串比較就是 "C" 定序；ISSN-L 是固定寫法，和資料庫的排序一樣）。
+    # `topic` 在 `method` 前：False 排在 True 前。
+    key_cells = [
+        CountedKeyCell(
+            journal_issn_l=issn_l,
+            year=year,
+            dim=CubeDim.METHOD if is_method else CubeDim.TOPIC,
+            key=key,
+            n=n,
+        )
+        for issn_l, year, is_method, key, n in sorted(keys)
+    ]
+    return key_cells, _pair_cells(sorted(pairs)), _pending_cells(sorted(pending))
 
 
 def list_demo_cube_key_counts(viewer: PublicViewer, connection: Connection) -> list[CountedKeyCell]:
