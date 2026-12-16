@@ -67,6 +67,8 @@ interface QaPageProps {
   address: QaAddress | null;
   /** 一進來就照網址打開那一筆（在這一頁上換了人時不要：那是上一位的）。 */
   openAddress: boolean;
+  /** 最近一次換到別步是按上一頁、下一頁（不是按連結）。 */
+  walkedBack: () => boolean;
   /** 把網址的 `entry` 改成這一筆（null 是拿掉）。`step`：照哪一步的網址決定的，已經換了就不寫。 */
   onEntry: (entry: string | null, step: number) => void;
 }
@@ -91,7 +93,7 @@ interface Asked {
   scope: QaScope;
 }
 
-export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, historyTab, onHistoryTab, carried, onCarried, address, openAddress, onEntry }: QaPageProps) {
+export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, historyTab, onHistoryTab, carried, onCarried, address, openAddress, walkedBack, onEntry }: QaPageProps) {
   const { t } = useTranslation("qa");
   const { t: ts } = useTranslation("search");
   const queryClient = useQueryClient();
@@ -113,8 +115,8 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
     openAddress && address !== null && address.entry !== null ? { id: address.entry, item: null, fromAddress: true } : null,
   );
   const [before, setBefore] = useState<ReadonlySet<string>>(new Set());
-  // 哪一題答完之後清單重讀過了；`after`：那一次沒讀到，要等這個時間之後讀到的。
-  const [reread, setReread] = useState<{ askedAt: string; after: number } | null>(null);
+  // 哪一題答完之後清單重讀過了；`stale`：那一次沒讀到時手上還是舊的那份第一頁，要等它換掉（讀到了是 null）。
+  const [reread, setReread] = useState<{ askedAt: string; stale: unknown } | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scopeRef = useRef<HTMLButtonElement>(null);
@@ -151,7 +153,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
   const askedRecord =
     answered === null ? null
     : known?.askedAt === answered.askedAt ? known.id
-    : reread?.askedAt !== answered.askedAt || history.dataUpdatedAt <= reread.after ? null
+    : reread?.askedAt !== answered.askedAt || pages[0] === reread.stale ? null
     : (listed.find((item) => item.question === answered.question && !before.has(item.id))?.id ?? null);
   if (answered !== null && askedRecord !== null && known?.askedAt !== answered.askedAt) setKnown({ askedAt: answered.askedAt, id: askedRecord });
   // 手上的回答就是那一筆的內容：先放進這一位的查詢快取，從論文頁回來馬上畫得出來（捲動位置才對），接著照樣重讀。
@@ -317,15 +319,12 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
   // 記著另一筆就換成那一筆；沒有記的話，走過的那幾步（上一頁、下一頁）是空白頁，新的一步（再按一次導覽列的「問答」）畫面照舊、補上編號。
   // 離開這一頁、確認是誰的時候都不寫。
   const seenStep = useRef(address?.step);
-  const lastStep = useRef(address?.step ?? 0);
   const matchAddress = useEffectEvent(() => {
     if (address === null || switching) return;
     const moved = address.step !== seenStep.current;
-    const walked = address.step <= lastStep.current;
     seenStep.current = address.step;
-    lastStep.current = Math.max(lastStep.current, address.step);
     if (moved && address.entry !== null && address.entry !== shownEntry) show({ id: address.entry, item: null, fromAddress: true });
-    else if (moved && walked && address.entry === null) show(null);
+    else if (moved && walkedBack() && address.entry === null) show(null);
     else onEntry(shownEntry, address.step);
   });
   // 也看 `viewing`：照網址換過去的那一筆早就知道不在了（404 在快取裡）時，`shownEntry` 前後都是 null，編號還是要拿掉。
@@ -485,7 +484,9 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
         }
         // 正在看紀錄時問完的：畫面不換，它在清單最上面。
         setRun(viewedNow.current === null ? { ...started, state: { kind: "done", answer, noAbstract } } : null);
-        void rereadHistory().then((read) => setReread({ askedAt: started.askedAt, after: read ? 0 : Date.now() }));
+        void rereadHistory().then((read) =>
+          setReread({ askedAt: started.askedAt, stale: read ? null : queryClient.getQueryData(qaHistoryQuery(memberId).queryKey)?.pages[0] }),
+        );
         if (remaining === null) void status.refetch();
         else void settleStatus({ remaining_questions: remaining }, controller.signal);
       }
@@ -520,11 +521,12 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
   });
   // 焦點在回答區裡，而回答區換成別筆（上一頁、下一頁）或不見了（重新整理後才知道那一筆不在了）：接到新的標題，沒有標題就到輸入框。
   const inAnswer = useRef<Element | null>(null);
+  const nothingRun = run === null;
   useEffect(() => {
     if (inAnswer.current === null || inAnswer.current.isConnected || document.activeElement !== document.body) return;
     inAnswer.current = null;
     (headingRef.current ?? inputRef.current)?.focus({ preventScroll: true });
-  }, [viewed]);
+  }, [viewed, nothingRun]);
   // 找論文帶過來的那句話在第一次畫的時候就放進輸入框了：從網址拿掉，重新整理或按上一頁不會再帶一次。
   const hasCarried = carried !== null;
   useEffect(() => {

@@ -70,6 +70,10 @@ async function expectBlank(page: Page): Promise<void> {
   await expect(current(page)).toHaveCount(0);
 }
 
+/** 等紀錄清單的下一次回應。 */
+const listRead = (page: Page, status: number) =>
+  page.waitForResponse((response) => new URL(response.url()).pathname === HISTORY_PATH && response.status() === status);
+
 /** 畫面處理完剛剛那件事（下一次畫面）。 */
 const painted = (page: Page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
@@ -202,14 +206,14 @@ test("the same question as before, sent while the list is still being read: the 
 test("'retry' after the stream broke off once it was already saved: the address gets the record of the second try", async ({ page, apiMock: state }) => {
   await open(page);
   await expect(rows(page)).toHaveCount(5);
-  // 第一次：後端存好了，串流沒有送完；清單還沒重讀到就按「重試」。
+  // 第一次：後端存好了，串流沒有送完；清單還沒重讀到就按「重試」。卡住的那一份清單裡已經有第一次的那一筆。
+  const records = recordsOf(state.qa, ME.member_id);
+  records.unshift({ ...records.find((record) => record.question === answers.count.question)!, id: NEW_ID });
   const [hold, letGo] = gate();
   state.qa.historyGate = hold;
   state.qa.ask = "unavailable";
   await ask(page, answers.count.question);
   await expect(page.locator("[data-qa-run='failed']")).toBeVisible();
-  const records = recordsOf(state.qa, ME.member_id);
-  records.unshift({ ...records.find((record) => record.question === answers.count.question)!, id: NEW_ID });
   state.qa.ask = "auto";
   await page.locator("[data-qa-retry]").click();
   await expect(run(page)).toHaveAttribute("data-qa-run", "done");
@@ -221,8 +225,30 @@ test("the list cannot be read after the answer: the address waits for the next t
   await open(page);
   await expect(rows(page)).toHaveCount(5);
   state.qa.historyResult = "failed";
+  const refused = listRead(page, 500);
   await ask(page, few[3]!.question);
   await expect(run(page)).toHaveAttribute("data-qa-run", "done");
+  await refused;
+  await painted(page);
+  await expect(page).toHaveURL(BLANK);
+  state.qa.historyResult = "ok";
+  await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+  await expect(page).toHaveURL(qaUrl(NEW_ID));
+});
+
+test("the same question as before, and the list cannot be read after the answer: the old record is not taken for the new one", async ({ page, apiMock: state }) => {
+  const [hold, letGo] = gate();
+  state.qa.historyGate = hold;
+  await open(page);
+  await expect.poll(() => state.requests.filter((request) => request.path === HISTORY_PATH).length).toBe(1);
+  // 送出時清單還沒讀到；先到的是送出之前的那一份（有舊的同一句），答完之後的那一次讀不到。
+  state.qa.historyResult = "failed";
+  await ask(page, few[3]!.question);
+  await expect(run(page)).toHaveAttribute("data-qa-run", "done");
+  const refused = listRead(page, 500);
+  letGo();
+  await refused;
+  await expect(rows(page)).toHaveCount(5);
   await painted(page);
   await expect(page).toHaveURL(BLANK);
   state.qa.historyResult = "ok";
@@ -281,7 +307,7 @@ test("'back' is on its way when the new record becomes known: the step it goes t
   await ask(page, answers.answer.question);
   await expect(run(page)).toHaveAttribute("data-qa-run", "done");
   await expect(page).toHaveURL(BLANK);
-  // 上一頁卡在「我是誰」：畫面還是新的回答，網址已經是上一步的；清單這時候才讀到。
+  // 上一頁卡在「我是誰」，清單這時候才讀到：網址已經是上一步的，不准寫上新的編號。
   const [holdMe, letMeGo] = gate();
   state.meGate = holdMe;
   await page.evaluate(() => window.history.back());
@@ -385,6 +411,54 @@ test("the nav link on the page itself: what is on the screen stays; 'back' shows
   await page.goForward();
   await expect(question(page)).toHaveText(few[3]!.question);
   await expect(page).toHaveURL(qaUrl(few[3]!.id));
+});
+
+test("'back', then the nav link again: a new step keeps what is on the screen", async ({ page }) => {
+  const navLink = page.locator("header").getByRole("link", { name: text("nav:nav.links.qa"), exact: true });
+  await open(page, `/qa?entry=${few[1]!.id}`);
+  await expect(question(page)).toHaveText(few[1]!.question);
+  const steps = () => page.evaluate(() => window.history.state.__TSR_index as number);
+  const first = await steps();
+  await navLink.click();
+  await expect.poll(steps).toBe(first + 1);
+  await expect(page).toHaveURL(qaUrl(few[1]!.id));
+  await page.goBack();
+  await expect.poll(steps).toBe(first);
+  // 這一步的步數和剛剛走過的一樣，可是是新按的連結。
+  await navLink.click();
+  await expect.poll(steps).toBe(first + 1);
+  await expect(page).toHaveURL(qaUrl(few[1]!.id));
+  await expect(question(page)).toHaveText(few[1]!.question);
+});
+
+test("reload, then 'forward' to a step with nothing on it: the blank page", async ({ page, apiMock: state }) => {
+  await open(page, `/qa?entry=${few[1]!.id}`);
+  await expect(question(page)).toHaveText(few[1]!.question);
+  await page.locator("header").getByRole("link", { name: text("nav:nav.links.qa"), exact: true }).click();
+  await expect(page).toHaveURL(qaUrl(few[1]!.id));
+  state.qa.ask = "unavailable";
+  await ask(page, answers.answer.question);
+  await expect(page.locator("[data-qa-run='failed']")).toBeVisible();
+  await expect(page).toHaveURL(BLANK);
+  await page.goBack();
+  await expect(page).toHaveURL(qaUrl(few[1]!.id));
+  await page.reload();
+  await expect(question(page)).toHaveText(few[1]!.question);
+  await page.goForward();
+  await expectBlank(page);
+});
+
+test("'back' to a blank step from the answer just given: the focus goes to the box instead of getting lost", async ({ page }) => {
+  await open(page);
+  await page.getByRole("button", { name: text("nav:nav.account.trigger"), exact: true }).click();
+  await page.getByRole("menuitem", { name: text("nav:nav.account.history"), exact: true }).click();
+  await expect(page).toHaveURL(`${BLANK}?tab=history`);
+  await ask(page, answers.answer.question);
+  await expect(page).toHaveURL(`${BLANK}?tab=history&entry=${NEW_ID}`);
+  await page.locator("[data-qa-answer] [data-qa-cite]").first().focus();
+  await page.evaluate(() => window.history.back());
+  await expectBlank(page);
+  await expect(input(page)).toBeFocused();
 });
 
 test("'forward' to a step where the question failed: the blank page, and that step stays clean", async ({ page, apiMock: state }) => {

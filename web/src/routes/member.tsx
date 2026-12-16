@@ -664,6 +664,15 @@ const qaRoute = createRoute({
     const paused = useMemberSwapPending(queryClient, member.member_id);
     const shownFor = `${member.member_id}-${swaps}`;
     const [arrivedAs] = useState(shownFor);
+    // 最近一次換到別步是按連結還是上一頁、下一頁：步數看不出來（退一步再按連結，步數一樣）。改網址（replace）不算換步。
+    const walked = useRef(false);
+    useEffect(
+      () =>
+        router.history.subscribe(({ action }) => {
+          if (action.type !== "REPLACE") walked.current = action.type !== "PUSH";
+        }),
+      [router],
+    );
     return (
       <QaPage
         key={shownFor}
@@ -679,6 +688,7 @@ const qaRoute = createRoute({
         address={address}
         // 在這一頁上換了人：網址上的是上一位的紀錄，不讀，頁面會把它拿掉。
         openAddress={shownFor === arrivedAs}
+        walkedBack={() => walked.current}
         onEntry={(entry, step) => {
           // 照最新的位置再看一次：已經是這個編號、或使用者剛按了別的連結或上一頁，就不寫（會把那一次換頁取消掉）。
           const now = qaAddress(router.latestLocation);
