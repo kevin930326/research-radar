@@ -173,7 +173,7 @@
 # epic-3r 那一筆：Story 3.19 收尾（smoke.sh 查 sweep 的修正、手冊照實際做法更正、ADR 與進度回寫；PR 211、212），不是新的 Story、沒有估計（estimate_h 寫 null）。
 #   2026-12-07 22:43 開工、23:51 收尾、2026-12-08 約 00:03（台北）兩個 PR 合併，約 1.3 小時。Kevin 2026-12-08 回報自己動手「大概 20 分鐘」，記成 0.3。
 # epic-5a 到 2026-12-16 換版的那十四筆：時數是 Kevin 2026-12-16 給的，前兩筆是幾輪合起來記的。
-#   elapsed_h 寫 null 表示那一輪沒有經過時間的紀錄。
+#   elapsed_h 寫 null 表示那一輪沒有經過時間的紀錄。estimate_h 都沒有填；裡面的 Story 在 epics.md 有各自的估計，要算倍率時另外加總。
 # 重估的倍率只用 kevin_h_low、kevin_h_high（見上面「怎麼重估」第 1 點），elapsed_h 只留著對照。
 # 這個區塊要留在 generated 上面，重跑 skill 才不會洗掉註解（2026-11-14 測過）。
 actual_hours:
@@ -216,10 +216,10 @@ actual_hours:
   - {round: "epic-5c＋5d＋5e＋6a＋6b＋9b＋chores-1210", stories: "5.3、5.6、6.1、6.2、6.3、9.2，加上每晚備份與排程錯開、CI 時間上限、Epic 4 收尾文件（PR 218～227；218、224、226、227 不是 Story）", estimate_h: null, elapsed_h: 37.5, kevin_h_low: 1, kevin_h_high: 1, rough: true}
   - {round: "home-fix-1210", stories: "系統首頁兩步版的排版修正、文件雜事（PR 228、229，不是 Story）", estimate_h: null, elapsed_h: null, kevin_h_low: 0.17, kevin_h_high: 0.17, rough: true}
   - {round: "back-link-1210", stories: "三頁加「返回」、手冊與 ADR 雜事（PR 230、231，不是 Story）", estimate_h: null, elapsed_h: 6, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
-  - {round: "epic-9c", stories: "統計模組補第五版畫面要用的五個函式、全站小改、文件同步（PR 232～234）", estimate_h: null, elapsed_h: 11, kevin_h_low: 1.5, kevin_h_high: 1.5, rough: true}
+  - {round: "epic-9c", stories: "統計模組補第五版畫面要用的五個函式、全站小改、文件同步（PR 232～234，不是 Story）", estimate_h: null, elapsed_h: 11, kevin_h_low: 1.5, kevin_h_high: 1.5, rough: true}
   - {round: "epic-9d", stories: "9.3、9.4、9.5（PR 235、236）", estimate_h: null, elapsed_h: 10.5, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
-  - {round: "epic-9e", stories: "主題交集兩項修正與 CI 前端測試拆成三個工作、9.6 的示範站趨勢頁（PR 237、238）", estimate_h: null, elapsed_h: 12, kevin_h_low: 1, kevin_h_high: 1, rough: true}
-  - {round: "epic-9f", stories: "9.6 的首頁第二步小趨勢圖、示範站品牌等三件雜事（PR 239、240）", estimate_h: null, elapsed_h: 2.5, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
+  - {round: "epic-9e", stories: "主題交集兩項修正與 CI 前端測試拆成三個工作、9.6 的示範站趨勢頁（PR 237、238；237 不是 Story）", estimate_h: null, elapsed_h: 12, kevin_h_low: 1, kevin_h_high: 1, rough: true}
+  - {round: "epic-9f", stories: "9.6 的首頁第二步小趨勢圖、示範站品牌等三件雜事（PR 239、240；240 不是 Story）", estimate_h: null, elapsed_h: 2.5, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
   - {round: "chores-1212", stories: "補強 CI 失敗檢查、穩定無障礙測試、補記 9.6（PR 241，不是 Story）", estimate_h: null, elapsed_h: 3, kevin_h_low: 0.33, kevin_h_high: 0.33, rough: true}
   - {round: "chores-1213", stories: "補強 CI 檢查、首頁測試說明、更新開發套件（PR 242，不是 Story）", estimate_h: null, elapsed_h: null, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
   - {round: "weekly-ai-on", stories: "打開每週自動送 AI（PR 243，不是 Story）", estimate_h: null, elapsed_h: null, kevin_h_low: 0.33, kevin_h_high: 0.33, rough: true}
