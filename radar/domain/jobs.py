@@ -102,7 +102,8 @@ SUBMIT_LLM_BATCH = JobSpec("submit_llm_batch", Queue.AI, lock="llm_batches")
 # Batch 結果（Story 2.11、ADR-0043）：cron 每 15 分鐘排入 `poll_batches`，查 `submitted`／`ended`
 # 的批次、匯入已結束的（和 `radar batches poll`／`wait` 共用 `poll_llm_batches`）。帶
 # `poll_batches` 這把鎖，同時只跑一個；兩個同時匯入也靠資料層擋（唯一索引、條件式更新）。
-# 沒有錯誤、也沒有 `needs_attention` 的批次才送 `poll-batches` 心跳。
+# 沒有錯誤、沒有 `needs_attention` 的批次、也沒有等接續的論文（AI 結果已付費、還沒寫進去）才送
+# `poll-batches` 心跳。
 POLL_BATCHES = JobSpec("poll_batches", Queue.AI, schedule="poll-batches", lock="poll_batches")
 
 # 示範站匯出（Story 3.7、AD-14、AD-20、ADR-0061）：`run_demo_export(demo_export_id)` 做一次匯出

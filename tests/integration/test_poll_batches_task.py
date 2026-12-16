@@ -1,11 +1,12 @@
 """worker 的 `poll_batches` 工作（Story 2.11、ADR-0043）對真的 PostgreSQL：沒有批次時不建
-provider、健康才送 `poll-batches` 心跳（有錯誤或有 `needs_attention` 不送）、匯入完關掉 provider、
-工作層不重試。
+provider、健康才送 `poll-batches` 心跳（有錯誤、有 `needs_attention` 或有論文等接續時不送，不再
+等接續就恢復送）、匯入完關掉 provider、工作層不重試。
 
 不跑 Procrastinate worker；provider 是假的（狀態與結果行不是真的錄的，形狀照官方文件）；環境變數只用
 測試值。
 """
 
+import dataclasses
 from collections.abc import Iterator
 from types import TracebackType
 from typing import Self
@@ -21,7 +22,7 @@ from radar.domain.llm import LlmBatchResult, LlmBatchStatus
 from radar.domain.llm_batches import BatchSubmissionStatus
 from radar.repo.db import Database
 from tests.batch_import_support import batch_items, poll, provider_with, submitted_batch, succeeded
-from tests.batch_support import BATCH_ID, batch_setup
+from tests.batch_support import BATCH_ID, batch_setup, insert_run
 from tests.database import TestDatabase, migrate
 from tests.integration.test_llm_batch_tasks import _parts, _task
 from tests.llm_support import execute
@@ -140,6 +141,39 @@ def test_poll_task_withholds_heartbeat_every_round_while_a_result_is_pending(
     _task(parts, POLL_BATCHES.name)()
 
     assert _heartbeats(parts) == []
+
+
+def test_poll_task_sends_heartbeat_again_once_the_pending_result_is_resolved(
+    db: TestDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = Database(db.app_url, connect_timeout=5, pool_size=2)
+    setup = batch_setup()
+    submission_id = submitted_batch(database, setup)
+    items = batch_items(database, submission_id)
+    provider = provider_with([succeeded(item) for item in items])
+
+    def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("寫表頭壞了")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(llm_gateway, "record_batch_llm_result", broken)
+        poll(database, provider, setup)
+    [pending] = poll(database, provider, setup).pending_paper_ids
+    parts, _ = _parts(db, monkeypatch, FakeJobQueue())
+    _task(parts, POLL_BATCHES.name)()
+    assert _heartbeats(parts) == []
+
+    # 同一篇同一個工作之後有了更新的 run：那一筆不再等接續。
+    [(task,)] = execute(
+        db, "SELECT task FROM derivation_run WHERE failure_reason = 'llm_result_pending'"
+    )
+    [left] = [item.key for item in items if item.key.task == task]
+    assert left.paper_id == pending
+    newer = dataclasses.replace(left, prompt_version=left.prompt_version + 1)
+    insert_run(db, newer, status="succeeded")
+    _task(parts, POLL_BATCHES.name)()
+
+    assert _heartbeats(parts) == [POLL_BATCHES.check]
 
 
 def test_poll_is_scheduled_on_the_ai_queue_and_never_retried(

@@ -247,8 +247,10 @@ def list_batch_pending_paper_ids(
 ) -> list[uuid.UUID]:
     """這幾批（`None`＝全部的批次）裡寫結果失敗、等互動接續的 run（`failed`／`llm_result_pending`：
     帳記了、輸出存著，表頭還沒寫）屬於哪些論文，不重複、依論文 id（`radar batches wait` 結束前印，
-    Story 2.11 審查後）。同一篇同一個工作之後已經有更新的平常流程 run（例如 prompt 升版後重跑過）
-    的不算：那筆的鍵已經不是現在的，接續不到，列出來只會讓 wait 一直以 1 結束（確認審查 D3）。
+    Story 2.11 審查後；`poll_llm_batches` 每輪結束也查一次全部的批次，有就記錯誤日誌、不送心跳，
+    ADR-0043）。同一篇同一個工作之後已經有更新的平常流程 run（例如 prompt 升版後重跑過）
+    的不算：那筆的鍵已經不是現在的，接續不到，列出來只會讓 wait 一直以 1 結束、
+    poll 一直不送心跳（確認審查 D3）。
 
     Raises:
         TypeError: `viewer` 不是 `SystemViewer`。

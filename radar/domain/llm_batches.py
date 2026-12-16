@@ -77,7 +77,8 @@ class LlmBatchConfig(BaseModel):
     """`config/llm_batches.yaml`。
 
     - `weekly_planning_enabled`：每週更新發佈後要不要自動規劃 Batch。全庫第一次 AI 要由 Kevin
-      先試 20 篇再手動跑（epics Story 2.11），結果匯入也在 2.11，所以先關著（ADR-0041）。
+      先試 20 篇再手動跑（epics Story 2.11），結果匯入也在 2.11，所以當時先關著（ADR-0041）；
+      手動跑完第一次後，2026-12-14 打開（ADR-0043）。
     - `max_requests_per_batch`：一個 `batch_submission` 最多幾個請求（1～`MAX_REQUESTS_PER_BATCH`，
       官方上限 100,000）。一批在一個交易裡建，每筆拿一把 advisory lock，所以不能太大（ADR-0041）。
     - `month_start_hold_hours`：台北時間每月 1 日 00:00 到這個鐘點以前，整次規劃延後（Anthropic
