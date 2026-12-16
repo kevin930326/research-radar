@@ -266,8 +266,9 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
     def poll_batches_job() -> None:
         # cron 每 15 分鐘排入（Story 2.11、ADR-0043）。查 submitted／ended 的批次、匯入已結束的；
         # provider 只在有要查的批次時才建（open_provider），沒有批次時缺金鑰也做得完。沒有錯誤、
-        # 也沒有 needs_attention 才送 poll-batches 心跳（不健康時 service 已記錯誤日誌）。不做工作層
-        # 的重試：供應商的暫時性錯誤 adapter 已重試過，下一次 cron 會接著做（匯入是冪等的）。
+        # 沒有 needs_attention，且全庫沒有待接續的論文，才送 poll-batches 心跳（不健康時 service
+        # 已記錯誤日誌）。不做工作層的重試：供應商的暫時性錯誤 adapter 已重試過，下一次 cron
+        # 會接著做（匯入是冪等的）。
         setup = load_batch_setup()
         with ExitStack() as stack:
             run_checked_scheduled_job(

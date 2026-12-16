@@ -267,6 +267,31 @@ def test_poll_exits_1_when_a_batch_needs_attention(
     assert submission_row(db, submission_id)[0] == "needs_attention"
 
 
+def test_poll_exits_1_and_prints_pending_paper_even_with_a_batch_filter(
+    db: TestDatabase, database: Database, env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup = batch_setup()
+    submission_id = submitted_batch(database, setup)
+    items = batch_items(database, submission_id)
+    provider = provider_with([succeeded(item) for item in items])
+
+    def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("寫表頭壞了")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(llm_gateway, "record_batch_llm_result", broken)
+        poll(database, provider, setup)
+    poll(database, provider, setup)
+    assert submission_row(db, submission_id)[0] == "imported"
+
+    result = _invoke(["batches", "poll", "--id", str(uuid.uuid4())])
+
+    assert result.exit_code == 1, result.output
+    assert "等接續的論文：1 篇" in result.output
+    assert "radar runs trial" in result.output
+    assert str(items[0].key.paper_id) in result.output
+
+
 # --- wait -------------------------------------------------------------------------------------
 
 

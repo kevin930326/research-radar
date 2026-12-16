@@ -4,11 +4,11 @@
 # 數字的來源（2026-11-15 讀 Anthropic 官方文件，docs/runs/epic-2b/api-reference.md 第一節）：
 # - 一批最多 100,000 個請求或 256 MB（先到者為準）。
 
-# 每週更新發佈後要不要自動規劃 Batch（true／false）。全庫第一次 AI 要由 Kevin 先試 20 篇、
-# 再手動跑（epics Story 2.11），Batch 的結果匯入也在 2.11 才做，所以先關著；2.11 之後再打開
-# （ADR-0041，提議）。2.11：先維持 false（保守做法），待 Kevin 決定；全庫第一次用
-# `radar batches create` 手動送（ADR-0043）。
-weekly_planning_enabled: false
+# 每週更新發佈後要不要自動規劃 Batch（true／false）。
+# 2026-12-14 Kevin 決定打開：第一次全庫 AI 已用 `radar batches create` 手動完成。
+# 已付費但未寫好的結果會持續示警（ADR-0043）。自動規劃仍受預算熔斷、月初窗口與
+# 改版重跑上限限制（ADR-0041、ADR-0044）。
+weekly_planning_enabled: true
 # 一個 batch_submission 最多幾個請求（1～1,000；官方上限 100,000）。一批在一個資料庫交易裡建，
 # 一個交易最多嘗試 2 × 這個數字筆、每筆拿一把 advisory lock（PostgreSQL 共用鎖表預設約 6,400 格），
 # 所以上限 1,000、預設取小：500 筆約一兩秒、請求量約 10 MB，一批出事的範圍也小（ADR-0041）。

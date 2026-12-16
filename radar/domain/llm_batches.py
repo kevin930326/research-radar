@@ -436,11 +436,13 @@ class LlmBatchPollResult:
     - `rows`：這次查的每個批次（`submitted`／`ended`）。
     - `needs_attention`：做完之後全庫 `needs_attention` 的批次數。
     - `ai_done`：這次進 `ai_done` 的 `weekly_run`。
+    - `pending_paper_ids`：全庫已記帳、結果寫入失敗、還等接續的論文 id。
     """
 
     rows: list[BatchPollRow] = field(default_factory=list)
     needs_attention: int = 0
     ai_done: list[uuid.UUID] = field(default_factory=list)
+    pending_paper_ids: list[uuid.UUID] = field(default_factory=list)
 
     @property
     def errors(self) -> int:
@@ -451,8 +453,8 @@ class LlmBatchPollResult:
 
     @property
     def healthy(self) -> bool:
-        """沒有錯誤、也沒有 `needs_attention`：worker 才送 `poll-batches` 心跳。"""
-        return self.errors == 0 and self.needs_attention == 0
+        """沒有錯誤、`needs_attention` 或待接續的論文，worker 才送心跳。"""
+        return self.errors == 0 and self.needs_attention == 0 and not self.pending_paper_ids
 
 
 _FINISHED: Final = frozenset({BatchSubmissionStatus.IMPORTED, BatchSubmissionStatus.FAILED})
@@ -493,7 +495,7 @@ def render_poll_row(row: BatchPollRow) -> str:
 
 
 def render_poll_summary(result: LlmBatchPollResult) -> list[str]:
-    """`radar batches poll` 最後的幾行：needs_attention 數、這次進 `ai_done` 的每週更新。"""
+    """`radar batches poll` 摘要：需人工確認的批次、待接續的論文、完成 AI 的每週更新。"""
     lines: list[str] = []
     if not result.rows:
         lines.append("沒有要查的批次（submitted／ended）")
@@ -502,6 +504,8 @@ def render_poll_summary(result: LlmBatchPollResult) -> list[str]:
         lines.append(
             "要人工確認：radar batches resolve <批次 id> --provider-batch-id <ID> 或 --fail"
         )
+    if result.pending_paper_ids:
+        lines.append(f"等接續的論文：{len(result.pending_paper_ids)} 篇")
     for weekly_run_id in result.ai_done:
         lines.append(f"每週更新 {weekly_run_id} → ai_done")
     return lines

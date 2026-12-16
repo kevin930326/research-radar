@@ -6,6 +6,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import ExitStack
+from dataclasses import replace
 from datetime import UTC, datetime
 from importlib.metadata import version as package_version
 from pathlib import Path
@@ -1076,8 +1077,9 @@ def batches_poll(
     """查一次 submitted／ended 的批次，匯入已結束的（和 worker 的 poll-batches 同一段程式）。
 
     每批印一行（批次 id、狀態、供應商狀態、這次匯入的各結果計數、逾期），最後印 needs_attention 數
-    與進 ai_done 的每週更新。設定錯、讀不到資料庫、有錯誤、有 needs_attention：退出碼 1。Ctrl-C：
-    退出碼 130（做完的項目已經寫好，再跑一次接著做）。
+    與進 ai_done 的每週更新。全庫有等接續的論文時也印篇數、論文 ID 和接續方式。
+    設定錯、讀不到資料庫、有錯誤、有 needs_attention 或有等接續的論文：退出碼 1。
+    Ctrl-C：退出碼 130（做完的項目已經寫好，再跑一次接著做）。
     """
     configure_logging()
     settings, setup = _load_batch_setup("查 Batch")
@@ -1106,6 +1108,8 @@ def batches_poll(
         typer.echo(render_poll_row(row))
     for line in render_poll_summary(result):
         typer.echo(line)
+    if result.pending_paper_ids:
+        _echo_pending(result.pending_paper_ids)
     if not result.healthy:
         raise typer.Exit(1)
 
@@ -1216,7 +1220,9 @@ def batches_wait(
     except Exception as exc:
         log.error("等 Batch 失敗", error_type=type(exc).__name__)
         _fail(f"等 Batch 失敗（{type(exc).__name__}）；細節見日誌", [])
-    for line in render_poll_summary(result):
+    # wait 只用下面查到的目標批次待接續名單，全庫名單留給 poll。
+    wait_result = replace(result, pending_paper_ids=[])
+    for line in render_poll_summary(wait_result):
         typer.echo(line)
     if attention:
         typer.echo(
@@ -1226,7 +1232,7 @@ def batches_wait(
         )
     if pending:
         _echo_pending(pending)
-    if attention or pending or not result.healthy:
+    if attention or pending or not wait_result.healthy:
         raise typer.Exit(1)
 
 

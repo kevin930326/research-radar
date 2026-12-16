@@ -39,10 +39,10 @@ deferred:
     location: >-
       radar/services/llm_batches.py poll_llm_batches／radar/entrypoints/worker/tasks.py poll_batches_job
     severity: low
-    status: 'open'
+    status: 'resolved'
     resolution: >-
-      開每週自動規劃（Kevin 決定 2.11-1）之前處理：例如 poll 結束時全庫有等接續的 run 就不送心跳，
-      或排程自動接續（走互動閘門的接續路徑，不再呼叫模型、不再記帳）。ADR-0043 取捨有寫。
+      2026-12-14 補：poll 結束時沿用既有查詢找全庫待接續的論文，發現就記篇數、每輪不送心跳；
+      radar batches poll 退出碼 1，印論文 ID 與接續指令。補上告警後打開每週自動規劃（ADR-0043 取捨）。
 ---
 
 <intent-contract>

@@ -125,9 +125,9 @@ def test_max_call_cost_rounds_up_and_validates() -> None:
 def test_repo_config_loads_with_documented_defaults() -> None:
     config = load_llm_batch_config({"RADAR_CONFIG_DIR": str(ROOT / "config")})
 
-    # 每週自動規劃在 Story 2.11 的手動試跑以前關著（ADR-0041 決定 11）。
+    # 2026-12-14 打開每週自動規劃（ADR-0041 決定 11）。
     assert config == LlmBatchConfig(
-        weekly_planning_enabled=False, max_requests_per_batch=500, month_start_hold_hours=8
+        weekly_planning_enabled=True, max_requests_per_batch=500, month_start_hold_hours=8
     )
 
 
