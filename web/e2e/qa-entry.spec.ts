@@ -511,6 +511,29 @@ test("phone: opens on 'ask' with the record; the other tab and back keep both th
   await expect(page.locator("[data-qa-answer]")).toBeVisible();
 });
 
+test("phone: switching the tab writes only its own part: the record is never missing in between", async ({ page }) => {
+  const entry = few[1]!;
+  await page.addInitScript(() => {
+    const written: string[] = [];
+    (window as unknown as { written: string[] }).written = written;
+    const replace = window.history.replaceState.bind(window.history);
+    window.history.replaceState = (state, unused, url) => {
+      written.push(String(url));
+      replace(state, unused, url);
+    };
+  });
+  await open(page, `/qa?entry=${entry.id}`, PHONE);
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+  await page.evaluate(() => void ((window as unknown as { written: string[] }).written.length = 0));
+  await tab(page, "history").click();
+  await expect(rows(page)).toHaveCount(5);
+  await tab(page, "ask").click();
+  await expect(page).toHaveURL(qaUrl(entry.id));
+  const written = await page.evaluate(() => (window as unknown as { written: string[] }).written);
+  expect(written.length).toBeGreaterThan(1);
+  expect(written.filter((url) => !url.includes(entry.id))).toEqual([]);
+});
+
 test("phone: opening another record from the list changes both parts of the address", async ({ page }) => {
   await open(page, `/qa?tab=history&entry=${few[1]!.id}`, PHONE);
   await openButton(page, few[3]!.id).click();
