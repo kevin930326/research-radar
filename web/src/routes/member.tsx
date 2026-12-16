@@ -614,15 +614,37 @@ const libraryRoute = createRoute({
   },
 });
 
+/**
+ * 問答頁的網址參數（Story 5.5）：`tab=history` 是手機的「紀錄」分頁（帳號選單與使用須知的「我的問答紀錄」）；`q`、`scope` 是
+ * 找論文「把這句話帶到問答」帶來的（scope 的字和找論文相同，所有追蹤期刊不寫），頁面收下之後就從網址拿掉。看不懂的丟掉。
+ */
+export interface QaSearch {
+  tab?: "history";
+  q?: string;
+  scope?: "lab" | "personal";
+}
+export function validateQaSearch(search: Record<string, unknown>): QaSearch {
+  const { tab, q, scope } = search;
+  // 看不懂的要明確寫成 undefined：只是不回傳的話，路由會把網址上原本的值接回來。
+  return {
+    tab: tab === "history" ? tab : undefined,
+    // 路由會把看起來像數字、true／false 的 q 先轉掉（同找論文）。
+    q: ["string", "number", "boolean"].includes(typeof q) && String(q).trim() !== "" ? String(q) : undefined,
+    scope: scope === "lab" || scope === "personal" ? scope : undefined,
+  };
+}
+
 const qaRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/qa",
+  validateSearch: validateQaSearch,
   component: function QaRoute() {
     const navigate = qaRoute.useNavigate();
     const queryClient = useQueryClient();
     const href = useLocation({ select: (location) => location.href });
     // 換了人（另一個分頁換人登入）：整頁重新掛上，上一位的問題與回答不留、還在讀的串流中止（同我的文獻庫）。
     const swaps = useMemberSwaps(queryClient);
+    const { tab, q, scope } = qaRoute.useSearch();
     const { member } = qaRoute.useRouteContext();
     const follow = useFollowMemberChange();
     const paused = useMemberSwapPending(queryClient, member.member_id);
@@ -632,6 +654,10 @@ const qaRoute = createRoute({
         memberId={member.member_id}
         paused={paused}
         onMemberChanged={follow}
+        historyTab={tab === "history"}
+        onHistoryTab={(history) => void navigate({ search: history ? { tab: "history" } : {}, replace: true, resetScroll: false })}
+        carried={q === undefined ? null : { question: q, scope: scope ?? "tracked" }}
+        onCarried={() => void navigate({ search: {}, replace: true, resetScroll: false })}
         onSignedOut={() =>
           void (async () => {
             await clearMemberQueries(queryClient);

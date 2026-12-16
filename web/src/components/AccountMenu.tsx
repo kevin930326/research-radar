@@ -8,7 +8,7 @@ import { PHONE_QUERY, useCloseAcrossBreakpoint } from "../hooks/use-close-across
 import { useLogOut } from "../hooks/use-log-out";
 
 // 帳號選單（畫面 18、State Patterns「18. 帳號選單」）：導覽列右上的「帳號」點開。
-// 依 AR-67 只有名稱、使用須知、登出（「我的問答紀錄」在 Epic 5 加上）。
+// 名稱、使用須知、我的問答紀錄（Story 5.5；連到問答頁，桌機看右欄、手機直接在「紀錄」分頁）、登出。
 // 行為用 Base UI Menu（ADR-0010）：Esc 關、焦點回到「帳號」、方向鍵移動、aria-expanded。
 // 樣子照設計稿 docs/ux/reference/screens/login-account.html 的 .amenu：寬 232、上下內距 6、
 // 深底＋1px 框（DESIGN.md 只有兩層：浮起來的東西靠底色加框區分）。
@@ -110,6 +110,9 @@ export function AccountMenu({ member, triggerRef, phoneFocusRef }: AccountMenuPr
               </Menu.GroupLabel>
               <Menu.LinkItem closeOnClick render={<Link to="/notice" />} className={ITEM_CLASS}>
                 {t("nav.account.notice")}
+              </Menu.LinkItem>
+              <Menu.LinkItem closeOnClick render={<Link to="/qa" search={{ tab: "history" }} />} className={ITEM_CLASS}>
+                {t("nav.account.history")}
               </Menu.LinkItem>
               {/* 選單（role=menu）裡只能放選項：設計稿在這裡用 role="alert"，axe 判為 aria-required-children
                   違規（ADR-0037 第 5 點）。所以這一行只給眼睛看（aria-hidden），報讀器從兩個地方知道：

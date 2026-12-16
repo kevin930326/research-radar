@@ -597,7 +597,7 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       if (state.meFails) return problem(route, 500, "internal_error");
       return state.member === null ? problem(route, 401, "not_authenticated") : json(route, state.member);
     }
-    if (path === "/api/v1/me/status" || path === "/api/v1/qa") {
+    if (path === "/api/v1/me/status" || path === "/api/v1/qa" || path === "/api/v1/qa/history" || path.startsWith("/api/v1/qa/history/")) {
       state.requests.push({ method, path, body });
       const asker = state.member;
       const expected = (await request.allHeaders())[EXPECTED_MEMBER_HEADER];

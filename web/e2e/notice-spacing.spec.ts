@@ -12,8 +12,8 @@ for (const width of [899, 768, 500, 1000, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     await page.goto(`${member.baseURL}/notice`);
     const sections = page.locator("main section");
-    await expect(sections).toHaveCount(2);
-    for (let index = 0; index < 2; index += 1) {
+    await expect(sections).toHaveCount(3);
+    for (let index = 0; index < 3; index += 1) {
       const heading = await sections.nth(index).locator("h2").boundingBox();
       const body = await sections.nth(index).locator(":scope > div").boundingBox();
       if (heading === null || body === null) {

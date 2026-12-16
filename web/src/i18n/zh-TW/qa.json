@@ -71,6 +71,21 @@
     "library": {
       "empty": "還沒有論文",
       "tracked": "改問所有追蹤期刊"
+    },
+    "history": {
+      "heading": "我的問答紀錄",
+      "ask": "提問",
+      "tab": "紀錄",
+      "empty": "還沒有紀錄",
+      "private": "只有你看得到",
+      "more": "再載入 {{count}} 筆",
+      "delete": "刪除",
+      "irreversible": "刪除後無法復原",
+      "confirm": "確定刪除",
+      "cancel": "取消",
+      "deleteAll": "全部刪除",
+      "allTitle": "刪除全部問答紀錄",
+      "allText": "{{count}} 筆紀錄會一起刪除，無法復原"
     }
   }
 }

@@ -42,7 +42,7 @@ test("member: offline shows a message and keeps the loaded content", async ({ pa
   await context.setOffline(true);
   await expect(offline).toBeVisible();
   await expect(page.locator("h1")).toHaveText(TEXT["notice:notice.page.title"]);
-  await expect(page.locator("main section")).toHaveCount(2);
+  await expect(page.locator("main section")).toHaveCount(3);
 
   await context.setOffline(false);
   await expect(offline).toHaveCount(0);

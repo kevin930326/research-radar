@@ -12,8 +12,8 @@ import { MenuNavLinks } from "./MenuNavLinks";
 import { NAV_LINKS } from "./nav-links";
 
 // 手機（899px 以下）的滿版選單（畫面 18、EXPERIENCE.md Responsive「導覽列」）：右上的「選單」按鈕打開，
-// 「關閉選單」或 Esc 關上。依 AR-67 放目的地已經做好的：導覽連結「找論文」（Story 3.14），以及帳號那幾項
-// （名稱、使用須知、登出）；「我的文獻庫」在 3.17 接上，趨勢、關係排行表、問答還不出現。
+// 「關閉選單」或 Esc 關上。依 AR-67 放目的地已經做好的：導覽連結（nav-links.ts），以及帳號那幾項
+// （名稱、使用須知、我的問答紀錄、登出）。
 // 行為用 Base UI Dialog（ADR-0010）：焦點留在選單裡、關上後回到「選單」按鈕。選單打開時頁面本身藏起來
 // （設計稿也是整頁換成選單，見 routes/member.tsx）。
 // 樣子照設計稿 docs/ux/reference/screens/login-account.html 的 .mmenu：上方和導覽列同一個外框，
@@ -114,6 +114,9 @@ export function MobileMenu({ member, open, onOpenChange, triggerRef, desktopFocu
               <div className="pb-[8px] text-nav text-text-secondary">{member.display_name}</div>
               <Link to="/notice" onClick={close} className={ITEM_CLASS}>
                 {t("nav.account.notice")}
+              </Link>
+              <Link to="/qa" search={{ tab: "history" }} onClick={close} className={ITEM_CLASS}>
+                {t("nav.account.history")}
               </Link>
               {logOut.isError ? (
                 <div id={errorId} aria-hidden="true" className="pt-[8px] pb-[2px] text-s13 leading-160 tracking-0 text-danger">

@@ -23,6 +23,7 @@ const LOGIN = TEXT["login:login.button.idle"];
 const EXPIRED = TEXT["errors:not_authenticated"];
 const ACCOUNT = TEXT["nav:nav.account.trigger"];
 const NOTICE = TEXT["nav:nav.account.notice"];
+const HISTORY = TEXT["nav:nav.account.history"];
 const LOGOUT = TEXT["nav:nav.account.logout"];
 const LOGGING_OUT = TEXT["nav:nav.account.loggingOut"];
 const LOGOUT_FAILED = TEXT["nav:nav.account.logoutFailed"];
@@ -91,11 +92,12 @@ test.describe("desktop nav bar", () => {
   test("has the brand, the built links and the account button", async ({ page }) => {
     await openNotice(page, DESKTOP);
     const header = page.locator("header");
-    // 品牌、找論文、我的文獻庫（Story 3.17）、趨勢（Story 9.3；AR-67：其他連結還沒做）。
-    await expect(header.getByRole("link")).toHaveCount(4);
+    // 品牌、找論文、我的文獻庫（Story 3.17）、趨勢（Story 9.3）、問答（Story 5.5；AR-67：關係排行表還沒做）。
+    await expect(header.getByRole("link")).toHaveCount(5);
     await expect(header.getByRole("link").first()).toHaveAttribute("href", "/");
     await expect(header.getByRole("link").nth(2)).toHaveAttribute("href", "/library");
     await expect(header.getByRole("link").nth(3)).toHaveAttribute("href", "/trend");
+    await expect(header.getByRole("link").nth(4)).toHaveAttribute("href", "/qa");
     await expect(header.getByRole("button", { name: ACCOUNT })).toBeVisible();
     await expect(header.getByRole("button", { name: MENU })).toBeHidden();
   });
@@ -109,7 +111,7 @@ test.describe("desktop nav bar", () => {
     const menu = page.getByRole("menu");
     await expect(menu).toBeVisible();
     await expect(menu.getByText(NAME, { exact: true })).toBeVisible();
-    await expect(menu.getByRole("menuitem")).toHaveText([NOTICE, LOGOUT]);
+    await expect(menu.getByRole("menuitem")).toHaveText([NOTICE, HISTORY, LOGOUT]);
   });
 
   test("keyboard: Enter opens, arrows move, Esc closes and focus returns", async ({ page }) => {
@@ -157,7 +159,7 @@ test.describe("desktop nav bar", () => {
     // 滑鼠：滑過哪一項，哪一項有底色。
     await trigger.click();
     await items.last().hover();
-    await expect.poll(() => background(1)).toBe(hover);
+    await expect.poll(() => background(2)).toBe(hover);
     await expect.poll(() => background(0)).toBe("rgba(0, 0, 0, 0)");
   });
 
@@ -383,7 +385,7 @@ test.describe("desktop nav bar", () => {
   test("with the account menu open, every clickable item is at least 44×44", async ({ page, apiMock }) => {
     await openNotice(page, DESKTOP);
     await page.getByRole("button", { name: ACCOUNT }).click();
-    await expect(page.getByRole("menu").getByRole("menuitem")).toHaveCount(2);
+    await expect(page.getByRole("menu").getByRole("menuitem")).toHaveCount(3);
     expect(await smallTapTargets(page)).toEqual([]);
 
     // 登出失敗、選單裡多一行時也一樣。

@@ -1,8 +1,9 @@
-// 問答的讀寫（Story 5.4）：送出一題並讀串流、我的狀態（今天還能問幾題、本月是否只檢索）。
+// 問答的讀寫（Story 5.4）：送出一題並讀串流、我的狀態（今天還能問幾題、本月是否只檢索）；我的問答紀錄在 qa-history.ts（Story 5.5）。
 // 只有成員版有；示範站的資料來源是 null，這個檔不會進示範站的建置（e2e/qa-demo-build.spec.ts 檢查）。
 // 還沒有第二種實作，不另外寫 interface：型別由這裡的函式推出來（datasource/types.ts 只 import type）。
 import { getAskQuestionUrl, getMemberStatus } from "../../generated/api";
 import type { MemberStatus, QaQuestionBody } from "../../generated/model";
+import { qaHistory } from "./qa-history";
 import { QaStreamError, qaCollector, parseQaEvent, sseReader, type QaProgress, type QaResult } from "./qa-stream";
 import { API_BASE, expecting, memberChanged } from "./request";
 
@@ -113,4 +114,4 @@ async function status(expectedMemberId: string): Promise<MemberStatusResult> {
   throw new Error(`GET ${API_BASE}/me/status: HTTP ${response.status}`);
 }
 
-export const qa = { ask, status };
+export const qa = { ask, status, ...qaHistory };

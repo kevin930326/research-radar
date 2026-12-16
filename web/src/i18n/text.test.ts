@@ -65,7 +65,7 @@ describe("UI text matches EXPERIENCE.md", () => {
     expect(appearsIn("as of ", "as of {{date}}")).toBe(false);
   });
 
-  it.each(expected.absent)("paragraphs 1 and 2 are not shown: %s", (text) => {
+  it.each(expected.absent)("paragraph 2 is not shown: %s", (text) => {
     expect(experience).toContain(text);
     for (const value of Object.values(actual)) {
       expect(value).not.toContain(text);

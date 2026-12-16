@@ -7,6 +7,7 @@ import type { DisplayNames, QaProgress } from "../../datasource/types";
 import type { QaAnswer, QaNoAbstractItem } from "../../generated/model";
 import { AiBadge } from "../AiBadge";
 import { badgeProvenance } from "../paper/parts";
+import { ErrorBar } from "../search/ListParts";
 import { NoticeIcon } from "../search/parts";
 import { answerSources } from "./answer-text";
 import { AnswerText } from "./AnswerText";
@@ -18,7 +19,7 @@ import { GO_LINK_CLASS, GO_LINK_TEXT_CLASS, GoArrow, taipeiMinute, type PaperFac
 // 正在找／正在整理 → 回答（本文、出處、複製引用、可能相關但沒有摘要）｜找不到｜計數題｜研究問題｜沒有完成。
 // 報讀器的通知不在這裡：QaPage 有一塊一直都在、看不見的 role="status"，只念短句（runAnnouncement），不逐字念回答。
 
-/** 一題：問了什麼、走到哪裡。 */
+/** 一題：問了什麼、走到哪裡。紀錄裡的一筆也用它（`askedAt` 是當時的時間）。 */
 export interface QaRun {
   question: string;
   scope: QaScope;
@@ -27,13 +28,17 @@ export interface QaRun {
   state:
     | { kind: "asking"; progress: QaProgress }
     | { kind: "done"; answer: QaAnswer; noAbstract: QaNoAbstractItem[] }
-    | { kind: "failed" };
+    | { kind: "failed" }
+    // 從紀錄打開（Story 5.5）：還在讀當時的回答、讀不到（例如在別的分頁刪掉了）。這兩種還不知道當時的範圍，`scope` 不顯示。
+    | { kind: "opening" }
+    | { kind: "unreadable" };
 }
 
 /** 報讀器要念的那一句：走到哪一步，或最後是什麼結果。回答本文不念（使用者自己往下讀）。 */
 export function runAnnouncement(state: QaRun["state"], scopeName: string, t: TFunction<"qa">): string {
   if (state.kind === "asking") return t(`qa.status.${state.progress.phase}`);
   if (state.kind === "failed") return t("qa.failed.message");
+  if (state.kind !== "done") return "";
   switch (state.answer.route) {
     case "not_found":
       return t("qa.notFound.message", { scope: scopeName });
@@ -53,6 +58,8 @@ interface AnswerAreaProps {
   facts: PaperFacts;
   names: DisplayNames | null;
   onRetry: () => void;
+  /** 紀錄讀不到時的「重新整理」。 */
+  onReload: () => void;
   /** 「換一個範圍再問」。 */
   onChangeScope: () => void;
   /** 「整理這個方向已有的研究（附出處）」。 */
@@ -61,15 +68,17 @@ interface AnswerAreaProps {
   first: boolean;
 }
 
-export function AnswerArea({ run, headingRef, facts, names, onRetry, onChangeScope, onOrganize, first }: AnswerAreaProps) {
+export function AnswerArea({ run, headingRef, facts, names, onRetry, onReload, onChangeScope, onOrganize, first }: AnswerAreaProps) {
   const { t } = useTranslation("qa");
   const { t: ts } = useTranslation("search");
+  const { t: tc } = useTranslation("common");
   const { state } = run;
   const answer = state.kind === "done" ? state.answer : null;
   const segments = state.kind === "asking" ? state.progress.segments : (answer?.segments ?? []);
   const sources = answerSources(segments);
   const minute = taipeiMinute(run.askedAt);
   const scopeName = ts(`search.scope.${run.scope}`);
+  const scopeKnown = state.kind !== "opening" && state.kind !== "unreadable";
   const listRef = useRef<HTMLDivElement>(null);
   const [hit, setHit] = useState<{ paperId: string; token: number } | null>(null);
 
@@ -92,7 +101,7 @@ export function AnswerArea({ run, headingRef, facts, names, onRetry, onChangeSco
       </h2>
       <div className="mt-[10px] flex flex-wrap items-center justify-between gap-x-4 gap-y-[6px] leading-normal">
         <span data-qa-meta className="font-mono text-s12 leading-170 tracking-006 text-text-secondary">
-          {[scopeName, ...(minute === null ? [] : [minute])].join(" · ")}
+          {[...(scopeKnown ? [scopeName] : []), ...(minute === null ? [] : [minute])].join(" · ")}
         </span>
         {answered ? <AiBadge provenance={badgeProvenance(answer.provenance)} first triggerClassName="-my-[15px]" /> : null}
       </div>
@@ -106,6 +115,8 @@ export function AnswerArea({ run, headingRef, facts, names, onRetry, onChangeSco
           </div>
         ) : null}
         {state.kind === "failed" ? <Failed onRetry={onRetry} /> : null}
+        {state.kind === "opening" ? <Opening /> : null}
+        {state.kind === "unreadable" ? <ErrorBar message={tc("states.loadFailed.message")} action={tc("states.loadFailed.action")} onRetry={onReload} /> : null}
         {answer?.route === "not_found" ? <NotFoundAnswer run={run} scopeName={scopeName} onChangeScope={onChangeScope} /> : null}
         {answer?.route === "count_redirect" ? <CountAnswer topicKey={answer.topic_key ?? null} names={names} /> : null}
         {answer?.route === "research_question" ? <ResearchAnswer onOrganize={onOrganize} /> : null}
@@ -119,6 +130,19 @@ export function AnswerArea({ run, headingRef, facts, names, onRetry, onChangeSco
       ) : null}
       {answered ? <p data-qa-single className="mt-[28px] text-s14 leading-170 text-text-tertiary">{t("qa.answer.single")}</p> : null}
     </section>
+  );
+}
+
+/** 正在讀紀錄裡的回答：幾行灰底（同其他頁的骨架）。 */
+function Opening() {
+  return (
+    <div aria-busy="true" data-state="loading" className="mt-6">
+      <div aria-hidden="true" className="flex flex-col gap-3">
+        <div className="h-4 w-full bg-hairline" />
+        <div className="h-4 w-full bg-hairline" />
+        <div className="h-4 w-[60%] bg-hairline" />
+      </div>
+    </div>
   );
 }
 

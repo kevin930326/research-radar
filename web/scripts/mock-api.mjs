@@ -112,6 +112,13 @@
 //   http://127.0.0.1:4180/__mock?qaRetrieval=1           本月額度用完（qa_retrieval_only）
 //   http://127.0.0.1:4180/__mock?qaRemaining=97          今天還能問幾題
 //   qaAsk、qaScope、qaHang 也是在頁面殼裡多載入 /__mock/inject.js。
+// Story 5.5 加上問答紀錄（GET／DELETE /api/v1/qa/history、/api/v1/qa/history/{id}；假資料 e2e/fixtures/qa-history.json），答完一題多一筆：
+//   http://127.0.0.1:4180/__mock?qaHistory=many          每位成員的紀錄回到一開始：few（5 筆）／rest（不含最新那一筆，4 筆）／many（47 筆）／none
+//   http://127.0.0.1:4180/__mock?qaHistoryFail=1         紀錄清單與單筆讀不到（500）
+//   http://127.0.0.1:4180/__mock?qaDeleteFail=1          刪除沒有成功（500）
+//   http://127.0.0.1:4180/__mock?qaOpen=1                打開問答頁時自動點第幾筆紀錄（從 0 數；-1 是不點；手機要開 /qa?tab=history）
+//   http://127.0.0.1:4180/__mock?qaConfirm=2             自動按第幾筆的「刪除」（停在再確認一次；-1 是不按）
+//   http://127.0.0.1:4180/__mock?qaDeleteAll=1           自動按「全部刪除」（停在視窗）
 // 問答：http://127.0.0.1:4180/__mock/qa 列出每一種狀態怎麼看（啟動時也印出來）。
 // 參數可以一起給；回傳目前的情境（JSON）。
 /* global process, URL, URLSearchParams, setTimeout, Buffer */
@@ -148,6 +155,7 @@ function parseArgs(argv) {
     listFile: "e2e/fixtures/paper-list.json",
     cubeFile: "e2e/fixtures/cube.json",
     qaFile: "e2e/fixtures/qa.json",
+    qaHistoryFile: "e2e/fixtures/qa-history.json",
   };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
@@ -181,6 +189,10 @@ if (LIST.displayNames !== undefined) PAPERS.displayNames = LIST.displayNames;
 const CUBE = JSON.parse(readFileSync(resolve(WEB_ROOT, args.cubeFile), "utf-8"));
 if (CUBE.displayNames !== undefined) PAPERS.displayNames = CUBE.displayNames;
 const QA = JSON.parse(readFileSync(resolve(WEB_ROOT, args.qaFile), "utf-8"));
+const QA_HISTORY = JSON.parse(readFileSync(resolve(WEB_ROOT, args.qaHistoryFile), "utf-8"));
+/** 每位成員的問答紀錄（member_id → 新到舊）；第一次讀時從假資料來。 */
+const qaRecords = new Map();
+const QA_HISTORY_PAGE = 20;
 const QA_DAILY_LIMIT = 100;
 const scenario = {
   login: "ok",
@@ -221,6 +233,12 @@ const scenario = {
   qaHang: 0,
   qaRetrieval: 0,
   qaRemaining: 97,
+  qaHistory: "few",
+  qaHistoryFail: 0,
+  qaDeleteFail: 0,
+  qaOpen: -1,
+  qaConfirm: -1,
+  qaDeleteAll: 0,
   alwaysSignedIn: args.signedIn,
 };
 /** 每一篇的修正歷史（新的在前）與修正後的分類區塊（論文 ID → 那一篇的）。 */
@@ -411,6 +429,9 @@ async function api(req, res, path, query) {
   if (req.method === "POST" && path === "/api/v1/qa") {
     return ask(req, res);
   }
+  if ((req.method === "GET" || req.method === "DELETE") && (path === "/api/v1/qa/history" || path.startsWith("/api/v1/qa/history/"))) {
+    return qaHistory(req, res, path.slice("/api/v1/qa/history/".length), query);
+  }
   const fixMatch = /^\/api\/v1\/papers\/([^/]+)\/classification-fixes$/.exec(path);
   if (fixMatch !== null) {
     return classificationFix(req, res, decodeURIComponent(fixMatch[1]));
@@ -485,10 +506,51 @@ async function ask(req, res) {
   let events = scenario.qaRetrieval > 0 ? QA.answers.retrieval.events : picked.events;
   if (scenario.qa === "broken") events = events.slice(0, 5);
   if (events.some(([name, data]) => name === "done" && data.grounded === true)) scenario.qaRemaining -= 1;
+  if (scenario.qaRetrieval === 0 && events.some(([name]) => name === "done")) {
+    const records = qaRecordsOf(member);
+    records.unshift(qaRecord(records.length === 0 ? 1 : Number(records[0].id.slice(-12)) + 1, body.question, body.scope, new Date().toISOString(), events));
+  }
   const text = events
     .map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(name === "done" ? { remaining_questions: scenario.qaRemaining, ...data } : data)}\n\n`)
     .join("");
   return send(res, 200, text, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" });
+}
+
+/** 一題的事件收成存下來的那一筆（同 e2e/qa-mock.ts）。 */
+function qaRecord(number, question, scope, createdAt, events) {
+  const of = (name) => events.find(([event]) => event === name)[1];
+  const { no_abstract, ...done } = of("done");
+  const segments = events.filter(([name]) => name === "text" || name === "citation").map(([, data]) => data);
+  return { id: `5f1e0000-0000-4000-8000-${String(number).padStart(12, "0")}`, question, scope, created_at: createdAt, answer: { ...of("route"), ...done, segments }, no_abstract };
+}
+
+/** 這一位的紀錄（第一次讀時放進去，之後的新增與刪除都改它）。 */
+function qaRecordsOf(member) {
+  if (!qaRecords.has(member.member_id)) {
+    const rows = scenario.qaHistory === "rest" ? QA_HISTORY.few.slice(1) : (QA_HISTORY[scenario.qaHistory] ?? []);
+    qaRecords.set(member.member_id, rows.map((row, index) => qaRecord(rows.length - index, row.question, "tracked", row.created_at, QA.answers[row.answer].events)));
+  }
+  return qaRecords.get(member.member_id);
+}
+
+/** 問答紀錄：清單（一頁 20 筆，cursor 是上一頁最後一筆的 ID）、單筆、刪一筆、全部刪除。 */
+function qaHistory(req, res, id, query) {
+  const member = currentMember(req);
+  if (member === null) return problem(res, 401, "not_authenticated");
+  if (rejectExpectedMember(req, res, member)) return undefined;
+  const deleting = req.method === "DELETE";
+  if (deleting ? scenario.qaDeleteFail > 0 : scenario.qaHistoryFail > 0) return problem(res, 500, "internal_error");
+  const records = qaRecordsOf(member);
+  if (id === "") {
+    if (deleting) return json(res, 200, { deleted_count: records.splice(0).length });
+    const cursor = query.get("cursor");
+    const rest = cursor === null ? records : records.filter((record) => record.id < cursor);
+    const items = rest.slice(0, QA_HISTORY_PAGE).map((record) => ({ id: record.id, question: record.question, route: record.answer.route, created_at: record.created_at }));
+    return json(res, 200, { items, next_cursor: rest.length > QA_HISTORY_PAGE ? items.at(-1).id : null, total: records.length });
+  }
+  const at = records.findIndex((record) => record.id === decodeURIComponent(id));
+  if (at < 0) return problem(res, 404, "not_found");
+  return json(res, 200, deleting ? { deleted_count: records.splice(at, 1).length } : records[at]);
 }
 
 /** 一個欄位送來的 key：字串的清單、不重複、都在顯示名稱裡；不合格是 null。 */
@@ -891,6 +953,21 @@ function injectScript() {
       requestAnimationFrame(() => requestAnimationFrame(() => document.querySelector("[data-qa-send]").click()));
     }, 50);
   }
+  const steps = ${JSON.stringify([
+    ...(scenario.qaOpen < 0 ? [] : [`[data-qa-record]:nth-child(${scenario.qaOpen + 1}) [data-qa-record-open]`]),
+    ...(scenario.qaConfirm < 0 ? [] : [`[data-qa-record]:nth-child(${scenario.qaConfirm + 1}) [data-qa-record-delete]`]),
+    ...(scenario.qaDeleteAll > 0 ? ["[data-qa-delete-all]"] : []),
+  ])};
+  if (steps.length > 0 && location.pathname === "/qa") {
+    // 一步一步按：前一步畫好了、下一個按鈕出現才按。
+    const timer = setInterval(() => {
+      const target = document.querySelector(steps[0]);
+      if (target === null) return;
+      steps.shift();
+      if (steps.length === 0) clearInterval(timer);
+      target.click();
+    }, 50);
+  }
   const picks = ${JSON.stringify(picks)};
   const removeRow = ${Number(scenario.removeRow)};
   const openPicked = ${Number(scenario.openPicked) > 0};
@@ -914,7 +991,7 @@ function injectScript() {
 /** 問答每一種狀態怎麼看（給人看的清單）：先打開 url，再開 /qa。 */
 function qaIndex() {
   const base = `http://127.0.0.1:${args.port}`;
-  const reset = "qa=ok&qaAsk=&qaScope=&qaHang=0&qaRetrieval=0&qaRemaining=97&libraryEmpty=0&search=ok&searchAll=0&listTotal=0";
+  const reset = "qa=ok&qaAsk=&qaScope=&qaHang=0&qaRetrieval=0&qaRemaining=97&libraryEmpty=0&search=ok&searchAll=0&listTotal=0&qaHistory=few&qaHistoryFail=0&qaDeleteFail=0&qaOpen=-1&qaConfirm=-1&qaDeleteAll=0";
   const rows = [
     ["ask", "", "可以操作（第一次進來的說明關掉後不再出現）"],
     ["answer", "qaAsk=answer", "回答（5 篇出處、可能相關但沒有摘要 3 篇）"],
@@ -927,6 +1004,17 @@ function qaIndex() {
     ["limit", "qaAsk=answer&qa=limit", "今天用完"],
     ["month", "qaAsk=dropped&qaRetrieval=1&searchAll=1&listTotal=126", "本月用完：按了「找論文」"],
     ["libempty", "qaAsk=answer&qaScope=personal&libraryEmpty=1", "範圍是我的文獻庫、文獻庫是空的"],
+    ["many", "qaHistory=many", "紀錄 47 筆（手機開 /qa?tab=history）"],
+    ["record", "qaHistory=rest&qaOpen=0", "看一筆紀錄：有出處被拿掉"],
+    ["recanswer", "qaOpen=0", "看一筆紀錄：有沒有摘要的那幾篇"],
+    ["recnotfound", "qaHistory=rest&qaOpen=1", "看一筆紀錄：找不到"],
+    ["reccount", "qaHistory=rest&qaOpen=2", "看一筆紀錄：計數題"],
+    ["recrq", "qaHistory=rest&qaOpen=3", "看一筆紀錄：研究問題"],
+    ["norecords", "qaHistory=none", "還沒有紀錄"],
+    ["histfail", "qaHistoryFail=1", "紀錄讀不到"],
+    ["delete", "qaOpen=1&qaConfirm=2", "刪除一筆：再確認一次（手機開 /qa?tab=history，不帶 qaOpen）"],
+    ["delfail", "qaDeleteFail=1", "刪除沒有成功"],
+    ["deleteall", "qaOpen=1&qaDeleteAll=1", "全部刪除（手機同上）"],
     ["reset", "", "問答每個情境都回到預設"],
   ];
   return rows.map(([label, extra, note]) => ({ label, url: `${base}/__mock?${extra === "" ? reset : `${dropKeys(reset, extra)}&${extra}`}`, note }));
@@ -987,12 +1075,13 @@ function paperIndex() {
 }
 
 function control(res, query) {
-  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope"]) {
+  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope", "qaHistory"]) {
     if (query.has(key)) scenario[key] = query.get(key);
   }
-  for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay", "qaHang", "qaRetrieval", "qaRemaining"]) {
+  for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay", "qaHang", "qaRetrieval", "qaRemaining", "qaHistoryFail", "qaDeleteFail", "qaOpen", "qaConfirm", "qaDeleteAll"]) {
     if (query.has(key)) scenario[key] = Number(query.get(key));
   }
+  if (query.has("qaHistory")) qaRecords.clear();
   if (query.has("listDelayAfter") || query.has("listFailAfter")) listRequests = 0;
   if (query.has("libraryEmpty")) {
     // 每位成員的文獻庫都回到一開始的樣子（第一位假成員是空的或一開始那幾篇，其他人是空的）。
@@ -1031,7 +1120,7 @@ function staticFile(res, path) {
   const type = TYPES[extname(target)] ?? "application/octet-stream";
   let body = readFileSync(target);
   // select、blockPopups：頁面殼多載入 /__mock/inject.js（同源的檔案，安全標頭的 CSP 照樣放行），放在最前面。
-  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0)) {
+  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0 || scenario.qaOpen >= 0 || scenario.qaConfirm >= 0 || scenario.qaDeleteAll > 0)) {
     body = Buffer.from(String(body).replace("<head>", '<head><script src="/__mock/inject.js"></script>'));
   }
   send(res, 200, body, { ...SECURITY_HEADERS, "Content-Type": type });
