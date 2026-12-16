@@ -51,6 +51,8 @@ export const qaRecordQuery = (recordId: string, memberId: string) =>
     queryFn: () => qaSource().record(recordId, memberId),
     retry: false,
     staleTime: 0,
+    // 不在了的（404）不會再回來：切回視窗不再問一次。
+    refetchOnWindowFocus: (query) => query.state.data?.kind !== "notFound",
   });
 
 /**

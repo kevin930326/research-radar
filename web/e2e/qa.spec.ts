@@ -807,7 +807,7 @@ test("the first-time note: closed once, it stays closed; the browser keeps one m
   const session = await page.evaluate(() => JSON.stringify(Object.entries(window.sessionStorage)));
   expect(session).not.toContain(answers.answer.question);
   // 網址只多這一筆紀錄的編號，沒有問題的字；重新整理還是同一題。
-  await expect(page).toHaveURL(/\/qa\?entry=[0-9a-f-]{36}$/);
+  await expect(page).toHaveURL(`${member.baseURL}/qa?entry=5f1e0000-0000-4000-8000-000000000006`);
   expect(decodeURIComponent(page.url())).not.toContain(answers.answer.question);
   await page.reload();
   await expect(page.locator("[data-qa-question]")).toHaveText(answers.answer.question);
