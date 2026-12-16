@@ -16,6 +16,11 @@ export function cleanQuestion(text: string): string {
     .trim();
 }
 
+/** 找論文用網址帶過來的那句話：同一套整理；網址可以手寫，超過上限從後面截掉（輸入框的 maxLength 只擋打字）。 */
+export function carriedQuestion(text: string): string {
+  return Array.from(cleanQuestion(text)).slice(0, QUESTION_MAX_LENGTH).join("");
+}
+
 /** 「整理這個方向已有的研究：」接原本的問題（EXPERIENCE.md 決定第 170 項）。已經有這個前綴就不再加；超過上限從後面截掉。 */
 export function organizeQuestion(prefix: string, question: string): string {
   const full = question.startsWith(prefix) ? question : `${prefix}${question}`;

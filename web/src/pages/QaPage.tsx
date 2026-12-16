@@ -1,6 +1,6 @@
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
+import { useCallback, useEffect, useRef, useState, type Ref } from "react";
 import { useTranslation } from "react-i18next";
 
 import { DataDateBar } from "../components/DataDateBar";
@@ -8,21 +8,22 @@ import { NewTabNote } from "../components/ExternalArrow";
 import { AnswerArea, FindPapersLink, runAnnouncement, type QaRun } from "../components/qa/AnswerArea";
 import { answerSources } from "../components/qa/answer-text";
 import { Composer } from "../components/qa/Composer";
+import { History } from "../components/qa/History";
 import { GO_LINK_CLASS, GO_LINK_TEXT_CLASS, GoArrow, NO_ABSTRACT_MAX, paperFact, type PaperFacts, type QaScope } from "../components/qa/parts";
 import { ErrorBar } from "../components/search/ListParts";
 import { PaperRowList, SkeletonRows } from "../components/search/PaperRows";
 import { CrossIcon, NoticeIcon } from "../components/search/parts";
 import type { DisplayNames, PaperList } from "../datasource/types";
-import type { MemberStatus } from "../generated/model";
+import type { MemberStatus, QaHistoryEntry, QaHistoryItem } from "../generated/model";
 import { DESKTOP_QUERY } from "../hooks/use-close-across-breakpoint";
 import { useDocumentTitle } from "../hooks/use-document-title";
 import { useMediaQuery } from "../hooks/use-media-query";
 import { RowsReadAs } from "../routes/library-change";
 import { displayNamesQuery, libraryCountQuery, paperListQuery, paperQuery, thisWeekQuery } from "../routes/paper-queries";
-import { memberStatusQuery, qaSource } from "../routes/qa-queries";
+import { dropQaRecords, memberStatusQuery, qaHistoryQuery, qaRecordQuery, qaSource } from "../routes/qa-queries";
 import { formatCount, splitTemplate } from "./paper-format";
 import { closeNote, noteClosed } from "./qa-note";
-import { cleanQuestion, organizeQuestion } from "./qa-question";
+import { carriedQuestion, cleanQuestion, organizeQuestion } from "./qa-question";
 import { START_ROWS, toApiParams } from "./search-filters";
 
 // 問答（Story 5.4；EXPERIENCE.md 畫面 16、State Patterns「16. 問答」；設計稿 docs/ux/reference/screens/qa.html）：
@@ -35,7 +36,11 @@ import { START_ROWS, toApiParams } from "./search-filters";
 // - 出處與「可能相關、但沒有摘要」的標題、期刊、年份：一篇一次讀論文頁的資料（paperQuery，同一篇不重複讀）。
 // - 任何一個讀取或問答回 401／409 member_changed：照登入過期／發現換人處理（同找論文）。
 // 問題與回答只放在這一頁的狀態裡，不寫進網址、不寫進瀏覽器的儲存空間。
-// 這一頁的入口（導覽列、帳號選單、使用須知、找論文）與問答紀錄在 Story 5.5。
+// 我的問答紀錄（Story 5.5；components/qa/History.tsx）：
+// - 桌機在右欄；手機是「提問／紀錄」兩個分頁，現在在哪一個寫在網址（`?tab=history`，帳號選單與使用須知直接連過來；桌機不看它）。
+// - 點一筆：回答區換成當時的回答（`viewing`）；送出新的一題、或刪掉這一筆就離開。正在問的那一題不中止，答完照樣進紀錄。
+// - 問完一題重讀清單；刪除都帶預期成員，401／409 照其他讀寫處理。
+// 找論文的「把這句話帶到問答」（`?q=…&scope=…`）：進來時放進輸入框與範圍、不送出，接著從網址拿掉。
 
 /** 論文的小資料不常變：5 分鐘內用快取（和找論文清單一樣）。 */
 const PAPER_STALE_MS = 5 * 60 * 1000;
@@ -50,6 +55,12 @@ interface QaPageProps {
   paused: boolean;
   onSignedOut: () => void;
   onMemberChanged: () => void | Promise<void>;
+  /** 手機現在看的是「紀錄」分頁。 */
+  historyTab: boolean;
+  onHistoryTab: (history: boolean) => void;
+  /** 從找論文帶過來的一句話與範圍；收下之後叫 `onCarried`（把它從網址拿掉）。 */
+  carried: Asked | null;
+  onCarried: () => void;
 }
 
 interface Asked {
@@ -57,7 +68,7 @@ interface Asked {
   scope: QaScope;
 }
 
-export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPageProps) {
+export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, historyTab, onHistoryTab, carried, onCarried }: QaPageProps) {
   const { t } = useTranslation("qa");
   const { t: ts } = useTranslation("search");
   const queryClient = useQueryClient();
@@ -65,14 +76,22 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
   const tall = useMediaQuery(TALL_QUERY, true);
   useDocumentTitle(t("qa.page.title"));
 
-  const [text, setText] = useState("");
-  const [scope, setScope] = useState<QaScope>("tracked");
+  const [text, setText] = useState(() => carriedQuestion(carried?.question ?? ""));
+  const [scope, setScope] = useState<QaScope>(carried?.scope ?? "tracked");
   const [run, setRun] = useState<QaRun | null>(null);
   const [libraryEmpty, setLibraryEmpty] = useState<Asked | null>(null);
   const [search, setSearch] = useState<Asked | null>(null);
   const [noteOpen, setNoteOpen] = useState(() => !noteClosed());
   // 送出後才知道今天用完（429）或本月用完（retrieval_only），而我的狀態還沒讀到：先記在這裡，讀到之後一律照我的狀態。
   const [told, setTold] = useState<"limited" | "month" | null>(null);
+
+  // 回答區正在看的紀錄；送出這一題時清單裡已經有的（用來認出剛問完的是哪一筆）。
+  const [viewing, setViewing] = useState<QaHistoryItem | null>(null);
+  const viewingNow = useRef<QaHistoryItem | null>(null);
+  useEffect(() => {
+    viewingNow.current = viewing;
+  }, [viewing]);
+  const [before, setBefore] = useState<ReadonlySet<string>>(new Set());
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scopeRef = useRef<HTMLButtonElement>(null);
@@ -94,8 +113,21 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
     enabled: month && search !== null && !paused,
   });
 
+  // 手機的「紀錄」分頁。桌機兩邊都看得到，不看網址。
+  const onRecords = !desktop && historyTab;
+  const history = useInfiniteQuery({ ...qaHistoryQuery(memberId), enabled: !paused });
+  const pages = history.data?.pages ?? [];
+  const historyPages = pages.flatMap((page) => (page.kind === "found" ? [page.page] : []));
+  const listed = historyPages.flatMap((page) => page.items);
+  const historyTotal = historyPages.at(-1)?.total ?? 0;
+  const record = useQuery({ ...qaRecordQuery(viewing?.id ?? "", memberId), enabled: viewing !== null && !paused });
+  // 剛問完的是清單裡的哪一筆：同一句話、而且送出時還不在清單裡的（後端的回答沒有帶紀錄的 ID）。清單還沒重讀到就是 null，讀到了自己對上。
+  const askedRecord = run?.state.kind === "done" ? (listed.find((item) => item.question === run.question && !before.has(item.id))?.id ?? null) : null;
+  // 回答區畫的那一題：正在看的紀錄優先，沒有就是剛問的。
+  const shown = viewing === null ? run : recordRun(viewing, record.data?.kind === "found" ? record.data.entry : null, record.isError || record.data?.kind === "notFound");
+
   // 出處與沒有摘要的那幾篇：一篇一個查詢，同一篇只有一個（論文頁也用同一份快取）。
-  const paperIds = useMemo(() => [...new Set(run === null ? [] : runPapers(run))], [run]);
+  const paperIds = [...new Set(shown === null ? [] : runPapers(shown))];
   const papers = useQueries({
     queries: paperIds.map((id) => ({ ...paperQuery(id, memberId), enabled: !paused, staleTime: PAPER_STALE_MS })),
   });
@@ -117,7 +149,8 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
     // 走到這裡而沒有重新掛上：還是同一位。
     if (!notified.current) setChecking(false);
   }, [onMemberChanged]);
-  const reads = [status, names, week, found, ...papers];
+  const historyRefused = pages.find((page) => page.kind !== "found");
+  const reads = [status, names, week, found, record, { data: historyRefused, dataUpdatedAt: history.dataUpdatedAt }, ...papers];
   const signedOut = reads.some((query) => query.data?.kind === "signedOut");
   useEffect(() => {
     if (signedOut) signOut();
@@ -149,9 +182,107 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
 
   const focusInput = () => inputRef.current?.focus();
 
+  // --- 我的問答紀錄 ------------------------------------------------------------------------------
+  const wantHeading = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const { refetch: refetchHistory, fetchNextPage } = history;
+  /**
+   * 這一頁讀清單的動作排隊做，一次一個；切回視窗那種自動重讀正在路上的話也先等它。後來的讀取會取消前一次：
+   * 「再載入」會蓋掉剛問完的重讀，別的重讀會讓「全部刪除」以為筆數讀好了。
+   */
+  const reading = useRef<Promise<unknown>>(Promise.resolve());
+  const inTurn = useCallback(
+    <T,>(read: () => Promise<T>): Promise<T> => {
+      const turn = reading.current.then(async () => {
+        if (queryClient.isFetching({ queryKey: qaHistoryQuery(memberId).queryKey, exact: true }) > 0) await refetchHistory({ cancelRefetch: false });
+        return read();
+      });
+      reading.current = turn.catch(() => undefined);
+      return turn;
+    },
+    [queryClient, memberId, refetchHistory],
+  );
+  /** 從第一頁重讀（問完一題：後端在送 done 之前就存好了；打開「全部刪除」：筆數要是最新的）。讀到了回 true。 */
+  const rereadHistory = useCallback(
+    () =>
+      inTurn(async () => {
+        const { data, isSuccess } = await refetchHistory();
+        return isSuccess && data.pages.every((page) => page.kind === "found");
+      }),
+    [inTurn, refetchHistory],
+  );
+  const [loadingMore, setLoadingMore] = useState(false);
+  const loadMore = async () => {
+    setLoadingMore(true);
+    const { data } = await inTurn(() => fetchNextPage());
+    // 每一頁的總數不一樣：別的分頁多了或刪了幾筆，前面幾頁是舊的，整份重讀。
+    if (new Set(data?.pages.map((page) => (page.kind === "found" ? page.page.total : null))).size > 1) await rereadHistory();
+    setLoadingMore(false);
+  };
+
+  const openRecord = (item: QaHistoryItem) => {
+    // 已經打開的那一筆：什麼都沒變，只把焦點移過去。
+    if (viewing?.id === item.id && !onRecords) {
+      headingRef.current?.focus();
+      return;
+    }
+    setViewing(item);
+    setLibraryEmpty(null);
+    setSearch(null);
+    // 沒有完成的那一題不在紀錄裡：那一句放回空的輸入框，才不會不見。
+    if (run?.state.kind === "failed" && text === "") {
+      setText(run.question);
+      setScope(run.scope);
+    }
+    // 答完的那一題已經在紀錄裡；還在問的留著，讓它問完。
+    setRun((current) => (current?.state.kind === "asking" ? current : null));
+    wantHeading.current = true;
+    if (historyTab) onHistoryTab(false);
+  };
+
+  // 讀不到（別的分頁刪掉了）：清單也舊了，重讀。
+  const recordGone = record.data?.kind === "notFound";
+  useEffect(() => {
+    if (recordGone) void rereadHistory();
+  }, [recordGone, rereadHistory]);
+
+  /** 刪一筆（或全部：null）。刪好了回 true；沒刪成回 false，清單不動。 */
+  const deletingNow = useRef(false);
+  const [deleting, setDeleting] = useState(false);
+  const deleteRecords = async (recordId: string | null): Promise<boolean> => {
+    // 一次只刪一件（手機切分頁時清單會重建，所以記在這裡）。
+    if (deletingNow.current) return false;
+    deletingNow.current = true;
+    setDeleting(true);
+    // 按下的時候剛問完的那一題：等的時候又問了別題的話，新的回答不動。
+    const goneRun = run?.state.kind === "done" && (recordId === null || recordId === askedRecord) ? run.askedAt : null;
+    const source = qaSource();
+    const result = await (recordId === null ? source.deleteHistory(memberId) : source.deleteRecord(recordId, memberId)).catch(() => null);
+    // 回來時已經換了人或離開這一頁：只更新這一位的快取（鍵帶著成員），畫面不動。
+    if (result?.kind === "done") await dropQaRecords(queryClient, memberId, recordId);
+    if (!mounted.current) return false;
+    deletingNow.current = false;
+    setDeleting(false);
+    if (result?.kind === "signedOut") signOut();
+    if (result?.kind === "memberChanged") void followMember();
+    if (result?.kind !== "done") return false;
+    // 正在看的（或剛問完的）就是刪掉的：回答區回到還沒問過的樣子。還在問的、沒有完成的那一題不動。
+    setViewing((current) => (recordId === null || current?.id === recordId ? null : current));
+    if (goneRun !== null) setRun((current) => (current?.askedAt === goneRun ? null : current));
+    return true;
+  };
+
   /** 沒有真的開始就停下：這一句和它的範圍放回輸入框，焦點移到說明。本月用完的順便拿去找論文。 */
   const putBack = (asked: Asked, why: "limited" | "month" | "library") => {
     setRun(null);
+    setViewing(null);
     setText(asked.question);
     setScope(asked.scope);
     if (why === "month") setSearch(asked);
@@ -180,6 +311,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
       return;
     }
     asking.current?.abort();
+    setViewing(null);
     if (month && typed) {
       // 輸入框與按鈕都還在，焦點不動；額度用完之前的那一題收掉，結果才不會排在舊回答下面。
       setRun(null);
@@ -201,6 +333,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
       return false;
     };
     if (typed) setText("");
+    setBefore(new Set(listed.map((item) => item.id)));
     setRun({ ...started, state: { kind: "asking", progress: { phase: "searching", segments: [] } } });
 
     if (asked.scope === "personal") {
@@ -254,6 +387,10 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
       case "aborted":
       case "failed":
         setRun({ ...started, state: { kind: "failed" } });
+        // 正在看紀錄的話換回這一題，才看得到「重試」。
+        setViewing(null);
+        // 串流在存好之後才斷掉的也可能進了紀錄。
+        void rereadHistory();
         // 沒完成的不扣題數，但別的分頁可能用掉了：重讀一次。
         void status.refetch();
         return;
@@ -266,7 +403,9 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
           putBack(asked, "month");
           return;
         }
-        setRun({ ...started, state: { kind: "done", answer, noAbstract } });
+        // 正在看紀錄時問完的：畫面不換，它在清單最上面。
+        setRun(viewingNow.current === null ? { ...started, state: { kind: "done", answer, noAbstract } } : null);
+        void rereadHistory();
         if (remaining === null) void status.refetch();
         else void settleStatus({ remaining_questions: remaining }, controller.signal);
       }
@@ -286,6 +425,18 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
       headingRef.current?.focus({ preventScroll: true });
     }
   }, [ended]);
+  // 從紀錄打開：焦點移到那一題的標題（手機要等換回「提問」分頁才畫出來，所以每次都看）。
+  useEffect(() => {
+    if (!wantHeading.current || onRecords || headingRef.current === null) return;
+    wantHeading.current = false;
+    headingRef.current.focus();
+  });
+  // 找論文帶過來的那句話在第一次畫的時候就放進輸入框了：從網址拿掉，重新整理或按上一頁不會再帶一次。
+  const hasCarried = carried !== null;
+  useEffect(() => {
+    if (hasCarried) onCarried();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只看有沒有帶東西來
+  }, [hasCarried]);
   // 「換一個範圍再問」「找論文」之類把字放回輸入框後，焦點移到範圍選擇。
   const changeScope = (question: string) => {
     setText(question);
@@ -293,7 +444,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
   };
 
   // 手機：輸入框固定在底部；今天用完、本月用完、文獻庫空的在上面（設計稿）。
-  const docked = !desktop && !limited && !month && libraryEmpty === null;
+  const docked = !desktop && !onRecords && !limited && !month && libraryEmpty === null;
   // 換位置時輸入框整塊重畫：焦點原本在輸入框或範圍上的，放回同一個地方。
   const held = useRef<"input" | "scope" | null>(null);
   useEffect(() => {
@@ -310,7 +461,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
 
   if (signedOut) return null;
 
-  const fresh = run === null && libraryEmpty === null && !limited && !month;
+  const fresh = shown === null && libraryEmpty === null && !limited && !month;
   const composer = (
     <Composer
       inputRef={inputRef}
@@ -334,14 +485,38 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
   );
   const blocked = switching ? "" : cleanQuestion(text);
   const foundList = month && search !== null && found.data?.kind === "found" ? found.data.list : null;
+  // 還在問的那一題優先；看紀錄時念那一筆讀好了。
+  const spoken = busy ? run : shown;
   const announcement =
     switching ? ""
-    : run !== null ? runAnnouncement(run.state, ts(`search.scope.${run.scope}`), t)
+    : spoken !== null ? runAnnouncement(spoken.state, ts(`search.scope.${spoken.scope}`), t)
     : foundList !== null && foundList.total > 0 ? ts("search.results.found", { count: formatCount(foundList.total) })
     : "";
 
+  // 換人確認中不露出上一位的紀錄；刪光了目前讀到的、後面還有時等重讀，不寫「還沒有紀錄」。
+  const records = switching || history.data === undefined || (listed.length === 0 && history.hasNextPage) ? null : listed;
+  const historyPanel = (
+    <History
+      items={records}
+      total={historyTotal}
+      failed={history.isError && !switching}
+      onRetry={() => void rereadHistory()}
+      currentId={viewing?.id ?? (run?.state.kind === "done" ? askedRecord : null)}
+      onOpen={openRecord}
+      hasMore={history.hasNextPage}
+      loadingMore={loadingMore}
+      moreFailed={history.isFetchNextPageError}
+      onMore={() => void loadMore()}
+      deleting={deleting}
+      onDelete={(item) => deleteRecords(item.id)}
+      onDeleteAll={() => deleteRecords(null)}
+      onAskDeleteAll={rereadHistory}
+    />
+  );
+
   return (
-    <div data-page="qa" className="flex flex-1 flex-col text-s14 leading-normal tracking-0 text-text-primary">
+    <div data-page="qa" className="flex flex-1 flex-col text-s14 leading-normal tracking-0 text-text-primary split:flex-row split:items-start split:justify-between split:gap-[40px]">
+      <div className="flex min-w-[0px] flex-1 flex-col split:max-w-reading-width">
       {/* 給報讀器的一句話：一直都在頁面上（換題時不重建，念得到第一句）。 */}
       <p role="status" data-qa-announce className="sr-only">
         {announcement}
@@ -350,7 +525,9 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
       <DataDateBar snapshot={(found.data?.kind === "found" ? found.data.list.snapshot : null) ?? (week.data?.kind === "found" ? week.data.list.snapshot : null)} />
       <h1 className="mt-[14px] font-title-zh text-page-title-zh text-text-primary split:mt-[18px]">{t("qa.page.title")}</h1>
       <p className="mt-[10px] max-w-reading-width leading-180 text-text-secondary split:mt-[14px] split:text-s15">{t("qa.page.intro")}</p>
-      <div className={`max-w-reading-width ${docked ? "pb-6 max-split:[&_a]:scroll-mb-[220px] max-split:[&_button]:scroll-mb-[220px] max-split:[&_li]:scroll-mb-[220px]" : ""}`}>
+      {desktop ? null : <Tabs history={historyTab} total={records === null ? 0 : historyTotal} onChange={onHistoryTab} />}
+      {onRecords ? <div className="mt-[28px]">{historyPanel}</div> : null}
+      <div hidden={onRecords} className={`max-w-reading-width ${docked ? "pb-6 max-split:[&_a]:scroll-mb-[220px] max-split:[&_button]:scroll-mb-[220px] max-split:[&_li]:scroll-mb-[220px]" : ""}`}>
         {fresh && noteOpen ? (
           <FirstNote
             onClose={() => {
@@ -378,16 +555,22 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
             }}
           />
         ) : null}
-        {run === null || switching ? null : (
+        {shown === null || switching ? null : (
           <AnswerArea
-            key={run.askedAt}
-            run={run}
+            key={viewing?.id ?? shown.askedAt}
+            run={shown}
             headingRef={headingRef}
             facts={facts}
             names={namesData}
-            onRetry={() => void ask(run.question, run.scope, false)}
-            onChangeScope={() => changeScope(run.question)}
-            onOrganize={() => void ask(organizeQuestion(t("qa.research.prefix"), run.question), run.scope, false)}
+            onRetry={() => void ask(shown.question, shown.scope, false)}
+            onReload={() => {
+              // 按鈕會換成骨架：焦點先移到標題。
+              headingRef.current?.focus();
+              void record.refetch();
+            }}
+            busy={busy}
+            onChangeScope={() => changeScope(shown.question)}
+            onOrganize={() => void ask(organizeQuestion(t("qa.research.prefix"), shown.question), shown.scope, false)}
             first={docked}
           />
         )}
@@ -412,6 +595,47 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
         </div>
       ) : null}
       <NewTabNote />
+      </div>
+      {/* 設計稿的 248px 是字的寬度，另外加 32px 內距與 1px 髮線。 */}
+      {desktop ? (
+        <aside aria-labelledby="qa-history-heading" className="sticky top-8 mt-8 w-[281px] shrink-0 border-l border-hairline pl-8">
+          <h2 id="qa-history-heading" className="mb-[14px] font-mono text-s13 leading-normal tracking-008 text-text-secondary">
+            {t("qa.history.heading")}
+          </h2>
+          {historyPanel}
+        </aside>
+      ) : null}
+    </div>
+  );
+}
+
+/** 紀錄裡的一筆變成回答區的一題；還沒讀到時只有問題與時間（範圍要讀到才知道，這時候不顯示）。 */
+function recordRun(item: QaHistoryItem, entry: QaHistoryEntry | null, unreadable: boolean): QaRun {
+  if (entry !== null) {
+    return { question: entry.question, scope: entry.scope, askedAt: entry.created_at, state: { kind: "done", answer: entry.answer, noAbstract: entry.no_abstract } };
+  }
+  return { question: item.question, scope: "tracked", askedAt: item.created_at, state: { kind: unreadable ? "unreadable" : "opening" } };
+}
+
+/** 手機的「提問／紀錄 N」（設計稿 .tabs）：看得到的 40px 高，按鈕 44px（ADR-0037）。沒有紀錄（或還沒讀到）時不寫 0。 */
+function Tabs({ history, total, onChange }: { history: boolean; total: number; onChange: (history: boolean) => void }) {
+  const { t } = useTranslation("qa");
+  const tab = (on: boolean, label: string, count: number, next: boolean) => (
+    <button
+      type="button"
+      data-qa-tab={next ? "history" : "ask"}
+      aria-pressed={on}
+      onClick={() => onChange(next)}
+      className={`-mx-[7px] -my-[2px] inline-flex h-tap-target min-w-tap-target cursor-pointer items-center gap-2 bg-transparent px-[7px] py-[0px] text-s15 leading-normal tracking-004 ${on ? "text-text-primary" : "text-text-secondary"}`}
+    >
+      <span className={`border-b py-[6px] ${on ? "border-accent-gold" : "border-transparent"}`}>{label}</span>
+      {count > 0 ? <span className="font-mono text-s12 tracking-006 text-text-secondary">{formatCount(count)}</span> : null}
+    </button>
+  );
+  return (
+    <div role="group" aria-label={t("qa.page.title")} data-qa-tabs className="mt-[20px] flex gap-[28px] border-b border-hairline">
+      {tab(!history, t("qa.history.ask"), 0, false)}
+      {tab(history, t("qa.history.tab"), total, true)}
     </div>
   );
 }
@@ -430,7 +654,7 @@ function usedUp(status: MemberStatus): "month" | "limited" | null {
 /** 這一題要讀資料的論文：出處，加上答完（或找不到）時的「可能相關、但沒有摘要」。計數題與研究問題不顯示那一塊，不讀。 */
 function runPapers(run: QaRun): string[] {
   if (run.state.kind === "asking") return answerSources(run.state.progress.segments).map((source) => source.paperId);
-  if (run.state.kind === "failed") return [];
+  if (run.state.kind !== "done") return [];
   const { answer, noAbstract } = run.state;
   if (answer.route !== "answer" && answer.route !== "not_found") return [];
   return [...answerSources(answer.segments).map((source) => source.paperId), ...noAbstract.slice(0, NO_ABSTRACT_MAX).map((item) => item.paper_id)];

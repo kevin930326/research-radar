@@ -1,10 +1,11 @@
 import { Link } from "@tanstack/react-router";
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { BackButton } from "../components/BackButton";
 
-// 畫面 17「使用須知」：一頁靜態文字。Story 3.1 只有第 3、4 段；第 1 段（問答）在 Epic 5、
-// 第 2 段（PDF）在 Epic 6 才出現（AR-67）。第 4 段最後一行在 3.15 才變成連結。
+// 畫面 17「使用須知」：一頁靜態文字。第 1 段（問答，Story 5.5）、第 3、4 段（Story 3.1）；第 2 段（PDF）在 Epic 6
+// 才出現（AR-67）。第 1 段第四行的「我的問答紀錄」與第 4 段最後一行的「資料涵蓋範圍」（3.15）是連結。
 // 載入中與錯誤用全站共用的狀態（路由的 defaultPendingComponent／defaultErrorComponent）。
 //
 // 版面（EXPERIENCE.md Responsive「使用須知」）：899px 以下段落標題在上、內文在下；
@@ -26,6 +27,8 @@ const HEADING_CLASS =
   "font-title-zh text-section-title-zh leading-150 text-text-primary max-split:mb-4 max-split:text-s21";
 // 內文：16px（手機 15px）、行高 1.9、字距 0.02em、閱讀用的文字色；同一段的句子各一行、行距 10px（手機 8px）。
 const PARAGRAPH_CLASS = "text-s15 leading-190 tracking-002 text-pretty text-text-reading split:text-s16";
+// 第 1 段：設計稿一句一行，共六行。
+const QA_LINES = ["private", "admin", "anthropic", "delete", "backup", "evaluation"] as const;
 const LIMITS = ["noQuestions", "noPasteable", "screeningOnly"] as const;
 // 第 4 段的小段：小段之間一條髮線、上下各留 20px。
 const CAVEAT_CLASS = "border-t border-hairline py-[20px] first:border-t-0 first:pt-[0px]";
@@ -37,14 +40,40 @@ const EXPLANATION_CLASS = "mt-[6px] text-s14 leading-185 tracking-0 text-pretty 
 const COVERAGE_CLASS =
   "border-t border-hairline pt-[20px] text-s14 leading-180 tracking-0 text-text-reading split:text-s15";
 
+// 句子裡的連結（設計稿是金色）：上下各加 14px 內距，可點範圍至少 44px 高（ADR-0037；字的高度跟著字體變，Linux 只有 17px，
+// 12px 不夠）；行內元素的上下內距不影響排版。字另外包一層：上下的內距會伸進
+// 隔壁那一行的空白，字本身不會疊到。
+const LINK_CLASS = "py-[14px] text-accent-gold no-underline decoration-1 underline-offset-4 hover:underline";
+
 export function NoticePage() {
-  const { t } = useTranslation(["notice", "caveat"]);
+  const { t } = useTranslation(["notice", "caveat", "nav"]);
   return (
     <article>
       <BackButton />
       <h1 className="font-title-zh text-page-title-zh text-text-primary">{t("notice:notice.page.title")}</h1>
 
       <div className="mt-8 flex flex-col gap-[36px] split:mt-12 split:gap-[52px]">
+        <section aria-labelledby="notice-qa" className={SECTION_CLASS}>
+          <h2 id="notice-qa" className={HEADING_CLASS}>
+            {t("notice:notice.qa.heading")}
+          </h2>
+          <div className="flex flex-col gap-2 split:gap-[10px]">
+            {QA_LINES.map((key) => (
+              <p key={key} className={PARAGRAPH_CLASS}>
+                <LinkedSentence
+                  sentence={t(`notice:notice.qa.${key}`)}
+                  linkText={key === "delete" ? t("nav:nav.account.history") : null}
+                  link={(text) => (
+                    <Link to="/qa" search={{ tab: "history" }} data-qa-history-link className={LINK_CLASS}>
+                      <span>{text}</span>
+                    </Link>
+                  )}
+                />
+              </p>
+            ))}
+          </div>
+        </section>
+
         <section aria-labelledby="notice-limits" className={SECTION_CLASS}>
           <h2 id="notice-limits" className={HEADING_CLASS}>
             {t("notice:notice.limits.heading")}
@@ -70,7 +99,15 @@ export function NoticePage() {
               </div>
             ))}
             <p data-coverage-line className={COVERAGE_CLASS}>
-              <CoverageSentence sentence={t("notice:notice.numbers.coverage")} linkText={t("coverage:coverage.page.title")} />
+              <LinkedSentence
+                sentence={t("notice:notice.numbers.coverage")}
+                linkText={t("coverage:coverage.page.title")}
+                link={(text) => (
+                  <Link to="/coverage" data-coverage-link className={LINK_CLASS}>
+                    <span>{text}</span>
+                  </Link>
+                )}
+              />
             </p>
           </div>
         </section>
@@ -80,18 +117,16 @@ export function NoticePage() {
 }
 
 /**
- * 第 4 段最後一句（「…見資料涵蓋範圍。」）：句子裡的「資料涵蓋範圍」是連到那一頁的文字連結（Story 3.15；設計稿
- * login-account.html 是金色的連結）。行內的連結上下各加 14px 內距，可點範圍至少 44px 高（ADR-0037；字的高度跟著字體變，Linux 只有 17px，12px 不夠）；行內元素的上下內距不影響排版。句子和頁名都是 i18n 的字，不另外拆成三段；找不到頁名時整句照原樣。
+ * 句子裡有一段是連結：第 4 段最後一句（「…見資料涵蓋範圍。」，Story 3.15）與第 1 段第四行（「…到我的問答紀錄刪除…」，
+ * Story 5.5）。句子和連結的字都是 i18n 的字，不另外拆成三段；句子裡找不到連結的字（或不用連結）時整句照原樣。
  */
-function CoverageSentence({ sentence, linkText }: { sentence: string; linkText: string }) {
-  const at = sentence.indexOf(linkText);
-  if (at < 0) return <>{sentence}</>;
+function LinkedSentence({ sentence, linkText, link }: { sentence: string; linkText: string | null; link: (text: string) => ReactNode }) {
+  const at = linkText === null ? -1 : sentence.indexOf(linkText);
+  if (linkText === null || at < 0) return <>{sentence}</>;
   return (
     <>
       {sentence.slice(0, at)}
-      <Link to="/coverage" data-coverage-link className="py-[14px] text-accent-gold no-underline decoration-1 underline-offset-4 hover:underline">
-        {linkText}
-      </Link>
+      {link(linkText)}
       {sentence.slice(at + linkText.length)}
     </>
   );

@@ -597,10 +597,11 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       if (state.meFails) return problem(route, 500, "internal_error");
       return state.member === null ? problem(route, 401, "not_authenticated") : json(route, state.member);
     }
-    if (path === "/api/v1/me/status" || path === "/api/v1/qa") {
-      state.requests.push({ method, path, body });
+    if (path === "/api/v1/me/status" || path === "/api/v1/qa" || path === "/api/v1/qa/history" || path.startsWith("/api/v1/qa/history/")) {
       const asker = state.member;
       const expected = (await request.allHeaders())[EXPECTED_MEMBER_HEADER];
+      // 記下請求和看要不要先卡住（…Gate）在同一刻：測試看到請求就放開下一次，這一次才真的有卡住。
+      state.requests.push({ method, path, body });
       if (method !== "GET" && expected === undefined) state.writesWithoutExpectedMember.push({ method, path, body });
       const mismatch = asker === null ? null : expectedMemberProblem(expected, asker);
       if ((await answerQaRequest(route, state.qa, asker, mismatch, problem)) === true) return undefined;

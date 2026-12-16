@@ -25,9 +25,9 @@ export function GoArrow() {
  * 字放在裡面那一層（GO_LINK_TEXT_CLASS），上下兩個連結的字才不會疊在一起。
  */
 export const GO_LINK_CLASS =
-  "group -my-1 inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center bg-transparent p-[0px] text-left text-accent-gold no-underline";
+  "group -my-1 inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center bg-transparent p-[0px] text-left text-accent-gold no-underline disabled:cursor-default disabled:text-text-tertiary";
 export const GO_LINK_TEXT_CLASS =
-  "inline-flex min-h-[36px] items-center text-s15 tracking-003 decoration-1 underline-offset-4 group-hover:underline";
+  "inline-flex min-h-[36px] items-center text-s15 tracking-003 decoration-1 underline-offset-4 group-hover:underline group-disabled:no-underline";
 
 const TIME = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 

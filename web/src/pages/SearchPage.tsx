@@ -11,6 +11,7 @@ import { MobileFilters } from "../components/search/MobileFilters";
 import { PaperRowList, SkeletonRows } from "../components/search/PaperRows";
 import { SearchBox } from "../components/search/SearchBox";
 import { AnyMatchLink, ConditionTag, ErrorBar, More, SimilarTag } from "../components/search/ListParts";
+import { GoArrow } from "../components/qa/parts";
 import { NoticeIcon } from "../components/search/parts";
 import { NotFound } from "../components/states/NotFound";
 import type { PaperList } from "../datasource/types";
@@ -50,7 +51,8 @@ import {
 // 設計稿 docs/ux/reference/screens/search.html，論文列照 search-no-box.html 2026-11-20 第二版：README 第 83 行）。
 // - 搜尋框（SearchBox）：送出的一句話寫進網址的 q（可以分享、重新整理還在），和範圍、篩選一起送給後端，照相關度排；
 //   「找到 N 篇」後面接「沒有摘要的論文只比對標題…」，右邊「依相關度排序」。沒有 q 時照舊依年份排序（ADR-0050 第 5 點）。
-//   「清除篩選」不拿掉 q（設計稿的「清除篩選」只清選單與條件標籤）。「想看跨多篇的整理？」照 AR-67 不放（Epic 5）。
+//   「清除篩選」不拿掉 q（設計稿的「清除篩選」只清選單與條件標籤）。
+//   結果下面的「想看跨多篇的整理？把這句話帶到問答」（Story 5.5）：有 q 而且有結果時才放（設計稿 0 筆的畫面沒有畫）。
 // - 有 q、0 篇：「找不到相關的論文」三行（State Patterns 的「沒有依據」；那一列的提示含「放寬期刊與年份」，有篩選時也是它）。
 // - 沒有任何條件（沒有 q、所有追蹤期刊、沒有篩選）：三個例句，下面列本週新增的論文（前 3 篇，設計稿）與「看全部 N 篇」（帶「本週新增」條件）。
 // - 有條件：「找到 N 篇」、論文列一次一頁（client-config 的 paper_list_page_size），「已顯示 n／N」與「再載入 20 篇」。
@@ -394,6 +396,7 @@ export function SearchPage({ params: addressParams, onUpdate, onSignedOut, membe
             onMore={() => onUpdate((current) => ({ ...current, shown: rows.length + pageSize }))}
           />
         ) : null}
+        {params.q === undefined ? null : <ToQa question={params.q} scope={params.scope} />}
       </>
     );
   }
@@ -649,6 +652,26 @@ function LibraryEmptyBar() {
           </Link>
         </div>
       </div>
+    </div>
+  );
+}
+
+/** 結果下面：把這句話和範圍帶到問答（放進輸入框、不送出；篩選不帶，問答沒有篩選）。設計稿 search.html。 */
+function ToQa({ question, scope }: { question: string; scope: SearchParams["scope"] }) {
+  const { t } = useTranslation("search");
+  return (
+    <div data-to-qa className="mt-[40px] flex flex-wrap items-center gap-x-4 gap-y-[6px] border-t border-hairline pt-[28px] text-s15 leading-170 text-text-secondary split:mt-[56px]">
+      <span>{t("search.toQa.prompt")}</span>
+      <Link
+        to="/qa"
+        search={{ q: question, ...(scope === undefined ? {} : { scope }) }}
+        className="group -my-1 inline-flex min-h-tap-target items-center text-accent-gold no-underline"
+      >
+        <span className="inline-flex min-h-[36px] items-center text-s14 leading-170 tracking-004 decoration-1 underline-offset-4 group-hover:underline">
+          {t("search.toQa.link")}
+          <GoArrow />
+        </span>
+      </Link>
     </div>
   );
 }

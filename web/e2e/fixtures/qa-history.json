@@ -1,0 +1,267 @@
+{
+  "few": [
+    {
+      "answer": "answer",
+      "question": "供應鏈研究裡，用到資料分析的方向有哪些？各舉幾篇",
+      "created_at": "2026-11-13T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "平台上的信任受哪些因素影響？",
+      "created_at": "2026-11-10T13:05:00Z"
+    },
+    {
+      "answer": "notFound",
+      "question": "量子運算對 ERP 導入有什麼影響？",
+      "created_at": "2026-11-09T02:30:00Z"
+    },
+    {
+      "answer": "count",
+      "question": "ERP 的論文每年有幾篇？",
+      "created_at": "2026-11-08T02:30:00Z"
+    },
+    {
+      "answer": "research",
+      "question": "幫我想三個供應鏈的研究問題",
+      "scope": "lab",
+      "created_at": "2026-11-08T02:23:00Z"
+    }
+  ],
+  "many": [
+    {
+      "answer": "answer",
+      "question": "供應鏈研究裡，用到資料分析的方向有哪些？各舉幾篇",
+      "created_at": "2026-11-13T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "平台上的信任受哪些因素影響？",
+      "created_at": "2026-11-10T13:05:00Z"
+    },
+    {
+      "answer": "notFound",
+      "question": "量子運算對 ERP 導入有什麼影響？",
+      "created_at": "2026-11-09T02:30:00Z"
+    },
+    {
+      "answer": "count",
+      "question": "ERP 的論文每年有幾篇？",
+      "created_at": "2026-11-08T02:30:00Z"
+    },
+    {
+      "answer": "research",
+      "question": "幫我想三個供應鏈的研究問題",
+      "created_at": "2026-11-08T02:23:00Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "ERP 導入的研究常用哪些理論？",
+      "created_at": "2026-11-07T13:05:00Z"
+    },
+    {
+      "answer": "answer",
+      "question": "供應鏈韌性和組織績效的關係有哪些研究？",
+      "created_at": "2026-11-07T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "遠距工作近五年有哪些研究方向？",
+      "created_at": "2026-11-06T13:05:00Z"
+    },
+    {
+      "answer": "answer",
+      "question": "生成式 AI 採用的研究裡有哪些結果不一致的發現？",
+      "created_at": "2026-11-05T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "線上評論的研究用過哪些研究方法？",
+      "created_at": "2026-11-05T06:13:05Z"
+    },
+    {
+      "answer": "answer",
+      "question": "供應鏈韌性近五年有哪些研究方向？",
+      "created_at": "2026-11-04T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "平台信任的研究裡有哪些結果不一致的發現？",
+      "created_at": "2026-11-03T13:05:00Z"
+    },
+    {
+      "answer": "answer",
+      "question": "生成式 AI 採用的研究用過哪些研究方法？",
+      "created_at": "2026-11-03T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "哪些因素會影響數位轉型？",
+      "created_at": "2026-11-02T13:05:00Z"
+    },
+    {
+      "answer": "answer",
+      "question": "ERP 導入的研究裡有哪些結果不一致的發現？",
+      "created_at": "2026-11-01T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "平台信任的研究用過哪些研究方法？",
+      "created_at": "2026-11-01T06:13:05Z"
+    },
+    {
+      "answer": "answer",
+      "question": "哪些因素會影響資訊安全遵循？",
+      "created_at": "2026-10-31T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "數位轉型的研究常用哪些理論？",
+      "created_at": "2026-10-30T13:05:00Z"
+    },
+    {
+      "answer": "answer",
+      "question": "ERP 導入的研究用過哪些研究方法？",
+      "created_at": "2026-10-30T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "哪些因素會影響遠距工作？",
+      "created_at": "2026-10-29T13:05:00Z"
+    },
+    {
+      "answer": "answer",
+      "question": "資訊安全遵循的研究常用哪些理論？",
+      "created_at": "2026-10-28T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "線上評論和組織績效的關係有哪些研究？",
+      "created_at": "2026-10-28T06:13:05Z"
+    },
+    {
+      "answer": "answer",
+      "question": "哪些因素會影響供應鏈韌性？",
+      "created_at": "2026-10-27T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "遠距工作的研究常用哪些理論？",
+      "created_at": "2026-10-26T13:05:00Z"
+    },
+    {
+      "answer": "answer",
+      "question": "生成式 AI 採用和組織績效的關係有哪些研究？",
+      "created_at": "2026-10-26T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "線上評論近五年有哪些研究方向？",
+      "created_at": "2026-10-25T13:05:00Z"
+    },
+    {
+      "answer": "answer",
+      "question": "數位轉型的研究裡有哪些結果不一致的發現？",
+      "created_at": "2026-10-24T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "供應鏈韌性的研究常用哪些理論？",
+      "created_at": "2026-10-24T06:13:05Z"
+    },
+    {
+      "answer": "answer",
+      "question": "平台信任和組織績效的關係有哪些研究？",
+      "created_at": "2026-10-23T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "生成式 AI 採用近五年有哪些研究方向？",
+      "created_at": "2026-10-22T13:05:00Z"
+    },
+    {
+      "answer": "answer",
+      "question": "資訊安全遵循的研究裡有哪些結果不一致的發現？",
+      "created_at": "2026-10-22T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "數位轉型的研究用過哪些研究方法？",
+      "created_at": "2026-10-21T13:05:00Z"
+    },
+    {
+      "answer": "answer",
+      "question": "ERP 導入和組織績效的關係有哪些研究？",
+      "created_at": "2026-10-20T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "平台信任近五年有哪些研究方向？",
+      "created_at": "2026-10-20T06:13:05Z"
+    },
+    {
+      "answer": "answer",
+      "question": "遠距工作的研究裡有哪些結果不一致的發現？",
+      "created_at": "2026-10-19T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "資訊安全遵循的研究用過哪些研究方法？",
+      "created_at": "2026-10-18T13:05:00Z"
+    },
+    {
+      "answer": "answer",
+      "question": "ERP 導入近五年有哪些研究方向？",
+      "created_at": "2026-10-18T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "供應鏈韌性的研究裡有哪些結果不一致的發現？",
+      "created_at": "2026-10-17T13:05:00Z"
+    },
+    {
+      "answer": "answer",
+      "question": "遠距工作的研究用過哪些研究方法？",
+      "created_at": "2026-10-16T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "哪些因素會影響線上評論？",
+      "created_at": "2026-10-16T06:13:05Z"
+    },
+    {
+      "answer": "answer",
+      "question": "供應鏈韌性的研究用過哪些研究方法？",
+      "created_at": "2026-10-15T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "哪些因素會影響生成式 AI 採用？",
+      "created_at": "2026-10-14T13:05:00Z"
+    },
+    {
+      "answer": "answer",
+      "question": "線上評論的研究常用哪些理論？",
+      "created_at": "2026-10-14T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "數位轉型和組織績效的關係有哪些研究？",
+      "created_at": "2026-10-13T13:05:00Z"
+    },
+    {
+      "answer": "answer",
+      "question": "哪些因素會影響平台信任？",
+      "created_at": "2026-10-12T06:20:05Z"
+    },
+    {
+      "answer": "dropped",
+      "question": "生成式 AI 採用的研究常用哪些理論？",
+      "created_at": "2026-10-12T06:13:05Z"
+    },
+    {
+      "answer": "answer",
+      "question": "資訊安全遵循和組織績效的關係有哪些研究？",
+      "created_at": "2026-10-11T06:20:05Z"
+    }
+  ]
+}

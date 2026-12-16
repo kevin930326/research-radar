@@ -364,3 +364,20 @@ Kevin 2026-12-10 決定（ADR-0080；EXPERIENCE 第 137、138、124 項）。程
 - **錯誤**：設計稿把那一題留在輸入框、回答區沒有標題；`EXPERIENCE.md` 寫「問題留在回答區的標題」，程式照這一句，輸入框是空的。
 - **文獻庫空的**：設計稿有「上傳或匯入」，等 Story 6.4 才放（清單 `expect-missing/qa.txt`）。
 - **期刊**：設計稿寫縮寫（EJIS），程式寫全名（第 92 項）。
+
+## 2026-12-16 我的問答紀錄與問答的入口接上（Story 5.5）
+
+設計稿沒有換。`expect-missing/` 拿掉做好了的字：
+
+- `library.txt`、`search.txt`、`search-no-box.txt`、`filter-match-mode.txt`、`paper.txt`、`paper-ai-failed.txt`、`coverage.txt`、`notice.txt`、`account-menu.txt`：導覽列的「問答」。「展示問答」（示範站，Epic 13）照舊留著。
+- `search.txt`：「想看跨多篇的整理？」「把這句話帶到問答」。
+- `notice.txt`、`account-menu.txt`：使用須知第 1 段；`account-menu.txt` 另外拿掉「我的問答紀錄」。
+- `qa.txt`：「提問／紀錄 N」分頁。
+
+`paper.txt` 也是示範站兩個既有測試的「不得出現」清單，拿掉「問答」之後改由 `web/e2e/qa-entries.spec.ts` 明確檢查：示範站的論文頁、論文清單、導覽列與手機選單沒有「問答」與 `/qa`。
+
+設計稿和程式不一樣的地方（比對時不算差異）：
+
+- **全部刪除的視窗**：設計稿的底是 92% 不透明加模糊；`DESIGN.md` 寫「不用毛玻璃」，程式用不透明的頁面底色。右上角沒有「×」，照設計稿用「取消」。
+- **紀錄只有幾筆時**：設計稿的「再載入」藏著（HTML 裡有字），程式不畫。
+- **找論文有搜尋字、但一篇都沒找到時**：設計稿沒有畫「想看跨多篇的整理？」，程式也不放。
