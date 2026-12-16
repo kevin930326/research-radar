@@ -1,0 +1,686 @@
+// 問答頁的網址記現在看的是哪一筆紀錄（`?entry=<編號>`，Kevin 2026-12-16 決定）：重新整理、按「返回」回得到同一題。
+// 網址與瀏覽器的儲存空間都不放問題與回答的文字。假資料同 qa-history.spec.ts（5 筆，四種路由都有），答完一題多一筆。
+import AxeBuilder from "@axe-core/playwright";
+import type { Page } from "@playwright/test";
+
+import { gate, MEMBERS, type ApiMockState } from "./api-mock.ts";
+import { axeSourceFor } from "./axe-source.ts";
+import { TEXT } from "./expected.ts";
+import { expect, test } from "./fixtures.ts";
+import { SITES } from "./pages.ts";
+import { QA_FIXTURES, qaRecords, recordsOf, stepQaStream } from "./qa-mock.ts";
+
+const member = SITES[0]!;
+const DESKTOP = { width: 1280, height: 900 };
+const PHONE = { width: 500, height: 844 };
+const [ME, OTHER] = [MEMBERS[0]!, MEMBERS[1]!];
+const { answers, papers } = QA_FIXTURES;
+const few = qaRecords("few");
+const HISTORY_PATH = "/api/v1/qa/history";
+const NOWHERE = "5f1e0000-0000-4000-8000-00000000ffff";
+/** 答完一題之後多的那一筆的編號（接在第 5 筆後面）。 */
+const NEW_ID = "5f1e0000-0000-4000-8000-000000000006";
+
+function text(key: string): string {
+  const value = TEXT[key];
+  if (value === undefined) throw new Error(`no expected text ${key}`);
+  return value;
+}
+
+const run = (page: Page) => page.locator("[data-qa-run]");
+const question = (page: Page) => page.locator("[data-qa-question]");
+const input = (page: Page) => page.getByRole("textbox", { name: text("qa:qa.box.label") });
+const rows = (page: Page) => page.locator("[data-qa-record]");
+const row = (page: Page, id: string) => page.locator(`[data-qa-record="${id}"]`);
+const openButton = (page: Page, id: string) => row(page, id).locator("[data-qa-record-open]");
+const current = (page: Page) => page.locator("[data-qa-record-open][aria-current]");
+const examples = (page: Page) => page.locator("[data-qa-examples]");
+const note = (page: Page) => page.locator("[data-qa-note]");
+const tab = (page: Page, name: "ask" | "history") => page.locator(`[data-qa-tab='${name}']`);
+const loading = (page: Page) => run(page).locator("[data-state='loading']");
+const error = (page: Page) => run(page).locator("[data-state='error']");
+const reload = (page: Page) => error(page).getByRole("button", { name: text("common:states.loadFailed.action") });
+const announced = (page: Page) => page.locator("[data-qa-announce]");
+
+const qaUrl = (entry: string) => `${member.baseURL}/qa?entry=${entry}`;
+const BLANK = `${member.baseURL}/qa`;
+/** 讀單筆紀錄的請求，讀了哪幾筆。 */
+const recordReads = (state: ApiMockState) =>
+  state.requests.filter((request) => request.method === "GET" && request.path.startsWith(`${HISTORY_PATH}/`)).map((request) => request.path.slice(HISTORY_PATH.length + 1));
+const asked = (state: ApiMockState) => state.requests.filter((request) => request.path === "/api/v1/qa").length;
+const meReads = (state: ApiMockState) => state.requests.filter((request) => request.path === "/api/v1/me").length;
+
+async function open(page: Page, path = "/qa", viewport = DESKTOP): Promise<void> {
+  await page.setViewportSize(viewport);
+  await page.goto(`${member.baseURL}${path}`);
+  await expect(page.locator("h1")).toHaveText(text("qa:qa.page.title"));
+}
+
+async function ask(page: Page, words: string): Promise<void> {
+  await input(page).fill(words);
+  await page.locator("[data-qa-send]").click();
+}
+
+/** 什麼都沒問過的樣子：例題在、沒有回答、沒有錯誤。 */
+async function expectBlank(page: Page): Promise<void> {
+  await expect(page).toHaveURL(BLANK);
+  await expect(examples(page)).toBeVisible();
+  await expect(run(page)).toHaveCount(0);
+  await expect(page.locator("main [data-state='error']")).toHaveCount(0);
+  await expect(current(page)).toHaveCount(0);
+}
+
+/** 畫面處理完剛剛那件事（下一次畫面）。 */
+const painted = (page: Page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+/** 網址與瀏覽器存的東西裡沒有問題的字；儲存空間也沒有編號。 */
+async function expectNothingLeaks(page: Page, words: string, id: string): Promise<void> {
+  expect(decodeURIComponent(page.url())).not.toContain(words);
+  const stored = await page.evaluate(() => JSON.stringify([Object.entries(window.localStorage), Object.entries(window.sessionStorage)]));
+  expect(stored).not.toContain(words);
+  expect(stored).not.toContain(id);
+}
+
+test.beforeEach(({ apiMock: state }) => {
+  state.qa.records[ME.member_id] = qaRecords("few");
+});
+
+// --- 1 Kevin 遇到的情況 ---------------------------------------------------------------------------------
+test("ask, open a source, press 'back': the same question, its answer and its sources are there; the browser's back and forward too", async ({ page, apiMock: state }) => {
+  await open(page);
+  await ask(page, answers.answer.question);
+  await expect(run(page)).toHaveAttribute("data-qa-route", "answer");
+  await expect(page).toHaveURL(qaUrl(NEW_ID));
+  const answer = await page.locator("[data-qa-answer]").innerText();
+  const sources = page.locator("[data-qa-source]");
+  const count = await sources.count();
+  expect(count).toBeGreaterThan(1);
+  const sameAnswer = async () => {
+    await expect(page).toHaveURL(qaUrl(NEW_ID));
+    await expect(question(page)).toHaveText(answers.answer.question);
+    await expect(page.locator("[data-qa-answer]")).toBeVisible();
+    expect(await page.locator("[data-qa-answer]").innerText()).toBe(answer);
+    await expect(sources).toHaveCount(count);
+    await expect(sources.first()).toContainText(papers[0]!.title);
+    await expect(current(page)).toHaveText(answers.answer.question);
+    await expect(examples(page)).toHaveCount(0);
+  };
+  await sources.first().getByRole("link").first().click();
+  await expect(page.locator("h1")).toHaveText(papers[0]!.title);
+  await page.locator("[data-back]").click();
+  await sameAnswer();
+  await page.goForward();
+  await expect(page.locator("h1")).toHaveText(papers[0]!.title);
+  await page.goBack();
+  await sameAnswer();
+  // 只是看，沒有再問一次。
+  expect(asked(state)).toBe(1);
+  await expectNothingLeaks(page, answers.answer.question, NEW_ID);
+});
+
+// --- 2 寫上網址的那一刻畫面不變 -------------------------------------------------------------------------
+for (const slow of [false, true]) {
+  test(`writing the address after an answer changes nothing on the screen${slow ? ", also while the page check is slow" : ""}`, async ({ page, apiMock: state }) => {
+    if (slow) await page.clock.install();
+    await open(page);
+    await expect(rows(page)).toHaveCount(5);
+    const [hold, letGo] = gate();
+    state.qa.historyGate = hold;
+    await ask(page, answers.answer.question);
+    await expect(run(page)).toHaveAttribute("data-qa-run", "done");
+    await expect(page.locator("[data-qa-source]").last()).not.toHaveAttribute("aria-busy", "true");
+    await expect(page.locator("main [data-state='loading']")).toHaveCount(0);
+    await expect(page).toHaveURL(BLANK);
+    // 使用者已經往下捲、焦點在一個出處編號上。
+    await page.locator("[data-qa-answer] [data-qa-cite]").first().focus();
+    await page.evaluate(() => {
+      window.scrollTo(0, 260);
+      const area = document.querySelector("[data-qa-run]")!;
+      const says = document.querySelector("[data-qa-announce]")!;
+      const seen = { area, says, words: says.textContent, focus: document.activeElement, top: window.scrollY, changes: [] as string[] };
+      (window as unknown as { __seen: typeof seen }).__seen = seen;
+      const note = (label: string) => (records: MutationRecord[]) => seen.changes.push(...records.map((record) => `${label} ${record.type} ${record.attributeName ?? ""}`));
+      new MutationObserver(note("answer")).observe(area, { subtree: true, childList: true, attributes: true, characterData: true });
+      new MutationObserver(note("announce")).observe(says, { subtree: true, childList: true, characterData: true });
+    });
+    const [holdMe, letMeGo] = gate();
+    if (slow) state.meGate = holdMe;
+    const before = meReads(state);
+    letGo();
+    await expect(page).toHaveURL(qaUrl(NEW_ID));
+    await expect(rows(page)).toHaveCount(6);
+    await expect.poll(() => meReads(state)).toBeGreaterThan(before);
+    const unchanged = async () => {
+      await painted(page);
+      const after = await page.evaluate(() => {
+        const { seen } = { seen: (window as unknown as { __seen: { area: Element; says: Element; words: string; focus: Element; top: number; changes: string[] } }).__seen };
+        return {
+          changes: seen.changes,
+          sameArea: document.querySelector("[data-qa-run]") === seen.area,
+          sameWords: document.querySelector("[data-qa-announce]") === seen.says && seen.says.textContent === seen.words,
+          sameFocus: document.activeElement === seen.focus && seen.focus.matches("[data-qa-cite]"),
+          moved: window.scrollY - seen.top,
+          top: seen.top,
+        };
+      });
+      expect(after).toEqual({ changes: [], sameArea: true, sameWords: true, sameFocus: true, moved: 0, top: 260 });
+    };
+    await unchanged();
+    if (slow) {
+      // 換頁超過 0.3 秒才會出現載入中的畫面：把時間撥過去再看。
+      await page.clock.fastForward(5_000);
+      await unchanged();
+      letMeGo();
+    }
+    await expect(current(page)).toHaveText(answers.answer.question);
+    await unchanged();
+    // 回答本來就在頁面裡，沒有為了寫網址換成別的畫面。
+    await expectNothingLeaks(page, answers.answer.question, NEW_ID);
+  });
+}
+
+test("leaving for a paper before the new record is known: the way to the paper is not cancelled", async ({ page, apiMock: state }) => {
+  await open(page);
+  await expect(rows(page)).toHaveCount(5);
+  const [holdList, letListGo] = gate();
+  state.qa.historyGate = holdList;
+  await ask(page, answers.answer.question);
+  await expect(page.locator("[data-qa-source]").first()).toContainText(papers[0]!.title);
+  // 換頁卡在「我是誰」：問答頁還在，網址已經是論文頁；清單這時候才讀到。
+  const [holdMe, letMeGo] = gate();
+  state.meGate = holdMe;
+  await page.locator("[data-qa-source]").first().getByRole("link").first().click();
+  await expect(page).toHaveURL(`${member.baseURL}/papers/${papers[0]!.id}`);
+  letListGo();
+  await expect(rows(page)).toHaveCount(6);
+  await painted(page);
+  await expect(page).toHaveURL(`${member.baseURL}/papers/${papers[0]!.id}`);
+  letMeGo();
+  await expect(page.locator("h1")).toHaveText(papers[0]!.title);
+  expect(page.url()).toBe(`${member.baseURL}/papers/${papers[0]!.id}`);
+});
+
+// --- 3 點開一筆、重新整理 -------------------------------------------------------------------------------
+for (const [index, route] of [
+  [1, "answer"],
+  [2, "not_found"],
+  [3, "count_redirect"],
+  [4, "research_question"],
+] as const) {
+  test(`open a record and reload (${route}): the same one, marked in the list, without taking the focus`, async ({ page }) => {
+    const entry = few[index]!;
+    await open(page);
+    await openButton(page, entry.id).click();
+    await expect(page).toHaveURL(qaUrl(entry.id));
+    await expect(run(page)).toHaveAttribute("data-qa-route", route);
+    await page.reload();
+    await expect(run(page)).toHaveAttribute("data-qa-route", route);
+    await expect(question(page)).toHaveText(entry.question);
+    await expect(current(page)).toHaveCount(1);
+    await expect(openButton(page, entry.id)).toHaveAttribute("aria-current", "true");
+    await expect(page).toHaveURL(qaUrl(entry.id));
+    await expect(examples(page)).toHaveCount(0);
+    await expect(note(page)).toHaveCount(0);
+    await expect(announced(page)).not.toBeEmpty();
+    expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+    await expectNothingLeaks(page, entry.question, entry.id);
+  });
+}
+
+test("arriving with a record while it is being read: the placeholder, the question once the list has it, no examples", async ({ page, apiMock: state }) => {
+  const entry = few[1]!;
+  const [holdList, letListGo] = gate();
+  const [holdRecord, letRecordGo] = gate();
+  state.qa.historyGate = holdList;
+  state.qa.recordGate = holdRecord;
+  await open(page, `/qa?entry=${entry.id}`);
+  await expect(loading(page)).toBeVisible();
+  // 清單還沒讀到：沒有標題，也沒有空的標題。
+  await expect(question(page)).toHaveCount(0);
+  await expect(examples(page)).toHaveCount(0);
+  await expect(note(page)).toHaveCount(0);
+  await expect(announced(page)).toBeEmpty();
+  letListGo();
+  await expect(question(page)).toHaveText(entry.question);
+  await expect(loading(page)).toBeVisible();
+  await expect(openButton(page, entry.id)).toHaveAttribute("aria-current", "true");
+  letRecordGo();
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+  await expect(announced(page)).toHaveText(text("qa:qa.status.done"));
+  expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+  expect(recordReads(state)).toEqual([entry.id]);
+});
+
+test("a record older than the ones in the list opens from the address too", async ({ page, apiMock: state }) => {
+  const many = qaRecords("many");
+  state.qa.records[ME.member_id] = [...many];
+  await open(page, `/qa?entry=${many[30]!.id}`);
+  await expect(question(page)).toHaveText(many[30]!.question);
+  await expect(rows(page)).toHaveCount(20);
+  await expect(current(page)).toHaveCount(0);
+  await expect(page).toHaveURL(qaUrl(many[30]!.id));
+});
+
+// --- 4 上一頁的步數、上一頁與下一頁 ---------------------------------------------------------------------
+test("looking at three records adds no steps: one 'back' returns to the search page", async ({ page }) => {
+  await page.setViewportSize(DESKTOP);
+  await page.goto(`${member.baseURL}/search`);
+  await page.locator("header").getByRole("link", { name: text("nav:nav.links.qa"), exact: true }).click();
+  for (const entry of [few[1]!, few[2]!, few[3]!]) {
+    await openButton(page, entry.id).click();
+    await expect(page).toHaveURL(qaUrl(entry.id));
+    await expect(question(page)).toHaveText(entry.question);
+  }
+  await page.goBack();
+  await expect(page).toHaveURL(`${member.baseURL}/search`);
+});
+
+test("the nav link on the page itself: what is on the screen stays; 'back' shows the record of that step", async ({ page }) => {
+  await open(page, `/qa?entry=${few[1]!.id}`);
+  await expect(question(page)).toHaveText(few[1]!.question);
+  await page.locator("header").getByRole("link", { name: text("nav:nav.links.qa"), exact: true }).click();
+  await expect(page).toHaveURL(qaUrl(few[1]!.id));
+  await expect(question(page)).toHaveText(few[1]!.question);
+  await openButton(page, few[3]!.id).click();
+  await expect(page).toHaveURL(qaUrl(few[3]!.id));
+  await page.goBack();
+  await expect(question(page)).toHaveText(few[1]!.question);
+  await expect(run(page)).toHaveAttribute("data-qa-route", "answer");
+  await expect(page).toHaveURL(qaUrl(few[1]!.id));
+  await page.goForward();
+  await expect(question(page)).toHaveText(few[3]!.question);
+  await expect(page).toHaveURL(qaUrl(few[3]!.id));
+});
+
+// --- 5 送出新的一題 -------------------------------------------------------------------------------------
+test("a new question: the old record leaves the address at once, the new one is there after the answer", async ({ page }) => {
+  const stream = await stepQaStream(page);
+  await open(page, `/qa?entry=${few[3]!.id}`);
+  await expect(question(page)).toHaveText(few[3]!.question);
+  await ask(page, answers.answer.question);
+  await stream.release(5);
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+  await expect(page).toHaveURL(BLANK);
+  await stream.release();
+  await expect(page).toHaveURL(qaUrl(NEW_ID));
+  await expect(question(page)).toHaveText(answers.answer.question);
+});
+
+test("'organize the existing work' from a record: the same", async ({ page, apiMock: state }) => {
+  const [hold, letGo] = gate();
+  await open(page, `/qa?entry=${few[4]!.id}`);
+  state.qa.askGate = hold;
+  await page.locator("[data-qa-organize]").click();
+  await expect(page.locator("[data-qa-status]")).toBeVisible();
+  await expect(page).toHaveURL(BLANK);
+  letGo();
+  await expect(page).toHaveURL(qaUrl(NEW_ID));
+});
+
+test("a question that fails is not in the address, reloading is a blank page; 'retry' puts the new one there", async ({ page, apiMock: state }) => {
+  await open(page, `/qa?entry=${few[3]!.id}`);
+  await expect(question(page)).toHaveText(few[3]!.question);
+  state.qa.ask = "unavailable";
+  await ask(page, answers.answer.question);
+  await expect(page.locator("[data-qa-run='failed']")).toBeVisible();
+  await expect(page).toHaveURL(BLANK);
+  state.qa.ask = "auto";
+  await page.locator("[data-qa-retry]").click();
+  await expect(page).toHaveURL(qaUrl(NEW_ID));
+  state.qa.ask = "unavailable";
+  await ask(page, answers.count.question);
+  await expect(page.locator("[data-qa-run='failed']")).toBeVisible();
+  await expect(page).toHaveURL(BLANK);
+  await page.reload();
+  await expectBlank(page);
+});
+
+test("the same words asked again in another tab: the address keeps the one on the screen", async ({ page, apiMock: state }) => {
+  await open(page);
+  await ask(page, answers.count.question);
+  await expect(page).toHaveURL(qaUrl(NEW_ID));
+  const records = recordsOf(state.qa, ME.member_id);
+  records.unshift({ ...records[0]!, id: NEW_ID.replace(/6$/, "7") });
+  await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+  await expect(rows(page)).toHaveCount(7);
+  await painted(page);
+  await expect(page).toHaveURL(qaUrl(NEW_ID));
+  await expect(openButton(page, NEW_ID)).toHaveAttribute("aria-current", "true");
+});
+
+// --- 6 被擋下 -------------------------------------------------------------------------------------------
+for (const [label, prepare, notice] of [
+  ["used up today", (state: ApiMockState) => void (state.qa.ask = "limit"), "[data-state='limited']"],
+  ["used up this month, known only after sending", (state: ApiMockState) => void (state.qa.events = answers.retrieval.events), "[data-state='month']"],
+  ["an empty library", (state: ApiMockState) => void (state.libraryIds = []), "[data-state='library-empty']"],
+] as const) {
+  test(`stopped (${label}): the record that was on the screen leaves the address`, async ({ page, apiMock: state }) => {
+    await open(page, `/qa?entry=${few[3]!.id}`);
+    await expect(question(page)).toHaveText(few[3]!.question);
+    prepare(state);
+    if (label === "an empty library") await page.getByRole("button", { name: text("search:search.scope.personal"), exact: true }).click();
+    await ask(page, "Trust");
+    await expect(page.locator(notice)).toBeVisible();
+    await expect(run(page)).toHaveCount(0);
+    await expect(page).toHaveURL(BLANK);
+    await page.reload();
+    await expect(page.locator("h1")).toBeVisible();
+    await expect(rows(page)).toHaveCount(5);
+    await expect(run(page)).toHaveCount(0);
+  });
+}
+
+test("already used up this month: sending from a record looks for papers, and the record leaves the address", async ({ page, apiMock: state }) => {
+  state.qa.status = { ...state.qa.status, qa_retrieval_only: true };
+  await open(page, `/qa?entry=${few[3]!.id}`);
+  await expect(question(page)).toHaveText(few[3]!.question);
+  await ask(page, "Trust");
+  await expect(page.locator("[data-qa-found]")).toBeVisible();
+  await expect(page).toHaveURL(BLANK);
+  expect(asked(state)).toBe(0);
+});
+
+// --- 7 讀不到：沒有這一筆 -------------------------------------------------------------------------------
+for (const [label, id] of [
+  ["nobody's", NOWHERE],
+  ["someone else's", "5f1e0000-0000-4000-8000-0000000000aa"],
+] as const) {
+  test(`an address with ${label} record: the blank page, no error, the list is read again`, async ({ page, apiMock: state }) => {
+    state.qa.records[OTHER.member_id] = [{ ...few[1]!, id }];
+    const [hold, letGo] = gate();
+    state.qa.recordGate = hold;
+    await open(page, `/qa?entry=${id}`);
+    await expect(loading(page)).toBeVisible();
+    await expect(rows(page)).toHaveCount(5);
+    // 錯誤連閃一下都不行。
+    await page.evaluate(() => {
+      const seen: string[] = [];
+      (window as unknown as { __errors: string[] }).__errors = seen;
+      new MutationObserver(() => {
+        if (document.querySelector("main [data-state='error']") !== null) seen.push("error");
+      }).observe(document.querySelector("main")!, { subtree: true, childList: true });
+    });
+    const before = state.requests.filter((request) => request.path === HISTORY_PATH).length;
+    letGo();
+    await expectBlank(page);
+    await expect(note(page)).toBeVisible();
+    expect(await page.evaluate(() => (window as unknown as { __errors: string[] }).__errors)).toEqual([]);
+    expect(recordReads(state)).toEqual([id]);
+    await expect.poll(() => state.requests.filter((request) => request.path === HISTORY_PATH).length).toBeGreaterThan(before);
+  });
+}
+
+test("a record opened on the page that is gone: says it did not load as before, and leaves the address", async ({ page, apiMock: state }) => {
+  await open(page);
+  await expect(rows(page)).toHaveCount(5);
+  const [hold, letGo] = gate();
+  state.qa.recordGate = hold;
+  recordsOf(state.qa, ME.member_id).splice(1, 1);
+  await openButton(page, few[1]!.id).click();
+  await expect(page).toHaveURL(qaUrl(few[1]!.id));
+  letGo();
+  await expect(error(page)).toContainText(text("common:states.loadFailed.message"));
+  await expect(page).toHaveURL(BLANK);
+  await expect(question(page)).toHaveText(few[1]!.question);
+  await expect(examples(page)).toHaveCount(0);
+  await page.reload();
+  await expectBlank(page);
+});
+
+// --- 8 讀不到：連線或伺服器 -----------------------------------------------------------------------------
+for (const [label, listed] of [
+  ["the list is there", true],
+  ["the list cannot be read either", false],
+] as const) {
+  test(`the server fails while ${label}: says so, the address stays, 'reload' reads the same record`, async ({ page, apiMock: state }) => {
+    const entry = few[1]!;
+    state.qa.recordResult = "failed";
+    if (!listed) state.qa.historyResult = "failed";
+    await open(page, `/qa?entry=${entry.id}`);
+    await expect(error(page)).toContainText(text("common:states.loadFailed.message"));
+    await expect(page).toHaveURL(qaUrl(entry.id));
+    await expect(examples(page)).toHaveCount(0);
+    // 還沒有問題的字：只放訊息條，沒有空的標題。
+    if (listed) await expect(question(page)).toHaveText(entry.question);
+    else await expect(question(page)).toHaveCount(0);
+    // 再失敗一次，焦點也不會掉。
+    await reload(page).click();
+    await expect.poll(() => recordReads(state).length).toBe(2);
+    await expect(error(page)).toBeVisible();
+    await expect(listed ? question(page) : run(page)).toBeFocused();
+    state.qa.recordResult = "ok";
+    await reload(page).click();
+    await expect(page.locator("[data-qa-answer]")).toBeVisible();
+    await expect(question(page)).toHaveText(entry.question);
+    await expect(question(page)).toBeFocused();
+    await expect(page).toHaveURL(qaUrl(entry.id));
+    expect(new Set(recordReads(state))).toEqual(new Set([entry.id]));
+  });
+}
+
+test("the connection drops while a record is being read: the same", async ({ page }) => {
+  const entry = few[2]!;
+  await page.route(`**${HISTORY_PATH}/*`, (route) => route.abort("connectionreset"));
+  await open(page, `/qa?entry=${entry.id}`);
+  await expect(error(page)).toBeVisible();
+  await expect(page).toHaveURL(qaUrl(entry.id));
+  await page.unroute(`**${HISTORY_PATH}/*`);
+  await reload(page).click();
+  await expect(run(page)).toHaveAttribute("data-qa-route", "not_found");
+  await expect(page).toHaveURL(qaUrl(entry.id));
+});
+
+// --- 9 手打的網址 ---------------------------------------------------------------------------------------
+test("a hand-written address: anything that is not a plain UUID is dropped and never sent", async ({ page, apiMock: state }) => {
+  const upper = few[1]!.id.toUpperCase();
+  for (const value of ["", "nonsense", "12345", "true", upper, few[1]!.id.replaceAll("-", ""), `${few[1]!.id}0`, `${few[1]!.id}%0A`, "a".repeat(3000), "%3Cscript%3Ealert(1)%3C%2Fscript%3E", `{%22a%22:1}`, `${few[1]!.id}&entry=${few[2]!.id}`]) {
+    await open(page, `/qa?entry=${value}`);
+    await expect(rows(page)).toHaveCount(5);
+    await expectBlank(page);
+  }
+  expect(recordReads(state)).toEqual([]);
+});
+
+test("a hand-written address with a sentence and a record: the sentence is taken, the record is not", async ({ page, apiMock: state }) => {
+  await open(page, `/qa?entry=${few[1]!.id}&q=Trust&scope=lab`);
+  await expect(input(page)).toHaveValue("Trust");
+  await expect(page.getByRole("button", { name: text("search:search.scope.lab"), exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expectBlank(page);
+  expect(recordReads(state)).toEqual([]);
+  expect(asked(state)).toBe(0);
+});
+
+// --- 10 手機 --------------------------------------------------------------------------------------------
+test("phone: opens on 'ask' with the record; the other tab and back keep both the address and the answer", async ({ page }) => {
+  const entry = few[1]!;
+  await open(page, `/qa?entry=${entry.id}`, PHONE);
+  await expect(tab(page, "ask")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+  await tab(page, "history").click();
+  await expect(rows(page)).toHaveCount(5);
+  await expect(openButton(page, entry.id)).toHaveAttribute("aria-current", "true");
+  const both = (url: URL) => url.pathname === "/qa" && [...url.searchParams].sort().join() === [["entry", entry.id], ["tab", "history"]].join();
+  await expect(page).toHaveURL(both);
+  await page.reload();
+  await expect(tab(page, "history")).toHaveAttribute("aria-pressed", "true");
+  await expect(rows(page)).toHaveCount(5);
+  await expect(page).toHaveURL(both);
+  await tab(page, "ask").click();
+  await expect(page).toHaveURL(qaUrl(entry.id));
+  await expect(question(page)).toHaveText(entry.question);
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+});
+
+test("phone: opening another record from the list changes both parts of the address", async ({ page }) => {
+  await open(page, `/qa?tab=history&entry=${few[1]!.id}`, PHONE);
+  await openButton(page, few[3]!.id).click();
+  await expect(page).toHaveURL(qaUrl(few[3]!.id));
+  await expect(question(page)).toHaveText(few[3]!.question);
+  await expect(question(page)).toBeFocused();
+});
+
+test("phone: 'my records' in the menu switches the tab and the answer is still there", async ({ page }) => {
+  await open(page, `/qa?entry=${few[1]!.id}`, PHONE);
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+  await page.getByRole("button", { name: text("nav:nav.menu.open"), exact: true }).click();
+  await page.getByRole("dialog").getByRole("link", { name: text("nav:nav.account.history"), exact: true }).click();
+  await expect(rows(page)).toHaveCount(5);
+  await expect(openButton(page, few[1]!.id)).toHaveAttribute("aria-current", "true");
+  await tab(page, "ask").click();
+  await expect(question(page)).toHaveText(few[1]!.question);
+  await expect(page).toHaveURL(qaUrl(few[1]!.id));
+});
+
+// --- 11 刪除 --------------------------------------------------------------------------------------------
+test("deleting: another record leaves the address alone; the one on the screen takes it away", async ({ page }) => {
+  const entry = few[1]!;
+  await open(page, `/qa?entry=${entry.id}`);
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+  for (const [id, left] of [[few[3]!.id, 4], [entry.id, 3]] as const) {
+    await row(page, id).locator("[data-qa-record-delete]").click();
+    await page.locator("[data-qa-record-confirm]").click();
+    await expect(rows(page)).toHaveCount(left);
+    if (id !== entry.id) {
+      await expect(page).toHaveURL(qaUrl(entry.id));
+      await expect(question(page)).toHaveText(entry.question);
+    }
+  }
+  await expectBlank(page);
+});
+
+test("deleting the question just answered, or everything: the address is clean", async ({ page }) => {
+  await open(page);
+  await ask(page, answers.count.question);
+  await expect(page).toHaveURL(qaUrl(NEW_ID));
+  await row(page, NEW_ID).locator("[data-qa-record-delete]").click();
+  await page.locator("[data-qa-record-confirm]").click();
+  await expect(rows(page)).toHaveCount(5);
+  await expectBlank(page);
+  await openButton(page, few[2]!.id).click();
+  await expect(page).toHaveURL(qaUrl(few[2]!.id));
+  await page.locator("[data-qa-delete-all]").click();
+  await page.locator("[data-qa-delete-all-confirm]:not([aria-disabled])").click();
+  await expect(page.locator("[data-state='no-records']")).toBeVisible();
+  await expectBlank(page);
+});
+
+// --- 12 換人、登入過期 ----------------------------------------------------------------------------------
+test("someone else signs in while a record is on the screen: their page, a clean address, nothing of that record, and it is not asked for", async ({ page, apiMock: state }) => {
+  const entry = { ...few[1]!, question: "a question only the first member asked" };
+  state.qa.records[ME.member_id]![1] = entry;
+  state.qa.records[OTHER.member_id] = [{ ...qaRecords("many")[7]! }];
+  await open(page);
+  await openButton(page, entry.id).click();
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+  await expect(page).toHaveURL(qaUrl(entry.id));
+  const reads = recordReads(state).length;
+  state.member = OTHER;
+  const refused = page.waitForResponse((response) => response.status() === 409);
+  await ask(page, "question after the switch");
+  await refused;
+  await expect(rows(page)).toHaveCount(1);
+  await expectBlank(page);
+  await expect(page.locator("main")).not.toContainText(entry.question);
+  await expect(page.locator("main")).not.toContainText(papers[0]!.title);
+  await expect(input(page)).toHaveValue("");
+  expect(recordReads(state).length).toBe(reads);
+});
+
+test("someone else signs in, seen when coming back to the window: the record on the screen and its number go", async ({ page, apiMock: state }) => {
+  const entry = few[1]!;
+  state.qa.records[OTHER.member_id] = [{ ...qaRecords("many")[7]! }];
+  await open(page, `/qa?entry=${entry.id}`);
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+  const own = recordReads(state).length;
+  state.member = OTHER;
+  // 那一位讀上一位的紀錄會失敗（不是 404）：沒有去讀，網址也照樣乾淨。
+  const asOther: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes(`${HISTORY_PATH}/${entry.id}`) && request.headers()["x-radar-expected-member"] === OTHER.member_id) asOther.push(request.url());
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+  await expect(rows(page)).toHaveCount(1);
+  await expectBlank(page);
+  expect(asOther).toEqual([]);
+  expect(recordReads(state).length).toBeGreaterThanOrEqual(own);
+});
+
+test("the sign-in expires while a record is on the screen: 'next' is that record, and it is there again afterwards", async ({ page, apiMock: state }) => {
+  const entry = few[1]!;
+  await open(page);
+  await openButton(page, entry.id).click();
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+  await expect(page).toHaveURL(qaUrl(entry.id));
+  state.qa.statusResult = "expired";
+  state.member = null;
+  await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+  await expect(page).toHaveURL(/\/login\?/);
+  expect(page.url()).toContain(`next=${encodeURIComponent(`/qa?entry=${entry.id}`)}`);
+  expect(decodeURIComponent(decodeURIComponent(page.url()))).not.toContain(entry.question);
+  state.qa.statusResult = "ok";
+  state.member = ME;
+  await page.goto(new URL(new URL(page.url()).searchParams.get("next")!, member.baseURL).href);
+  await expect(question(page)).toHaveText(entry.question);
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+});
+
+test("the sign-in expires when a question is sent from a record: 'next' is not the record that was there before", async ({ page, apiMock: state }) => {
+  await open(page);
+  await openButton(page, few[3]!.id).click();
+  await expect(page).toHaveURL(qaUrl(few[3]!.id));
+  const [hold, letGo] = gate();
+  state.qa.askGate = hold;
+  state.qa.ask = "expired";
+  await ask(page, answers.answer.question);
+  await expect(page).toHaveURL(BLANK);
+  letGo();
+  await expect(page).toHaveURL(/\/login\?/);
+  expect(new URL(page.url()).searchParams.get("next")).toBe("/qa");
+  expect(page.url()).not.toContain(encodeURIComponent(answers.answer.question));
+});
+
+// --- 13 看紀錄時另一題在背景答完 ------------------------------------------------------------------------
+test("a question answered in the background while a record is on the screen: the address keeps the record", async ({ page }) => {
+  const stream = await stepQaStream(page);
+  await open(page);
+  await ask(page, answers.answer.question);
+  await stream.release(5);
+  await openButton(page, few[3]!.id).click();
+  await expect(page).toHaveURL(qaUrl(few[3]!.id));
+  await stream.release();
+  await expect(rows(page)).toHaveCount(6);
+  await painted(page);
+  await expect(page).toHaveURL(qaUrl(few[3]!.id));
+  await expect(question(page)).toHaveText(few[3]!.question);
+  await expect(openButton(page, few[3]!.id)).toHaveAttribute("aria-current", "true");
+  expect(await stream.aborted()).toBe(0);
+});
+
+// --- 15 可點大小與 axe ----------------------------------------------------------------------------------
+test.describe("arriving with a record: 44×44 and axe", () => {
+  const STATES: [string, (state: ApiMockState) => void, (page: Page) => Promise<void>][] = [
+    ["read", () => undefined, async (page) => expect(page.locator("[data-qa-answer]")).toBeVisible()],
+    ["being read", (state) => { state.qa.recordGate = gate()[0]; state.qa.historyGate = gate()[0]; }, async (page) => expect(loading(page)).toBeVisible()],
+    ["not read", (state) => { state.qa.recordResult = "failed"; state.qa.historyResult = "failed"; }, async (page) => expect(error(page)).toBeVisible()],
+  ];
+  for (const [label, prepare, ready] of STATES) {
+    for (const viewport of [DESKTOP, PHONE]) {
+      test(`${label} at ${viewport.width}px`, async ({ page, apiMock: state }) => {
+        prepare(state);
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        await open(page, `/qa?entry=${few[1]!.id}`, viewport);
+        await ready(page);
+        await page.evaluate(() => document.fonts.ready);
+        const small = await page.locator("main").evaluate((root) =>
+          [...root.querySelectorAll<HTMLElement>("a[href], button, textarea")]
+            .map((element) => ({ element, rect: element.getBoundingClientRect() }))
+            .filter(({ rect }) => rect.width > 0 && rect.height > 0 && (rect.width < 43.5 || rect.height < 43.5))
+            .map(({ element, rect }) => `${element.outerHTML.slice(0, 80)} ${rect.width}×${rect.height}`),
+        );
+        expect(small).toEqual([]);
+        const { violations } = await new AxeBuilder({ page, axeSource: axeSourceFor(page) }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "best-practice"]).analyze();
+        expect(violations.filter((violation) => violation.id === "empty-heading" || violation.tags.some((tag) => tag.startsWith("wcag"))).map((violation) => `${violation.id}: ${violation.nodes.map((node) => node.html).join(" | ").slice(0, 300)}`)).toEqual([]);
+      });
+    }
+  }
+});

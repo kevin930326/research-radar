@@ -29,7 +29,8 @@ export interface QaRun {
     | { kind: "asking"; progress: QaProgress }
     | { kind: "done"; answer: QaAnswer; noAbstract: QaNoAbstractItem[] }
     | { kind: "failed" }
-    // 從紀錄打開（Story 5.5）：還在讀當時的回答、讀不到（例如在別的分頁刪掉了）。這兩種還不知道當時的範圍，`scope` 不顯示。
+    // 從紀錄打開（Story 5.5）：還在讀當時的回答、讀不到（例如在別的分頁刪掉了）。這兩種還不知道當時的範圍，`scope` 不顯示；
+    // 從網址進來、清單裡也還沒有這一筆時，`question` 與 `askedAt` 是空字串，不畫。
     | { kind: "opening" }
     | { kind: "unreadable" };
 }
@@ -53,7 +54,7 @@ export function runAnnouncement(state: QaRun["state"], scopeName: string, t: TFu
 
 interface AnswerAreaProps {
   run: QaRun;
-  /** 問題那個標題：送出後焦點移到這裡。 */
+  /** 問題那個標題：送出後焦點移到這裡。還沒有問題的字時（從網址進來、清單還沒讀到）沒有標題，是整塊。 */
   headingRef: Ref<HTMLHeadingElement>;
   facts: PaperFacts;
   names: DisplayNames | null;
@@ -91,16 +92,21 @@ export function AnswerArea({ run, headingRef, facts, names, onRetry, onReload, o
   };
 
   const answered = answer?.route === "answer";
+  const titled = run.question !== "";
+  // 標題畫出來之後整塊照樣能聚焦：馬上拿掉的話，正在整塊上的焦點會掉（QaPage 會把它移到標題）。
+  const [wasUntitled] = useState(!titled);
   return (
-    <section data-qa-run={state.kind} data-qa-route={answer?.route} className={first ? "mt-[28px]" : "mt-[44px] border-t border-hairline pt-[36px]"}>
-      <h2
-        ref={headingRef}
-        tabIndex={-1}
-        data-qa-question
-        className="font-title-zh text-section-title-zh text-s21 leading-150 tracking-003 text-pretty wrap-break-word text-text-primary split:text-s24"
-      >
-        {run.question}
-      </h2>
+    <section ref={titled ? undefined : headingRef} tabIndex={wasUntitled ? -1 : undefined} data-qa-run={state.kind} data-qa-route={answer?.route} className={first ? "mt-[28px]" : "mt-[44px] border-t border-hairline pt-[36px]"}>
+      {titled ? (
+        <h2
+          ref={headingRef}
+          tabIndex={-1}
+          data-qa-question
+          className="font-title-zh text-section-title-zh text-s21 leading-150 tracking-003 text-pretty wrap-break-word text-text-primary split:text-s24"
+        >
+          {run.question}
+        </h2>
+      ) : null}
       <div className="mt-[10px] flex flex-wrap items-center justify-between gap-x-4 gap-y-[6px] leading-normal">
         <span data-qa-meta className="font-mono text-s12 leading-170 tracking-006 text-text-secondary">
           {[...(scopeKnown ? [scopeName] : []), ...(minute === null ? [] : [minute])].join(" · ")}

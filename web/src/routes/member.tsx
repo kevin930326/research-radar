@@ -20,7 +20,7 @@ import { LibraryPage } from "../pages/LibraryPage";
 import { LoginPage } from "../pages/LoginPage";
 import { NoticePage } from "../pages/NoticePage";
 import { PaperPage } from "../pages/PaperPage";
-import { QaPage } from "../pages/QaPage";
+import { QaPage, type QaAddress } from "../pages/QaPage";
 import { SearchPage } from "../pages/SearchPage";
 import { TrendPage } from "../pages/TrendPage";
 import { isPaperId } from "../pages/paper-format";
@@ -62,7 +62,7 @@ import {
 //   時照登入過期處理。
 // - /trend：趨勢（Story 9.3、9.4）。看的狀態寫進網址（trend-params.ts）；計數方塊與顯示名稱在路由讀，頁面吃 props；
 //   任何一個 API 回 401 時照登入過期處理。示範站沒有這一頁（9.6 再接）。
-// - /qa：問答（Story 5.4）。問題與回答只在頁面裡、不進網址；任何一個 API（含送出的那一題）回 401 時照登入過期處理，
+// - /qa：問答（Story 5.4）。網址只記現在看的是哪一筆紀錄的編號（`entry`，2026-12-16），問題與回答的文字不進網址；任何一個 API（含送出的那一題）回 401 時照登入過期處理，
 //   409 時照「發現換人」處理。示範站沒有這一頁。
 // - 找不到的網址由最外層顯示（routes/root.tsx），不用登入。
 
@@ -616,22 +616,34 @@ const libraryRoute = createRoute({
 
 /**
  * 問答頁的網址參數（Story 5.5）：`tab=history` 是手機的「紀錄」分頁（帳號選單與使用須知的「我的問答紀錄」）；`q`、`scope` 是
- * 找論文「把這句話帶到問答」帶來的（scope 的字和找論文相同，所有追蹤期刊不寫），頁面收下之後就從網址拿掉。看不懂的丟掉。
+ * 找論文「把這句話帶到問答」帶來的（scope 的字和找論文相同，所有追蹤期刊不寫），頁面收下之後就從網址拿掉；`entry` 是回答區
+ * 現在畫的那一筆紀錄的編號（2026-12-16），重新整理、按「返回」回得到同一題。看不懂的丟掉；`q` 與 `entry` 同時有就照 `q`。
  */
 export interface QaSearch {
   tab?: "history";
   q?: string;
   scope?: "lab" | "personal";
+  entry?: string;
 }
+/** 紀錄編號只收標準寫法的 UUID（小寫、有連字號），其他的不送請求。 */
+const QA_ENTRY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export function validateQaSearch(search: Record<string, unknown>): QaSearch {
-  const { tab, q, scope } = search;
+  const { tab, q, scope, entry } = search;
+  // 路由會把看起來像數字、true／false 的 q 先轉掉（同找論文）。
+  const carried = ["string", "number", "boolean"].includes(typeof q) && String(q).trim() !== "" ? String(q) : undefined;
   // 看不懂的要明確寫成 undefined：只是不回傳的話，路由會把網址上原本的值接回來。
   return {
     tab: tab === "history" ? tab : undefined,
-    // 路由會把看起來像數字、true／false 的 q 先轉掉（同找論文）。
-    q: ["string", "number", "boolean"].includes(typeof q) && String(q).trim() !== "" ? String(q) : undefined,
+    q: carried,
     scope: scope === "lab" || scope === "personal" ? scope : undefined,
+    entry: carried === undefined && typeof entry === "string" && QA_ENTRY.test(entry) ? entry : undefined,
   };
+}
+
+/** 網址這一刻的樣子。正要離開問答頁（位置在換頁一開始就換成目的地，頁面還在）是 null。路由比對網址不分大小寫。 */
+function qaAddress({ pathname, search, state }: { pathname: string; search: Record<string, unknown>; state: { __TSR_index: number } }): QaAddress | null {
+  if (!/^\/qa\/*$/i.test(pathname)) return null;
+  return { step: state.__TSR_index, entry: validateQaSearch(search).entry ?? null };
 }
 
 const qaRoute = createRoute({
@@ -640,24 +652,39 @@ const qaRoute = createRoute({
   validateSearch: validateQaSearch,
   component: function QaRoute() {
     const navigate = qaRoute.useNavigate();
+    const router = useRouter();
     const queryClient = useQueryClient();
     const href = useLocation({ select: (location) => location.href });
+    const address = useLocation({ select: qaAddress, structuralSharing: true });
     // 換了人（另一個分頁換人登入）：整頁重新掛上，上一位的問題與回答不留、還在讀的串流中止（同我的文獻庫）。
     const swaps = useMemberSwaps(queryClient);
     const { tab, q, scope } = qaRoute.useSearch();
     const { member } = qaRoute.useRouteContext();
     const follow = useFollowMemberChange();
     const paused = useMemberSwapPending(queryClient, member.member_id);
+    const shownFor = `${member.member_id}-${swaps}`;
+    const [arrivedAs] = useState(shownFor);
     return (
       <QaPage
-        key={`${member.member_id}-${swaps}`}
+        key={shownFor}
         memberId={member.member_id}
         paused={paused}
         onMemberChanged={follow}
         historyTab={tab === "history"}
-        onHistoryTab={(history) => void navigate({ search: history ? { tab: "history" } : {}, replace: true, resetScroll: false })}
+        onHistoryTab={(history) =>
+          void navigate({ search: (now: QaSearch) => ({ ...now, tab: history ? "history" : undefined }), replace: true, resetScroll: false })
+        }
         carried={q === undefined ? null : { question: q, scope: scope ?? "tracked" }}
-        onCarried={() => void navigate({ search: {}, replace: true, resetScroll: false })}
+        onCarried={() => void navigate({ search: (now: QaSearch) => ({ ...now, q: undefined, scope: undefined }), replace: true, resetScroll: false })}
+        address={address}
+        // 在這一頁上換了人：網址上的是上一位的紀錄，不讀，頁面會把它拿掉。
+        openAddress={shownFor === arrivedAs}
+        onEntry={(entry, step) => {
+          // 照最新的位置再看一次：已經是這個編號、或使用者剛按了別的連結或上一頁，就不寫（會把那一次換頁取消掉）。
+          const now = qaAddress(router.latestLocation);
+          if (now === null || now.step !== step || now.entry === entry) return;
+          void navigate({ search: (rest: QaSearch) => ({ ...rest, entry: entry ?? undefined }), replace: true, resetScroll: false });
+        }}
         onSignedOut={() =>
           void (async () => {
             await clearMemberQueries(queryClient);

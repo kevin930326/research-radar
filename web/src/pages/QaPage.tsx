@@ -1,6 +1,6 @@
 import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useCallback, useEffect, useRef, useState, type Ref } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { useTranslation } from "react-i18next";
 
 import { DataDateBar } from "../components/DataDateBar";
@@ -35,7 +35,9 @@ import { START_ROWS, toApiParams } from "./search-filters";
 // - 範圍是我的文獻庫：送出時先看文獻庫有沒有論文，空的就不送（「上傳或匯入」等 Story 6.4）。
 // - 出處與「可能相關、但沒有摘要」的標題、期刊、年份：一篇一次讀論文頁的資料（paperQuery，同一篇不重複讀）。
 // - 任何一個讀取或問答回 401／409 member_changed：照登入過期／發現換人處理（同找論文）。
-// 問題與回答只放在這一頁的狀態裡，不寫進網址、不寫進瀏覽器的儲存空間。
+// 網址的 `entry`（Kevin 2026-12-16 決定）：回答區現在畫的那一筆紀錄的編號；問題與回答的文字不進網址，編號也不寫進瀏覽器的儲存空間。
+// - 頁面的狀態決定畫面，網址跟著改（點開一筆、答完認出是哪一筆就寫上；其他時候拿掉）。寫網址不重畫回答區。
+// - 進來時網址就有，或按上一頁、下一頁換到另一筆：照網址讀那一筆。
 // 我的問答紀錄（Story 5.5；components/qa/History.tsx）：
 // - 桌機在右欄；手機是「提問／紀錄」兩個分頁，現在在哪一個寫在網址（`?tab=history`，帳號選單與使用須知直接連過來；桌機不看它）。
 // - 點一筆：回答區換成當時的回答（`viewing`）；送出新的一題、或刪掉這一筆就離開。正在問的那一題不中止，答完照樣進紀錄。
@@ -61,6 +63,27 @@ interface QaPageProps {
   /** 從找論文帶過來的一句話與範圍；收下之後叫 `onCarried`（把它從網址拿掉）。 */
   carried: Asked | null;
   onCarried: () => void;
+  /** 網址現在的樣子；正要離開這一頁時是 null。 */
+  address: QaAddress | null;
+  /** 一進來就照網址打開那一筆（在這一頁上換了人時不要：那是上一位的）。 */
+  openAddress: boolean;
+  /** 把網址的 `entry` 改成這一筆（null 是拿掉）。`step`：照哪一步的網址決定的，已經換了就不寫。 */
+  onEntry: (entry: string | null, step: number) => void;
+}
+
+export interface QaAddress {
+  /** 瀏覽紀錄的第幾步：按連結、上一頁、下一頁會變，頁面自己改網址（replace）不變。 */
+  step: number;
+  entry: string | null;
+}
+
+/** 回答區正在看的一筆紀錄。 */
+interface Viewed {
+  id: string;
+  /** 從清單點開的那一列；從網址進來的是 null（問題的字到清單裡找）。 */
+  item: QaHistoryItem | null;
+  /** 從網址進來的：讀不到（404）時回到還沒問過的樣子，不顯示錯誤。 */
+  fromAddress: boolean;
 }
 
 interface Asked {
@@ -68,7 +91,7 @@ interface Asked {
   scope: QaScope;
 }
 
-export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, historyTab, onHistoryTab, carried, onCarried }: QaPageProps) {
+export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, historyTab, onHistoryTab, carried, onCarried, address, openAddress, onEntry }: QaPageProps) {
   const { t } = useTranslation("qa");
   const { t: ts } = useTranslation("search");
   const queryClient = useQueryClient();
@@ -86,11 +109,9 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
   const [told, setTold] = useState<"limited" | "month" | null>(null);
 
   // 回答區正在看的紀錄；送出這一題時清單裡已經有的（用來認出剛問完的是哪一筆）。
-  const [viewing, setViewing] = useState<QaHistoryItem | null>(null);
-  const viewingNow = useRef<QaHistoryItem | null>(null);
-  useEffect(() => {
-    viewingNow.current = viewing;
-  }, [viewing]);
+  const [viewing, setViewing] = useState<Viewed | null>(() =>
+    openAddress && address !== null && address.entry !== null ? { id: address.entry, item: null, fromAddress: true } : null,
+  );
   const [before, setBefore] = useState<ReadonlySet<string>>(new Set());
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -122,9 +143,27 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
   const historyTotal = historyPages.at(-1)?.total ?? 0;
   const record = useQuery({ ...qaRecordQuery(viewing?.id ?? "", memberId), enabled: viewing !== null && !paused });
   // 剛問完的是清單裡的哪一筆：同一句話、而且送出時還不在清單裡的（後端的回答沒有帶紀錄的 ID）。清單還沒重讀到就是 null，讀到了自己對上。
-  const askedRecord = run?.state.kind === "done" ? (listed.find((item) => item.question === run.question && !before.has(item.id))?.id ?? null) : null;
+  // 認出來就記住：別的分頁又問了同一句話也不會換成那一筆。
+  const [known, setKnown] = useState<{ askedAt: string; id: string } | null>(null);
+  const answered = run?.state.kind === "done" ? run : null;
+  const askedRecord =
+    answered === null ? null
+    : known?.askedAt === answered.askedAt ? known.id
+    : (listed.find((item) => item.question === answered.question && !before.has(item.id))?.id ?? null);
+  if (answered !== null && askedRecord !== null && known?.askedAt !== answered.askedAt) setKnown({ askedAt: answered.askedAt, id: askedRecord });
+  const recordGone = record.data?.kind === "notFound";
+  // 從網址進來的讀不到（404）：當成沒有在看，回到還沒問過的樣子。
+  const viewed = viewing !== null && !(recordGone && viewing.fromAddress) ? viewing : null;
+  const viewedNow = useRef<Viewed | null>(null);
+  useEffect(() => {
+    viewedNow.current = viewed;
+  }, [viewed]);
   // 回答區畫的那一題：正在看的紀錄優先，沒有就是剛問的。
-  const shown = viewing === null ? run : recordRun(viewing, record.data?.kind === "found" ? record.data.entry : null, record.isError || record.data?.kind === "notFound");
+  const shown =
+    viewed === null ? run
+    : recordRun(viewed.item ?? listed.find((item) => item.id === viewed.id) ?? null, record.data?.kind === "found" ? record.data.entry : null, record.isError || recordGone);
+  /** 回答區現在畫的是哪一筆紀錄（網址的 `entry` 跟著它）；讀不到的不算。 */
+  const shownEntry = viewed === null ? askedRecord : recordGone ? null : viewed.id;
 
   // 出處與沒有摘要的那幾篇：一篇一個查詢，同一篇只有一個（論文頁也用同一份快取）。
   const paperIds = [...new Set(shown === null ? [] : runPapers(shown))];
@@ -135,20 +174,25 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
 
   // --- 登入過期與換人（同找論文）------------------------------------------------------------------
   const notified = useRef(false);
+  // 送出一題要等很久才知道登入過期或換了人：叫最新的那一份，登入後回來的網址才是現在的。
+  const leave = useRef({ onSignedOut, onMemberChanged });
+  useEffect(() => {
+    leave.current = { onSignedOut, onMemberChanged };
+  }, [onSignedOut, onMemberChanged]);
   // 停掉這一題之後就不再讀那幾篇論文，409／401 的結果也跟著不見：另外記住還在確認，確認完才解除。
   const [checking, setChecking] = useState(false);
   const signOut = useCallback(() => {
     if (notified.current) return;
     notified.current = true;
     setChecking(true);
-    onSignedOut();
-  }, [onSignedOut]);
+    leave.current.onSignedOut();
+  }, []);
   const followMember = useCallback(async () => {
     setChecking(true);
-    await onMemberChanged();
+    await leave.current.onMemberChanged();
     // 走到這裡而沒有重新掛上：還是同一位。
     if (!notified.current) setChecking(false);
-  }, [onMemberChanged]);
+  }, []);
   const historyRefused = pages.find((page) => page.kind !== "found");
   const reads = [status, names, week, found, record, { data: historyRefused, dataUpdatedAt: history.dataUpdatedAt }, ...papers];
   const signedOut = reads.some((query) => query.data?.kind === "signedOut");
@@ -227,13 +271,9 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
     setLoadingMore(false);
   };
 
-  const openRecord = (item: QaHistoryItem) => {
-    // 已經打開的那一筆：什麼都沒變，只把焦點移過去。
-    if (viewing?.id === item.id && !onRecords) {
-      headingRef.current?.focus();
-      return;
-    }
-    setViewing(item);
+  /** 回答區換成這一筆。 */
+  const show = (next: Viewed) => {
+    setViewing(next);
     setLibraryEmpty(null);
     setSearch(null);
     // 沒有完成的那一題不在紀錄裡：那一句放回空的輸入框，才不會不見。
@@ -243,15 +283,35 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
     }
     // 答完的那一題已經在紀錄裡；還在問的留著，讓它問完。
     setRun((current) => (current?.state.kind === "asking" ? current : null));
+  };
+
+  const openRecord = (item: QaHistoryItem) => {
+    // 已經打開的那一筆：什麼都沒變，只把焦點移過去。
+    if (viewed?.id === item.id && !onRecords) {
+      headingRef.current?.focus();
+      return;
+    }
+    show({ id: item.id, item, fromAddress: false });
     wantHeading.current = true;
     if (historyTab) onHistoryTab(false);
   };
 
   // 讀不到（別的分頁刪掉了）：清單也舊了，重讀。
-  const recordGone = record.data?.kind === "notFound";
   useEffect(() => {
     if (recordGone) void rereadHistory();
   }, [recordGone, rereadHistory]);
+
+  // 網址的 `entry` 跟著回答區。只有瀏覽紀錄換了一步（上一頁、下一頁、站內連結）而且那一步記著另一筆時反過來：回答區照網址。
+  // 那一步沒有記（例如再按一次導覽列的「問答」）：畫面照舊不變，補上。離開這一頁、確認是誰的時候都不寫。
+  const seenStep = useRef(address?.step);
+  const matchAddress = useEffectEvent(() => {
+    if (address === null || switching) return;
+    const moved = address.step !== seenStep.current;
+    seenStep.current = address.step;
+    if (moved && address.entry !== null && address.entry !== shownEntry) show({ id: address.entry, item: null, fromAddress: true });
+    else onEntry(shownEntry, address.step);
+  });
+  useEffect(() => matchAddress(), [address, shownEntry, switching]);
 
   /** 刪一筆（或全部：null）。刪好了回 true；沒刪成回 false，清單不動。 */
   const deletingNow = useRef(false);
@@ -404,7 +464,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
           return;
         }
         // 正在看紀錄時問完的：畫面不換，它在清單最上面。
-        setRun(viewingNow.current === null ? { ...started, state: { kind: "done", answer, noAbstract } } : null);
+        setRun(viewedNow.current === null ? { ...started, state: { kind: "done", answer, noAbstract } } : null);
         void rereadHistory();
         if (remaining === null) void status.refetch();
         else void settleStatus({ remaining_questions: remaining }, controller.signal);
@@ -430,6 +490,13 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
     if (!wantHeading.current || onRecords || headingRef.current === null) return;
     wantHeading.current = false;
     headingRef.current.focus();
+  });
+  // 還沒有標題時按了「重新整理」，焦點先放在整塊；標題畫出來就接過去。
+  const lastHeading = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const last = lastHeading.current;
+    lastHeading.current = headingRef.current;
+    if (last !== null && last !== headingRef.current && document.activeElement === last) headingRef.current?.focus();
   });
   // 找論文帶過來的那句話在第一次畫的時候就放進輸入框了：從網址拿掉，重新整理或按上一頁不會再帶一次。
   const hasCarried = carried !== null;
@@ -501,7 +568,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
       total={historyTotal}
       failed={history.isError && !switching}
       onRetry={() => void rereadHistory()}
-      currentId={viewing?.id ?? (run?.state.kind === "done" ? askedRecord : null)}
+      currentId={viewed?.id ?? askedRecord}
       onOpen={openRecord}
       hasMore={history.hasNextPage}
       loadingMore={loadingMore}
@@ -557,7 +624,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
         ) : null}
         {shown === null || switching ? null : (
           <AnswerArea
-            key={viewing?.id ?? shown.askedAt}
+            key={viewed?.id ?? shown.askedAt}
             run={shown}
             headingRef={headingRef}
             facts={facts}
@@ -609,12 +676,15 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
   );
 }
 
-/** 紀錄裡的一筆變成回答區的一題；還沒讀到時只有問題與時間（範圍要讀到才知道，這時候不顯示）。 */
-function recordRun(item: QaHistoryItem, entry: QaHistoryEntry | null, unreadable: boolean): QaRun {
+/**
+ * 紀錄裡的一筆變成回答區的一題；還沒讀到時只有問題與時間（範圍要讀到才知道，這時候不顯示）。
+ * 從網址進來、清單裡也還沒有這一筆（`item` 是 null）：連問題與時間都還不知道，留空字串、不畫。
+ */
+function recordRun(item: QaHistoryItem | null, entry: QaHistoryEntry | null, unreadable: boolean): QaRun {
   if (entry !== null) {
     return { question: entry.question, scope: entry.scope, askedAt: entry.created_at, state: { kind: "done", answer: entry.answer, noAbstract: entry.no_abstract } };
   }
-  return { question: item.question, scope: "tracked", askedAt: item.created_at, state: { kind: unreadable ? "unreadable" : "opening" } };
+  return { question: item?.question ?? "", scope: "tracked", askedAt: item?.created_at ?? "", state: { kind: unreadable ? "unreadable" : "opening" } };
 }
 
 /** 手機的「提問／紀錄 N」（設計稿 .tabs）：看得到的 40px 高，按鈕 44px（ADR-0037）。沒有紀錄（或還沒讀到）時不寫 0。 */
