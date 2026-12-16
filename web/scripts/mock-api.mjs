@@ -528,7 +528,7 @@ function qaRecord(number, question, scope, createdAt, events) {
 function qaRecordsOf(member) {
   if (!qaRecords.has(member.member_id)) {
     const rows = scenario.qaHistory === "rest" ? QA_HISTORY.few.slice(1) : (QA_HISTORY[scenario.qaHistory] ?? []);
-    qaRecords.set(member.member_id, rows.map((row, index) => qaRecord(rows.length - index, row.question, "tracked", row.created_at, QA.answers[row.answer].events)));
+    qaRecords.set(member.member_id, rows.map((row, index) => qaRecord(rows.length - index, row.question, row.scope ?? "tracked", row.created_at, QA.answers[row.answer].events)));
   }
   return qaRecords.get(member.member_id);
 }

@@ -85,9 +85,13 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
   // 送出後才知道今天用完（429）或本月用完（retrieval_only），而我的狀態還沒讀到：先記在這裡，讀到之後一律照我的狀態。
   const [told, setTold] = useState<"limited" | "month" | null>(null);
 
-  // 回答區正在看的紀錄；剛問完的那一題在清單裡是哪一筆（重讀清單後才知道）。
+  // 回答區正在看的紀錄；送出這一題時清單裡已經有的（用來認出剛問完的是哪一筆）。
   const [viewing, setViewing] = useState<QaHistoryItem | null>(null);
-  const [askedRecord, setAskedRecord] = useState<string | null>(null);
+  const viewingNow = useRef<QaHistoryItem | null>(null);
+  useEffect(() => {
+    viewingNow.current = viewing;
+  }, [viewing]);
+  const [before, setBefore] = useState<ReadonlySet<string>>(new Set());
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scopeRef = useRef<HTMLButtonElement>(null);
@@ -117,6 +121,8 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
   const listed = historyPages.flatMap((page) => page.items);
   const historyTotal = historyPages.at(-1)?.total ?? 0;
   const record = useQuery({ ...qaRecordQuery(viewing?.id ?? "", memberId), enabled: viewing !== null && !paused });
+  // 剛問完的是清單裡的哪一筆：同一句話、而且送出時還不在清單裡的（後端的回答沒有帶紀錄的 ID）。清單還沒重讀到就是 null，讀到了自己對上。
+  const askedRecord = run?.state.kind === "done" ? (listed.find((item) => item.question === run.question && !before.has(item.id))?.id ?? null) : null;
   // 回答區畫的那一題：正在看的紀錄優先，沒有就是剛問的。
   const shown = viewing === null ? run : recordRun(viewing, record.data?.kind === "found" ? record.data.entry : null, record.isError || record.data?.kind === "notFound");
 
@@ -186,17 +192,40 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
     };
   }, []);
 
-  /** 問完一題（後端在送 done 之前就存好了）：重讀清單，記下它是哪一筆。 */
-  const readNewRecord = async (question: string) => {
-    const { data } = await history.refetch();
-    const first = data?.pages[0];
-    if (first?.kind === "found" && first.page.items[0]?.question === question) setAskedRecord(first.page.items[0].id);
+  const { refetch: refetchHistory, fetchNextPage } = history;
+  /** 清單正在讀的話先等它讀完：後來的讀取會取消前一次，「再載入」就會蓋掉剛問完的那次重讀（反過來也是）。 */
+  const historySettled = async () => {
+    if (queryClient.isFetching({ queryKey: qaHistoryQuery(memberId).queryKey, exact: true }) > 0) await refetchHistory({ cancelRefetch: false });
+  };
+  /** 從第一頁重讀（問完一題：後端在送 done 之前就存好了；打開「全部刪除」：筆數要是最新的）。 */
+  const rereadHistory = async () => {
+    await historySettled();
+    await refetchHistory();
+  };
+  const [loadingMore, setLoadingMore] = useState(false);
+  const loadMore = async () => {
+    setLoadingMore(true);
+    await historySettled();
+    const { data } = await fetchNextPage();
+    setLoadingMore(false);
+    // 每一頁的總數不一樣：別的分頁多了或刪了幾筆，前面幾頁是舊的，整份重讀。
+    if (new Set(data?.pages.map((page) => (page.kind === "found" ? page.page.total : null))).size > 1) await refetchHistory({ cancelRefetch: false });
   };
 
   const openRecord = (item: QaHistoryItem) => {
+    // 已經打開的那一筆：什麼都沒變，只把焦點移過去。
+    if (viewing?.id === item.id && !onRecords) {
+      headingRef.current?.focus();
+      return;
+    }
     setViewing(item);
     setLibraryEmpty(null);
     setSearch(null);
+    // 沒有完成的那一題不在紀錄裡：那一句放回空的輸入框，才不會不見。
+    if (run?.state.kind === "failed" && text === "") {
+      setText(run.question);
+      setScope(run.scope);
+    }
     // 答完的那一題已經在紀錄裡；還在問的留著，讓它問完。
     setRun((current) => (current?.state.kind === "asking" ? current : null));
     wantHeading.current = true;
@@ -205,24 +234,33 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
 
   // 讀不到（別的分頁刪掉了）：清單也舊了，重讀。
   const recordGone = record.data?.kind === "notFound";
-  const refetchHistory = history.refetch;
   useEffect(() => {
     if (recordGone) void refetchHistory();
   }, [recordGone, refetchHistory]);
 
   /** 刪一筆（或全部：null）。刪好了回 true；沒刪成回 false，清單不動。 */
+  const deletingNow = useRef(false);
+  const [deleting, setDeleting] = useState(false);
   const deleteRecords = async (recordId: string | null): Promise<boolean> => {
+    // 一次只刪一件（手機切分頁時清單會重建，所以記在這裡）。
+    if (deletingNow.current) return false;
+    deletingNow.current = true;
+    setDeleting(true);
+    // 按下的時候剛問完的那一題：等的時候又問了別題的話，新的回答不動。
+    const goneRun = run?.state.kind === "done" && (recordId === null || recordId === askedRecord) ? run.askedAt : null;
     const source = qaSource();
     const result = await (recordId === null ? source.deleteHistory(memberId) : source.deleteRecord(recordId, memberId)).catch(() => null);
     // 回來時已經換了人或離開這一頁：只更新這一位的快取（鍵帶著成員），畫面不動。
     if (result?.kind === "done") await dropQaRecords(queryClient, memberId, recordId);
     if (!mounted.current) return false;
+    deletingNow.current = false;
+    setDeleting(false);
     if (result?.kind === "signedOut") signOut();
     if (result?.kind === "memberChanged") void followMember();
     if (result?.kind !== "done") return false;
-    // 正在看的（或剛問完的）就是刪掉的：回答區回到還沒問過的樣子。還在問的那一題不動。
+    // 正在看的（或剛問完的）就是刪掉的：回答區回到還沒問過的樣子。還在問的、沒有完成的那一題不動。
     setViewing((current) => (recordId === null || current?.id === recordId ? null : current));
-    if (recordId === null || recordId === askedRecord) setRun((current) => (current?.state.kind === "asking" ? current : null));
+    if (goneRun !== null) setRun((current) => (current?.askedAt === goneRun ? null : current));
     return true;
   };
 
@@ -259,7 +297,6 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
     }
     asking.current?.abort();
     setViewing(null);
-    setAskedRecord(null);
     if (month && typed) {
       // 輸入框與按鈕都還在，焦點不動；額度用完之前的那一題收掉，結果才不會排在舊回答下面。
       setRun(null);
@@ -281,6 +318,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
       return false;
     };
     if (typed) setText("");
+    setBefore(new Set(listed.map((item) => item.id)));
     setRun({ ...started, state: { kind: "asking", progress: { phase: "searching", segments: [] } } });
 
     if (asked.scope === "personal") {
@@ -337,7 +375,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
         // 正在看紀錄的話換回這一題，才看得到「重試」。
         setViewing(null);
         // 串流在存好之後才斷掉的也可能進了紀錄。
-        void history.refetch();
+        void rereadHistory();
         // 沒完成的不扣題數，但別的分頁可能用掉了：重讀一次。
         void status.refetch();
         return;
@@ -350,8 +388,9 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
           putBack(asked, "month");
           return;
         }
-        setRun({ ...started, state: { kind: "done", answer, noAbstract } });
-        void readNewRecord(asked.question);
+        // 正在看紀錄時問完的：畫面不換，它在清單最上面。
+        setRun(viewingNow.current === null ? { ...started, state: { kind: "done", answer, noAbstract } } : null);
+        void rereadHistory();
         if (remaining === null) void status.refetch();
         else void settleStatus({ remaining_questions: remaining }, controller.signal);
       }
@@ -431,9 +470,11 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
   );
   const blocked = switching ? "" : cleanQuestion(text);
   const foundList = month && search !== null && found.data?.kind === "found" ? found.data.list : null;
+  // 還在問的那一題優先；看紀錄時念那一筆讀好了。
+  const spoken = busy ? run : shown;
   const announcement =
     switching ? ""
-    : run !== null ? runAnnouncement(run.state, ts(`search.scope.${run.scope}`), t)
+    : spoken !== null ? runAnnouncement(spoken.state, ts(`search.scope.${spoken.scope}`), t)
     : foundList !== null && foundList.total > 0 ? ts("search.results.found", { count: formatCount(foundList.total) })
     : "";
 
@@ -444,15 +485,17 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
       items={records}
       total={historyTotal}
       failed={history.isError && !switching}
-      onRetry={() => void history.refetch()}
+      onRetry={() => void refetchHistory()}
       currentId={viewing?.id ?? (run?.state.kind === "done" ? askedRecord : null)}
       onOpen={openRecord}
       hasMore={history.hasNextPage}
-      loadingMore={history.isFetchingNextPage}
-      onMore={() => void history.fetchNextPage()}
+      loadingMore={loadingMore}
+      moreFailed={history.isFetchNextPageError}
+      onMore={() => void loadMore()}
+      deleting={deleting}
       onDelete={(item) => deleteRecords(item.id)}
       onDeleteAll={() => deleteRecords(null)}
-      onAskDeleteAll={() => void history.refetch()}
+      onAskDeleteAll={rereadHistory}
     />
   );
 
@@ -505,7 +548,12 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
             facts={facts}
             names={namesData}
             onRetry={() => void ask(shown.question, shown.scope, false)}
-            onReload={() => void record.refetch()}
+            onReload={() => {
+              // 按鈕會換成骨架：焦點先移到標題。
+              headingRef.current?.focus();
+              void record.refetch();
+            }}
+            busy={busy}
             onChangeScope={() => changeScope(shown.question)}
             onOrganize={() => void ask(organizeQuestion(t("qa.research.prefix"), shown.question), shown.scope, false)}
             first={docked}
@@ -570,7 +618,7 @@ function Tabs({ history, total, onChange }: { history: boolean; total: number; o
     </button>
   );
   return (
-    <div data-qa-tabs className="mt-[20px] flex gap-[28px] border-b border-hairline">
+    <div role="group" aria-label={t("qa.page.title")} data-qa-tabs className="mt-[20px] flex gap-[28px] border-b border-hairline">
       {tab(!history, t("qa.history.ask"), 0, false)}
       {tab(history, t("qa.history.tab"), total, true)}
     </div>

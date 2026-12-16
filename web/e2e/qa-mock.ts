@@ -55,8 +55,8 @@ export const QA_PAGE_SIZE = 20;
 
 /** 紀錄假資料：`few` 是設計稿的 5 筆（四種路由都有），`many` 是 47 筆。ID 越新的越大。 */
 export function qaRecords(kind: "few" | "many"): QaHistoryEntry[] {
-  const rows = historyFixture[kind];
-  return rows.map((row, index) => recordOf(recordId(rows.length - index), row.question, "tracked", row.created_at, QA_FIXTURES.answers[row.answer as keyof QaFixtures["answers"]].events));
+  const rows: { answer: string; question: string; scope?: string; created_at: string }[] = historyFixture[kind];
+  return rows.map((row, index) => recordOf(recordId(rows.length - index), row.question, row.scope ?? "tracked", row.created_at, QA_FIXTURES.answers[row.answer as keyof QaFixtures["answers"]].events));
 }
 
 function recordId(number: number): string {

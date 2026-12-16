@@ -64,11 +64,13 @@ interface AnswerAreaProps {
   onChangeScope: () => void;
   /** 「整理這個方向已有的研究（附出處）」。 */
   onOrganize: () => void;
+  /** 另一題還在問（這時候看的是紀錄）：會送出或要用輸入框的按鈕先停用，不然會中止那一題。 */
+  busy: boolean;
   /** 直接接在頁首說明下面（手機：輸入框在底部），不畫上面那條線。 */
   first: boolean;
 }
 
-export function AnswerArea({ run, headingRef, facts, names, onRetry, onReload, onChangeScope, onOrganize, first }: AnswerAreaProps) {
+export function AnswerArea({ run, headingRef, facts, names, onRetry, onReload, onChangeScope, onOrganize, busy, first }: AnswerAreaProps) {
   const { t } = useTranslation("qa");
   const { t: ts } = useTranslation("search");
   const { t: tc } = useTranslation("common");
@@ -117,9 +119,9 @@ export function AnswerArea({ run, headingRef, facts, names, onRetry, onReload, o
         {state.kind === "failed" ? <Failed onRetry={onRetry} /> : null}
         {state.kind === "opening" ? <Opening /> : null}
         {state.kind === "unreadable" ? <ErrorBar message={tc("states.loadFailed.message")} action={tc("states.loadFailed.action")} onRetry={onReload} /> : null}
-        {answer?.route === "not_found" ? <NotFoundAnswer run={run} scopeName={scopeName} onChangeScope={onChangeScope} /> : null}
+        {answer?.route === "not_found" ? <NotFoundAnswer run={run} scopeName={scopeName} busy={busy} onChangeScope={onChangeScope} /> : null}
         {answer?.route === "count_redirect" ? <CountAnswer topicKey={answer.topic_key ?? null} names={names} /> : null}
-        {answer?.route === "research_question" ? <ResearchAnswer onOrganize={onOrganize} /> : null}
+        {answer?.route === "research_question" ? <ResearchAnswer busy={busy} onOrganize={onOrganize} /> : null}
       </div>
 
       <div ref={listRef}>
@@ -152,14 +154,14 @@ function Sentence({ children }: { children: ReactNode }) {
 }
 
 /** 找不到：一句話＋兩個連結，都不送出新的一題（EXPERIENCE.md 決定第 169 項）。 */
-function NotFoundAnswer({ run, scopeName, onChangeScope }: { run: QaRun; scopeName: string; onChangeScope: () => void }) {
+function NotFoundAnswer({ run, scopeName, busy, onChangeScope }: { run: QaRun; scopeName: string; busy: boolean; onChangeScope: () => void }) {
   const { t } = useTranslation("qa");
   return (
     <div data-state="not-found">
       <Sentence>{t("qa.notFound.message", { scope: scopeName })}</Sentence>
       <div className="mt-[14px] flex flex-col items-start gap-[2px]">
         <FindPapersLink question={run.question} scope={run.scope} />
-        <button type="button" data-qa-change-scope onClick={onChangeScope} className={GO_LINK_CLASS}>
+        <button type="button" data-qa-change-scope disabled={busy} onClick={onChangeScope} className={GO_LINK_CLASS}>
           <span className={GO_LINK_TEXT_CLASS}>{t("qa.notFound.scope")}</span>
         </button>
       </div>
@@ -211,13 +213,13 @@ function CountAnswer({ topicKey, names }: { topicKey: string | null; names: Disp
 }
 
 /** 研究問題：只放第一個連結（AR-67；第二個連結的目的地還沒做）。按了直接送出（EXPERIENCE.md 決定第 170 項）。 */
-function ResearchAnswer({ onOrganize }: { onOrganize: () => void }) {
+function ResearchAnswer({ busy, onOrganize }: { busy: boolean; onOrganize: () => void }) {
   const { t } = useTranslation("qa");
   return (
     <div data-state="research">
       <Sentence>{t("qa.research.message")}</Sentence>
       <div className="mt-[14px] flex flex-col items-start">
-        <button type="button" data-qa-organize onClick={onOrganize} className={GO_LINK_CLASS}>
+        <button type="button" data-qa-organize disabled={busy} onClick={onOrganize} className={GO_LINK_CLASS}>
           <span className={GO_LINK_TEXT_CLASS}>{t("qa.research.organize")}</span>
         </button>
       </div>

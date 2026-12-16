@@ -31,22 +31,25 @@ export interface HistoryProps {
   onOpen: (item: QaHistoryItem) => void;
   hasMore: boolean;
   loadingMore: boolean;
+  /** 上一次「再載入」沒有成功。 */
+  moreFailed: boolean;
   onMore: () => void;
+  /** 有一件刪除還沒回來（一次只做一件）。 */
+  deleting: boolean;
   /** 刪好了回 true（那一列由呼叫端從清單拿掉）。 */
   onDelete: (item: QaHistoryItem) => Promise<boolean>;
   onDeleteAll: () => Promise<boolean>;
-  /** 打開「全部刪除」的視窗：重讀一次，N 才是最新的。 */
-  onAskDeleteAll: () => void;
+  /** 打開「全部刪除」的視窗：重讀一次，N 才是最新的；讀完（或沒讀成）才能按確定。 */
+  onAskDeleteAll: () => Promise<void>;
 }
 
 export function History(props: HistoryProps) {
-  const { items, total, failed, onRetry, currentId, onOpen, hasMore, loadingMore, onMore, onDelete, onDeleteAll, onAskDeleteAll } = props;
+  const { items, total, failed, onRetry, currentId, onOpen, hasMore, loadingMore, moreFailed, onMore, deleting, onDelete, onDeleteAll, onAskDeleteAll } = props;
   const { t } = useTranslation("qa");
   const { t: ts } = useTranslation("search");
   const { t: tc } = useTranslation("common");
   const rootRef = useRef<HTMLDivElement>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
-  const [deleting, setDeleting] = useState(false);
   // 原地換掉的按鈕、拿掉的列：焦點移到接手的那一個。
   const [focus, setFocus] = useState<{ id: string | null; part: "open" | "delete" | "cancel" } | null>(null);
   const record = (id: string, part: string) => rootRef.current?.querySelector<HTMLElement>(`[data-qa-record="${CSS.escape(id)}"] [data-qa-record-${part}]`);
@@ -54,27 +57,29 @@ export function History(props: HistoryProps) {
     if (focus === null) return;
     ((focus.id === null ? null : record(focus.id, focus.part)) ?? rootRef.current)?.focus();
   }, [focus]);
-  // 全部刪除之後（視窗與按鈕都不在了）焦點移到「還沒有紀錄」這一塊；讀完最後一頁、「再載入」不在了，移到新讀到的第一筆。
-  const emptied = useRef(false);
-  const moreFrom = useRef<number | null>(null);
+  // 視窗開著時清單空了（全部刪除，或重讀發現別的分頁刪光了）：視窗與按鈕都不在了，焦點移到「還沒有紀錄」這一塊。
+  const allOpen = useRef(false);
+  // 「再載入」讀完、按鈕不在了：焦點移到新讀到的第一筆；一筆都沒有（別的分頁刪了）就是最後一筆。
+  const moreFrom = useRef<{ at: number; loading: boolean } | null>(null);
   useEffect(() => {
-    if (emptied.current && items?.length === 0) {
-      emptied.current = false;
+    if (allOpen.current && items?.length === 0) {
+      allOpen.current = false;
       rootRef.current?.focus();
     }
-    if (moreFrom.current !== null && !loadingMore && items !== null && items.length > moreFrom.current) {
-      const first = items[moreFrom.current];
+    const from = moreFrom.current;
+    if (from === null) return;
+    if (loadingMore) from.loading = true;
+    else if (from.loading) {
       moreFrom.current = null;
-      if (!hasMore && first !== undefined && document.activeElement === document.body) record(first.id, "open")?.focus();
+      const next = items?.[from.at] ?? items?.at(-1);
+      if (!hasMore && next !== undefined && document.activeElement === document.body) record(next.id, "open")?.focus();
     }
   });
 
   const remove = async (item: QaHistoryItem) => {
     const at = (items ?? []).findIndex((entry) => entry.id === item.id);
     const next = items?.[at + 1] ?? items?.[at - 1] ?? null;
-    setDeleting(true);
     const done = await onDelete(item);
-    setDeleting(false);
     if (!done) return;
     setConfirming((current) => (current === item.id ? null : current));
     const active = document.activeElement;
@@ -87,7 +92,15 @@ export function History(props: HistoryProps) {
       {items === null && failed ? (
         <div role="alert" data-state="history-error" className="flex flex-wrap items-center gap-x-[14px] gap-y-1 text-s14 leading-160 text-text-secondary">
           <span className={TEXT_LABEL}>{tc("states.loadFailed.message")}</span>
-          <button type="button" onClick={onRetry} className={`${TEXT_BUTTON} text-text-primary`}>
+          <button
+            type="button"
+            onClick={() => {
+              // 按鈕會換成骨架：焦點先移到這一塊。
+              rootRef.current?.focus();
+              onRetry();
+            }}
+            className={`${TEXT_BUTTON} text-text-primary`}
+          >
             <span className={TEXT_LABEL}>{tc("states.loadFailed.action")}</span>
           </button>
         </div>
@@ -129,19 +142,26 @@ export function History(props: HistoryProps) {
           </ul>
           {hasMore ? (
             <div className="mt-4">
+              {/* 沒有載入成功：「再載入」就是重試，下面不再多放一個「重新整理」。 */}
+              {moreFailed && !loadingMore ? (
+                <p role="alert" data-state="more-error" className="mb-3 text-center text-s14 leading-160 text-text-secondary split:text-left">
+                  {tc("states.loadFailed.message")}
+                </p>
+              ) : null}
               <button
                 type="button"
                 data-qa-more
-                disabled={loadingMore}
+                aria-disabled={loadingMore || undefined}
                 aria-busy={loadingMore || undefined}
                 onClick={() => {
-                  moreFrom.current = items.length;
+                  if (loadingMore) return;
+                  moreFrom.current = { at: items.length, loading: false };
                   onMore();
                 }}
-                className="group -my-[2px] inline-flex h-tap-target w-full cursor-pointer items-center bg-transparent p-[0px] disabled:cursor-default split:w-auto"
+                className="group -my-[2px] inline-flex h-tap-target w-full cursor-pointer items-center bg-transparent p-[0px] aria-disabled:cursor-default split:w-auto"
               >
-                <span className="inline-flex h-[40px] w-full items-center justify-center rounded-full border border-border px-[20px] text-button text-s14 tracking-006 text-text-primary transition-[border-color] duration-250 group-enabled:group-hover:border-text-primary">
-                  {loadingMore ? ts("search.results.loadingMore") : t("qa.history.more", { count: Math.min(PAGE_SIZE, total - items.length) })}
+                <span className="inline-flex h-[40px] w-full items-center justify-center rounded-full border border-border px-[20px] text-button text-s14 tracking-006 text-text-primary transition-[border-color] duration-250 group-hover:border-text-primary group-aria-disabled:border-border">
+                  {loadingMore ? ts("search.results.loadingMore") : t("qa.history.more", { count: Math.max(1, Math.min(PAGE_SIZE, total - items.length)) })}
                 </span>
               </button>
               <div className="mt-[10px] text-center split:text-left">
@@ -153,12 +173,12 @@ export function History(props: HistoryProps) {
           ) : null}
           <DeleteAll
             total={total}
-            onOpen={onAskDeleteAll}
-            onDeleteAll={async () => {
-              emptied.current = true;
-              const done = await onDeleteAll();
-              if (!done) emptied.current = false;
+            deleting={deleting}
+            onAsk={onAskDeleteAll}
+            onToggle={(open) => {
+              allOpen.current = open;
             }}
+            onDeleteAll={() => void onDeleteAll()}
           />
         </>
       )}
@@ -187,6 +207,7 @@ function Record({ item, current, confirming, deleting, onOpen, onAsk, onCancel, 
   const { t } = useTranslation("qa");
   const questionId = useId();
   const warningId = useId();
+  const dateId = useId();
   return (
     <li data-qa-record={item.id} className="border-t border-hairline py-[14px] first:border-t-0 first:pt-[0px]">
       <button
@@ -202,7 +223,7 @@ function Record({ item, current, confirming, deleting, onOpen, onAsk, onCancel, 
       {confirming ? (
         <div data-qa-record-confirming className="mt-2 flex flex-wrap items-center gap-x-[14px] gap-y-1">
           <span id={warningId} className="text-s13 leading-normal text-text-reading">{t("qa.history.irreversible")}</span>
-          <button type="button" data-qa-record-confirm aria-describedby={questionId} aria-disabled={deleting || undefined} aria-busy={deleting || undefined} onClick={deleting ? undefined : onConfirm} className={`${TEXT_BUTTON} text-danger`}>
+          <button type="button" data-qa-record-confirm aria-describedby={`${questionId} ${warningId}`} aria-disabled={deleting || undefined} aria-busy={deleting || undefined} onClick={deleting ? undefined : onConfirm} className={`${TEXT_BUTTON} text-danger`}>
             <span className={TEXT_LABEL}>{t("qa.history.confirm")}</span>
           </button>
           <button type="button" data-qa-record-cancel aria-describedby={`${questionId} ${warningId}`} aria-disabled={deleting || undefined} onClick={deleting ? undefined : onCancel} className={`${TEXT_BUTTON} text-text-tertiary hover:text-text-primary`}>
@@ -211,8 +232,8 @@ function Record({ item, current, confirming, deleting, onOpen, onAsk, onCancel, 
         </div>
       ) : (
         <div className="mt-1 flex items-center justify-between gap-3">
-          <span className="font-mono text-s12 leading-normal tracking-006 text-text-tertiary">{taipeiDate(item.created_at)}</span>
-          <button type="button" data-qa-record-delete aria-describedby={questionId} onClick={onAsk} className={`${TEXT_BUTTON} text-text-tertiary hover:text-text-primary`}>
+          <span id={dateId} className="font-mono text-s12 leading-normal tracking-006 text-text-tertiary">{taipeiDate(item.created_at)}</span>
+          <button type="button" data-qa-record-delete aria-describedby={`${questionId} ${dateId}`} aria-disabled={deleting || undefined} onClick={deleting ? undefined : onAsk} className={`${TEXT_BUTTON} text-text-tertiary hover:text-text-primary`}>
             <span className={TEXT_LABEL}>{t("qa.history.delete")}</span>
           </button>
         </div>
@@ -221,16 +242,26 @@ function Record({ item, current, confirming, deleting, onOpen, onAsk, onCancel, 
   );
 }
 
+interface DeleteAllProps {
+  total: number;
+  deleting: boolean;
+  onAsk: () => Promise<void>;
+  onToggle: (open: boolean) => void;
+  onDeleteAll: () => void;
+}
+
 /**
  * 「全部刪除」與確認的視窗（設計稿 .scrim、.modal）。行為用 Base UI Dialog（ADR-0010）：焦點留在裡面、Esc 關上、關上後回到按鈕；
  * 打開時焦點在「取消」，不放在不能復原的那一個上。
  * 設計稿的模糊背景不做（DESIGN.md「不用毛玻璃」）；右上角沒有「×」，照設計稿用「取消」。
  * 刪除中、刪除沒成功：視窗留著；成功之後清單空了，整塊不在，焦點由 History 接手。
+ * 筆數重讀完之前不能按「全部刪除」：不然可能照舊的數字按下去（後端刪的是當下的全部）。
  */
-function DeleteAll({ total, onOpen, onDeleteAll }: { total: number; onOpen: () => void; onDeleteAll: () => Promise<void> }) {
+function DeleteAll({ total, deleting, onAsk, onToggle, onDeleteAll }: DeleteAllProps) {
   const { t } = useTranslation("qa");
   const [open, setOpen] = useState(false);
-  const [deleting, setDeleting] = useState(false);
+  const [counting, setCounting] = useState(false);
+  const waiting = counting || deleting;
   const cancelRef = useRef<HTMLButtonElement>(null);
   return (
     <div className="mt-[14px] border-t border-hairline pt-3">
@@ -239,11 +270,15 @@ function DeleteAll({ total, onOpen, onDeleteAll }: { total: number; onOpen: () =
         onOpenChange={(next) => {
           // 刪除送出之後不能關：關掉也不會停。
           if (deleting) return;
-          if (next) onOpen();
+          if (next) {
+            setCounting(true);
+            void onAsk().finally(() => setCounting(false));
+          }
+          onToggle(next);
           setOpen(next);
         }}
       >
-        <Dialog.Trigger data-qa-delete-all className={`${TEXT_BUTTON} text-text-tertiary hover:text-text-primary`}>
+        <Dialog.Trigger data-qa-delete-all aria-disabled={deleting || undefined} className={`${TEXT_BUTTON} text-text-tertiary hover:text-text-primary`}>
           <span className={TEXT_LABEL}>{t("qa.history.deleteAll")}</span>
         </Dialog.Trigger>
         <Dialog.Portal>
@@ -259,13 +294,9 @@ function DeleteAll({ total, onOpen, onDeleteAll }: { total: number; onOpen: () =
               <button
                 type="button"
                 data-qa-delete-all-confirm
-                aria-disabled={deleting || undefined}
-                aria-busy={deleting || undefined}
-                onClick={() => {
-                  if (deleting) return;
-                  setDeleting(true);
-                  void onDeleteAll().then(() => setDeleting(false));
-                }}
+                aria-disabled={waiting || undefined}
+                aria-busy={waiting || undefined}
+                onClick={waiting ? undefined : onDeleteAll}
                 className="group -my-[2px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] aria-disabled:cursor-default"
               >
                 <span className="inline-flex h-[40px] items-center rounded-full border border-text-primary bg-text-primary px-6 text-button text-s14 tracking-008 text-on-button">{t("qa.history.deleteAll")}</span>

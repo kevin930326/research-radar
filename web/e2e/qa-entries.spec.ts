@@ -3,7 +3,7 @@
 // 當「不得出現」，所以這裡另外明確檢查（同 classification-fix.spec.ts 的前例）。
 import type { Page } from "@playwright/test";
 
-import type { ApiMockState } from "./api-mock.ts";
+import { LIST_FIXTURES, type ApiMockState } from "./api-mock.ts";
 import { TEXT } from "./expected.ts";
 import { expect, test } from "./fixtures.ts";
 import { expectValidLanding, recordDocumentResponses } from "./landing.ts";
@@ -105,12 +105,27 @@ test.describe("'take this sentence to the questions' under the search results", 
     });
   }
 
-  test("below the list; after 'load more' too", async ({ page }) => {
+  test("below the list; after 'load more' too", async ({ page, apiMock: state }) => {
+    const base = LIST_FIXTURES.rows[0]!;
+    const extra = Array.from({ length: 30 }, (_, index) => ({
+      ...base,
+      row: { ...base.row, id: `39000000-0000-4000-8000-1${String(index).padStart(11, "0")}`, title: `Trust Paper ${index + 1}` },
+    }));
+    state.listRows = [...LIST_FIXTURES.rows, ...extra];
     await page.setViewportSize(DESKTOP);
     await page.goto(`${member.baseURL}/search?q=Trust`);
-    const bottom = await page.locator("[data-paper-row]").last().boundingBox();
-    const at = await entry(page).boundingBox();
-    expect(at!.y).toBeGreaterThan(bottom!.y + bottom!.height);
+    const below = async (selector: string) => {
+      const above = (await page.locator(selector).last().boundingBox())!;
+      expect((await entry(page).boundingBox())!.y).toBeGreaterThanOrEqual(above.y + above.height);
+    };
+    const rows = page.locator("[data-paper-row]");
+    const more = page.locator("[data-load-more]");
+    await expect(more).toBeVisible();
+    await below("[data-paper-row]");
+    await below("[data-load-more]");
+    await more.click();
+    await expect(rows.last()).toHaveAttribute("data-paper-row", extra.at(-1)!.row.id);
+    await below("[data-paper-row]");
   });
 
   test("not there without a sentence, or with no results", async ({ page, apiMock: state }) => {
@@ -143,13 +158,18 @@ test("the demo site has no questions: not in the nav, the phone menu, the paper 
     for (const words of [QA, HISTORY, text("search:search.toQa.prompt"), text("search:search.toQa.link")]) {
       await expect(page.getByText(words, { exact: true }), `${path}: ${words}`).toHaveCount(0);
     }
-    await expect(page.locator("a[href='/qa'], a[href^='/qa?'], a[href^='/qa/']"), path).toHaveCount(0);
+    // 看解析後的路徑：寫成完整網址或相對路徑的也算。
+    const links = await page.locator("a[href]").evaluateAll((all) => all.map((link) => new URL((link as HTMLAnchorElement).href).pathname));
+    expect(links.length, path).toBeGreaterThan(0);
+    expect(links.filter((to) => /^\/qa(\/|$)/.test(to)), path).toEqual([]);
   };
   for (const path of [...DEMO_PAPER_PAGES, "/papers", "/papers?topic=erp", "/trend", "/coverage"]) {
     await page.setViewportSize(DESKTOP);
     await page.goto(`${demo.baseURL}${path}`);
     await expect(page.locator("main h1")).toBeVisible();
     await expect(page.locator("header nav a").first()).toBeVisible();
+    // 清單的內容讀到了才算看過。
+    if (/^\/papers(\?|$)/.test(path)) await expect(page.locator("[data-paper-row]").first()).toBeVisible();
     await none(path);
   }
   for (const path of [DEMO_PAPER_PAGES[0]!, "/papers"]) {

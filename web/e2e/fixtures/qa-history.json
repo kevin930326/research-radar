@@ -23,6 +23,7 @@
     {
       "answer": "research",
       "question": "幫我想三個供應鏈的研究問題",
+      "scope": "lab",
       "created_at": "2026-11-08T02:23:00Z"
     }
   ],
