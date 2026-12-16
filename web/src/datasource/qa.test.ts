@@ -40,6 +40,7 @@ function ask(response: Response | Error, signal = new AbortController().signal, 
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe("qa.ask", () => {
@@ -80,6 +81,29 @@ describe("qa.ask", () => {
     [new TypeError("offline"), "failed"],
   ])("answer %# maps to %s", async (response, kind) => {
     expect((await ask(response).result).kind).toBe(kind);
+  });
+
+  it("gives up after a minute without a single byte; a keep-alive starts the minute again", async () => {
+    vi.useFakeTimers();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({ start: (given) => void (controller = given), cancel });
+    const settled = vi.fn();
+    const { result } = ask(new Response(body, { headers: { "content-type": "text/event-stream" } }));
+    void result.then(settled);
+    await vi.advanceTimersByTimeAsync(59_000);
+    controller.enqueue(new TextEncoder().encode(": keep-alive\n\n"));
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(settled).toHaveBeenCalledWith({ kind: "failed" });
+    expect(cancel).toHaveBeenCalled();
+  });
+
+  it("gives up on an answer that is far too long", async () => {
+    const padding = `: ${"x".repeat(100_000)}\n\n`;
+    expect((await ask(stream(padding.repeat(10) + BODY, 65_536)).result).kind).toBe("done");
+    expect((await ask(stream(padding.repeat(21) + BODY, 65_536)).result).kind).toBe("failed");
   });
 
   it("stopping it ourselves is not a failure", async () => {

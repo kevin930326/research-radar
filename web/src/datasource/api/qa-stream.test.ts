@@ -71,6 +71,8 @@ describe("parseQaEvent", () => {
     ["text", { text: 3 }],
     ["text", { text: "" }],
     ["text", {}],
+    ["text", { kind: "citation", text: "one" }],
+    ["citation", { kind: "text", number: 1, paper_id: PAPER }],
     ["citation", { number: "1", paper_id: PAPER }],
     ["citation", { number: 0, paper_id: PAPER }],
     ["citation", { number: 1.5, paper_id: PAPER }],
@@ -119,6 +121,13 @@ describe("qaCollector", () => {
       no_abstract: [],
       remaining_questions: 96,
     });
+  });
+
+  it("the status never goes back", () => {
+    const collector = qaCollector();
+    collector.add(event("status", { code: "composing" })!);
+    collector.add(event("status", { code: "searching" })!);
+    expect(collector.progress().phase).toBe("composing");
   });
 
   it("an answer with nothing verified becomes not found and loses its text", () => {

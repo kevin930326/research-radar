@@ -29,10 +29,12 @@ interface ComposerProps {
   /** 手機的大小（899px 以下）。 */
   compact: boolean;
   onSubmit: () => void;
+  /** 焦點在輸入框或範圍上（離開是 null）：手機換位置重畫時用來放回去。 */
+  onHold: (part: "input" | "scope" | null) => void;
 }
 
 export function Composer(props: ComposerProps) {
-  const { inputRef, scopeRef, text, onText, scope, onScope, remaining, disabled, findOnly, compact, onSubmit } = props;
+  const { inputRef, scopeRef, text, onText, scope, onScope, remaining, disabled, findOnly, compact, onSubmit, onHold } = props;
   const { t } = useTranslation("qa");
   const { t: ts } = useTranslation("search");
   const ready = !disabled && text.trim() !== "";
@@ -49,6 +51,11 @@ export function Composer(props: ComposerProps) {
         event.preventDefault();
         onSubmit();
       }}
+      onFocus={(event) => {
+        const { target } = event;
+        onHold(target instanceof HTMLTextAreaElement ? "input" : target.hasAttribute("data-qa-scope") ? "scope" : null);
+      }}
+      onBlur={() => onHold(null)}
     >
       <div
         className={`border transition-[border-color] duration-250 focus-within:border-accent-gold ${disabled ? "border-hairline" : "border-border"}`}

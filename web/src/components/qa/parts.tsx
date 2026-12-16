@@ -8,6 +8,9 @@ export type QaScope = QaHistoryEntryScope;
 /** 範圍的順序（設計稿）；字用找論文那一組（search.scope.*，同一組字）。 */
 export const QA_SCOPES: readonly QaScope[] = ["tracked", "lab", "personal"];
 
+/** 「可能相關、但沒有摘要」最多列幾篇（設計稿；後端也只給 5 篇）。多的不列、也不讀它們的資料。 */
+export const NO_ABSTRACT_MAX = 5;
+
 /** 站內連結後面的箭頭（設計稿 16×8，離字 8px）。 */
 export function GoArrow() {
   return (

@@ -5,14 +5,15 @@ import { useTranslation } from "react-i18next";
 
 import { DataDateBar } from "../components/DataDateBar";
 import { NewTabNote } from "../components/ExternalArrow";
-import { AnswerArea, FindPapersLink, type QaRun } from "../components/qa/AnswerArea";
+import { AnswerArea, FindPapersLink, runAnnouncement, type QaRun } from "../components/qa/AnswerArea";
 import { answerSources } from "../components/qa/answer-text";
 import { Composer } from "../components/qa/Composer";
-import { GO_LINK_CLASS, GO_LINK_TEXT_CLASS, GoArrow, paperFact, type PaperFacts, type QaScope } from "../components/qa/parts";
+import { GO_LINK_CLASS, GO_LINK_TEXT_CLASS, GoArrow, NO_ABSTRACT_MAX, paperFact, type PaperFacts, type QaScope } from "../components/qa/parts";
 import { ErrorBar } from "../components/search/ListParts";
 import { PaperRowList, SkeletonRows } from "../components/search/PaperRows";
 import { CrossIcon, NoticeIcon } from "../components/search/parts";
 import type { DisplayNames, PaperList } from "../datasource/types";
+import type { MemberStatus } from "../generated/model";
 import { DESKTOP_QUERY } from "../hooks/use-close-across-breakpoint";
 import { useDocumentTitle } from "../hooks/use-document-title";
 import { useMediaQuery } from "../hooks/use-media-query";
@@ -58,6 +59,7 @@ interface Asked {
 
 export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPageProps) {
   const { t } = useTranslation("qa");
+  const { t: ts } = useTranslation("search");
   const queryClient = useQueryClient();
   const desktop = useMediaQuery(DESKTOP_QUERY, true);
   const tall = useMediaQuery(TALL_QUERY, true);
@@ -69,9 +71,8 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
   const [libraryEmpty, setLibraryEmpty] = useState<Asked | null>(null);
   const [search, setSearch] = useState<Asked | null>(null);
   const [noteOpen, setNoteOpen] = useState(() => !noteClosed());
-  // 送出後才知道今天用完（429）或本月用完（retrieval_only）的時間；之後重讀到的狀態比它新就照狀態（例如過了午夜）。
-  const [limitedAt, setLimitedAt] = useState<number | null>(null);
-  const [retrievalAt, setRetrievalAt] = useState<number | null>(null);
+  // 送出後才知道今天用完（429）或本月用完（retrieval_only），而我的狀態還沒讀到：先記在這裡，讀到之後一律照我的狀態。
+  const [told, setTold] = useState<"limited" | "month" | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scopeRef = useRef<HTMLButtonElement>(null);
@@ -81,10 +82,9 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
   const statusOptions = memberStatusQuery(memberId);
   const status = useQuery({ ...statusOptions, enabled: !paused });
   const member = status.data?.kind === "found" ? status.data.status : null;
-  const seenSince = (at: number | null) => at !== null && (member === null || status.dataUpdatedAt <= at);
-  const month = member?.qa_retrieval_only === true || seenSince(retrievalAt);
-  // 兩個都用完時照本月的：找論文不用題數，「明天恢復」也不對。
-  const limited = !month && (member?.remaining_questions === 0 || seenSince(limitedAt));
+  const used = member === null ? told : usedUp(member);
+  const month = used === "month";
+  const limited = used === "limited";
 
   const names = useQuery(displayNamesQuery);
   const namesData = names.data?.kind === "found" ? names.data.names : null;
@@ -103,11 +103,20 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
 
   // --- 登入過期與換人（同找論文）------------------------------------------------------------------
   const notified = useRef(false);
+  // 停掉這一題之後就不再讀那幾篇論文，409／401 的結果也跟著不見：另外記住還在確認，確認完才解除。
+  const [checking, setChecking] = useState(false);
   const signOut = useCallback(() => {
     if (notified.current) return;
     notified.current = true;
+    setChecking(true);
     onSignedOut();
   }, [onSignedOut]);
+  const followMember = useCallback(async () => {
+    setChecking(true);
+    await onMemberChanged();
+    // 走到這裡而沒有重新掛上：還是同一位。
+    if (!notified.current) setChecking(false);
+  }, [onMemberChanged]);
   const reads = [status, names, week, found, ...papers];
   const signedOut = reads.some((query) => query.data?.kind === "signedOut");
   useEffect(() => {
@@ -119,85 +128,123 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
     .filter((id) => id !== "")
     .join(" ");
   const followed = useRef(new Set<string>());
+  // 換人確認中（或登入過期）：上一位的問題與回答先藏起來、不能送出，還在讀的串流馬上停。
+  const switching = paused || checking || signedOut || memberChanged !== "";
   useEffect(() => {
     const fresh = memberChanged.split(" ").filter((id) => id !== "" && !followed.current.has(id));
     if (fresh.length === 0) return;
     for (const id of fresh) followed.current.add(id);
-    void onMemberChanged();
-  }, [memberChanged, onMemberChanged]);
+    void followMember();
+  }, [memberChanged, followMember]);
 
   // --- 送出 --------------------------------------------------------------------------------------
   const asking = useRef<AbortController | null>(null);
   useEffect(() => () => asking.current?.abort(), []);
+  useEffect(() => {
+    if (switching) asking.current?.abort();
+  }, [switching]);
   const busy = run?.state.kind === "asking";
+  /** 被擋下、換了畫面：下一次畫好之後把焦點移到說明那一句。 */
+  const wantNotice = useRef(false);
 
   const focusInput = () => inputRef.current?.focus();
 
-  /** 還沒真的開始就停下：這一句放回輸入框。 */
-  const putBack = (asked: Asked) => {
+  /** 沒有真的開始就停下：這一句和它的範圍放回輸入框，焦點移到說明。本月用完的順便拿去找論文。 */
+  const putBack = (asked: Asked, why: "limited" | "month" | "library") => {
     setRun(null);
     setText(asked.question);
+    setScope(asked.scope);
+    if (why === "month") setSearch(asked);
+    if (why === "library") setLibraryEmpty(asked);
+    wantNotice.current = true;
   };
 
-  const ask = async (question: string, askScope: QaScope) => {
+  /** 後端剛說的狀態寫回我的狀態：先停掉還在路上的舊讀取（比較晚回來會蓋掉新的）；本來就沒讀到的，再讀一次。 */
+  const settleStatus = async (change: Partial<MemberStatus>) => {
+    await queryClient.cancelQueries({ queryKey: statusOptions.queryKey });
+    const known = queryClient.setQueryData(statusOptions.queryKey, (data) =>
+      data?.kind === "found" ? { ...data, status: { ...data.status, ...change } } : data,
+    );
+    if (known?.kind !== "found") void status.refetch();
+  };
+
+  /** 送出一題。`typed`：輸入框裡的那一句（送出後清空）；「重試」「整理這個方向…」不動使用者正在打的字。 */
+  const ask = async (question: string, askScope: QaScope, typed: boolean) => {
+    if (switching) return;
     const asked: Asked = { question: cleanQuestion(question), scope: askScope };
+    setLibraryEmpty(null);
     if (asked.question === "") {
       focusInput();
       return;
     }
     asking.current?.abort();
-    setLibraryEmpty(null);
-    if (limited) {
-      // 已經知道今天用完（例如按了舊回答的「重試」）：不送，這一句放進輸入框。
-      putBack(asked);
+    if (month && typed) {
+      // 輸入框與按鈕都還在，焦點不動。
+      setText(asked.question);
+      setSearch(asked);
       return;
     }
-    if (month) {
-      putBack(asked);
-      setSearch(asked);
+    if (used !== null) {
+      putBack(asked, used);
       return;
     }
     const controller = new AbortController();
     asking.current = controller;
-    const current = () => !controller.signal.aborted;
     const started: Omit<QaRun, "state"> = { ...asked, askedAt: new Date().toISOString() };
-    setText("");
+    const stillOn = () => {
+      if (!controller.signal.aborted) return true;
+      // 被換人的確認停掉、而最後還是同一位（沒有重新掛上）：留著問題讓使用者重試。重新送出、離開頁面的不管。
+      if (asking.current === controller) setRun({ ...started, state: { kind: "failed" } });
+      return false;
+    };
+    if (typed) setText("");
     setRun({ ...started, state: { kind: "asking", progress: { phase: "searching", segments: [] } } });
 
     if (asked.scope === "personal") {
-      const count = await queryClient.fetchQuery(libraryCountQuery(memberId)).catch(() => null);
-      if (!current()) return;
+      // networkMode：離線時馬上失敗，不要等連線恢復才自己送出去。
+      const count = await queryClient.fetchQuery({ ...libraryCountQuery(memberId), networkMode: "always" }).catch(() => null);
+      if (!stillOn()) return;
       if (count?.kind === "signedOut") return signOut();
-      if (count?.kind === "memberChanged") return void onMemberChanged();
+      if (count?.kind === "memberChanged") return void followMember();
       if (count?.kind === "found" && count.total === 0) {
-        putBack(asked);
-        setLibraryEmpty(asked);
+        putBack(asked, "library");
         return;
       }
       // 篇數讀不到：照常送出，範圍裡沒有論文時後端會回找不到。
+    }
+    // 剛打開就送出、或等篇數的時候狀態變了：照最新的那一份決定要不要問（讀不到就照常送，後端也會擋）。
+    const latest = await queryClient.fetchQuery({ ...statusOptions, staleTime: Infinity, networkMode: "always" }).catch(() => null);
+    if (!stillOn()) return;
+    const usedNow = latest?.kind === "found" ? usedUp(latest.status) : null;
+    if (usedNow !== null) {
+      putBack(asked, usedNow);
+      return;
     }
 
     const outcome = await qaSource().ask(asked, {
       expectedMemberId: memberId,
       signal: controller.signal,
       onProgress: (progress) => {
-        if (current()) setRun({ ...started, state: { kind: "asking", progress } });
+        if (!controller.signal.aborted) setRun({ ...started, state: { kind: "asking", progress } });
       },
     });
-    if (!current() || outcome.kind === "aborted") return;
+    if (!stillOn()) return;
     switch (outcome.kind) {
       case "signedOut":
+        setRun(null);
         signOut();
         return;
       case "memberChanged":
-        void onMemberChanged();
+        setRun({ ...started, state: { kind: "failed" } });
+        void followMember();
         return;
       case "limited":
-        putBack(asked);
-        setLimitedAt(Date.now());
-        // 那一行要寫每天幾題：狀態還沒讀到才重讀。
-        if (member === null) void status.refetch();
+        await settleStatus({ remaining_questions: 0 });
+        if (!stillOn()) return;
+        setTold("limited");
+        putBack(asked, "limited");
         return;
+      case "aborted":
       case "failed":
         setRun({ ...started, state: { kind: "failed" } });
         // 沒完成的不扣題數，但別的分頁可能用掉了：重讀一次。
@@ -206,19 +253,15 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
       case "done": {
         const { answer, no_abstract: noAbstract, remaining_questions: remaining } = outcome.result;
         if (answer.route === "retrieval_only") {
-          putBack(asked);
-          setRetrievalAt(Date.now());
-          setSearch(asked);
+          await settleStatus({ qa_retrieval_only: true });
+          if (!stillOn()) return;
+          setTold("month");
+          putBack(asked, "month");
           return;
         }
         setRun({ ...started, state: { kind: "done", answer, noAbstract } });
-        if (remaining === null) {
-          void status.refetch();
-        } else {
-          queryClient.setQueryData(statusOptions.queryKey, (data) =>
-            data?.kind === "found" ? { ...data, status: { ...data.status, remaining_questions: remaining } } : data,
-          );
-        }
+        if (remaining === null) void status.refetch();
+        else void settleStatus({ remaining_questions: remaining });
       }
     }
   };
@@ -228,21 +271,38 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
   useEffect(() => {
     if (askedAt !== undefined) headingRef.current?.focus();
   }, [askedAt]);
-  // 送出後被擋下（文獻庫是空的、今天用完、後端說本月用完）：標題不見了，焦點改到說明原因的那一句。
+  // 回答換成別的畫面（沒有完成、找不到…）時半截回答與出處整塊拿掉：焦點剛好在裡面的話會掉，移回標題（畫面不捲動）。
+  const ended = run !== null && run.state.kind !== "asking" ? run.state : null;
   useEffect(() => {
-    if (libraryEmpty !== null || limitedAt !== null || retrievalAt !== null) noticeRef.current?.focus();
-  }, [libraryEmpty, limitedAt, retrievalAt]);
+    if (ended !== null && (document.activeElement === null || document.activeElement === document.body)) {
+      headingRef.current?.focus({ preventScroll: true });
+    }
+  }, [ended]);
   // 「換一個範圍再問」「找論文」之類把字放回輸入框後，焦點移到範圍選擇。
   const changeScope = (question: string) => {
     setText(question);
     scopeRef.current?.focus();
   };
 
+  // 手機：輸入框固定在底部；今天用完、本月用完、文獻庫空的在上面（設計稿）。
+  const docked = !desktop && !limited && !month && libraryEmpty === null;
+  // 換位置時輸入框整塊重畫：焦點原本在輸入框或範圍上的，放回同一個地方。
+  const held = useRef<"input" | "scope" | null>(null);
+  useEffect(() => {
+    if (document.activeElement !== document.body) return;
+    if (held.current === "input") inputRef.current?.focus();
+    if (held.current === "scope") scopeRef.current?.focus();
+  }, [docked]);
+  // 被擋下（文獻庫是空的、今天用完、本月用完）：標題不見了，焦點改到說明原因的那一句。說明可能晚一點才畫出來，所以每次都看。
+  useEffect(() => {
+    if (!wantNotice.current || noticeRef.current === null) return;
+    wantNotice.current = false;
+    noticeRef.current.focus();
+  });
+
   if (signedOut) return null;
 
   const fresh = run === null && libraryEmpty === null && !limited && !month;
-  // 手機：輸入框固定在底部；今天用完、本月用完、文獻庫空的在上面（設計稿）。
-  const docked = !desktop && !limited && !month && libraryEmpty === null;
   const composer = (
     <Composer
       inputRef={inputRef}
@@ -255,21 +315,34 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
         setLibraryEmpty(null);
       }}
       remaining={limited || month ? null : (member?.remaining_questions ?? null)}
-      disabled={busy || limited}
+      disabled={busy || limited || switching}
       findOnly={month}
       compact={!desktop}
-      onSubmit={() => void ask(text, scope)}
+      onSubmit={() => void ask(text, scope, true)}
+      onHold={(part) => {
+        held.current = part;
+      }}
     />
   );
   const blocked = cleanQuestion(text);
+  const foundList = month && search !== null && found.data?.kind === "found" ? found.data.list : null;
+  const announcement =
+    switching ? ""
+    : run !== null ? runAnnouncement(run.state, ts(`search.scope.${run.scope}`), t)
+    : foundList !== null && foundList.total > 0 ? ts("search.results.found", { count: formatCount(foundList.total) })
+    : "";
 
   return (
     <div data-page="qa" className="flex flex-1 flex-col text-s14 leading-normal tracking-0 text-text-primary">
+      {/* 給報讀器的一句話：一直都在頁面上（換題時不重建，念得到第一句）。 */}
+      <p role="status" data-qa-announce className="sr-only">
+        {announcement}
+      </p>
       {month ? <MonthBar noticeRef={noticeRef} /> : null}
       <DataDateBar snapshot={(found.data?.kind === "found" ? found.data.list.snapshot : null) ?? (week.data?.kind === "found" ? week.data.list.snapshot : null)} />
       <h1 className="mt-[14px] font-title-zh text-page-title-zh text-text-primary split:mt-[18px]">{t("qa.page.title")}</h1>
       <p className="mt-[10px] max-w-reading-width leading-180 text-text-secondary split:mt-[14px] split:text-s15">{t("qa.page.intro")}</p>
-      <div className={`max-w-reading-width ${docked ? "pb-6 max-split:[&_a]:scroll-mb-[220px] max-split:[&_button]:scroll-mb-[220px]" : ""}`}>
+      <div className={`max-w-reading-width ${docked ? "pb-6 max-split:[&_a]:scroll-mb-[220px] max-split:[&_button]:scroll-mb-[220px] max-split:[&_li]:scroll-mb-[220px]" : ""}`}>
         {fresh && noteOpen ? (
           <FirstNote
             onClose={() => {
@@ -280,9 +353,10 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
           />
         ) : null}
         {docked ? null : <div className={fresh && noteOpen ? "mt-[20px]" : "mt-8"}>{composer}</div>}
-        {limited && member !== null ? (
+        {limited ? (
           <div ref={noticeRef} tabIndex={-1} role="status" data-state="limited" className="mt-4 flex flex-wrap items-center gap-x-[20px] gap-y-[6px] text-s15 leading-180 text-text-reading">
-            <span>{t("qa.limit.message", { count: member.daily_question_limit })}</span>
+            {/* 每天幾題還沒讀到時沒有那一句，先放出路。 */}
+            {member === null ? null : <span>{t("qa.limit.message", { count: member.daily_question_limit })}</span>}
             {blocked === "" ? null : <FindPapersLink question={blocked} scope={scope} />}
           </div>
         ) : null}
@@ -292,24 +366,24 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
             noticeRef={noticeRef}
             onAskAll={() => {
               setScope("tracked");
-              void ask(text, "tracked");
+              void ask(text, "tracked", true);
             }}
           />
         ) : null}
-        {run === null ? null : (
+        {run === null || switching ? null : (
           <AnswerArea
             key={run.askedAt}
             run={run}
             headingRef={headingRef}
             facts={facts}
             names={namesData}
-            onRetry={() => void ask(run.question, run.scope)}
+            onRetry={() => void ask(run.question, run.scope, false)}
             onChangeScope={() => changeScope(run.question)}
-            onOrganize={() => void ask(organizeQuestion(t("qa.research.prefix"), run.question), run.scope)}
+            onOrganize={() => void ask(organizeQuestion(t("qa.research.prefix"), run.question), run.scope, false)}
             first={docked}
           />
         )}
-        {month && search !== null ? (
+        {month && search !== null && !switching ? (
           <RowsReadAs.Provider value={found.data?.kind === "found" ? found.data.readAs : undefined}>
             <FoundPapers
               asked={search}
@@ -339,13 +413,19 @@ function scopeParam(scope: QaScope): { scope?: "lab" | "personal" } {
   return scope === "tracked" ? {} : { scope };
 }
 
+/** 題數是不是用完了：本月的先算（找論文不用題數，「明天恢復」也不對），再看今天的。 */
+function usedUp(status: MemberStatus): "month" | "limited" | null {
+  if (status.qa_retrieval_only) return "month";
+  return status.remaining_questions === 0 ? "limited" : null;
+}
+
 /** 這一題要讀資料的論文：出處，加上答完（或找不到）時的「可能相關、但沒有摘要」。計數題與研究問題不顯示那一塊，不讀。 */
 function runPapers(run: QaRun): string[] {
   if (run.state.kind === "asking") return answerSources(run.state.progress.segments).map((source) => source.paperId);
   if (run.state.kind === "failed") return [];
   const { answer, noAbstract } = run.state;
   if (answer.route !== "answer" && answer.route !== "not_found") return [];
-  return [...answerSources(answer.segments).map((source) => source.paperId), ...noAbstract.map((item) => item.paper_id)];
+  return [...answerSources(answer.segments).map((source) => source.paperId), ...noAbstract.slice(0, NO_ABSTRACT_MAX).map((item) => item.paper_id)];
 }
 
 /** 本月用完的訊息條（設計稿：頁面最上面、有框、金色圖示）。 */

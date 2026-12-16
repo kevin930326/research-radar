@@ -3,7 +3,7 @@
 // 還沒有第二種實作，不另外寫 interface：型別由這裡的函式推出來（datasource/types.ts 只 import type）。
 import { getAskQuestionUrl, getMemberStatus } from "../../generated/api";
 import type { MemberStatus, QaQuestionBody } from "../../generated/model";
-import { qaCollector, parseQaEvent, sseReader, type QaProgress, type QaResult } from "./qa-stream";
+import { QaStreamError, qaCollector, parseQaEvent, sseReader, type QaProgress, type QaResult } from "./qa-stream";
 import { API_BASE, expecting, memberChanged } from "./request";
 
 /**
@@ -52,6 +52,11 @@ async function ask(question: QaQuestionBody, { expectedMemberId, signal, onProgr
   }
 }
 
+/** 一題的串流最多讀幾個位元組：正常的回答只有幾十 KB，超過就當成沒有完成。 */
+const STREAM_MAX_BYTES = 2_000_000;
+/** 多久一個位元組都沒收到就放棄：後端每 15 秒會送一次 keep-alive，連線靜靜斷掉時才不會永遠停在「正在整理回答…」。 */
+const STREAM_IDLE_MS = 60_000;
+
 /** 開串流之前就被擋下（problem+json）。 */
 async function refused(response: Response): Promise<QaAskResult> {
   if (response.status === 401) return { kind: "signedOut" };
@@ -66,11 +71,14 @@ async function readAnswer(body: ReadableStream<Uint8Array>, onProgress: (progres
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const sse = sseReader();
   const collector = qaCollector();
+  let size = 0;
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readOrGiveUp(reader);
       // 沒收到 done 事件就結束：result() 會丟例外（半路斷掉）。
       if (done) return collector.result();
+      size += value.byteLength;
+      if (size > STREAM_MAX_BYTES) throw new QaStreamError("qa stream: too long");
       const messages = sse.push(decoder.decode(value, { stream: true }));
       for (const message of messages) {
         const event = parseQaEvent(message);
@@ -81,6 +89,19 @@ async function readAnswer(body: ReadableStream<Uint8Array>, onProgress: (progres
   } finally {
     // 收到 done 之後的東西不讀；出錯時也放掉連線。
     void reader.cancel().catch(() => undefined);
+  }
+}
+
+/** 讀下一塊；太久沒有東西就丟例外（這一題當成沒有完成）。 */
+async function readOrGiveUp(reader: ReadableStreamDefaultReader<Uint8Array>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const idle = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new QaStreamError("qa stream: no data")), STREAM_IDLE_MS);
+  });
+  try {
+    return await Promise.race([reader.read(), idle]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

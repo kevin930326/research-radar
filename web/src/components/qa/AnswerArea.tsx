@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { useRef, useState, type ReactNode, type Ref } from "react";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 
 import type { DisplayNames, QaProgress } from "../../datasource/types";
 import type { QaAnswer, QaNoAbstractItem } from "../../generated/model";
@@ -15,8 +16,7 @@ import { GO_LINK_CLASS, GO_LINK_TEXT_CLASS, GoArrow, taipeiMinute, type PaperFac
 // 回答區（Story 5.4；EXPERIENCE.md 畫面 16 第 3～5 點、State Patterns「16. 問答」；設計稿 qa.html 的 .ans）：
 // 標題是問題、下面一行「範圍 · 時間」（回答時右邊是 AI 標章全文），再下面照這一題走到哪裡顯示：
 // 正在找／正在整理 → 回答（本文、出處、複製引用、可能相關但沒有摘要）｜找不到｜計數題｜研究問題｜沒有完成。
-// 報讀器：狀態與內容放在一塊一直都在的 aria-live（polite）裡，文字還在一段一段來的時候標 aria-busy，答完才念整份，不逐字念；
-// 出處清單不在裡面（論文資料陸續讀回來時不會一直念）。
+// 報讀器的通知不在這裡：QaPage 有一塊一直都在、看不見的 role="status"，只念短句（runAnnouncement），不逐字念回答。
 
 /** 一題：問了什麼、走到哪裡。 */
 export interface QaRun {
@@ -28,6 +28,22 @@ export interface QaRun {
     | { kind: "asking"; progress: QaProgress }
     | { kind: "done"; answer: QaAnswer; noAbstract: QaNoAbstractItem[] }
     | { kind: "failed" };
+}
+
+/** 報讀器要念的那一句：走到哪一步，或最後是什麼結果。回答本文不念（使用者自己往下讀）。 */
+export function runAnnouncement(state: QaRun["state"], scopeName: string, t: TFunction<"qa">): string {
+  if (state.kind === "asking") return t(`qa.status.${state.progress.phase}`);
+  if (state.kind === "failed") return t("qa.failed.message");
+  switch (state.answer.route) {
+    case "not_found":
+      return t("qa.notFound.message", { scope: scopeName });
+    case "count_redirect":
+      return t("qa.count.message");
+    case "research_question":
+      return t("qa.research.message");
+    default:
+      return t("qa.status.done");
+  }
 }
 
 interface AnswerAreaProps {
@@ -75,13 +91,13 @@ export function AnswerArea({ run, headingRef, facts, names, onRetry, onChangeSco
         {run.question}
       </h2>
       <div className="mt-[10px] flex flex-wrap items-center justify-between gap-x-4 gap-y-[6px] leading-normal">
-        <span data-qa-meta className="font-mono text-s12 tracking-006 text-text-secondary">
+        <span data-qa-meta className="font-mono text-s12 leading-170 tracking-006 text-text-secondary">
           {[scopeName, ...(minute === null ? [] : [minute])].join(" · ")}
         </span>
         {answered ? <AiBadge provenance={badgeProvenance(answer.provenance)} first triggerClassName="-my-[15px]" /> : null}
       </div>
 
-      <div data-qa-live aria-live="polite" aria-busy={state.kind === "asking" && segments.length > 0}>
+      <div>
         {segments.length > 0 ? <AnswerText segments={segments} onCite={goToSource} /> : null}
         {state.kind === "asking" ? (
           <div data-qa-status={state.progress.phase} className="mt-6 flex items-center gap-[10px] text-s15 leading-normal text-text-secondary">

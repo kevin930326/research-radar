@@ -21,6 +21,8 @@ export interface QaMockState {
   /** 我的狀態回的內容；有出處的回答會少一題（ADR-0076），其他路由不扣。 */
   status: MemberStatus;
   statusResult: "ok" | "failed" | "expired";
+  /** 設了就等它 resolve 才回我的狀態；內容是請求到的那一刻的（晚回來的舊狀態）。 */
+  statusGate: Promise<void> | null;
   /**
    * 送出一題：auto 照問題的字挑一種回答（對不到的回 answer）；其他是開串流之前就被擋下的（401、429 的兩種、503）。
    */
@@ -37,6 +39,7 @@ export function createQaState(): QaMockState {
   return {
     status: { remaining_questions: 97, daily_question_limit: 100, qa_retrieval_only: false },
     statusResult: "ok",
+    statusGate: null,
     ask: "auto",
     events: null,
     askGate: null,
@@ -83,10 +86,12 @@ export async function answerQaRequest(
   const request = route.request();
   const path = new URL(request.url()).pathname;
   if (request.method() === "GET" && path === "/api/v1/me/status") {
+    const body = JSON.stringify(state.status);
+    if (state.statusGate !== null) await state.statusGate;
     if (asker === null || state.statusResult === "expired") await problem(route, 401, "not_authenticated");
     else if (mismatch !== null) await problem(route, ...mismatch);
     else if (state.statusResult === "failed") await problem(route, 500, "internal_error");
-    else await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(state.status) });
+    else await route.fulfill({ status: 200, contentType: "application/json", body }).catch(() => undefined);
     return true;
   }
   if (request.method() === "POST" && path === "/api/v1/qa") {

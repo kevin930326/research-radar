@@ -30,11 +30,16 @@ export function answerParagraphs(segments: QaAnswer["segments"]): AnswerPiece[][
 }
 
 /**
- * 片段開頭像 Markdown 清單、標題、引言的記號（「1. 」「- 」「# 」「> 」）加上跳脫：一個片段只是一句話的一部分，當成清單解析時
- * 編號會不見。提示詞要求純文字（prompts/qa_answer/v1.md），這裡照模型寫的字原樣顯示。粗體照常。
+ * 片段開頭像 Markdown 清單、標題、引言、分隔線、註腳的記號（「1. 」「- 」「# 」「> 」「---」「[註]: 」）加上跳脫：一個片段只是
+ * 一句話的一部分，當成那些東西解析時字會不見。提示詞要求純文字（prompts/qa_answer/v1.md），這裡照模型寫的字原樣顯示。
+ * 粗體照常；像 HTML 標籤的字照 AiText 的規則拿掉。
  */
 export function plainStart(text: string): string {
-  return text.replace(/^(\s*\d+)([.)])(?=\s)/, "$1\\$2").replace(/^(\s*)([-+*#>])(?=[\s#>])/, "$1\\$2");
+  return text
+    .replace(/^(\s*\d+)([.)])(?=\s)/, "$1\\$2")
+    .replace(/^(\s*)([-+*#>])(?=[\s#>]|$)/, "$1\\$2")
+    .replace(/^(\s*)(?=([-*_])\s*(?:\2\s*){2,}$)/, "$1\\")
+    .replace(/^(\s*)(?=\[[^\]]*\]:)/, "$1\\");
 }
 
 /** 用到的論文：照編號排，同一篇只列一次（留最小的編號）。 */

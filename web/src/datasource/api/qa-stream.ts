@@ -149,8 +149,10 @@ export function parseQaEvent(message: SseMessage): QaEvent | null {
       if (typeof raw.route !== "string" || !Object.hasOwn(ROUTES, raw.route)) return bad("route.route");
       return { name, route: raw.route as QaRoute, topicKey: optional(raw.topic_key, (key) => text(key, "route.topic_key")) };
     case "text":
+      if ((raw.kind ?? name) !== name) return bad("text.kind");
       return { name, text: text(raw.text, "text.text") };
     case "citation":
+      if ((raw.kind ?? name) !== name) return bad("citation.kind");
       return { name, number: whole(raw.number, 1, "citation.number"), paperId: paperId(raw.paper_id, "citation.paper_id") };
     case "done":
       return {
@@ -199,7 +201,8 @@ export function qaCollector(): { add: (event: QaEvent) => boolean; progress: () 
     add(event) {
       switch (event.name) {
         case "status":
-          phase = event.code;
+          // 只往前走：開始整理之後不會再退回「正在找」。
+          if (phase === "searching") phase = event.code;
           return false;
         case "route":
           if (route !== null) bad("route twice");

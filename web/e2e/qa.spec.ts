@@ -3,10 +3,12 @@
 // 示範站的建置沒有問答另外在 qa-demo-build.spec.ts 檢查。
 import { fileURLToPath } from "node:url";
 
+import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
 
 import { EXPECTED_MEMBER_HEADER, gate, KEEP_QA_NOTE, MEMBERS, type ApiMockState } from "./api-mock.ts";
 import { TEXT } from "./expected.ts";
+import { axeSourceFor } from "./axe-source.ts";
 import { expect, test } from "./fixtures.ts";
 import { SITES } from "./pages.ts";
 import { QA_FIXTURES, stepQaStream, type QaEventFixture } from "./qa-mock.ts";
@@ -32,6 +34,7 @@ const run = (page: Page) => page.locator("[data-qa-run]");
 const cites = (page: Page) => page.locator("[data-qa-answer] [data-qa-cite]");
 const sources = (page: Page) => page.locator("[data-qa-source]");
 const remaining = (page: Page) => page.locator("[data-qa-remaining]");
+const announced = (page: Page) => page.locator("[data-qa-announce]");
 const failed = (page: Page) => page.locator("[data-qa-run='failed'] [data-state='error']");
 
 /** 假回答裡第幾段文字事件（最後一個換行之後的那一截）。 */
@@ -93,6 +96,7 @@ test.describe("nothing asked yet", () => {
     await expect(page.locator("main")).toContainText(text("qa:qa.page.intro"));
     await expect(input(page)).toHaveAttribute("placeholder", text("qa:qa.box.placeholder"));
     await expect(remaining(page)).toHaveText(text("qa:qa.box.remaining", { count: 97 }));
+    await expect(input(page)).toHaveAttribute("maxlength", "500");
     const examples = page.locator("[data-qa-example]");
     const words = ["directions", "trust", "remote"].map((key) => text(`qa:qa.example.${key}`));
     await expect(examples).toHaveText(words);
@@ -131,13 +135,20 @@ test.describe("nothing asked yet", () => {
 
 // --- 2 載入中 ---------------------------------------------------------------------------------------
 test("loading: the two status lines come one after the other, the box is off, then the text arrives piece by piece", async ({ page, apiMock: state }) => {
+  await page.clock.setFixedTime(new Date("2026-11-13T17:05:00Z"));
   const stream = await stepQaStream(page);
   const [hold, letGo] = gate();
   state.qa.askGate = hold;
   await open(page);
+  // 給報讀器的那一塊在送出之前就在、換題不重建，依序是哪幾句都記下來。
+  await expect(announced(page)).toHaveText("");
+  await announced(page).evaluate((element) => {
+    const heard: string[] = [];
+    (window as unknown as { __heard: string[] }).__heard = heard;
+    new MutationObserver(() => heard.push(element.textContent ?? "")).observe(element, { childList: true, characterData: true, subtree: true });
+  });
   await ask(page, answers.answer.question);
   const status = page.locator("[data-qa-status]");
-  const live = page.locator("[data-qa-live]");
   await expect(status).toHaveText(text("qa:qa.status.searching"));
   await expect(input(page)).toBeDisabled();
   await expect(input(page)).toHaveValue("");
@@ -148,24 +159,28 @@ test("loading: the two status lines come one after the other, the box is off, th
   letGo();
   await stream.release(2);
   await expect(status).toHaveText(text("qa:qa.status.composing"));
-  // 狀態換了要念：這一塊是 polite、不忙。
-  await expect(live).toHaveAttribute("aria-live", "polite");
-  await expect(live).toHaveAttribute("aria-busy", "false");
+  // 標題下面那一行：範圍與台北時間。
+  await expect(page.locator("[data-qa-meta]")).toHaveText(`${text("search:search.scope.tracked")} · 2026-11-14 01:05`);
   // route 與第一段字。
   await stream.release(2);
   await expect(page.locator("[data-qa-answer]")).toHaveText(textAt("answer", 0));
-  // 字還在來：不逐字念；AI 標章與「複製引用」等答完才有。
-  await expect(live).toHaveAttribute("aria-busy", "true");
+  // AI 標章與「複製引用」等答完才有。
   await expect(page.locator("[data-ai-badge], [data-qa-copy]")).toHaveCount(0);
   await stream.release(2);
   await expect(cites(page)).toHaveCount(1);
   await expect(sources(page)).toHaveCount(1);
   await stream.release();
   await expect(run(page)).toHaveAttribute("data-qa-run", "done");
-  await expect(live).toHaveAttribute("aria-busy", "false");
   await expect(status).toHaveCount(0);
   await expect(input(page)).toBeEnabled();
   expect(await stream.aborted()).toBe(0);
+  // 報讀器只聽到三句短句，不逐字念回答；回答不在任何會自己念的區塊裡。
+  expect(await page.evaluate(() => (window as unknown as { __heard: string[] }).__heard)).toEqual([
+    text("qa:qa.status.searching"),
+    text("qa:qa.status.composing"),
+    text("qa:qa.status.done"),
+  ]);
+  await expect(page.locator("[aria-live] [data-qa-answer], [role='status'] [data-qa-answer]")).toHaveCount(0);
 });
 
 test("leaving the page stops the stream", async ({ page }) => {
@@ -266,6 +281,30 @@ test("one paper under two numbers is listed and read once; a paper that cannot b
   // 第三個編號指到同一篇：跳到第一列。
   await cites(page).nth(2).click();
   await expect(sources(page).nth(0)).toBeFocused();
+});
+
+test("papers still being read are placeholders and cannot be copied yet", async ({ page, apiMock: state }) => {
+  const [hold, letGo] = gate();
+  await open(page);
+  state.paperGate = hold;
+  await ask(page, answers.dropped.question);
+  await expect(run(page)).toHaveAttribute("data-qa-run", "done");
+  await expect(page.locator("[data-qa-source] [data-state='loading']")).toHaveCount(3);
+  await expect(page.locator("[data-qa-copy]")).toBeDisabled();
+  letGo();
+  await expect(page.locator("[data-qa-source] [data-state='loading']")).toHaveCount(0);
+  await expect(page.locator("[data-qa-copy]")).toBeEnabled();
+});
+
+test("without the display names: counting questions go to the trend overview and nothing half-named can be copied", async ({ page, apiMock: state }) => {
+  state.displayNames = "failed";
+  await open(page);
+  await ask(page, answers.count.question);
+  await expect(page.locator("[data-qa-trend]")).toHaveText(text("qa:qa.count.all"));
+  await expect(page.locator("[data-qa-trend]")).toHaveAttribute("href", "/trend");
+  await ask(page, answers.dropped.question);
+  await expect(sources(page).nth(2)).toContainText(paperAt(11).title);
+  await expect(page.locator("[data-qa-copy]")).toBeDisabled();
 });
 
 // --- 4、5 不信任模型的字 -----------------------------------------------------------------------------
@@ -426,6 +465,8 @@ test.describe("the question did not finish", () => {
       await failed(page).getByRole("button", { name: text("qa:qa.failed.retry") }).click();
       await expect(run(page)).toHaveAttribute("data-qa-route", "answer");
       await expect(cites(page)).toHaveCount(5);
+      // 正在打的那一句還在。
+      await expect(input(page)).toHaveValue("another question");
       const same = { question: answers.answer.question, scope: "lab" };
       expect(asked(state)).toEqual([same, same]);
     });
@@ -439,8 +480,13 @@ test.describe("the question did not finish", () => {
     await stream.release(6);
     await expect(page.locator("[data-qa-answer]")).toContainText(textAt("answer", 0));
     await expect(sources(page)).toHaveCount(1);
+    // 焦點剛好在要拿掉的那一列上：移回標題，不掉到頁面最上面。
+    await cites(page).first().click();
+    await expect(sources(page).first()).toBeFocused();
     await stream.release();
     await expect(failed(page)).toBeVisible();
+    await expect(page.locator("[data-qa-question]")).toBeFocused();
+    await expect(announced(page)).toHaveText(text("qa:qa.failed.message"));
     await expect(page.locator("[data-qa-answer], [data-qa-sources]")).toHaveCount(0);
     await expect(run(page)).not.toContainText(textAt("answer", 0));
   });
@@ -480,6 +526,78 @@ test.describe("today's questions are used up", () => {
   });
 });
 
+test.describe("my status cannot be read, is slow, or comes back old", () => {
+  const openWithoutStatus = async (page: Page) => {
+    await page.setViewportSize(DESKTOP);
+    const read = page.waitForResponse((response) => response.url().endsWith("/api/v1/me/status"));
+    await page.goto(`${member.baseURL}/qa`);
+    await read;
+  };
+
+  test("a question still goes out, only the number is missing", async ({ page, apiMock: state }) => {
+    state.qa.statusResult = "failed";
+    await openWithoutStatus(page);
+    await expect(remaining(page)).toHaveCount(0);
+    await ask(page, answers.answer.question);
+    await expect(run(page)).toHaveAttribute("data-qa-route", "answer");
+  });
+
+  test("429 then leaves a way out and the focus on it", async ({ page, apiMock: state }) => {
+    state.qa.statusResult = "failed";
+    state.qa.ask = "limit";
+    await openWithoutStatus(page);
+    await scopeButton(page, "lab").click();
+    await ask(page, answers.answer.question);
+    const notice = page.locator("[data-state='limited']");
+    await expect(notice).toBeFocused();
+    await expect(notice).toHaveText(text("qa:qa.notFound.search"));
+    await expect(notice.getByRole("link")).toHaveAttribute("href", /scope=lab/);
+    await expect(input(page)).toBeDisabled();
+    await expect(input(page)).toHaveValue(answers.answer.question);
+  });
+
+  test("sent before the status is known: waits for it, and does not ask when the month is used up", async ({ page, apiMock: state }) => {
+    const [hold, letGo] = gate();
+    state.qa.status = { ...state.qa.status, qa_retrieval_only: true };
+    state.qa.statusGate = hold;
+    await page.setViewportSize(DESKTOP);
+    await page.goto(`${member.baseURL}/qa`);
+    await ask(page, "Trust");
+    await expect(page.locator("[data-qa-status]")).toBeVisible();
+    letGo();
+    await expect(page.locator("[data-state='month']")).toBeFocused();
+    await expect(page.locator("[data-qa-found] [data-paper-row]").first()).toBeVisible();
+    expect(asked(state)).toEqual([]);
+  });
+
+  test("an older status that arrives late does not undo what the answer said", async ({ page, apiMock: state }) => {
+    await open(page);
+    const [hold, letGo] = gate();
+    state.qa.statusGate = hold;
+    const late = page.waitForRequest((request) => request.url().endsWith("/api/v1/me/status"));
+    await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+    const request = await late;
+    await ask(page, answers.answer.question);
+    await expect(remaining(page)).toHaveText(text("qa:qa.box.remaining", { count: 96 }));
+    // 記下之後畫面上出現過的每一個題數：再問一題會把數字寫回 96，只看最後的數字看不出中間被蓋掉過。
+    await page.locator("main").evaluate((main) => {
+      const seen: string[] = [];
+      (window as unknown as { __seen: string[] }).__seen = seen;
+      new MutationObserver(() => {
+        const now = main.querySelector("[data-qa-remaining]")?.textContent;
+        if (now !== undefined && now !== null) seen.push(now);
+      }).observe(main, { childList: true, characterData: true, subtree: true });
+    });
+    const answered = request.response();
+    letGo();
+    await (await answered)?.finished();
+    await ask(page, answers.research.question);
+    await expect(run(page)).toHaveAttribute("data-qa-route", "research_question");
+    const seen = await page.evaluate(() => (window as unknown as { __seen: string[] }).__seen);
+    expect([...new Set(seen)]).toEqual([text("qa:qa.box.remaining", { count: 96 })]);
+  });
+});
+
 test.describe("this month's quota is used up", () => {
   const searches = (requests: string[]) => requests.map((url) => new URL(url).searchParams).filter((params) => params.get("q") !== null);
 
@@ -515,7 +633,7 @@ test.describe("this month's quota is used up", () => {
     await open(page);
     await expect(page.locator("[data-state='month']")).toHaveCount(0);
     await ask(page, "Trust");
-    await expect(page.locator("[data-state='month']")).toBeVisible();
+    await expect(page.locator("[data-state='month']")).toBeFocused();
     await expect(page.locator("[data-qa-found] [data-paper-row]").first()).toBeVisible();
     await expect(run(page)).toHaveCount(0);
     expect(asked(state)).toHaveLength(1);
@@ -523,6 +641,22 @@ test.describe("this month's quota is used up", () => {
     await ask(page, "Ledger");
     await expect(page.locator("[data-qa-found] [data-paper-row]").first()).toContainText("Ledger");
     expect(asked(state)).toHaveLength(1);
+  });
+
+  test("nothing found, or the search fails", async ({ page, apiMock: state }) => {
+    state.qa.status = { ...state.qa.status, qa_retrieval_only: true };
+    await open(page);
+    await ask(page, "zzz nothing like this");
+    await expect(page.locator("[data-state='none']")).toHaveText(text("search:search.none.message"));
+    await expect(page.locator("[data-qa-see-all]")).toHaveCount(0);
+    state.list = "failed";
+    await ask(page, "Trust");
+    await expect(page.getByText(text("common:states.loadFailed.message"))).toBeVisible();
+    state.list = "ok";
+    await page.getByRole("button", { name: text("common:states.loadFailed.action") }).click();
+    await expect(page.locator("[data-qa-found] [data-paper-row]").first()).toBeVisible();
+    await expect(announced(page)).not.toHaveText("");
+    expect(asked(state)).toEqual([]);
   });
 });
 
@@ -544,6 +678,32 @@ test.describe("scope is my library", () => {
     await expect(scopeButton(page, "tracked")).toHaveAttribute("aria-pressed", "true");
     await expect(notice).toHaveCount(0);
     expect(asked(state)).toEqual([{ question: answers.answer.question, scope: "tracked" }]);
+  });
+
+  test("an empty library on a phone: choosing another scope keeps the focus there", async ({ page, apiMock: state }) => {
+    state.libraryIds = [];
+    await open(page, PHONE);
+    await scopeButton(page, "personal").click();
+    await ask(page, answers.answer.question);
+    await expect(page.locator("[data-state='library-empty']")).toBeFocused();
+    await expect(page.locator("[data-qa-dock]")).toHaveCount(0);
+    await scopeButton(page, "lab").focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("[data-qa-dock]")).toBeVisible();
+    await expect(scopeButton(page, "lab")).toBeFocused();
+    await expect(input(page)).toHaveValue(answers.answer.question);
+  });
+
+  test("an emptied box and 'all tracked journals': the notice goes away, nothing is sent", async ({ page, apiMock: state }) => {
+    state.libraryIds = [];
+    await open(page);
+    await scopeButton(page, "personal").click();
+    await ask(page, "a question");
+    await input(page).fill("");
+    await page.locator("[data-qa-ask-all]").click();
+    await expect(page.locator("[data-state='library-empty']")).toHaveCount(0);
+    await expect(input(page)).toBeFocused();
+    expect(asked(state)).toEqual([]);
   });
 
   test("with papers in it the question goes out", async ({ page, apiMock: state }) => {
@@ -614,10 +774,11 @@ test("the first-time note: closed once, it stays closed; the browser keeps one m
   const note = page.locator("[data-qa-note]");
   await expect(note).toContainText(text("qa:qa.note.text"));
   await expect(note.getByRole("link", { name: text("qa:qa.note.link") })).toHaveAttribute("href", "/notice");
-  // 沒關就一直在。
+  // 沒關就一直在（替身平常每次開頁都清掉記號，先請它留著）。
+  await page.evaluate((key) => window.sessionStorage.setItem(key, "1"), KEEP_QA_NOTE);
   await page.reload();
   await expect(note).toBeVisible();
-  await page.evaluate((key) => window.sessionStorage.setItem(key, "1"), KEEP_QA_NOTE);
+  expect(await page.evaluate(() => window.localStorage.length)).toBe(0);
   await note.getByRole("button", { name: text("qa:qa.note.close") }).click();
   await expect(note).toHaveCount(0);
   await expect(input(page)).toBeFocused();
@@ -676,6 +837,27 @@ test.describe("signed out or someone else", () => {
   });
 });
 
+test("someone else signs in while an answer is arriving: the answer is hidden and the stream stops at once", async ({ page, apiMock: state }) => {
+  const stream = await stepQaStream(page);
+  await open(page);
+  await ask(page, answers.answer.question);
+  await stream.release(5);
+  await expect(page.locator("[data-qa-answer]")).toContainText(textAt("answer", 0));
+  // 另一位登入：下一個出處讀論文時回 409；「我是誰」還沒回來之前就先藏起來。
+  const [hold, letGo] = gate();
+  state.member = MEMBERS[1]!;
+  state.meGate = hold;
+  await stream.release(1);
+  await expect(run(page)).toHaveCount(0);
+  await expect(page.getByText(textAt("answer", 0))).toHaveCount(0);
+  await expect(send(page)).toBeDisabled();
+  expect(await stream.aborted()).toBe(1);
+  letGo();
+  await expect(send(page)).toBeEnabled();
+  await expect(run(page)).toHaveCount(0);
+  await expect(input(page)).toHaveValue("");
+});
+
 // --- 14 版面與截圖 ----------------------------------------------------------------------------------
 test.describe("layout", () => {
   const top = async (page: Page, selector: string) => (await page.locator(selector).boundingBox())!.y;
@@ -715,11 +897,25 @@ test.describe("layout", () => {
     await page.keyboard.press("Enter");
     await expect(sources(page).nth(4)).toBeFocused();
     await above("[data-qa-source]", 4);
+    // 那一列本來就在畫面裡、只是被輸入框蓋住：也要捲出來。
+    for (const index of [0, 2]) {
+      await sources(page).nth(index).evaluate((row) => window.scrollBy(0, row.getBoundingClientRect().bottom - window.innerHeight + 10));
+      await cites(page).nth(index).evaluate((link: HTMLElement) => link.click());
+      await expect(sources(page).nth(index)).toBeFocused();
+      await above("[data-qa-source]", index);
+    }
     const links = page.locator("[data-qa-no-abstract-paper] a");
     for (let index = 0; index < (await links.count()); index += 1) {
       await links.nth(index).focus();
       await above("[data-qa-no-abstract-paper] a", index);
     }
+  });
+
+  test("phone: a very long question without spaces does not widen the page", async ({ page }) => {
+    await open(page, PHONE);
+    await ask(page, "x".repeat(500));
+    await expect(run(page)).toHaveAttribute("data-qa-run", "done");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(PHONE.width);
   });
 
   test("a low screen does not pin the box", async ({ page }) => {
@@ -730,6 +926,8 @@ test.describe("layout", () => {
   for (const width of [1440, 1000, 500]) {
     test(`qa screenshots at ${width}px`, async ({ page, browserName }) => {
       test.skip(browserName !== "chromium", "screenshots are taken in chromium only");
+      // 畫面上有送出的時間：固定時鐘，同一個畫面每次截出來都一樣。
+      await page.clock.setFixedTime(new Date("2026-11-13T06:20:00Z"));
       await open(page, { width, height: 900 });
       const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
       expect(await fits()).toBe(true);
@@ -740,5 +938,44 @@ test.describe("layout", () => {
       expect(await fits()).toBe(true);
       await page.screenshot({ path: `${SCREENSHOT_DIR}qa-answer-${width}.png`, fullPage: true });
     });
+  }
+});
+
+// --- 每一種畫面的可點大小與 axe（a11y-floor 與 a11y 兩個測試只看剛打開的 /qa）--------------------------------
+test.describe("every state: 44×44 and axe", () => {
+  const month = (state: ApiMockState) => (state.qa.status = { ...state.qa.status, qa_retrieval_only: true });
+  const STATES: [string, string, ((state: ApiMockState) => unknown) | null, string][] = [
+    ["answer", answers.answer.question, null, "[data-qa-route='answer']"],
+    ["not found", answers.notFound.question, null, "[data-qa-route='not_found']"],
+    ["counting", answers.count.question, null, "[data-qa-route='count_redirect']"],
+    ["research question", answers.research.question, null, "[data-qa-route='research_question']"],
+    ["failed", "a question", (state) => (state.qa.ask = "unavailable"), "[data-qa-run='failed']"],
+    ["today used up", "a question", (state) => (state.qa.ask = "limit"), "[data-state='limited']"],
+    ["month used up", "Trust", month, "[data-qa-found]"],
+    ["empty library", "a question", (state) => (state.libraryIds = []), "[data-state='library-empty']"],
+  ];
+  for (const [label, question, prepare, shown] of STATES) {
+    for (const viewport of [DESKTOP, PHONE]) {
+      test(`${label} at ${viewport.width}px`, async ({ page, apiMock: state }) => {
+        prepare?.(state);
+        // 按鈕恢復可用時顏色有 0.25 秒的過場：關掉動態，量到的就是最後的顏色。
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        await open(page, viewport);
+        if (label === "empty library") await scopeButton(page, "personal").click();
+        await ask(page, question);
+        await expect(page.locator(shown)).toBeVisible();
+        await expect(page.locator("main [data-state='loading']")).toHaveCount(0);
+        await page.evaluate(() => document.fonts.ready);
+        const small = await page.locator("main").evaluate((main) =>
+          [...main.querySelectorAll<HTMLElement>("a[href], button, textarea")]
+            .map((element) => ({ element, rect: element.getBoundingClientRect() }))
+            .filter(({ rect }) => rect.width > 0 && rect.height > 0 && (rect.width < 43.5 || rect.height < 43.5))
+            .map(({ element, rect }) => `${element.outerHTML.slice(0, 80)} ${rect.width}×${rect.height}`),
+        );
+        expect(small).toEqual([]);
+        const { violations } = await new AxeBuilder({ page, axeSource: axeSourceFor(page) }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+        expect(violations.map((violation) => `${violation.id}: ${violation.nodes.map((node) => node.html).join(" | ").slice(0, 300)}`)).toEqual([]);
+      });
+    }
   }
 });

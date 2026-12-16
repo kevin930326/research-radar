@@ -388,6 +388,7 @@
     "qa:qa.example.directions": "近 5 年 ERP 和供應鏈研究裡有哪些用到 AI 或資料分析的方向？各舉幾篇",
     "qa:qa.status.searching": "正在找相關的論文…",
     "qa:qa.status.composing": "正在整理回答…",
+    "qa:qa.status.done": "回答完成",
     "qa:qa.answer.sources": "出處",
     "qa:qa.answer.sourceCount": "{{count}} 篇",
     "qa:qa.answer.dropped": "{{count}} 個出處沒通過驗證，已拿掉",

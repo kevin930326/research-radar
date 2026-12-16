@@ -10,20 +10,17 @@ import { citationSource, citationWaiting, formatApa } from "../paper/citation";
 import { COPIED_MS } from "../paper/CiteBlock";
 import { NoteLine } from "../paper/parts";
 import { sourceAnchor } from "./AnswerText";
-import { journalAndYear, type PaperFact, type PaperFacts } from "./parts";
+import { journalAndYear, NO_ABSTRACT_MAX, type PaperFact, type PaperFacts } from "./parts";
 
 // 回答下面的兩份論文清單（Story 5.4；設計稿 qa.html 的 .srcs、.noabs）：
 // - 出處：回答用到的論文，照編號排、同一篇只列一次，下面是「複製引用」（APA，和論文頁同一個格式函式；沒有「複製回答」）。
 // - 「可能相關、但沒有摘要」：系統沒讀到這幾篇的內容，不算依據——沒有編號、不進「複製引用」（docs/ux/reference/README.md
 //   「2026-12-12 問答：可能相關、但沒有摘要」）。
-// 標題、期刊、年份用論文頁的讀取（一篇一次，同一篇不重複讀；QaPage 的 usePaperFacts）。還在讀是骨架；讀不到的那一列寫既有的
+// 標題、期刊、年份用論文頁的讀取（一篇一次，同一篇不重複讀；QaPage 的 facts）。還在讀是骨架；讀不到的那一列寫既有的
 // 「沒有載入成功」，不擋其他列。論文標題是外部資料，只當純文字。
 
 const HEADING_CLASS = "font-title-zh text-section-title-zh text-s20 text-text-primary";
 const COUNT_CLASS = "font-mono text-s13 tracking-006 text-text-secondary";
-
-/** 設計稿最多列 5 篇；後端也只給 5 篇。 */
-const NO_ABSTRACT_MAX = 5;
 
 function ListHeading({ id, title, count }: { id: string; title: string; count: string }) {
   return (
@@ -59,12 +56,12 @@ function PaperFactBlock({ fact, meta }: { fact: PaperFact; meta: (found: Extract
         <Link
           to="/papers/$paperId"
           params={{ paperId: paper.id }}
-          className="-my-[10px] block py-[10px] text-text-primary no-underline decoration-1 underline-offset-[5px] hover:underline"
+          className="-my-[11px] block py-[11px] text-text-primary no-underline decoration-1 underline-offset-[5px] hover:underline"
         >
           <span className="block">{paper.title}</span>
         </Link>
       </PaperTitle>
-      {line === "" ? null : <div className="mt-[6px] font-mono text-s12 leading-155 tracking-006 text-text-secondary">{line}</div>}
+      {line === "" ? null : <div className="mt-[6px] font-mono text-s12 leading-170 tracking-006 text-text-secondary">{line}</div>}
     </>
   );
 }

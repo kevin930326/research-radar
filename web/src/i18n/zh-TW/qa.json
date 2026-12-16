@@ -24,7 +24,8 @@
     },
     "status": {
       "searching": "正在找相關的論文…",
-      "composing": "正在整理回答…"
+      "composing": "正在整理回答…",
+      "done": "回答完成"
     },
     "answer": {
       "cite": "出處 {{number}}",

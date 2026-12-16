@@ -43,6 +43,12 @@ describe("plainStart", () => {
     ["**one**", "**one**"],
     ["-5%", "-5%"],
     ["1.5 times", "1.5 times"],
+    ["---", "\\---"],
+    ["* * *", "\\* * *"],
+    ["-", "\\-"],
+    ["[note]: see above", "\\[note]: see above"],
+    ["[note] see above", "[note] see above"],
+    ["**one** - two", "**one** - two"],
   ])("%j → %j", (from, to) => {
     expect(plainStart(from)).toBe(to);
   });
