@@ -665,7 +665,20 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
    - `poll-batches` 遇到有批次卡在「需要處理」，或有論文的 AI 結果已付費、還沒寫進去時，每一輪都不報到
      （ADR-0004、ADR-0043）。收到通知後，在主機執行 `cd /opt/research-radar && docker compose exec -T worker radar batches poll`。
      如果列出待接續的論文，從同一目錄執行 `docker compose exec worker radar runs trial <論文 ID>`，先看預估再確認。
-     待接續的項目會用已保存的結果，同篇其他缺結果的工作仍可能呼叫模型。
+     待接續的項目會用已保存的結果，同篇其他缺結果的工作仍可能呼叫模型。`runs trial` 一次最多 100 篇，
+     超過就分幾次跑。
+   - 如果 `batches poll` 印出 `needs_attention：1 批`（或更多），表示有批次要人工確認。這一次才卡住的會在上面的
+     明細列出批次 id；先前就卡住的只算進數字。要看 id，從同一目錄執行
+     `docker compose exec worker radar batches wait`：沒有還在跑的批次時，它會列出卡住的批次 id 與處理的指令
+     （`radar batches resolve`）就結束。還有批次在跑時，它會先查一次、把跑完的匯入，再開始等；按 Ctrl-C 停就好，
+     供應商那邊的批次照常跑，已經匯入的也留著，等跑完再執行一次。
+     看到 id 之後先不要執行 `resolve`，回報 Kevin：`--fail` 會讓這批沒做完的下一週自動重送、再算一次錢。
+   - 如果待接續的論文後來接續不了（被排除、不再需要那項工作、輸入被擋，`runs trial` 會略過它；或接續時
+     又失敗），`batches poll` 會一直列著它、這個檢查一直是沒報到；這段期間 `poll-batches` 的其他問題不會
+     再寄一次信。先不要自己處理，回報 Kevin。
+   - 每月 1 日剛好是星期一的那一週（下一次是 2027-02-01，再來是 2027-03-01），每週自動送 AI 的規劃會整次延後到
+     下一週，不會通知；下一週會自己補上（一樣受預算限制）。要當週就有，在那天台北 08:00 之後從同一目錄手動執行
+     `docker compose exec worker radar batches create`，先看預估再確認。
    - 2026-12-10 起 sweep 在每小時的 5、20、35、50 分、poll-batches 在 10、25、40、55 分啟動（原本都在 0、15、
      30、45 分；ADR-0004「2026-12-10 更新：排程錯開」）。兩個仍是每 15 分鐘一次、間隔沒變，所以週期與寬限
      不用改。裝新排程表的那一次，前後兩次**預定啟動**最多隔約 25 分鐘（poll-batches：舊的 45 分啟動過、新的

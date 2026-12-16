@@ -102,7 +102,7 @@ def database(db: TestDatabase) -> Database:
 
 @pytest.fixture
 def setup() -> LlmBatchSetup:
-    # repo 的設定關著每週規劃（Kevin 決定）：這裡用手動規劃，和設定無關。
+    # repo 的設定開著每週規劃（2026-12-14 起）：這裡用手動規劃，和設定無關。
     return batch_setup(enabled=False)
 
 
@@ -503,6 +503,41 @@ def test_header_write_failure_marks_run_pending_and_is_not_charged_again(
     after = poll(database, provider_with([]), setup)
     assert after.pending_paper_ids == []
     assert after.healthy
+
+
+def test_pending_papers_are_logged_every_round_as_a_count_without_paper_ids(
+    db: TestDatabase, database: Database, setup: LlmBatchSetup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    submission_id = submitted_batch(database, setup, papers=(1, 2))
+    items = batch_items(database, submission_id)
+    lines = [succeeded(item) for item in items]
+    papers = {item.key.paper_id for item in items}
+    assert len(items) > len(papers) == 2
+
+    def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("寫表頭壞了")
+
+    # 每一輪寫到第一筆就停：一輪留下一筆等接續的，跑到兩篇的每一筆都是。
+    with monkeypatch.context() as patch:
+        patch.setattr(llm_gateway, "record_batch_llm_result", broken)
+        for _ in items:
+            poll(database, provider_with(lines), setup)
+    poll(database, provider_with(lines), setup)
+
+    # 批次已經收完，之後每一輪都還要有這一筆；記的是篇數，不是筆數。
+    for _ in range(2):
+        with capture_logs() as logs:
+            result = poll(database, provider_with([]), setup)
+
+        assert result.rows == []
+        assert [
+            {key: value for key, value in log.items() if key != "event"}
+            for log in logs
+            if "等接續" in log["event"]
+        ] == [{"papers": 2, "log_level": "error"}]
+        [summary] = [log for log in logs if log["event"] == "Batch 結果查詢完成"]
+        assert summary["pending_papers"] == 2
+        assert not [paper for paper in papers if str(paper) in str(logs)]
 
 
 def test_one_broken_batch_does_not_stop_the_others(

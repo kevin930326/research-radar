@@ -778,3 +778,50 @@ def test_rerun_without_targets_still_reports_results_left_waiting_to_resume(
 
     assert after.exit_code == 0, after.output
     assert "radar runs trial" not in after.output
+
+
+def test_wait_for_a_clean_batch_ignores_another_batch_left_waiting_to_resume(
+    db: TestDatabase, database: Database, env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`wait --id` 只查指定的批次、只列那幾批等接續的論文：別批有等接續的、別批還在跑，這一批收完
+    照樣以 0 結束，也不提那一篇（poll 才看全庫）。"""
+    slept = _sleeps(monkeypatch)
+    setup = batch_setup()
+    other = submitted_batch(database, setup, papers=(1,))
+    other_items = batch_items(database, other)
+    other_provider = provider_with([succeeded(item) for item in other_items])
+
+    def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("寫表頭壞了")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(llm_gateway, "record_batch_llm_result", broken)
+        poll(database, other_provider, setup)
+    [left] = poll(database, other_provider, setup).pending_paper_ids
+    assert _status_of(db, other) == "imported"
+
+    clean_batch_id = "msgbatch_01FAKEcleanBatchIdForTests"
+    clean = submitted_batch(database, setup, papers=(2,), batch_id=clean_batch_id)
+    running = submitted_batch(
+        database, setup, papers=(3,), batch_id="msgbatch_01FAKErunningBatchIdForTests"
+    )
+    provider = _ClosingFake()
+    provider_with(
+        [succeeded(item) for item in batch_items(database, clean)],
+        batch_id=clean_batch_id,
+        provider=provider,
+    )
+    _use(monkeypatch, provider)
+
+    result = _invoke(["batches", "wait", "--id", str(clean)])
+
+    assert result.exit_code == 0, result.output
+    assert _status_of(db, clean) == "imported"
+    printed = "\n".join(_lines(result.output))
+    assert "已結束 1 批、還在跑 0 批" in printed
+    assert "等接續" not in printed
+    assert "radar runs trial" not in printed
+    assert str(left) not in result.output
+    assert str(running) not in result.output
+    assert _status_of(db, running) == "submitted"
+    assert slept == []

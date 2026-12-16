@@ -3,8 +3,8 @@ ADR-0041、ADR-0043、Story 2.9、2.11）。`batch_submission` 的狀態只在�
 
 規劃（`plan_llm_batches`，每週更新發佈快照後排入；`radar batches create` 以 `manual=True` 呼叫）：
 
-0. 不是手動、而且設定 `weekly_planning_enabled` 是 false：不排、不寫任何列（先維持 false 的保守
-   做法，待 Kevin 決定；全庫第一次由 `radar batches create` 手動送）。
+0. 不是手動、而且設定 `weekly_planning_enabled` 是 false：不排、不寫任何列（全庫第一次由
+   `radar batches create` 手動送完後，2026-12-14 打開，ADR-0043）。
 1. 台北時間每月 1 日 00:00～`month_start_hold_hours` 點以前：整次延後，不寫任何列、不算失敗；
    每一批開始前再看一次，途中跨進窗口就停（已 commit 的批次留著）。
 2. 已熔斷：整次不排。
@@ -1342,6 +1342,7 @@ def poll_llm_batches(
         batches=len(result.rows),
         errors=result.errors,
         needs_attention=result.needs_attention,
+        pending_papers=len(result.pending_paper_ids),
         ai_done=len(result.ai_done),
     )
     if result.needs_attention:
