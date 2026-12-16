@@ -10,6 +10,8 @@ export const datasource: DataSource = {
   papers: null,
   // 示範站沒有個人的文獻庫（State Patterns「全站共用」：示範站的後端功能不存在）。
   library: null,
+  // 示範站沒有問答（同上）。
+  qa: null,
   // 示範站的論文清單（Story 3.14 示範站）：篩選在瀏覽器裡做，讀 preview/ 的索引與標題。
   // 論文頁（Story 3.9）：再讀這一篇所在的分片。
   demoPapers: {

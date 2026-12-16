@@ -48,9 +48,10 @@ import type {
   PaperResult,
   PaperSource,
 } from "../types";
+import { qa } from "./qa";
+import { API_BASE, expecting, memberChanged } from "./request";
 
-/** 後端 API 的基底路徑（Conventions「API」）。 */
-export const API_BASE = "/api/v1";
+export { API_BASE } from "./request";
 
 const session: MemberSession = {
   async me(): Promise<Member | null> {
@@ -97,19 +98,6 @@ const session: MemberSession = {
     }
   },
 };
-
-/** 加入、移出、復原與成員專屬的讀取帶「這個分頁以為的成員」的請求標頭（和後端 `EXPECTED_MEMBER_HEADER` 同名；ADR-0055）。 */
-export const EXPECTED_MEMBER_HEADER = "X-Radar-Expected-Member";
-
-/** 給了預期成員就帶上標頭（標頭只在這裡加：讀取與寫入共用）；沒給就是空的選項（不帶）。 */
-function expecting(expectedMemberId: string | undefined): RequestInit {
-  return expectedMemberId === undefined ? {} : { headers: { [EXPECTED_MEMBER_HEADER]: expectedMemberId } };
-}
-
-/** 後端說帶的預期成員和現在登入的人不同（409 `member_changed`）。其他 409 不算。 */
-function memberChanged(response: { status: number; data: unknown }): boolean {
-  return response.status === 409 && (response.data as { code?: unknown } | null)?.code === "member_changed";
-}
 
 /** 回報錯誤時後端說送出的那一筆中文重點已經不是現在有效的（409 `summary_changed`，ADR-0064）。其他 409 不算。 */
 function summaryChanged(response: { status: number; data: unknown }): boolean {
@@ -313,6 +301,7 @@ const impl = {
   session,
   papers,
   library,
+  qa,
   // 成員版沒有獨立的論文清單：篇數連結一律開找論文（EXPERIENCE.md 畫面 7）。
   demoPapers: null,
   // e2e 用它確認示範站的建置結果不含 API 程式（成員版的建置結果帶著 /api/v1）。

@@ -1,0 +1,537 @@
+{
+  "_note": "問答的假資料（Story 5.4）：e2e/qa-mock.ts 與 scripts/mock-api.mjs 共用。問題、回答、論文標題照設計稿 docs/ux/reference/screens/qa.html 的示範內容（比對設計稿時字才對得上）；作者、DOI、被引用次數以外的欄位是編的。events 是後端 SSE 的事件（名稱、內容），done 的 remaining_questions 由假後端送出時補。問題的字對到 question 就回那一種，對不到回 answer。",
+  "papers": [
+    {
+      "id": "5f000000-0000-4000-8000-000000000001",
+      "title": "How does big data analytics capability affect firm performance? Unveiling the role of organisational resilience and environmental dynamism",
+      "journal": "ejis",
+      "publication_year": 2024,
+      "authors": [
+        "Avery Example",
+        "Jordan Sample"
+      ],
+      "doi": "10.5555/qa.1",
+      "cited_by_count": 0
+    },
+    {
+      "id": "5f000000-0000-4000-8000-000000000002",
+      "title": "Exploring the relationship between big data analytics capability and competitive performance: The mediating roles of dynamic and operational capabilities",
+      "journal": "im",
+      "publication_year": 2019,
+      "authors": [
+        "Avery Example"
+      ],
+      "doi": "10.5555/qa.2",
+      "cited_by_count": 0
+    },
+    {
+      "id": "5f000000-0000-4000-8000-000000000003",
+      "title": "How Big Data Analytics Affects Supply Chain Decision-Making: An Empirical Analysis",
+      "journal": "jais",
+      "publication_year": 2021,
+      "authors": [
+        "Avery Example",
+        "Jordan Sample"
+      ],
+      "doi": "10.5555/qa.3",
+      "cited_by_count": 0
+    },
+    {
+      "id": "5f000000-0000-4000-8000-000000000004",
+      "title": "A note on big data analytics capability development in supply chain",
+      "journal": "dss",
+      "publication_year": 2020,
+      "authors": [
+        "Avery Example"
+      ],
+      "doi": "10.5555/qa.4",
+      "cited_by_count": 0
+    },
+    {
+      "id": "5f000000-0000-4000-8000-000000000005",
+      "title": "Hybrid fuzzy-probabilistic approach to supply chain resilience assessment",
+      "journal": "tem",
+      "publication_year": 2017,
+      "authors": [
+        "Avery Example",
+        "Jordan Sample"
+      ],
+      "doi": "10.5555/qa.5",
+      "cited_by_count": 0
+    },
+    {
+      "id": "5f000000-0000-4000-8000-000000000006",
+      "title": "Digital Capabilities and Supply Chain Resilience",
+      "journal": "misq",
+      "publication_year": 2022,
+      "authors": [
+        "Avery Example"
+      ],
+      "doi": "10.5555/qa.6",
+      "cited_by_count": 214
+    },
+    {
+      "id": "5f000000-0000-4000-8000-000000000007",
+      "title": "Analytics for Disruption Management",
+      "journal": "isr",
+      "publication_year": 2020,
+      "authors": [
+        "Avery Example",
+        "Jordan Sample"
+      ],
+      "doi": "10.5555/qa.7",
+      "cited_by_count": 96
+    },
+    {
+      "id": "5f000000-0000-4000-8000-000000000008",
+      "title": "Codevelopment Versus Outsourcing: Who Should Innovate in Supply Chains",
+      "journal": "jmis",
+      "publication_year": 2019,
+      "authors": [
+        "Avery Example"
+      ],
+      "doi": "10.5555/qa.8",
+      "cited_by_count": null
+    },
+    {
+      "id": "5f000000-0000-4000-8000-000000000009",
+      "title": "Mixed Signals: The Effects of Online Rating Discrepancy on User Trust",
+      "journal": "jmis",
+      "publication_year": 2025,
+      "authors": [
+        "Avery Example",
+        "Jordan Sample"
+      ],
+      "doi": "10.5555/qa.9",
+      "cited_by_count": 0
+    },
+    {
+      "id": "5f000000-0000-4000-8000-000000000010",
+      "title": "Trust in Online Ride-Sharing Transactions: Impacts of Heterogeneous Order Features",
+      "journal": "jmis",
+      "publication_year": 2023,
+      "authors": [
+        "Avery Example"
+      ],
+      "doi": "10.5555/qa.10",
+      "cited_by_count": 0
+    },
+    {
+      "id": "5f000000-0000-4000-8000-000000000011",
+      "title": "Influence of Media Capabilities on Trust in the Sharing Economy",
+      "journal": "jmis",
+      "publication_year": 2023,
+      "authors": [
+        "Avery Example",
+        "Jordan Sample"
+      ],
+      "doi": "10.5555/qa.11",
+      "cited_by_count": 0
+    },
+    {
+      "id": "5f000000-0000-4000-8000-000000000012",
+      "title": "Enterprise Systems and M&A Outcomes for Acquirers and Targets",
+      "journal": "misq",
+      "publication_year": 2019,
+      "authors": [
+        "Avery Example"
+      ],
+      "doi": "10.5555/qa.12",
+      "cited_by_count": 58
+    }
+  ],
+  "answers": {
+    "answer": {
+      "question": "供應鏈研究裡，用到資料分析的方向有哪些？各舉幾篇",
+      "events": [
+        [
+          "status",
+          {
+            "code": "searching"
+          }
+        ],
+        [
+          "status",
+          {
+            "code": "composing"
+          }
+        ],
+        [
+          "route",
+          {
+            "route": "answer",
+            "topic_key": null
+          }
+        ],
+        [
+          "text",
+          {
+            "kind": "text",
+            "text": "這個範圍裡，供應鏈研究"
+          }
+        ],
+        [
+          "text",
+          {
+            "kind": "text",
+            "text": "用到資料分析的方向大致有三個。\n\n第一個方向是大數據分析能力和組織表現的關係：有研究檢驗分析能力怎麼透過組織韌性影響績效"
+          }
+        ],
+        [
+          "citation",
+          {
+            "kind": "citation",
+            "number": 1,
+            "paper_id": "5f000000-0000-4000-8000-000000000001"
+          }
+        ],
+        [
+          "text",
+          {
+            "kind": "text",
+            "text": "，也有研究把動態能力與營運能力當成中間的機制"
+          }
+        ],
+        [
+          "citation",
+          {
+            "kind": "citation",
+            "number": 2,
+            "paper_id": "5f000000-0000-4000-8000-000000000002"
+          }
+        ],
+        [
+          "text",
+          {
+            "kind": "text",
+            "text": "。\n\n第二個方向是分析工具和供應鏈決策：有研究用實證資料檢驗大數據分析對供應鏈決策的影響"
+          }
+        ],
+        [
+          "citation",
+          {
+            "kind": "citation",
+            "number": 3,
+            "paper_id": "5f000000-0000-4000-8000-000000000003"
+          }
+        ],
+        [
+          "text",
+          {
+            "kind": "text",
+            "text": "，另一篇則討論這種能力在供應鏈裡是怎麼發展出來的"
+          }
+        ],
+        [
+          "citation",
+          {
+            "kind": "citation",
+            "number": 4,
+            "paper_id": "5f000000-0000-4000-8000-000000000004"
+          }
+        ],
+        [
+          "text",
+          {
+            "kind": "text",
+            "text": "。\n\n第三個方向是用模型評估供應鏈韌性，例如結合模糊與機率方法的評估方式"
+          }
+        ],
+        [
+          "citation",
+          {
+            "kind": "citation",
+            "number": 5,
+            "paper_id": "5f000000-0000-4000-8000-000000000005"
+          }
+        ],
+        [
+          "text",
+          {
+            "kind": "text",
+            "text": "。"
+          }
+        ],
+        [
+          "done",
+          {
+            "dropped_citations": 0,
+            "grounded": true,
+            "provenance": {
+              "model": "fake-model-1",
+              "generated_at": "2026-11-13T06:20:05Z",
+              "input_kind": "abstract",
+              "human_verified": false
+            },
+            "no_abstract": [
+              {
+                "paper_id": "5f000000-0000-4000-8000-000000000006",
+                "cited_by_count": 214,
+                "publication_year": 2022
+              },
+              {
+                "paper_id": "5f000000-0000-4000-8000-000000000007",
+                "cited_by_count": 96,
+                "publication_year": 2020
+              },
+              {
+                "paper_id": "5f000000-0000-4000-8000-000000000008",
+                "cited_by_count": null,
+                "publication_year": 2019
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    "dropped": {
+      "question": "平台上的信任受哪些因素影響？",
+      "events": [
+        [
+          "status",
+          {
+            "code": "searching"
+          }
+        ],
+        [
+          "status",
+          {
+            "code": "composing"
+          }
+        ],
+        [
+          "route",
+          {
+            "route": "answer",
+            "topic_key": null
+          }
+        ],
+        [
+          "text",
+          {
+            "kind": "text",
+            "text": "這個範圍裡的研究，主要從三種因素討論平台上的信任。\n\n一是評分資訊：同一個人在不同平台的評分不一致時，使用者對他的信任會受影響"
+          }
+        ],
+        [
+          "citation",
+          {
+            "kind": "citation",
+            "number": 1,
+            "paper_id": "5f000000-0000-4000-8000-000000000009"
+          }
+        ],
+        [
+          "text",
+          {
+            "kind": "text",
+            "text": "。\n\n二是交易本身的特徵：共乘平台上，不同的訂單特徵會影響司機與乘客之間的信任"
+          }
+        ],
+        [
+          "citation",
+          {
+            "kind": "citation",
+            "number": 2,
+            "paper_id": "5f000000-0000-4000-8000-000000000010"
+          }
+        ],
+        [
+          "text",
+          {
+            "kind": "text",
+            "text": "。\n\n三是平台提供的溝通媒介：共享經濟平台的媒介能力會影響使用者之間的信任"
+          }
+        ],
+        [
+          "citation",
+          {
+            "kind": "citation",
+            "number": 3,
+            "paper_id": "5f000000-0000-4000-8000-000000000011"
+          }
+        ],
+        [
+          "text",
+          {
+            "kind": "text",
+            "text": "。"
+          }
+        ],
+        [
+          "done",
+          {
+            "dropped_citations": 1,
+            "grounded": true,
+            "provenance": {
+              "model": "fake-model-1",
+              "generated_at": "2026-11-13T06:20:05Z",
+              "input_kind": "abstract",
+              "human_verified": false
+            },
+            "no_abstract": []
+          }
+        ]
+      ]
+    },
+    "notFound": {
+      "question": "量子運算對 ERP 導入有什麼影響？",
+      "events": [
+        [
+          "status",
+          {
+            "code": "searching"
+          }
+        ],
+        [
+          "status",
+          {
+            "code": "composing"
+          }
+        ],
+        [
+          "route",
+          {
+            "route": "not_found",
+            "topic_key": null
+          }
+        ],
+        [
+          "done",
+          {
+            "dropped_citations": 0,
+            "grounded": false,
+            "provenance": {
+              "model": "fake-model-1",
+              "generated_at": "2026-11-13T06:20:05Z",
+              "input_kind": "abstract",
+              "human_verified": false
+            },
+            "no_abstract": [
+              {
+                "paper_id": "5f000000-0000-4000-8000-000000000012",
+                "cited_by_count": 58,
+                "publication_year": 2019
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    "count": {
+      "question": "ERP 的論文每年有幾篇？",
+      "events": [
+        [
+          "status",
+          {
+            "code": "searching"
+          }
+        ],
+        [
+          "status",
+          {
+            "code": "composing"
+          }
+        ],
+        [
+          "route",
+          {
+            "route": "count_redirect",
+            "topic_key": "erp"
+          }
+        ],
+        [
+          "done",
+          {
+            "dropped_citations": 0,
+            "grounded": false,
+            "provenance": {
+              "model": "fake-model-1",
+              "generated_at": "2026-11-13T06:20:05Z",
+              "input_kind": "abstract",
+              "human_verified": false
+            },
+            "no_abstract": [
+              {
+                "paper_id": "5f000000-0000-4000-8000-000000000006",
+                "cited_by_count": 214,
+                "publication_year": 2022
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    "research": {
+      "question": "幫我想三個供應鏈的研究問題",
+      "events": [
+        [
+          "status",
+          {
+            "code": "searching"
+          }
+        ],
+        [
+          "status",
+          {
+            "code": "composing"
+          }
+        ],
+        [
+          "route",
+          {
+            "route": "research_question",
+            "topic_key": null
+          }
+        ],
+        [
+          "done",
+          {
+            "dropped_citations": 0,
+            "grounded": false,
+            "provenance": {
+              "model": "fake-model-1",
+              "generated_at": "2026-11-13T06:20:05Z",
+              "input_kind": "abstract",
+              "human_verified": false
+            },
+            "no_abstract": [
+              {
+                "paper_id": "5f000000-0000-4000-8000-000000000006",
+                "cited_by_count": 214,
+                "publication_year": 2022
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    "retrieval": {
+      "question": "",
+      "events": [
+        [
+          "status",
+          {
+            "code": "searching"
+          }
+        ],
+        [
+          "route",
+          {
+            "route": "retrieval_only",
+            "topic_key": null
+          }
+        ],
+        [
+          "done",
+          {
+            "dropped_citations": 0,
+            "grounded": false,
+            "provenance": null,
+            "no_abstract": []
+          }
+        ]
+      ]
+    }
+  }
+}

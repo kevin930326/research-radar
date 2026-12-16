@@ -19,7 +19,8 @@
     "12. 找論文（Epic 4 版，Story 4.2：搜尋框的提示字、三個例句、「找到 N 篇」後面那一句、依相關度排序、找不到相關的論文的三行；State Patterns「12. 找論文」）。搜尋框的報讀名稱「搜尋論文」、清空鈕「清除文字」、送出鈕「搜尋」、例句前的「例如」與搜尋時骨架的報讀名稱「搜尋中」只在設計稿（docs/ux/reference/screens/search.html），放 otherSources",
     "8. 論文頁第 6 點「找相似論文」與 12. 找論文第 5 點（相似的條件標籤「相似：〈論文標題〉」）、State Patterns「12. 找論文」的「沒有依據：找相似論文沒有結果」（Story 4.3）",
     "11. 系統首頁（Story 4.5 兩步版，AR-67：只給報讀器的第一層標題、搜尋框的提示字與手機那一行、「還沒有題目？從這裡開始」與兩步、「這個領域最近沒有有摘要的論文」與連結、我的文獻庫的篇數、最近加入、看全部、資料現況的三個讀數；State Patterns「11. 系統首頁」）與 12. 找論文第 6 點的條件標籤「有摘要」（Kevin 2026-12-02 決定）。區塊標題「還沒有題目？從這裡開始」桌機在「？」後面換行，所以拆成兩個鍵；文獻庫是空的那一句是 AR-67 的過渡做法、不在 EXPERIENCE.md，出處是 epics.md Story 4.5，放 otherSources",
-    "11. 系統首頁第二步（Story 9.6，2026-12-12 三步版：步驟標題「看它這幾年的變化」、讀數的小標與「198／1,083 篇」、當年度那一行的首頁三種寫法、「看完整趨勢」）"
+    "11. 系統首頁第二步（Story 9.6，2026-12-12 三步版：步驟標題「看它這幾年的變化」、讀數的小標與「198／1,083 篇」、當年度那一行的首頁三種寫法、「看完整趨勢」）",
+    "16. 問答（畫面 16 與 State Patterns「16. 問答」；問答紀錄與入口在 Story 5.5）"
   ],
   "strings": {
     "notice:notice.page.title": "使用須知",
@@ -373,7 +374,47 @@
     "trend:trend.pairs.plain": "{{a}} 與 {{b}}",
     "trend:trend.pairs.pick": "{{a}} 與 {{b}}，看這個組合",
     "trend:trend.pairs.zeroAll": "這 {{count}} 本期刊 {{from}}–{{to}} 年沒有同時有這兩個主題的論文",
-    "trend:trend.pairs.zeroSome": "選的這 {{count}} 本期刊 {{from}}–{{to}} 年沒有同時有這兩個主題的論文"
+    "trend:trend.pairs.zeroSome": "選的這 {{count}} 本期刊 {{from}}–{{to}} 年沒有同時有這兩個主題的論文",
+    "qa:qa.page.title": "問答",
+    "qa:qa.page.intro": "回答只根據論文摘要與假設原句，並附出處；找不到依據就不回答。",
+    "qa:qa.note.text": "紀錄只有你看得到，隨時可以刪除。問題會送到 Anthropic 處理，不會拿去調整系統。",
+    "qa:qa.note.link": "資料怎麼處理",
+    "qa:qa.note.close": "關閉說明",
+    "qa:qa.box.placeholder": "問一個跨多篇論文的問題",
+    "qa:qa.box.send": "送出",
+    "qa:qa.box.find": "找論文",
+    "qa:qa.box.remaining": "今天還能問 {{count}} 題",
+    "qa:qa.example.label": "例如",
+    "qa:qa.example.directions": "近 5 年 ERP 和供應鏈研究裡有哪些用到 AI 或資料分析的方向？各舉幾篇",
+    "qa:qa.status.searching": "正在找相關的論文…",
+    "qa:qa.status.composing": "正在整理回答…",
+    "qa:qa.status.done": "回答完成",
+    "qa:qa.answer.sources": "出處",
+    "qa:qa.answer.sourceCount": "{{count}} 篇",
+    "qa:qa.answer.dropped": "{{count}} 個出處沒通過驗證，已拿掉",
+    "qa:qa.answer.copy": "複製引用",
+    "qa:qa.answer.copied": "已複製",
+    "qa:qa.answer.single": "每一題都是獨立的，不會接著上一題",
+    "qa:qa.noAbstract.heading": "可能相關、但沒有摘要",
+    "qa:qa.noAbstract.count": "{{count}} 篇 · 不算依據",
+    "qa:qa.noAbstract.cited": "被引用 {{count}} 次",
+    "qa:qa.notFound.message": "在{{scope}}裡找不到依據，所以不回答。",
+    "qa:qa.notFound.search": "用這句話找論文",
+    "qa:qa.notFound.scope": "換一個範圍再問",
+    "qa:qa.count.message": "數量請看趨勢頁，統計比 AI 可靠：",
+    "qa:qa.count.topic": "{{topic}}每年的論文數",
+    "qa:qa.count.all": "各主題每年的論文數",
+    "qa:qa.count.free": "不扣題數",
+    "qa:qa.research.message": "這個系統不產生研究問題。可以這樣做：",
+    "qa:qa.research.organize": "整理這個方向已有的研究（附出處）",
+    "qa:qa.research.prefix": "整理這個方向已有的研究：",
+    "qa:qa.failed.message": "這一題沒有完成",
+    "qa:qa.failed.retry": "重試",
+    "qa:qa.limit.message": "今天的 {{count}} 題用完了，明天恢復",
+    "qa:qa.month.message": "本月問答額度用完，下個月恢復。現在送出只找相關論文，不產生回答",
+    "qa:qa.month.all": "到找論文看全部",
+    "qa:qa.library.empty": "還沒有論文",
+    "qa:qa.library.tracked": "改問所有追蹤期刊"
   },
   "absent": [
     "問答的資料怎麼處理",
@@ -586,6 +627,22 @@
     "home:home.library.empty": {
       "text": "你的文獻庫還沒有論文。",
       "source": "_bmad-output/planning-artifacts/epics.md"
+    },
+    "qa:qa.box.label": {
+      "text": "輸入問題",
+      "source": "docs/ux/reference/screens/qa.html"
+    },
+    "qa:qa.example.trust": {
+      "text": "平台上的信任受哪些因素影響？",
+      "source": "docs/ux/reference/screens/qa.html"
+    },
+    "qa:qa.example.remote": {
+      "text": "遠距工作的研究用過哪些理論？",
+      "source": "docs/ux/reference/screens/qa.html"
+    },
+    "qa:qa.answer.cite": {
+      "text": "出處 {{number}}",
+      "source": "docs/ux/reference/screens/qa.html"
     }
   }
 }

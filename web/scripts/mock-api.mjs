@@ -102,8 +102,19 @@
 // Story 3.12 加上回報錯誤的端點（POST /api/v1/papers/{id}/summary-reports）：中文重點是 ready 才收；欄位是四欄之一、
 // 說明去掉前後空白後有字而且最多 100 個 code point（否則 422）；送來的 zh_summary_id 不是現在那一筆 409 summary_changed；收下後那一篇的 reported_fields 多這一欄（照四欄的順序），
 // 回中文重點區塊。論文頁：http://127.0.0.1:4180/__mock/summary-report 列出回報錯誤每一種狀態怎麼看（啟動時也印出來）。
+// Story 5.4 加上問答：GET /api/v1/me/status、POST /api/v1/qa（SSE，一次整份回）與問答假資料的論文（e2e/fixtures/qa.json）。
+//   http://127.0.0.1:4180/__mock?qa=failed               送出一題：ok（照問題挑一種回答）／failed（503）／limit（429：今天用完，之後的
+//                                                        「我的狀態」剩 0 題）／broken（串流半路斷掉）
+//   http://127.0.0.1:4180/__mock?qaAsk=answer            打開問答頁時自動填這一題並送出（比對工具不能打字）：answer、dropped、notFound、
+//                                                        count、research 是假資料的題目，其他的照字面填；空字串是不填
+//   http://127.0.0.1:4180/__mock?qaScope=personal        自動填之前先選這個範圍（tracked／lab／personal；空字串是不選）
+//   http://127.0.0.1:4180/__mock?qaHang=1                送出後停在「正在整理回答…」（串流在瀏覽器裡一直不結束、也不真的送出）
+//   http://127.0.0.1:4180/__mock?qaRetrieval=1           本月額度用完（qa_retrieval_only）
+//   http://127.0.0.1:4180/__mock?qaRemaining=97          今天還能問幾題
+//   qaAsk、qaScope、qaHang 也是在頁面殼裡多載入 /__mock/inject.js。
+// 問答：http://127.0.0.1:4180/__mock/qa 列出每一種狀態怎麼看（啟動時也印出來）。
 // 參數可以一起給；回傳目前的情境（JSON）。
-/* global process, URL, setTimeout, Buffer */
+/* global process, URL, URLSearchParams, setTimeout, Buffer */
 import { randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
@@ -136,6 +147,7 @@ function parseArgs(argv) {
     papersFile: "e2e/fixtures/papers.json",
     listFile: "e2e/fixtures/paper-list.json",
     cubeFile: "e2e/fixtures/cube.json",
+    qaFile: "e2e/fixtures/qa.json",
   };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
@@ -150,6 +162,7 @@ function parseArgs(argv) {
     else if (key === "--papers-file") args.papersFile = value;
     else if (key === "--list-file") args.listFile = value;
     else if (key === "--cube-file") args.cubeFile = value;
+    else if (key === "--qa-file") args.qaFile = value;
     else throw new Error(`unknown option: ${key}`);
     i += 1;
   }
@@ -167,6 +180,8 @@ const LIST = JSON.parse(readFileSync(resolve(WEB_ROOT, args.listFile), "utf-8"))
 if (LIST.displayNames !== undefined) PAPERS.displayNames = LIST.displayNames;
 const CUBE = JSON.parse(readFileSync(resolve(WEB_ROOT, args.cubeFile), "utf-8"));
 if (CUBE.displayNames !== undefined) PAPERS.displayNames = CUBE.displayNames;
+const QA = JSON.parse(readFileSync(resolve(WEB_ROOT, args.qaFile), "utf-8"));
+const QA_DAILY_LIMIT = 100;
 const scenario = {
   login: "ok",
   logout: "ok",
@@ -200,6 +215,12 @@ const scenario = {
   summaryReport: "ok",
   summaryReportDelay: 0,
   reportNote: "",
+  qa: "ok",
+  qaAsk: "",
+  qaScope: "",
+  qaHang: 0,
+  qaRetrieval: 0,
+  qaRemaining: 97,
   alwaysSignedIn: args.signedIn,
 };
 /** 每一篇的修正歷史（新的在前）與修正後的分類區塊（論文 ID → 那一篇的）。 */
@@ -381,6 +402,15 @@ async function api(req, res, path, query) {
     if (scenario.cube === "failed") return problem(res, 500, "internal_error");
     return json(res, 200, { rows: CUBE.rows, params: CUBE.params, snapshot: CUBE.snapshot });
   }
+  if (req.method === "GET" && path === "/api/v1/me/status") {
+    const member = currentMember(req);
+    if (member === null) return problem(res, 401, "not_authenticated");
+    if (rejectExpectedMember(req, res, member)) return undefined;
+    return json(res, 200, { remaining_questions: scenario.qaRemaining, daily_question_limit: QA_DAILY_LIMIT, qa_retrieval_only: scenario.qaRetrieval > 0 });
+  }
+  if (req.method === "POST" && path === "/api/v1/qa") {
+    return ask(req, res);
+  }
   const fixMatch = /^\/api\/v1\/papers\/([^/]+)\/classification-fixes$/.exec(path);
   if (fixMatch !== null) {
     return classificationFix(req, res, decodeURIComponent(fixMatch[1]));
@@ -428,10 +458,37 @@ async function paper(res, id, member) {
     if (res.destroyed) return undefined;
     return paper(res, slow.of, member);
   }
+  const asked = QA.papers.find((candidate) => candidate.id === id);
+  if (asked !== undefined) {
+    // 問答假資料的論文：只有書目是它自己的，其他借論文頁假資料的第一篇。
+    const base = Object.values(PAPERS.papers)[0].page;
+    return json(res, 200, { ...base, paper: { ...base.paper, ...asked, doi_url: `https://doi.org/${asked.doi}` }, in_my_library: false });
+  }
   const entry = PAPERS.papers[id];
   return entry === undefined
     ? problem(res, 404, "not_found")
     : json(res, 200, { ...entry.page, classification: classificationOf(id), zh_summary: zhSummaryOf(id), in_my_library: libraryIdsOf(member).includes(entry.page.paper.id) });
+}
+
+/** 問答：照問題挑一種回答，整份事件一次回（規則見檔頭）；有出處的回答少一題，其他不扣（同後端）。 */
+async function ask(req, res) {
+  const member = currentMember(req);
+  const body = await readJson(req);
+  if (member === null) return problem(res, 401, "not_authenticated");
+  if (rejectExpectedMember(req, res, member)) return undefined;
+  if (scenario.qa === "failed") return problem(res, 503, "qa_not_configured");
+  if (scenario.qa === "limit" || scenario.qaRemaining <= 0) {
+    scenario.qaRemaining = 0;
+    return problem(res, 429, "qa_daily_limit_reached");
+  }
+  const picked = Object.values(QA.answers).find((answer) => answer.question === body.question) ?? QA.answers.answer;
+  let events = scenario.qaRetrieval > 0 ? QA.answers.retrieval.events : picked.events;
+  if (scenario.qa === "broken") events = events.slice(0, 5);
+  if (events.some(([name, data]) => name === "done" && data.grounded === true)) scenario.qaRemaining -= 1;
+  const text = events
+    .map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(name === "done" ? { remaining_questions: scenario.qaRemaining, ...data } : data)}\n\n`)
+    .join("");
+  return send(res, 200, text, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" });
 }
 
 /** 一個欄位送來的 key：字串的清單、不重複、都在顯示名稱裡；不合格是 null。 */
@@ -811,6 +868,29 @@ function injectScript() {
   };
   autofill("[data-fix-form] input[type=text]", ${JSON.stringify(String(scenario.fixReason))});
   autofill("[data-report-form] input[type=text]", ${JSON.stringify(String(scenario.reportNote))});
+  if (${Number(scenario.qaHang) > 0}) {
+    const send = window.fetch.bind(window);
+    const started = ${JSON.stringify(QA.answers.answer.events.slice(0, 2).map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join(""))};
+    window.fetch = (input, init) =>
+      String(input instanceof Request ? input.url : input).endsWith("/api/v1/qa")
+        ? Promise.resolve(new Response(new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode(started)) }), { headers: { "Content-Type": "text/event-stream" } }))
+        : send(input, init);
+  }
+  const question = ${JSON.stringify(QA.answers[scenario.qaAsk]?.question ?? String(scenario.qaAsk))};
+  const askScope = ${JSON.stringify(String(scenario.qaScope))};
+  if ((question !== "" || askScope !== "") && location.pathname === "/qa") {
+    // 等「我的狀態」讀到了（題數或最上面那條出現）才填、才送出，本月用完時才會走找論文那一條。
+    const timer = setInterval(() => {
+      const input = document.querySelector("[data-qa-input]");
+      if (input === null || input.disabled || document.querySelector("[data-qa-remaining], [data-state=month]") === null) return;
+      clearInterval(timer);
+      if (askScope !== "") document.querySelector(\`[data-qa-scope="\${askScope}"]\`)?.click();
+      if (question === "") return;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, question);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      requestAnimationFrame(() => requestAnimationFrame(() => document.querySelector("[data-qa-send]").click()));
+    }, 50);
+  }
   const picks = ${JSON.stringify(picks)};
   const removeRow = ${Number(scenario.removeRow)};
   const openPicked = ${Number(scenario.openPicked) > 0};
@@ -829,6 +909,33 @@ function injectScript() {
   }, 50);
 })();
 `;
+}
+
+/** 問答每一種狀態怎麼看（給人看的清單）：先打開 url，再開 /qa。 */
+function qaIndex() {
+  const base = `http://127.0.0.1:${args.port}`;
+  const reset = "qa=ok&qaAsk=&qaScope=&qaHang=0&qaRetrieval=0&qaRemaining=97&libraryEmpty=0&search=ok&searchAll=0&listTotal=0";
+  const rows = [
+    ["ask", "", "可以操作（第一次進來的說明關掉後不再出現）"],
+    ["answer", "qaAsk=answer", "回答（5 篇出處、可能相關但沒有摘要 3 篇）"],
+    ["dropped", "qaAsk=dropped", "有出處被拿掉"],
+    ["loading", "qaAsk=answer&qaHang=1", "正在整理回答…"],
+    ["error", "qaAsk=answer&qa=failed", "這一題沒有完成（broken 是串流半路斷掉）"],
+    ["notfound", "qaAsk=notFound", "找不到"],
+    ["count", "qaAsk=count", "計數題"],
+    ["rq", "qaAsk=research", "研究問題"],
+    ["limit", "qaAsk=answer&qa=limit", "今天用完"],
+    ["month", "qaAsk=dropped&qaRetrieval=1&searchAll=1&listTotal=126", "本月用完：按了「找論文」"],
+    ["libempty", "qaAsk=answer&qaScope=personal&libraryEmpty=1", "範圍是我的文獻庫、文獻庫是空的"],
+    ["reset", "", "問答每個情境都回到預設"],
+  ];
+  return rows.map(([label, extra, note]) => ({ label, url: `${base}/__mock?${extra === "" ? reset : `${dropKeys(reset, extra)}&${extra}`}`, note }));
+}
+
+/** 預設那一串裡拿掉 extra 已經有的參數（同一個參數給兩次時只看第一個）。 */
+function dropKeys(defaults, extra) {
+  const given = new Set(new URLSearchParams(extra).keys());
+  return defaults.split("&").filter((pair) => !given.has(pair.split("=")[0])).join("&");
 }
 
 /** 修正分類每一種狀態怎麼看（給人看的清單）。 */
@@ -880,10 +987,10 @@ function paperIndex() {
 }
 
 function control(res, query) {
-  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote"]) {
+  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope"]) {
     if (query.has(key)) scenario[key] = query.get(key);
   }
-  for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay"]) {
+  for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay", "qaHang", "qaRetrieval", "qaRemaining"]) {
     if (query.has(key)) scenario[key] = Number(query.get(key));
   }
   if (query.has("listDelayAfter") || query.has("listFailAfter")) listRequests = 0;
@@ -924,7 +1031,7 @@ function staticFile(res, path) {
   const type = TYPES[extname(target)] ?? "application/octet-stream";
   let body = readFileSync(target);
   // select、blockPopups：頁面殼多載入 /__mock/inject.js（同源的檔案，安全標頭的 CSP 照樣放行），放在最前面。
-  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "")) {
+  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0)) {
     body = Buffer.from(String(body).replace("<head>", '<head><script src="/__mock/inject.js"></script>'));
   }
   send(res, 200, body, { ...SECURITY_HEADERS, "Content-Type": type });
@@ -940,6 +1047,7 @@ createServer((req, res) => {
   if (url.pathname === "/__mock/home") return json(res, 200, homeIndex());
   if (url.pathname === "/__mock/classification") return json(res, 200, classificationIndex());
   if (url.pathname === "/__mock/summary-report") return json(res, 200, summaryReportIndex());
+  if (url.pathname === "/__mock/qa") return json(res, 200, qaIndex());
   if (url.pathname === "/__mock/inject.js") return send(res, 200, injectScript(), { ...SECURITY_HEADERS, "Content-Type": TYPES[".js"] });
   if (url.pathname.startsWith("/api/")) {
     api(req, res, url.pathname, url.searchParams).catch((error) => {
@@ -957,5 +1065,6 @@ createServer((req, res) => {
   for (const row of coverageIndex()) process.stdout.write(`  coverage ${row.label.padEnd(12)} ${row.url}\n`);
   for (const row of homeIndex()) process.stdout.write(`  home ${row.label.padEnd(16)} ${row.url}\n`);
   for (const row of classificationIndex()) process.stdout.write(`  classification ${row.label.padEnd(8)} ${row.url}\n`);
+  for (const row of qaIndex()) process.stdout.write(`  qa ${row.label.padEnd(8)} ${row.url}\n`);
   for (const row of summaryReportIndex()) process.stdout.write(`  summary-report ${row.label.padEnd(8)} ${row.url}\n`);
 });

@@ -33,6 +33,9 @@
 // state.namesGate（顯示名稱晚一點回，看「還沒有題目？」的骨架）。論文列的 summary_research_question 照 state.listRows 裡的。
 // Story 9.3＋9.4（趨勢頁）：從 /trend 這一頁發出的計數方塊請求，預設回 fixtures/trend-cube.json（設計稿示範資料換來的，
 // 畫面上看得到圖）；其他頁照舊回 fixtures/cube.json。測試把 state.cubeBody 換掉時，兩種頁都回測試給的那一份。
+// Story 5.4（問答）：/me/status、POST /qa 與問答用到的論文在 qa-mock.ts（state.qa）；問答的論文 ID 是它自己的一組，
+// 原本的論文回應不變。每次打開頁面先清掉「第一次進來的說明關掉了」的記號（同一個測試裡重開頁面，按鈕才會一樣多；
+// 要看記號有沒有留著的測試在 sessionStorage 放 KEEP_QA_NOTE）。
 // 其他 /api/ 路徑不處理（交給後面的 route 或預設行為）。
 import type { Page, Route } from "@playwright/test";
 
@@ -56,6 +59,7 @@ import type {
   ZhSummaryBlock,
 } from "../src/generated/model";
 import cubeFixture from "./fixtures/cube.json" with { type: "json" };
+import { answerQaRequest, createQaState, qaPaperPage, type QaMockState } from "./qa-mock.ts";
 import trendCubeFixture from "./fixtures/trend-cube.json" with { type: "json" };
 import listFixtures from "./fixtures/paper-list.json" with { type: "json" };
 import fixtures from "./fixtures/papers.json" with { type: "json" };
@@ -349,6 +353,8 @@ export interface ApiMockState {
   summaryReportGate: Promise<void> | null;
   /** 收到回報的論文的中文重點區塊（論文 ID → 回報後的）。 */
   reportedBlocks: Record<string, ZhSummaryBlock>;
+  /** 問答（Story 5.4；qa-mock.ts）。 */
+  qa: QaMockState;
   /** 收到的請求（依序）。 */
   requests: ApiRequest[];
   /** 沒帶 X-Radar-Expected-Member 的加入、移出、復原、修正分類、回報錯誤（fixtures.ts 在測試結束時要求是空的；ADR-0055）。 */
@@ -451,6 +457,7 @@ export function createApiState(): ApiMockState {
     summaryReport: "ok",
     summaryReportGate: null,
     reportedBlocks: {},
+    qa: createQaState(),
     requests: [],
     writesWithoutExpectedMember: [],
   };
@@ -561,7 +568,17 @@ function applyReport(state: ApiMockState, id: string, body: unknown): ZhSummaryB
   return reported;
 }
 
+/** 放了這個 sessionStorage 的鍵，打開頁面時就不清掉問答說明的記號。 */
+export const KEEP_QA_NOTE = "e2e-keep-qa-note";
+
 export async function installApiMock(page: Page, state: ApiMockState): Promise<void> {
+  await page.addInitScript((keep) => {
+    try {
+      if (window.sessionStorage.getItem(keep) === null) window.localStorage.removeItem("research-radar:qa-note-closed");
+    } catch {
+      // 還沒打開網址的空白頁沒有儲存空間。
+    }
+  }, KEEP_QA_NOTE);
   await page.route("**/api/v1/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -579,6 +596,14 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       await state.meGate;
       if (state.meFails) return problem(route, 500, "internal_error");
       return state.member === null ? problem(route, 401, "not_authenticated") : json(route, state.member);
+    }
+    if (path === "/api/v1/me/status" || path === "/api/v1/qa") {
+      state.requests.push({ method, path, body });
+      const asker = state.member;
+      const expected = (await request.allHeaders())[EXPECTED_MEMBER_HEADER];
+      if (method !== "GET" && expected === undefined) state.writesWithoutExpectedMember.push({ method, path, body });
+      const mismatch = asker === null ? null : expectedMemberProblem(expected, asker);
+      if ((await answerQaRequest(route, state.qa, asker, mismatch, problem)) === true) return undefined;
     }
     if (method === "GET" && path === "/api/v1/auth/fake-login") {
       state.requests.push({ method, path, body });
@@ -742,6 +767,18 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       if (reported === "request_invalid") return problem(route, 422, reported);
       if (reported === "summary_changed") return problem(route, 409, reported);
       return json(route, { zh_summary: reported });
+    }
+    const qaPaper = method === "GET" && path.startsWith("/api/v1/papers/") ? qaPaperPage(path.slice("/api/v1/papers/".length), paperPage("normal")) : undefined;
+    if (qaPaper !== undefined) {
+      state.requests.push({ method, path, body });
+      const asker = state.member;
+      const expected = (await request.allHeaders())[EXPECTED_MEMBER_HEADER];
+      await state.paperGate;
+      if (asker === null) return problem(route, 401, "not_authenticated");
+      const mismatch = expectedMemberProblem(expected, asker);
+      if (mismatch !== null) return problem(route, ...mismatch);
+      if (state.qa.missingPapers.includes(qaPaper.paper.id)) return problem(route, 404, "not_found");
+      return json(route, qaPaper);
     }
     if (method === "GET" && path.startsWith("/api/v1/papers/")) {
       state.requests.push({ method, path, body });
