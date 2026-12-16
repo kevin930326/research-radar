@@ -655,8 +655,25 @@ test.describe("this month's quota is used up", () => {
     state.list = "ok";
     await page.getByRole("button", { name: text("common:states.loadFailed.action") }).click();
     await expect(page.locator("[data-qa-found] [data-paper-row]").first()).toBeVisible();
-    await expect(announced(page)).not.toHaveText("");
+    // 「找到 N 篇」和畫面上那一句相同（數字前後的空白不比）。
+    const heard = (await announced(page).textContent()) ?? "";
+    expect(heard).toMatch(/\d/);
+    expect(((await page.locator("[data-qa-found]").textContent()) ?? "").replace(/\s/g, "")).toContain(heard.replace(/\s/g, ""));
     expect(asked(state)).toEqual([]);
+  });
+
+  test("used up after an answer: the papers found take its place", async ({ page, apiMock: state }) => {
+    await open(page);
+    await ask(page, answers.answer.question);
+    await expect(run(page)).toHaveAttribute("data-qa-run", "done");
+    state.qa.status = { ...state.qa.status, qa_retrieval_only: true };
+    await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+    await expect(page.locator("[data-state='month']")).toBeVisible();
+    await expect(run(page)).toHaveCount(1);
+    await ask(page, "Trust");
+    await expect(page.locator("[data-qa-found] [data-paper-row]").first()).toBeVisible();
+    await expect(run(page)).toHaveCount(0);
+    expect(asked(state)).toHaveLength(1);
   });
 });
 
@@ -699,6 +716,8 @@ test.describe("scope is my library", () => {
     await open(page);
     await scopeButton(page, "personal").click();
     await ask(page, "a question");
+    // 等焦點移到說明之後才動輸入框（清空是全選再按刪除鍵，焦點還在移的話會落空）。
+    await expect(page.locator("[data-state='library-empty']")).toBeFocused();
     await input(page).fill("");
     await page.locator("[data-qa-ask-all]").click();
     await expect(page.locator("[data-state='library-empty']")).toHaveCount(0);
@@ -852,11 +871,47 @@ test("someone else signs in while an answer is arriving: the answer is hidden an
   await expect(page.getByText(textAt("answer", 0))).toHaveCount(0);
   await expect(send(page)).toBeDisabled();
   expect(await stream.aborted()).toBe(1);
+  await expect(announced(page)).toHaveText("");
   letGo();
   await expect(send(page)).toBeEnabled();
   await expect(run(page)).toHaveCount(0);
   await expect(input(page)).toHaveValue("");
 });
+
+test("someone else signs in with a sentence still in the box: it is hidden while we check who it is", async ({ page, apiMock: state }) => {
+  await open(page);
+  await input(page).fill("a half written question");
+  const [hold, letGo] = gate();
+  state.member = MEMBERS[1]!;
+  state.meGate = hold;
+  await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+  await expect(send(page)).toBeDisabled();
+  await expect(input(page)).toHaveValue("");
+  letGo();
+  await expect(send(page)).toBeEnabled();
+  await expect(input(page)).toHaveValue("");
+});
+
+for (const result of ["expired", "memberChanged"] as const) {
+  test(`my status answers '${result}' while a question waits for it: the question is not sent`, async ({ page, apiMock: state }) => {
+    const [hold, letGo] = gate();
+    state.qa.statusGate = hold;
+    await page.setViewportSize(DESKTOP);
+    const read = page.waitForRequest((request) => request.url().endsWith("/api/v1/me/status"));
+    await page.goto(`${member.baseURL}/qa`);
+    await ask(page, answers.answer.question);
+    await read;
+    await expect(page.locator("[data-qa-status]")).toBeVisible();
+    state.qa.statusResult = result;
+    if (result === "memberChanged") state.member = MEMBERS[1]!;
+    // 走到登入頁，或問到現在是誰：那時這一題如果會送，早就送了。
+    const settled = result === "expired" ? page.waitForURL(/\/login/) : page.waitForResponse((response) => response.url().endsWith("/api/v1/me"));
+    letGo();
+    await settled;
+    await expect(run(page)).toHaveCount(0);
+    expect(asked(state)).toEqual([]);
+  });
+}
 
 // --- 14 版面與截圖 ----------------------------------------------------------------------------------
 test.describe("layout", () => {
@@ -931,12 +986,13 @@ test.describe("layout", () => {
       await open(page, { width, height: 900 });
       const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
       expect(await fits()).toBe(true);
-      await page.screenshot({ path: `${SCREENSHOT_DIR}qa-${width}.png`, fullPage: true });
+      // 按鈕恢復可用有 0.25 秒的顏色過場：animations 直接截過場結束的樣子。
+      await page.screenshot({ path: `${SCREENSHOT_DIR}qa-${width}.png`, fullPage: true, animations: "disabled" });
       await ask(page, answers.answer.question);
       await expect(sources(page).nth(4)).toContainText(paperAt(5).title);
       await expect(page.locator("[data-qa-no-abstract-paper]").nth(2)).toContainText(paperAt(8).title);
       expect(await fits()).toBe(true);
-      await page.screenshot({ path: `${SCREENSHOT_DIR}qa-answer-${width}.png`, fullPage: true });
+      await page.screenshot({ path: `${SCREENSHOT_DIR}qa-answer-${width}.png`, fullPage: true, animations: "disabled" });
     });
   }
 });

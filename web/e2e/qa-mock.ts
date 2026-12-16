@@ -20,7 +20,7 @@ export const QA_FIXTURES = qaFixture as unknown as QaFixtures;
 export interface QaMockState {
   /** 我的狀態回的內容；有出處的回答會少一題（ADR-0076），其他路由不扣。 */
   status: MemberStatus;
-  statusResult: "ok" | "failed" | "expired";
+  statusResult: "ok" | "failed" | "expired" | "memberChanged";
   /** 設了就等它 resolve 才回我的狀態；內容是請求到的那一刻的（晚回來的舊狀態）。 */
   statusGate: Promise<void> | null;
   /**
@@ -89,6 +89,7 @@ export async function answerQaRequest(
     const body = JSON.stringify(state.status);
     if (state.statusGate !== null) await state.statusGate;
     if (asker === null || state.statusResult === "expired") await problem(route, 401, "not_authenticated");
+    else if (state.statusResult === "memberChanged") await problem(route, 409, "member_changed");
     else if (mismatch !== null) await problem(route, ...mismatch);
     else if (state.statusResult === "failed") await problem(route, 500, "internal_error");
     else await route.fulfill({ status: 200, contentType: "application/json", body }).catch(() => undefined);

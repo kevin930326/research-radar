@@ -1,6 +1,9 @@
 // 回答的片段怎麼接成段落、出處清單怎麼排（Story 5.4）。
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
+import { AiText } from "../AiText";
 import { answerParagraphs, answerSources, plainStart } from "./answer-text";
 
 const text = (value: string) => ({ kind: "text" as const, text: value });
@@ -33,23 +36,40 @@ describe("answerSources", () => {
 });
 
 describe("plainStart", () => {
+  /** 經 AiText 畫出來之後看得到的字。 */
+  const shown = (text: string) => {
+    const html = renderToStaticMarkup(createElement(AiText, { inline: true, text: plainStart(text) }));
+    return html.replace(/<[^>]*>/g, "").replaceAll("&gt;", ">").replaceAll("&lt;", "<").replaceAll("&amp;", "&");
+  };
+
   it.each([
-    ["1. one", "1\\. one"],
-    ["2) one", "2\\) one"],
-    ["- one", "\\- one"],
-    ["## one", "\\## one"],
-    ["> one", "\\> one"],
-    ["2020 was", "2020 was"],
-    ["**one**", "**one**"],
-    ["-5%", "-5%"],
-    ["1.5 times", "1.5 times"],
-    ["---", "\\---"],
-    ["* * *", "\\* * *"],
-    ["-", "\\-"],
-    ["[note]: see above", "\\[note]: see above"],
-    ["[note] see above", "[note] see above"],
-    ["**one** - two", "**one** - two"],
-  ])("%j → %j", (from, to) => {
-    expect(plainStart(from)).toBe(to);
+    "1. one",
+    "2) one",
+    "2023.",
+    "- one",
+    "-",
+    "+ one",
+    "## one",
+    "> one",
+    ">0.05 is not significant",
+    ">= 3 papers",
+    "---",
+    "* * *",
+    "___",
+    "```",
+    "~~~",
+    "[note]: see above",
+    "[note] see above",
+    "2020 was",
+    "-5%",
+    "1.5 times",
+  ])("%j is shown as it is", (text) => {
+    expect(shown(text)).toBe(text);
+  });
+
+  it("bold stays bold, and leading spaces do not turn the text into code", () => {
+    expect(plainStart("**one** - two")).toBe("**one** - two");
+    expect(shown("**one** - two")).toBe("one - two");
+    expect(shown("     - one")).toBe("- one");
   });
 });

@@ -160,8 +160,10 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
   };
 
   /** 後端剛說的狀態寫回我的狀態：先停掉還在路上的舊讀取（比較晚回來會蓋掉新的）；本來就沒讀到的，再讀一次。 */
-  const settleStatus = async (change: Partial<MemberStatus>) => {
+  const settleStatus = async (change: Partial<MemberStatus>, signal: AbortSignal) => {
     await queryClient.cancelQueries({ queryKey: statusOptions.queryKey });
+    // 等的時候換了人或離開了：什麼都不寫。
+    if (signal.aborted) return;
     const known = queryClient.setQueryData(statusOptions.queryKey, (data) =>
       data?.kind === "found" ? { ...data, status: { ...data.status, ...change } } : data,
     );
@@ -179,7 +181,8 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
     }
     asking.current?.abort();
     if (month && typed) {
-      // 輸入框與按鈕都還在，焦點不動。
+      // 輸入框與按鈕都還在，焦點不動；額度用完之前的那一題收掉，結果才不會排在舊回答下面。
+      setRun(null);
       setText(asked.question);
       setSearch(asked);
       return;
@@ -213,8 +216,12 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
       // 篇數讀不到：照常送出，範圍裡沒有論文時後端會回找不到。
     }
     // 剛打開就送出、或等篇數的時候狀態變了：照最新的那一份決定要不要問（讀不到就照常送，後端也會擋）。
-    const latest = await queryClient.fetchQuery({ ...statusOptions, staleTime: Infinity, networkMode: "always" }).catch(() => null);
+    // 離線時頁面自己的那一次讀取停在等連線：不跟著等，免得恢復連線才自己送出去。
+    const offline = status.fetchStatus === "paused";
+    const latest = offline ? null : await queryClient.fetchQuery({ ...statusOptions, staleTime: Infinity, networkMode: "always" }).catch(() => null);
     if (!stillOn()) return;
+    if (latest?.kind === "signedOut") return signOut();
+    if (latest?.kind === "memberChanged") return void followMember();
     const usedNow = latest?.kind === "found" ? usedUp(latest.status) : null;
     if (usedNow !== null) {
       putBack(asked, usedNow);
@@ -239,7 +246,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
         void followMember();
         return;
       case "limited":
-        await settleStatus({ remaining_questions: 0 });
+        await settleStatus({ remaining_questions: 0 }, controller.signal);
         if (!stillOn()) return;
         setTold("limited");
         putBack(asked, "limited");
@@ -253,7 +260,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
       case "done": {
         const { answer, no_abstract: noAbstract, remaining_questions: remaining } = outcome.result;
         if (answer.route === "retrieval_only") {
-          await settleStatus({ qa_retrieval_only: true });
+          await settleStatus({ qa_retrieval_only: true }, controller.signal);
           if (!stillOn()) return;
           setTold("month");
           putBack(asked, "month");
@@ -261,7 +268,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
         }
         setRun({ ...started, state: { kind: "done", answer, noAbstract } });
         if (remaining === null) void status.refetch();
-        else void settleStatus({ remaining_questions: remaining });
+        else void settleStatus({ remaining_questions: remaining }, controller.signal);
       }
     }
   };
@@ -272,7 +279,8 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
     if (askedAt !== undefined) headingRef.current?.focus();
   }, [askedAt]);
   // 回答換成別的畫面（沒有完成、找不到…）時半截回答與出處整塊拿掉：焦點剛好在裡面的話會掉，移回標題（畫面不捲動）。
-  const ended = run !== null && run.state.kind !== "asking" ? run.state : null;
+  // 正常答完什麼都沒拿掉，不動焦點（使用者可能自己點了空白處）。
+  const ended = run !== null && (run.state.kind === "failed" || (run.state.kind === "done" && run.state.answer.route !== "answer")) ? run.state : null;
   useEffect(() => {
     if (ended !== null && (document.activeElement === null || document.activeElement === document.body)) {
       headingRef.current?.focus({ preventScroll: true });
@@ -307,7 +315,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
     <Composer
       inputRef={inputRef}
       scopeRef={scopeRef}
-      text={text}
+      text={switching ? "" : text}
       onText={setText}
       scope={scope}
       onScope={(next) => {
@@ -324,7 +332,7 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged }: QaPag
       }}
     />
   );
-  const blocked = cleanQuestion(text);
+  const blocked = switching ? "" : cleanQuestion(text);
   const foundList = month && search !== null && found.data?.kind === "found" ? found.data.list : null;
   const announcement =
     switching ? ""
