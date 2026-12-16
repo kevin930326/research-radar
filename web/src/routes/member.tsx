@@ -20,6 +20,7 @@ import { LibraryPage } from "../pages/LibraryPage";
 import { LoginPage } from "../pages/LoginPage";
 import { NoticePage } from "../pages/NoticePage";
 import { PaperPage } from "../pages/PaperPage";
+import { QaPage } from "../pages/QaPage";
 import { SearchPage } from "../pages/SearchPage";
 import { TrendPage } from "../pages/TrendPage";
 import { isPaperId } from "../pages/paper-format";
@@ -61,6 +62,8 @@ import {
 //   時照登入過期處理。
 // - /trend：趨勢（Story 9.3、9.4）。看的狀態寫進網址（trend-params.ts）；計數方塊與顯示名稱在路由讀，頁面吃 props；
 //   任何一個 API 回 401 時照登入過期處理。示範站沒有這一頁（9.6 再接）。
+// - /qa：問答（Story 5.4）。問題與回答只在頁面裡、不進網址；任何一個 API（含送出的那一題）回 401 時照登入過期處理，
+//   409 時照「發現換人」處理。示範站沒有這一頁。
 // - 找不到的網址由最外層顯示（routes/root.tsx），不用登入。
 
 const loginRoute = createRoute({
@@ -611,6 +614,35 @@ const libraryRoute = createRoute({
   },
 });
 
+const qaRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/qa",
+  component: function QaRoute() {
+    const navigate = qaRoute.useNavigate();
+    const queryClient = useQueryClient();
+    const href = useLocation({ select: (location) => location.href });
+    // 換了人（另一個分頁換人登入）：整頁重新掛上，上一位的問題與回答不留、還在讀的串流中止（同我的文獻庫）。
+    const swaps = useMemberSwaps(queryClient);
+    const { member } = qaRoute.useRouteContext();
+    const follow = useFollowMemberChange();
+    const paused = useMemberSwapPending(queryClient, member.member_id);
+    return (
+      <QaPage
+        key={`${member.member_id}-${swaps}`}
+        memberId={member.member_id}
+        paused={paused}
+        onMemberChanged={follow}
+        onSignedOut={() =>
+          void (async () => {
+            await clearMemberQueries(queryClient);
+            await navigate({ to: "/login", search: { next: href, expired: true as const }, replace: true });
+          })()
+        }
+      />
+    );
+  },
+});
+
 // 元件示範頁只在開發環境（Story 3.2）：正式建置時 import.meta.env.DEV 是 false，這一段連同動態 import
 // 整個被拿掉，建置結果沒有這個路由、元件與示範頁的文字（e2e/dev-only.spec.ts 檢查）。不用登入。
 function devRoutes() {
@@ -869,7 +901,7 @@ function FollowMemberChange({ result }: { result: object }) {
   );
 }
 
-const appTree = appRoute.addChildren([indexRoute, noticeRoute, coverageRoute, trendRoute, searchRoute, libraryRoute, paperRoute]);
+const appTree = appRoute.addChildren([indexRoute, noticeRoute, coverageRoute, trendRoute, searchRoute, libraryRoute, qaRoute, paperRoute]);
 
 export const routeTree = import.meta.env.DEV
   ? rootRoute.addChildren([loginRoute, appTree, ...devRoutes()])

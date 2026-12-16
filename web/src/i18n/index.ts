@@ -15,16 +15,17 @@ import login from "./zh-TW/login.json";
 import nav from "./zh-TW/nav.json";
 import notice from "./zh-TW/notice.json";
 import paper from "./zh-TW/paper.json";
+import qa from "./zh-TW/qa.json";
 import search from "./zh-TW/search.json";
 import trend from "./zh-TW/trend.json";
 
 export const LANGUAGE = "zh-TW";
 
 export const resources = {
-  [LANGUAGE]: { common, notice, caveat, ai, errors, login, nav, paper, search, library, demo, coverage, home, trend },
+  [LANGUAGE]: { common, notice, caveat, ai, errors, login, nav, paper, search, library, demo, coverage, home, trend, qa },
 } as const;
 
-export const NAMESPACES = ["common", "notice", "caveat", "ai", "errors", "login", "nav", "paper", "search", "library", "demo", "coverage", "home", "trend"] as const;
+export const NAMESPACES = ["common", "notice", "caveat", "ai", "errors", "login", "nav", "paper", "search", "library", "demo", "coverage", "home", "trend", "qa"] as const;
 
 void i18n.use(initReactI18next).init({
   lng: LANGUAGE,

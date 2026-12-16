@@ -1,0 +1,75 @@
+{
+  "qa": {
+    "page": {
+      "title": "問答",
+      "intro": "回答只根據論文摘要與假設原句，並附出處；找不到依據就不回答。"
+    },
+    "note": {
+      "text": "紀錄只有你看得到，隨時可以刪除。問題會送到 Anthropic 處理，不會拿去調整系統。",
+      "link": "資料怎麼處理",
+      "close": "關閉說明"
+    },
+    "box": {
+      "label": "輸入問題",
+      "placeholder": "問一個跨多篇論文的問題",
+      "send": "送出",
+      "find": "找論文",
+      "remaining": "今天還能問 {{count}} 題"
+    },
+    "example": {
+      "label": "例如",
+      "directions": "近 5 年 ERP 和供應鏈研究裡有哪些用到 AI 或資料分析的方向？各舉幾篇",
+      "trust": "平台上的信任受哪些因素影響？",
+      "remote": "遠距工作的研究用過哪些理論？"
+    },
+    "status": {
+      "searching": "正在找相關的論文…",
+      "composing": "正在整理回答…"
+    },
+    "answer": {
+      "cite": "出處 {{number}}",
+      "sources": "出處",
+      "sourceCount": "{{count}} 篇",
+      "dropped": "{{count}} 個出處沒通過驗證，已拿掉",
+      "copy": "複製引用",
+      "copied": "已複製",
+      "single": "每一題都是獨立的，不會接著上一題"
+    },
+    "noAbstract": {
+      "heading": "可能相關、但沒有摘要",
+      "count": "{{count}} 篇 · 不算依據",
+      "cited": "被引用 {{count}} 次"
+    },
+    "notFound": {
+      "message": "在{{scope}}裡找不到依據，所以不回答。",
+      "search": "用這句話找論文",
+      "scope": "換一個範圍再問"
+    },
+    "count": {
+      "message": "數量請看趨勢頁，統計比 AI 可靠：",
+      "topic": "{{topic}}每年的論文數",
+      "all": "各主題每年的論文數",
+      "free": "不扣題數"
+    },
+    "research": {
+      "message": "這個系統不產生研究問題。可以這樣做：",
+      "organize": "整理這個方向已有的研究（附出處）",
+      "prefix": "整理這個方向已有的研究："
+    },
+    "failed": {
+      "message": "這一題沒有完成",
+      "retry": "重試"
+    },
+    "limit": {
+      "message": "今天的 {{count}} 題用完了，明天恢復"
+    },
+    "month": {
+      "message": "本月問答額度用完，下個月恢復。現在送出只找相關論文，不產生回答",
+      "all": "到找論文看全部"
+    },
+    "library": {
+      "empty": "還沒有論文",
+      "tracked": "改問所有追蹤期刊"
+    }
+  }
+}
