@@ -663,6 +663,9 @@ test.describe("deleting one record", () => {
       await expect(rows(page)).toHaveCount(3);
       await openButton(page, 1).click();
       await expect(page.locator("[data-qa-answer]")).toBeVisible();
+      // 清單的重讀先卡住：就算改錯了這一位的清單，也不會馬上被重讀蓋回去。
+      const [holdList, letListGo] = gate();
+      state.qa.historyGate = holdList;
       letGo();
       const answered = await gone;
       expect(answered.status()).toBe(200);
@@ -671,6 +674,8 @@ test.describe("deleting one record", () => {
       await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       expect(await ids(page)).toEqual(theirs.map((record) => record.id));
       await expect(question(page)).toHaveText(theirs[1]!.question);
+      state.qa.historyGate = null;
+      letListGo();
       await comeBack(page);
       await expect(rows(page)).toHaveCount(3);
       expect(deletes(state)).toHaveLength(1);
