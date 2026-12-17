@@ -83,7 +83,8 @@ def lookup_paper_by_doi(
        才填期刊），解析失敗（形狀不對、DOI 不一樣、標題型別不對）回 `UNAVAILABLE`，標題格式對但
        清完是空的回 `NOT_FOUND`。
 
-    解析出來的 DOI 和問的不一樣也當解析失敗（adapter 已經比過一次，這裡再守一次）。
+    解析出來的 DOI 和問的不一樣也當解析失敗（OpenAlex 的 adapter 已經比過一次、Crossref 由解析比；
+    這裡再守一次）。
 
     Raises:
         PermissionDeniedError: `actor` 不是系統工作（不碰資料庫與外部）。

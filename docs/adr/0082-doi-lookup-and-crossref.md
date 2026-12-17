@@ -71,9 +71,9 @@ ADR-0013 定了上傳的 PDF 有 DOI 時「查資料庫 → 沒有就查 OpenAle
    - 只用 `GET {base_url}/works/{DOI}`，DOI 整段 percent-encoding（`quote(doi, safe="")`，`/` 也編成 `%2F`），所以 DOI 裡的 `/..`、`?`、`#` 都不會變成別的路徑、查詢字串或錨點。不帶查詢參數、不帶 `mailto`、不帶任何人的 email 或專案名稱。
    - `base_url` 只收官方的 `https://api.crossref.org`（程式裡的常數 `CROSSREF_API_BASE_URL`；結尾的 `/` 可有可無），別的主機、路徑前綴、`http`、埠號在讀設定時就擋，DOI 不會被送到別的地方（審查後修正）。
    - User-Agent 只收通用的「名稱/版本」一個字（小寫英文與連字號／數字與點，例如設定檔的 `doi-lookup/1.0`）；空白分隔的其他字（括號裡的網址、email、說明）、大寫、`mailto`、專案名稱都在讀設定時擋（審查後修正）。
-   - 送 `Accept-Encoding: identity`：不收壓縮的回應，大小上限數的就是實際收到的位元組，不會先在記憶體裡解壓才數（審查後修正）。
+   - 送 `Accept-Encoding: identity` 請對方不要壓縮；這只是請求，對方照樣回壓縮的 200（`Content-Encoding` 不是空的、也不是 `identity`）時當查詢失敗：不重試、不讀本文、不存原文，所以大小上限數的一定是實際收到的位元組，不會先在記憶體裡解壓才數（審查後修正；第二輪補上「照樣壓縮就失敗」）。
    - 速率：每秒 1 個（設定檔驗證不收超過 5，官方公開用量的上限）。同一個物件同時只有一個請求在路上：一把鎖包住「等節流＋送出＋讀完本文」，多條執行緒共用同一個物件也一樣（審查後修正）。
-   - `Retry-After` 跨查詢有效：物件記住「最早可以再送的時間」，下一次查別的 DOI 也先等到那時；還要等的超過 `retry_after_max_seconds` 就不送、直接當暫時查不了。HTTP 日期格式的 `Retry-After` 用注入的時鐘算（審查後修正）。
+   - `Retry-After` 跨查詢有效：物件記住「最早可以再送的時間」，下一次查別的 DOI 也先等到那時；還要等的超過 `retry_after_max_seconds` 就不送、直接當暫時查不了。HTTP 日期格式的 `Retry-After` 用注入的時鐘算（審查後修正）。記住的時間最多是現在起 1 天（adapter 的常數 `NOT_BEFORE_MAX_SECONDS`）：對方給極大的秒數（例如 `1000000000`，或長到轉成 `inf` 的數字）時截成 1 天，物件不會在整個存活期間都不再送（第二輪修正）。
    - 不跟著轉址（`follow_redirects=False`）：任何 3xx 都當查詢失敗、不重試，比「只擋別的網域」更嚴。
    - 429、5xx、連線錯誤與逾時照 OpenAlex 的寫法重試（stamina 指數退避，照 `Retry-After` 等，超過 `retry_after_max_seconds` 就停、不提早重送）；404＝沒有；其他狀態碼不重試、算失敗。
    - 回 200 時 adapter 驗兩件事：本文邊讀邊數、超過 `max_response_bytes`（2 MiB）就停（`Content-Length` 已經超過的連讀都不讀；`Content-Length` 只認 ASCII 數字）；要是 UTF-8 的 JSON。不符合是查詢失敗（`PaperSourceError`，不重試、不存）。
@@ -85,6 +85,7 @@ ADR-0013 定了上傳的 PDF 有 DOI 時「查資料庫 → 沒有就查 OpenAle
    - 其他欄位型別不對、空白或存不進資料庫時當作沒有，不讓一篇論文因為一個書目欄位整篇失敗；整份不是 JSON 物件、`status`／`message-type` 不對、沒有 `message`、DOI 看不懂或和問的不一樣、標題型別不對才丟 `ParseError`。
    - `ParsedPaper` 在 `source` 是 `crossref` 時也擋撤稿標記（`is_retracted` 一定是 false；撤稿與否只看 OpenAlex，審查後修正）。
 4. **先存再解析（AD-25）**：兩種單篇查詢都先把原始內容 put 進 `raw/<來源>/<sha256>.json.gz`、寫 `raw_fetch`（同一個 sha256 已經有列就不再 put），才解析。`RawSource` 加 `crossref`，`RawRecord` 依來源檢查外部鍵（OpenAlex 是 W 開頭的 ID、Crossref 是正規化後的 DOI）。遷移 0031 只換 `raw_fetch`、`api_call` 的來源 CHECK；降版時有 `crossref` 的列就失敗、不刪資料。`radar reparse` 只讀來源是 `openalex` 的 `raw_fetch`，Crossref 的原始資料不讀、不算數（有測試）。
+   - **Crossref 的 `external_key` 是問的 DOI，不保證原文就是那一篇**：先存再驗，所以 DOI 不一樣的 200、甚至不是 work 的 JSON（例如 `[]`）也會以問的 DOI 存成 `raw_fetch`。要用原文一定要經過 `parse_crossref_work(doi=external_key)`；不能把「Crossref 的 `raw_fetch` 裡有這個 DOI」當成「Crossref 有這篇」（第二輪補記）。
    - **reparse 會讀到哪些**：OpenAlex 單篇查詢存的原始檔和每週更新的是同一種（一篇 work 的原樣切片、`source=openalex`、外部鍵是 W 開頭的 ID），放在同一個池子裡，可能就是某個 W 最新的那一份；`radar reparse` 讀得到、照每週匯入的規則重寫那篇（`excluded_reason` 照排除規則整欄重算、`in_scope` 照追蹤範圍算），有整合測試確認不會出事。Crossref 的原始檔不讀。下一個 Story 替上傳的論文定自己的 `excluded_reason` 時，要一起想 reparse 會不會把它蓋掉。
    - **沒存的**：OpenAlex 那邊照每週更新的做法，只存「DOI 對上的那一篇」的切片；回應整份看不懂、或沒有一篇對得上時不存原文（每週更新也是只存切得出來的每一篇）。Crossref 不合格到「不是 JSON、太大、斷線」的也不存。
 5. **寫入規則**（`upsert_by_external_id`）：`ParsedPaper.source` 收 `crossref`。Crossref 只新增、不更新——DOI 還沒有主人時新增一篇，`openalex_fetched_at` 留 NULL、不寫摘要；DOI 已經屬於某一篇（不論那篇有沒有 OpenAlex 的資料、Crossref 這份新不新）時什麼都不寫、不鎖、回 `stale`。OpenAlex 之後查得到同一篇時，因為 `openalex_fetched_at` 是 NULL，照原本的第 2 步整篇更新（書目換成 OpenAlex 的、掛上 OpenAlex ID、寫摘要）。新舊比較只在同一個來源內：OpenAlex 跟 `openalex_fetched_at` 比，Crossref 沒有可比的欄位所以不更新。
@@ -118,7 +119,7 @@ ADR-0013 定了上傳的 PDF 有 DOI 時「查資料庫 → 沒有就查 OpenAle
 - **重試途中程序被停，那幾次嘗試會漏記 `api_call`**：嘗試先記在記憶體，一次查詢結束才寫進資料庫；在等 `Retry-After` 或退避時程序被停，已經送出的那幾次不會進 `api_call`，OpenAlex 的本地用量也會少算一點。每週更新也是這樣寫（`ingest.fetch_journal` 在每一頁查完後一起寫），這一輪照同一種做法、不另改；要改就兩條路徑一起改（adapter 每次嘗試後回呼寫入）。
 - **OpenAlex 回永久性的 4xx（例如篩選值看不懂的 400）也算暫時查不了**，到不了 Crossref：照「OpenAlex 暫時查不了不問 Crossref」，寧可不存比較差的書目；那一份 PDF 每次重查都一樣，下一個 Story 要設重查上限或讓管理者看得到。
 - **DOI 裡有 `\` 時 OpenAlex 可能回 400**（雙引號裡的 `\` 官方文件沒寫）：照上一條會一直是暫時查不了；機率極低，沒有另外擋。
-- **沒有整體時間上限**：一次查詢最壞約幾分鐘（每次嘗試的逾時＋最多三次 `Retry-After` 等待）；下一個 Story 不要在使用者的請求當下同步呼叫。
+- **沒有整體時間上限**：一次查詢最壞約幾分鐘（每次嘗試的逾時＋最多三次 `Retry-After` 等待）；多條執行緒共用同一個 adapter 物件時，還要加上排在前面的查詢的等待（等鎖沒有上限，排 N 個就可能等 N 倍）。下一個 Story 不要在使用者的請求當下同步呼叫。
 - **Crossref 新建的論文的追蹤範圍、排除規則、類型對照，以及和「當初沒有 DOI 的 OpenAlex 那篇」重複**：這一輪不寫論文，交給下一個 Story（寫入時）。
 - **`journal_issn_ls` 由呼叫端給**：傳錯（例如沒正規化）期刊會一律留空、不會報錯；下一個 Story 從 `ScopeSettings` 取。
 - **Crossref 回應裡有一直在變的時間戳（例如 `indexed`）**：同一個 DOI 每查一次內容幾乎都不同，「同內容只存一次」對 Crossref 很少生效；量很小，不處理。

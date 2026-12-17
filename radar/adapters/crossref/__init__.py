@@ -12,9 +12,11 @@
   超過 `retry_after_max_seconds` 就不再重試、丟 `PaperSourceError`（不提早重送，同 OpenAlex，
   ADR-0021）。404＝沒有這篇（不是錯誤）。其他狀態碼不重試、丟 `PaperSourceError`。
 - `Retry-After` 跨查詢有效：物件記住「最早可以再送的時間」，下一次查別的 DOI 也先等到那時；
-  還要等的超過 `retry_after_max_seconds` 就不送、直接丟 `PaperSourceError`（暫時查不了）。
-- 送 `Accept-Encoding: identity`：不收壓縮的回應，大小上限數的就是實際收到的位元組（不會先解壓
-  才數）。
+  還要等的超過 `retry_after_max_seconds` 就不送、直接丟 `PaperSourceError`（暫時查不了）。記住的
+  時間最多是現在起 `NOT_BEFORE_MAX_SECONDS`（1 天）：對方給極大的秒數（`1000000000`、或長到變成
+  `inf` 的數字）時，物件不會永遠不送，1 天後可以再送。
+- 送 `Accept-Encoding: identity` 請對方不要壓縮。對方照樣回壓縮的 200（`Content-Encoding` 不是空的、
+  也不是 `identity`）就當查詢失敗：不重試、不讀本文、不存原文，所以不會先在記憶體裡解壓才數大小。
 - 回 200 時：本文最多 `max_response_bytes` 個位元組（看 `Content-Length` 先擋、再邊讀邊數，超過就
   停、不讀完）、要是 UTF-8 的 JSON。符合就把整份回應的原樣位元組當原始紀錄回傳（`external_key` 是
   問的 DOI，AD-25：先存再驗）；形狀（`status`、`message-type`、`message`）與 DOI 一不一樣由解析
@@ -51,6 +53,8 @@ from radar.domain.raw_records import (
 GET_WORK = "get_work"
 RETRY_STATUSES = frozenset({429})
 NOT_FOUND_STATUS = 404
+# `Retry-After` 記住的「最早可以再送的時間」最多離現在多久（秒）；超過的截成這個值。
+NOT_BEFORE_MAX_SECONDS = 86_400.0
 
 
 class RetryableCrossrefError(Exception):
@@ -128,8 +132,8 @@ class CrossrefSource:
 
         Raises:
             ValueError: `doi` 不是正規化後的 DOI（不送出）。
-            PaperSourceError: 重試用完、不重試的狀態碼（含 3xx）、回應太大或不是 UTF-8 的 JSON、
-                前一次的 `Retry-After` 還要等太久（不送）；`calls` 帶著每次嘗試。
+            PaperSourceError: 重試用完、不重試的狀態碼（含 3xx）、回應有壓縮、太大或不是
+                UTF-8 的 JSON、前一次的 `Retry-After` 還要等太久（不送）；`calls` 帶著每次嘗試。
         """
         if _normalized_doi(doi) != doi:
             raise ValueError("doi 要是正規化後的 DOI")
@@ -204,10 +208,11 @@ class CrossrefSource:
         self._last_request = self._monotonic()
 
     def _remember_retry_after(self, retry_after: float | None) -> None:
-        """記下對方要求的「最早可以再送的時間」（只往後延，不提早）。"""
+        """記下對方要求的「最早可以再送的時間」（只往後延，不提早；最多離現在
+        `NOT_BEFORE_MAX_SECONDS`，`inf` 也一樣截短）。"""
         if retry_after is None:
             return
-        not_before = self._monotonic() + retry_after
+        not_before = self._monotonic() + min(retry_after, NOT_BEFORE_MAX_SECONDS)
         if self._not_before is None or not_before > self._not_before:
             self._not_before = not_before
 
@@ -237,6 +242,7 @@ class CrossrefSource:
                     return status, b""
                 if status != 200:
                     raise PaperSourceError(f"HTTP {status}")
+                _check_not_compressed(response)
                 return status, self._read_limited(response)
         except (httpx2.ConnectError, httpx2.ConnectTimeout) as exc:
             calls.append(self._call(None))
@@ -289,6 +295,14 @@ def _normalized_doi(value: object) -> str | None:
         return normalize_doi(value)
     except InvalidIdentifierError:
         return None
+
+
+def _check_not_compressed(response: httpx2.Response) -> None:
+    """200 的 `Content-Encoding` 要是沒有、空的或 `identity`；不是就丟 `PaperSourceError`（不重試、
+    不讀本文、不存）。在讀本文之前擋，httpx2 才不會先解壓。"""
+    encoding = response.headers.get("Content-Encoding", "").strip().lower()
+    if encoding not in {"", "identity"}:
+        raise PaperSourceError("回應有壓縮")
 
 
 def _check_json(body: bytes) -> None:
