@@ -43,10 +43,11 @@ def _private_paper(db: TestDatabase, *, origin: str = "import", lab_visible: boo
     )
 
 
+@pytest.mark.parametrize("origin", ["import", "manual"])
 def test_shared_only_backup_refuses_member_private_papers_by_count(
-    source: TestDatabase, seeded: Seeded
+    source: TestDatabase, seeded: Seeded, origin: str
 ) -> None:
-    _private_paper(source)
+    _private_paper(source, origin=origin)
     store = FakeObjectStore()
     dump = FakeDump(source)
 
@@ -58,6 +59,22 @@ def test_shared_only_backup_refuses_member_private_papers_by_count(
     assert dump.requests == []
     assert store.objects == {}
     assert _backup(source, FakeObjectStore(), FakeDump(source), BackupMode.FULL).counts
+
+
+def test_the_refusal_counts_every_member_private_paper_and_nothing_else(
+    source: TestDatabase, seeded: Seeded
+) -> None:
+    # 匯入的兩篇＋手填的一篇算；追蹤期刊抓到、不在範圍的，和分享出去的不算。
+    for origin in ("import", "import", "manual"):
+        _private_paper(source, origin=origin)
+    _private_paper(source, origin="tracked")
+    _private_paper(source, origin="import", lab_visible=True)
+
+    with pytest.raises(SharedOnlyBackupRefusedError) as caught:
+        _backup(source, FakeObjectStore(), FakeDump(source), BackupMode.SHARED_ONLY)
+
+    assert "3 篇成員私下加入的論文" in str(caught.value)
+    assert PRIVATE_TITLE not in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -90,6 +107,8 @@ def test_member_private_papers_in_a_shared_only_restore_are_rolled_back(
     assert caught.value.sqlstate == "RR001"
     assert not target.has_table("public.restored")
     _guarded_restore(target, _request(BackupMode.FULL), RESTORED + PAPER_TABLE + rows)
+    # 完整模式不擋：整個還原 commit 了。
+    assert target.has_table("public.restored")
 
 
 def test_shared_and_out_of_scope_papers_restore(target: TestDatabase) -> None:

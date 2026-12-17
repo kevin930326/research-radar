@@ -237,8 +237,8 @@ class ErrorCode(StrEnum):
     # 送出前中文重點已經換成新的一筆（重新產生），不寫（409）；和換了人的 `member_changed` 分開
     SUMMARY_CHANGED = "summary_changed"
 
-    # 上傳 PDF 的收檔（Story 6.2、ADR-0013「上傳」、ADR-0078）：api 回應的代碼（照字母順序）。
-    # 不接受的檔案不建紀錄、暫存的部分刪掉
+    # 上傳 PDF（Story 6.2、6.4、ADR-0013「上傳」、ADR-0078）：api 回應的代碼（照字母順序）。收檔
+    # 不接受的檔案（`upload_not_pdf` 以下）不建紀錄、暫存的部分刪掉
     # 記「這一批看過了」時還有項目在處理中（Story 6.4；409），不記
     UPLOAD_BATCH_PROCESSING = "upload_batch_processing"
     UPLOAD_NOT_CONFIGURED = "upload_not_configured"  # 上傳路由沒有組進 api（503）

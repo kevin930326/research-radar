@@ -69,6 +69,20 @@ def visible_papers(viewer: Viewer, *, alias: str = "paper") -> str:
             raise TypeError(f"不認得的讀者身分：{type(viewer).__name__}")
 
 
+def visible_papers_to_member_only(viewer: Viewer, *, alias: str = "paper") -> str:
+    """同 `visible_papers`，但只收 `MemberViewer`（上傳對論文用標題找候選，Story 6.4）。
+
+    系統身分看得到所有人私下加入的論文，訪客沒有上傳，兩者都不組查詢、直接丟錯。
+
+    Raises:
+        ValueError: 同 `visible_papers`。
+        TypeError: `viewer` 不是 `MemberViewer`。
+    """
+    if not isinstance(viewer, MemberViewer):
+        raise TypeError(f"只給上傳者本人（MemberViewer），現在是 {type(viewer).__name__}")
+    return visible_papers(viewer, alias=alias)
+
+
 def visible_lab_papers(viewer: Viewer, *, alias: str) -> str:
     """`viewer` 看得到、而且全實驗室都看得到（`lab_visible`）的論文的 SQL 條件（找論文清單的 `lab`
     範圍，Story 3.13）。`alias` 是查詢裡 `paper` 表的名稱或別名。

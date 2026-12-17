@@ -103,6 +103,8 @@ class UploadRoutes:
     limiter: anyio.CapacityLimiter
     idle_seconds: float
     total_seconds: float
+    # 有預設值：既有的呼叫端（上傳做不到時的路由、單元測試的假路由）不用改；預設的那個一呼叫就丟錯，
+    # 只有「組了上傳卻沒給這個」的寫錯才會走到（`unavailable` 有值時端點先回 503、不呼叫它）。
     mark_seen: MarkSeen = field(default=lambda *_args: _never_called())
 
 

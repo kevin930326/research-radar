@@ -13,7 +13,7 @@ from pathlib import Path
 
 import procrastinate
 
-from radar.adapters.jobs import register_job
+from radar.adapters.jobs import is_final_attempt, register_job
 from radar.config import (
     ConfigError,
     env_name,
@@ -499,6 +499,8 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
                 clock=partial(datetime.now, UTC),
             ),
             upload_item_id,
+            # 只有最後一次重試出錯才把項目移出 `identifying`（還在重試的批次照樣算處理中）。
+            final_attempt=is_final_attempt(),
         )
 
     register_job(app, SWEEP, sweep_job, **retry)
@@ -545,6 +547,6 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
     # 辨認上傳的 PDF 照一般的工作層重試（物件儲存或資料庫暫時出錯）：讀不了的 PDF 不會丟例外（項目
     # 已改成 failed），重跑不會重讀；已經讀過的項目重跑只收尾（ADR-0078）。
     register_job(app, IDENTIFY_UPLOAD, identify_upload_job, **retry)
-    # 對論文照一般的工作層重試：出錯時服務先把項目改成 `lookup_deferred`、再丟例外；重試一開始會
-    # 把它改回 `identifying` 再做。重試用完還是失敗就留在 `lookup_deferred`，一小時後 sweep 補排。
+    # 對論文照一般的工作層重試：還在重試的出錯留在 `identifying`（重試接著做）；最後一次也出錯時服務
+    # 把項目改成 `lookup_deferred`（一小時後 sweep 補排），滿了放棄外部的時間就收尾成手動處理。
     register_job(app, MATCH_UPLOAD, match_upload_job, **retry)

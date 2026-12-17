@@ -116,9 +116,8 @@ PENDING_STATUSES: Final = frozenset(
 
 
 class ManualReason(StrEnum):
-    """`upload_item.manual_reason`：為什麼要手動處理（Story 6.4、遷移 0032；畫面靠它分得出「這是非研
-    究
-    文章」與「認不出來」）。"""
+    """`upload_item.manual_reason`：為什麼要手動處理（Story 6.4、遷移 0032；畫面靠它分得出「這是
+    非研究文章」與「認不出來」）。"""
 
     NOT_FOUND = "not_found"  # DOI 兩邊都查不到、標題也對不到（或外部一直查不了而放棄）
     NON_RESEARCH = "non_research"  # 對到的是非研究文章（勘誤、作者介紹這類；Kevin 決定 7）
@@ -432,7 +431,9 @@ _TITLE_QUOTES = str.maketrans(dict.fromkeys("‘’‚‛ʼ", "'"))
 
 
 def normalize_match_title(value: str) -> str:
-    """比對用的標題：NFKC、彎引號換成 `'`、casefold、連續空白縮成一個、去頭尾空白與結尾的句點。"""
+    """比對用的標題：NFKC、單引號類的彎引號換成 `'`、casefold、連續空白縮成一個、去頭尾空白與結尾的
+    句點。雙引號類（“ ”）照 ADR-0022 的同一套規則不換（排除規則也這樣比）；這裡只用來判斷「能不能
+    比」（長度、通用標題、期刊名），分數交給 `pg_trgm`，它本來就不看標點。"""
     text = unicodedata.normalize("NFKC", value).translate(_TITLE_QUOTES).casefold()
     return _TITLE_SPACES.sub(" ", text).strip().rstrip(".").strip()
 

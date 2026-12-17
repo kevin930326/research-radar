@@ -9,6 +9,8 @@
    `radar/services/uploads.py` 用。
 3. 關掉 `upsert_by_external_id` 識別碼警告的參數 `log_identifiers` 在 `radar/repo/papers.py` 以外
    只有 `radar/services/uploads.py` 帶（上傳的對論文）；每週更新、`reparse` 等用預設值，日誌不變。
+4. worker 的 `match_upload` 工作把 `final_attempt=is_final_attempt()` 傳給服務（PR 1 審查 F5：只有
+   最後一次重試出錯才把項目移出 `identifying`；漏傳就是預設值真，每一次出錯都移出）。
 
 每條都另外拿故意寫錯的原始碼證明抓得到。
 """
@@ -138,3 +140,44 @@ def test_the_log_flag_check_catches_other_callers() -> None:
     assert log_flag_offenders(elsewhere) == [
         "radar/services/weekly_update.py：第 2 行帶了 log_identifiers"
     ]
+
+
+TASKS = "radar/entrypoints/worker/tasks.py"
+
+
+def final_attempt_problems(source: str) -> list[str]:
+    """`TASKS` 裡每一個 `match_upload(...)` 呼叫都要帶 `final_attempt=is_final_attempt()`。"""
+    calls = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "match_upload"
+    ]
+    if not calls:
+        return ["沒有呼叫 match_upload"]
+    problems: list[str] = []
+    for call in calls:
+        passed = [k.value for k in call.keywords if k.arg == "final_attempt"]
+        if not (
+            len(passed) == 1
+            and isinstance(passed[0], ast.Call)
+            and isinstance(passed[0].func, ast.Name)
+            and passed[0].func.id == "is_final_attempt"
+        ):
+            problems.append(f"第 {call.lineno} 行沒有帶 final_attempt=is_final_attempt()")
+    return problems
+
+
+def test_the_match_job_tells_the_service_whether_it_is_the_last_attempt() -> None:
+    assert final_attempt_problems(_sources()[TASKS]) == []
+
+
+def test_the_final_attempt_check_catches_a_missing_or_fixed_value() -> None:
+    assert final_attempt_problems("def job(i):\n    match_upload(a, b, c, i)\n") == [
+        "第 2 行沒有帶 final_attempt=is_final_attempt()"
+    ]
+    assert final_attempt_problems(
+        "def job(i):\n    match_upload(a, b, c, i, final_attempt=True)\n"
+    ) == ["第 2 行沒有帶 final_attempt=is_final_attempt()"]
+    assert final_attempt_problems("x = 1\n") == ["沒有呼叫 match_upload"]

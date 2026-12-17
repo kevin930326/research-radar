@@ -71,13 +71,14 @@ from radar.domain.scope import ScopeSettings, is_in_scope_for_dois
 from radar.domain.snapshot import SnapshotStatus
 from radar.domain.trial_runs import TrialCandidate
 from radar.domain.uploads import TitleCandidate
-from radar.domain.viewer import PublicViewer, SystemViewer, Viewer
+from radar.domain.viewer import MemberViewer, PublicViewer, SystemViewer, Viewer
 from radar.repo.db import Database
 from radar.repo.models import Base
 from radar.repo.visibility import (
     visible_in_own_library,
     visible_library_items,
     visible_papers,
+    visible_papers_to_member_only,
     visible_to_system_only,
 )
 
@@ -800,23 +801,26 @@ def find_known_external_ids(
 
 
 def find_title_candidate(
-    viewer: Viewer, connection: Connection, title: str, *, min_similarity: float
+    viewer: MemberViewer, connection: Connection, title: str, *, min_similarity: float
 ) -> TitleCandidate | None:
     """用推測的標題找最像的一篇（上傳沒有 DOI 時，Story 6.4、ADR-0013「辨認」第 3 點）：`viewer`
     看得到、沒有被排除的論文裡，分數＝`similarity(標題, 推測的)` 與 `word_similarity(推測的, 標題)`
     取大的（`pg_trgm`：不分大小寫、不看標點；後者讓少了副標題的也找得到），**大於** `min_similarity`
     的最高一篇；同分照論文 ID 排（順序固定）。沒有回 None。
 
-    `viewer` 要是上傳者的 `MemberViewer`（別的成員私下匯入的論文因此不會出現）。先在這個交易裡把
-    `pg_trgm` 的兩個門檻設成 `min_similarity`（`set_config(..., true)`，交易結束就失效），讓
-    `%`／`<%` 能用 `ix_paper_title_trgm` 先篩，再用同一個分數精算。
+    `viewer` 一定是上傳者的 `MemberViewer`（別的成員私下匯入的論文因此不會出現）：型別與執行期都只
+    收這一種（`visible_papers_to_member_only` 把關），系統身分會看到所有人私下匯入的論文，傳錯就
+    丟錯、不查。先在這個交易裡把 `pg_trgm` 的兩個門檻設成 `min_similarity`
+    （`set_config(..., true)`，交易結束就失效），讓 `%`／`<%` 能用 `ix_paper_title_trgm` 先篩，
+    再用同一個分數精算。
 
     Raises:
+        TypeError: `viewer` 不是 `MemberViewer`（不碰資料庫）。
         ValueError: `min_similarity` 不在 0～1 之間（不含兩端）。
     """
     if not 0 < min_similarity < 1:
         raise ValueError("min_similarity 要在 0 與 1 之間")
-    visible = visible_papers(viewer, alias="paper")
+    visible = visible_papers_to_member_only(viewer, alias="paper")
     limit = repr(float(min_similarity))
     connection.execute(
         text(
@@ -865,15 +869,21 @@ def find_paper_title_similarity(
 def find_paper_excluded_reason(
     viewer: SystemViewer, connection: Connection, paper_id: uuid.UUID, *, lock: bool
 ) -> tuple[bool, str | None]:
-    """（這篇在不在、它的 `excluded_reason`）。`lock` 為真時鎖住這篇（`FOR UPDATE`；上傳對到論文的
-    交易照「上傳者的配額鎖 → 上傳項目 → 論文」的順序拿）。只給系統工作用（看不到的論文也要查得到；
-    結果不往外送）。
+    """（這篇在不在、它的 `excluded_reason`）。`lock` 為真時鎖住這篇（上傳對到論文的交易照「上傳者的
+    配額鎖 → 上傳項目 → 論文」的順序拿）。只給系統工作用（看不到的論文也要查得到；結果不往外送）。
+
+    鎖用 `FOR NO KEY UPDATE`、不用 `FOR UPDATE`：一樣擋得住每週更新（`upsert_by_external_id` 的
+    `FOR UPDATE`）與 `radar rescope --apply`（`FOR NO KEY UPDATE`）改這篇的 `excluded_reason`、
+    `in_scope`，但不擋外鍵檢查的 `FOR KEY SHARE`。用 `FOR UPDATE` 時，同一位成員同時「加入文獻庫」
+    或「復原」同一篇會互等成死結：對方的 `INSERT library_item` 已經佔了（成員, 論文）的唯一值、在等
+    外鍵檢查鎖論文，這邊接著加入文獻庫又要等對方的那一列（PR 1 審查 F1）。之後在同一個交易裡
+    `UPDATE paper SET lab_visible`（勾了分享）也只要這一級的鎖。
 
     Raises:
         TypeError: `viewer` 不是 `SystemViewer`。
     """
     visible = visible_to_system_only(viewer)
-    suffix = " FOR UPDATE" if lock else ""
+    suffix = " FOR NO KEY UPDATE" if lock else ""
     row = connection.execute(
         text(f"SELECT excluded_reason FROM paper WHERE {visible} AND id = :id{suffix}"),
         {"id": paper_id},

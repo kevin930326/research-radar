@@ -2,7 +2,9 @@
 Story 6.4）對真的 PostgreSQL：
 
 - 升版：既有的項目、文獻庫的列不變（新欄位是空的）；新欄位、外鍵、索引、兩個 CHECK 都在；原因只收
-  三個代碼；`matched`／`duplicate`／`replace_confirm` 沒有論文擋下。
+  三個代碼；`matched`／`duplicate`／`replace_confirm` 沒有論文由 `paper_when_matched` 擋下（比對
+  約束名稱），有論文就過；其他狀態（`needs_confirm`、`needs_manual`、`mismatch_confirm`、`failed`、
+  `lookup_deferred`）沒有論文照樣可以。文獻庫的來源項目要是同一位成員的（複合外鍵）。
 - 降版：新欄位、索引、外鍵、CHECK 都拿掉，既有的列照樣在；再升版回到 head。
 
 資料全是測試自己編的。
@@ -27,7 +29,7 @@ CHECKS = {
 INDEXES = {
     "ix_upload_item_paper_id",
     "ix_paper_title_trgm",
-    "ix_library_item_source_upload_item_id",
+    "ix_library_item_source_upload_item_id_owner_id",
 }
 FOREIGN_KEYS = {
     "fk_upload_item_paper_id_paper",
@@ -63,12 +65,15 @@ def _columns(db: TestDatabase) -> set[tuple[str, str]]:
     return {(table, column) for table, column in rows} & new
 
 
-def _seed(db: TestDatabase) -> tuple[uuid.UUID, uuid.UUID]:
-    """一位成員、一篇論文、一批、一個 `identifying` 的項目、文獻庫一筆（0031 的欄位）。"""
+def _member(db: TestDatabase, name: str = "測試") -> uuid.UUID:
     ((member,),) = _admin(
-        db, "INSERT INTO member (display_name, is_admin) VALUES ('測試', false) RETURNING id"
+        db, "INSERT INTO member (display_name, is_admin) VALUES (%s, false) RETURNING id", name
     )
-    paper = create_paper(Database(db.app_url, connect_timeout=5, pool_size=1), doi="10.1/m")
+    return uuid.UUID(str(member))
+
+
+def _identifying(db: TestDatabase, member: uuid.UUID) -> uuid.UUID:
+    """這位成員一批（沒勾聲明）裡一個 `identifying` 的項目。"""
     ((batch,),) = _admin(
         db,
         "INSERT INTO upload_batch (owner_id, declared, share_out_of_scope)"
@@ -90,6 +95,14 @@ def _seed(db: TestDatabase) -> tuple[uuid.UUID, uuid.UUID]:
         "UPDATE upload_item SET status = 'identifying', prior_status = 'received' WHERE id = %s",
         item,
     )
+    return item
+
+
+def _seed(db: TestDatabase) -> tuple[uuid.UUID, uuid.UUID]:
+    """一位成員、一篇論文、一批、一個 `identifying` 的項目、文獻庫一筆（0031 的欄位）。"""
+    member = _member(db)
+    paper = create_paper(Database(db.app_url, connect_timeout=5, pool_size=1), doi="10.1/m")
+    item = _identifying(db, member)
     _admin(
         db,
         "INSERT INTO library_item (owner_id, paper_id, added_via) VALUES (%s, %s, 'manual')",
@@ -97,6 +110,26 @@ def _seed(db: TestDatabase) -> tuple[uuid.UUID, uuid.UUID]:
         paper,
     )
     return item, paper
+
+
+# 改成這個狀態要一起填的欄位（0028 的 CHECK：終點狀態填 `released_at`、等確認取代填保留期起算）。
+_EXTRA = {
+    "matched": ", released_at = now()",
+    "duplicate": ", released_at = now()",
+    "replace_confirm": ", retention_started_at = now()",
+    "failed": ", retention_started_at = now()",
+}
+
+
+def _move(db: TestDatabase, item: uuid.UUID, status: str, paper: uuid.UUID | None) -> None:
+    _admin(
+        db,
+        f"UPDATE upload_item SET status = %s, prior_status = 'identifying', paper_id = %s"
+        f"{_EXTRA.get(status, '')} WHERE id = %s",
+        status,
+        paper,
+        item,
+    )
 
 
 def _rows(db: TestDatabase) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
@@ -131,17 +164,58 @@ def test_upgrade_adds_the_columns_and_keeps_the_rows(at_0031: TestDatabase) -> N
         _admin(db, "UPDATE upload_item SET manual_reason = 'other' WHERE id = %s", item)
     for reason in ("not_found", "non_research", "identifier_conflict"):
         _admin(db, "UPDATE upload_item SET manual_reason = %s WHERE id = %s", reason, item)
-    with pytest.raises(psycopg.errors.CheckViolation):
-        _admin(
-            db,
-            "UPDATE upload_item SET status = 'matched', prior_status = 'identifying',"
-            " released_at = now() WHERE id = %s",
-            item,
-        )
     with pytest.raises(psycopg.errors.ForeignKeyViolation):
         _admin(db, "UPDATE upload_item SET paper_id = %s WHERE id = %s", uuid.uuid7(), item)
     _admin(db, "UPDATE upload_item SET paper_id = %s WHERE id = %s", paper, item)
     _admin(db, "UPDATE library_item SET source_upload_item_id = %s", item)
+
+
+@pytest.mark.parametrize("status", ["matched", "duplicate", "replace_confirm"])
+def test_the_three_matched_statuses_need_a_paper(at_0031: TestDatabase, status: str) -> None:
+    db = at_0031
+    _item, paper = _seed(db)
+    assert _alembic(db, "upgrade", "0032").returncode == 0
+    without = _identifying(db, _member(db, "測試乙"))
+
+    with pytest.raises(psycopg.errors.CheckViolation) as caught:
+        _move(db, without, status, None)
+
+    assert caught.value.diag.constraint_name == "ck_upload_item_paper_when_matched"
+    _move(db, without, status, paper)
+    assert _admin(db, "SELECT status, paper_id FROM upload_item WHERE id = %s", without) == [
+        (status, paper)
+    ]
+
+
+@pytest.mark.parametrize(
+    "status", ["needs_confirm", "needs_manual", "mismatch_confirm", "failed", "lookup_deferred"]
+)
+def test_the_other_statuses_can_have_no_paper(at_0031: TestDatabase, status: str) -> None:
+    db = at_0031
+    _seed(db)
+    assert _alembic(db, "upgrade", "0032").returncode == 0
+    item = _identifying(db, _member(db, "測試乙"))
+
+    _move(db, item, status, None)
+
+    assert _admin(db, "SELECT status, paper_id FROM upload_item WHERE id = %s", item) == [
+        (status, None)
+    ]
+
+
+def test_the_source_upload_item_must_belong_to_the_same_member(at_0031: TestDatabase) -> None:
+    db = at_0031
+    _seed(db)
+    assert _alembic(db, "upgrade", "0032").returncode == 0
+    other = _identifying(db, _member(db, "測試乙"))
+
+    with pytest.raises(psycopg.errors.ForeignKeyViolation) as caught:
+        _admin(db, "UPDATE library_item SET source_upload_item_id = %s", other)
+
+    assert caught.value.diag.constraint_name == "fk_library_item_source_upload_item_id_upload_item"
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        _admin(db, "UPDATE library_item SET source_upload_item_id = %s", uuid.uuid7())
+    assert _admin(db, "SELECT source_upload_item_id FROM library_item") == [(None,)]
 
 
 def test_downgrade_removes_everything_and_upgrade_again_reaches_head(

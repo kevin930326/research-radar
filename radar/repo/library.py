@@ -20,6 +20,7 @@ from sqlalchemy import (
     Connection,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     RowMapping,
     Table,
@@ -45,8 +46,14 @@ library_item_table = Table(
     Column("added_via", Text, nullable=False),
     Column("added_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
     # 來源的上傳項目（遷移 0032，Story 6.4、AD-4）：上傳對到論文而加入的那一筆；其他加入方式是空的。
-    # 移出、復原時保留（移出整列複製到 `deleted_record`，復原照原值寫回）。
-    Column("source_upload_item_id", Uuid, ForeignKey("upload_item.id"), index=True),
+    # 移出、復原時保留（移出整列複製到 `deleted_record`，復原照原值寫回）。外鍵連擁有者（下面的
+    # 複合外鍵）：資料庫保證來源項目和這一筆是同一位成員的（和 `pdf_file` 一樣）。
+    Column("source_upload_item_id", Uuid),
+    ForeignKeyConstraint(
+        ["source_upload_item_id", "owner_id"], ["upload_item.id", "upload_item.owner_id"]
+    ),
+    # 複合外鍵的完整索引。
+    Index("ix_library_item_source_upload_item_id_owner_id", "source_upload_item_id", "owner_id"),
     # 同一位成員同一篇只有一筆；也當 `owner_id` 外鍵的索引。
     UniqueConstraint("owner_id", "paper_id"),
     # 清單的 keyset 分頁（`added_at DESC, id DESC`）。

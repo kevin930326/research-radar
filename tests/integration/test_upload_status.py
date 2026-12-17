@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 from radar.adapters.fake import FakeObjectStore
 from radar.domain.uploads import UploadStatus
 from radar.domain.viewer import MemberViewer, SystemViewer
-from radar.entrypoints.api.app import create_app
+from radar.entrypoints.api.app import REQUEST_ID_HEADER, create_app
 from radar.entrypoints.api.auth import SESSION_COOKIE
 from radar.entrypoints.api.uploads import build_upload_routes, install_upload_routes
 from radar.repo.db import Database
@@ -55,8 +55,11 @@ PATHS: dict[UploadStatus, tuple[UploadStatus, ...]] = {
     _S.MATCHED: (_S.IDENTIFYING, _S.MATCHED),
     _S.DECLINED: (_S.IDENTIFYING, _S.NEEDS_MANUAL, _S.DECLINED),
     _S.FAILED: (_S.IDENTIFYING, _S.FAILED),
+    _S.DUPLICATE: (_S.IDENTIFYING, _S.DUPLICATE),
+    _S.EXPIRED: (_S.IDENTIFYING, _S.EXPIRED),
+    _S.OVER_QUOTA: (_S.IDENTIFYING, _S.OVER_QUOTA),
 }
-NEEDS_PAPER = {_S.MATCHED, _S.REPLACE_CONFIRM}
+NEEDS_PAPER = {_S.MATCHED, _S.DUPLICATE, _S.REPLACE_CONFIRM}
 
 
 @pytest.fixture
@@ -163,11 +166,23 @@ def test_the_three_numbers_follow_the_definitions(
     assert _counts(database, other) == (1, 0, 1)
 
 
+def test_the_other_end_states_count_as_done_and_unseen(
+    db: TestDatabase, database: Database, me: MemberViewer, paper: uuid.UUID
+) -> None:
+    # `duplicate`、`over_quota`（勾了聲明）、`expired`（沒勾、還沒保存的）也是做完的終點：算進「做完
+    # 還沒看過」，不算處理中、不算等確認。
+    _batch(database, me, paper, _S.DUPLICATE, _S.OVER_QUOTA, declared=True)
+    _batch(database, me, paper, _S.EXPIRED)
+
+    assert _counts(database, me) == (0, 3, 0)
+
+
 def test_me_status_carries_the_upload_numbers(
     database: Database, me: MemberViewer, paper: uuid.UUID
 ) -> None:
+    # 三個數字各不相同，欄位接錯就看得出來。
     _batch(database, me, paper, _S.IDENTIFYING)
-    _batch(database, me, paper, _S.NEEDS_MANUAL)
+    _batch(database, me, paper, _S.NEEDS_MANUAL, _S.NEEDS_CONFIRM, _S.MATCHED)
     setup = QaHistorySetup(
         daily_limit=10,
         budget=budget_config(),
@@ -178,8 +193,8 @@ def test_me_status_carries_the_upload_numbers(
 
     assert (status.processing_uploads, status.unseen_uploads, status.awaiting_confirmation) == (
         1,
-        1,
-        1,
+        3,
+        2,
     )
 
 
@@ -223,6 +238,19 @@ def test_another_members_or_a_missing_batch_is_the_same_404(
 
     assert responses[0] == responses[1] == responses[2]
     assert responses[0][0] == 404
+    # 標頭也一樣（扣掉每個請求不同的 request id）。
+    headers = []
+    for target in (theirs, uuid.uuid7(), "not-a-uuid"):
+        client.cookies.clear()
+        response = client.post(
+            f"/api/v1/uploads/{target}/seen",
+            headers={"Cookie": f"{SESSION_COOKIE}={GOOD_TOKEN}", "Origin": ORIGIN},
+        )
+        headers.append(
+            {k: v for k, v in response.headers.items() if k.lower() != REQUEST_ID_HEADER.lower()}
+        )
+    assert headers[0] == headers[1] == headers[2]
+    assert headers[0]["cache-control"] == "no-store"
     assert app_sql(db, "SELECT results_seen_at FROM upload_batch WHERE id = %s", theirs) == [
         (None,)
     ]

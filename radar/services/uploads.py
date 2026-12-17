@@ -41,7 +41,7 @@ from radar.domain.exclusion import exclusion_reason
 from radar.domain.fingerprints import StreamingSha256
 from radar.domain.jobs import IDENTIFY_UPLOAD, MATCH_UPLOAD, Enqueue
 from radar.domain.library import AddedVia
-from radar.domain.papers import PaperOrigin, ParsedPaper, UpsertOutcome
+from radar.domain.papers import PaperOrigin, ParsedPaper, UpsertOutcome, UpsertResult
 from radar.domain.permissions import Action, require
 from radar.domain.scope import ScopeSettings, is_in_scope_for_dois
 from radar.domain.storage_keys import ObjectNotFoundError, stored_pdf_key, upload_tmp_key
@@ -870,12 +870,19 @@ SHARE_UPLOAD_PAPER_ACTION: Final = "share_upload_paper"
 
 
 def match_upload(
-    actor: SystemViewer, database: Database, setup: MatchSetup, item_id: uuid.UUID
+    actor: SystemViewer,
+    database: Database,
+    setup: MatchSetup,
+    item_id: uuid.UUID,
+    *,
+    final_attempt: bool = True,
 ) -> MatchOutcome:
     """對論文工作 `match_upload(upload_item_id)`（Story 6.4）。
 
     1. 只處理還沒放掉、頁數有值的 `identifying` 與 `lookup_deferred`（先改回 `identifying`）；其他
-       安靜結束（`SKIPPED`）。
+       安靜結束（`SKIPPED`）。例外：勾了聲明、已經是 `over_quota`／`duplicate` 的（上一次交易完成、
+       放掉保存的那一份之前當掉或刪除出錯），先冪等地再放一次（`release_stored_pdf`：還有人要就不刪、
+       已經不在不算錯）再 `SKIPPED`。
     2. 決定怎麼對（交易外；外部查詢不連著資料庫交易）：
        - 有 DOI：用上傳者的 `MemberViewer` 查資料庫 → 有就是那一篇（不重查外部、不覆寫書目）；沒有、
          而從收下算起還沒超過 `lookup_give_up_hours`，就問外部（`open_lookup`，只送 DOI）：找到的照
@@ -884,17 +891,25 @@ def match_upload(
        - 沒有 DOI（或外部放棄了）：標題能比對（`usable_match_title`）就用上傳者的身分找最像的一篇，
          有就 `needs_confirm`，沒有就手動處理（`not_found`）。
     3. 一個交易寫結果，鎖的順序固定：**上傳者的配額鎖 → 上傳項目那一列 → 論文**
-       （`upsert_by_external_id` 或 `find_paper_excluded_reason` 鎖論文）。和收檔、
-       `identify_upload`、每週更新、移出文獻庫同時跑都只會等、不會互等成死結（每週更新一個交易鎖
-       很多篇，但不拿前兩把鎖）。鎖住之後項目已經不是 `identifying` 或已經放掉就什麼都不寫。要寫入
-       的用 `upsert_by_external_id`（`origin=import`）；回「識別碼分屬兩篇」「同一種識別碼對不上」
-       時什麼都沒寫，項目手動處理（`identifier_conflict`）。對到的論文是被排除的非研究文章 → 手動
-       處理（`non_research`）。其他照 `settle_upload_match`。
+       （`upsert_by_external_id` 用 `FOR UPDATE`、`find_paper_excluded_reason` 用
+       `FOR NO KEY UPDATE` 鎖論文）。和收檔、`identify_upload`、每週更新、移出文獻庫同時跑都只會等、
+       不會互等成死結（每週更新一個交易鎖很多篇，但不拿前兩把鎖）；和同一位成員「加入文獻庫」
+       「復原」同一篇也不會（論文那把鎖不擋外鍵檢查；`upsert_by_external_id` 寫既有論文的那條路
+       例外，見 ADR-0013「2026-12-17 補」第 9 點）。鎖住之後項目已經不是 `identifying` 或已經放掉
+       就什麼都不寫。要寫入的用 `upsert_by_external_id`（`origin=import`），包在保存點裡：這次
+       **新建**的論文、而這一份勾了聲明又放不進配額時，退回保存點（不留沒有人要的私人論文），只改成
+       `over_quota`；回「識別碼分屬兩篇」「同一種識別碼對不上」時什麼都沒寫，項目手動處理
+       （`identifier_conflict`）。對到的論文是被排除的非研究文章 → 手動處理（`non_research`）。
+       其他照 `settle_upload_match`。
     4. 交易完成之後：`over_quota`、`duplicate` 用 `release_stored_pdf` 放掉這一份（勾了聲明才有）。
 
-    中間任何一步丟例外：先把項目從 `identifying` 改成 `lookup_deferred`（盡力；資料庫不通時留給
-    sweep 的 `identifying` 那一條），再原樣往上丟（工作層重試）。整個交易一起退回，所以重跑的結果
-    一樣：不會多一篇論文、多一筆文獻庫、多一份 `pdf_file`。
+    中間任何一步丟例外：整個交易一起退回，所以重跑的結果一樣（不會多一篇論文、多一筆文獻庫、多一份
+    `pdf_file`），例外原樣往上丟。`final_attempt`（工作層傳：這次是不是最後一次重試）為假時項目
+    留在 `identifying`（還在處理中，等工作層重試）；為真（預設）時盡力把它移出 `identifying`：從
+    收下算起還沒滿 `lookup_give_up_hours` → `lookup_deferred`（sweep 一小時後再排）；已經滿了
+    （外部不會再問，剩下的錯在資料庫或物件儲存這一側）→ 照 `_to_manual` 收尾成 `needs_manual`
+    （`not_found`；勾了聲明而放不進配額的是 `over_quota`，交易之後放掉），不再每小時重排、佔著
+    寬限。這一步自己也出錯時留在 `identifying`，由 sweep 的 `identifying` 那一條補排。
 
     日誌只有項目 ID、結果、原因代碼與相似度的區間，不帶 DOI、標題、檔名、論文 ID，也不分「本來就在
     資料庫」與「剛寫入」（不透露有沒有人先匯入過）；`upsert_by_external_id` 發現識別碼衝突時那兩行
@@ -910,6 +925,8 @@ def match_upload(
         or item.status not in _MATCHABLE
         or item.page_count is None
     ):
+        if item is not None and batch is not None:
+            _release_again_if_settled(database, setup, item, batch)
         log.info("對論文：項目不在對論文的狀態，不做", upload_item_id=str(item_id))
         return MatchOutcome.SKIPPED
     if item.status is UploadStatus.LOOKUP_DEFERRED:
@@ -928,26 +945,103 @@ def match_upload(
         plan = _plan_match(database, setup, item)
         outcome = _apply_match(actor, database, setup, item, batch, plan)
     except Exception:
-        _defer_after_error(database, actor, item_id)
+        if final_attempt:
+            _leave_identifying_after_error(database, actor, setup, item, batch)
         raise
     log.info("對論文", upload_item_id=str(item_id), outcome=outcome.value)
     return outcome
 
 
-def _defer_after_error(database: Database, actor: SystemViewer, item_id: uuid.UUID) -> None:
-    """出錯時把項目移出 `identifying`（改成 `lookup_deferred`，sweep 一小時後再查）。這一步自己出錯
-    只記警告（項目留在 `identifying`，由 sweep 的那一條補排）。"""
+def _release_again_if_settled(
+    database: Database, setup: MatchSetup, item: UploadItem, batch: UploadBatch
+) -> None:
+    """重跑遇到已經是 `over_quota`／`duplicate`、勾了聲明而保存過的項目：交易完成之後放掉保存的那一
+    份這一步可能沒做完（當掉、物件儲存出錯），再放一次。`release_stored_pdf` 先看「還有人要」（還有
+    `pdf_file` 指著就不刪）；物件已經不在，刪除也不算錯，所以重跑幾次都一樣。物件儲存再出錯就原樣
+    往上丟（工作層重試）。"""
+    if (
+        batch.declared
+        and item.stored_at is not None
+        and item.status in (UploadStatus.OVER_QUOTA, UploadStatus.DUPLICATE)
+    ):
+        release_stored_pdf(
+            database,
+            setup.object_store,
+            prefix=setup.prefix,
+            owner_id=item.owner_id,
+            object_id=item.id,
+        )
+
+
+def _leave_identifying_after_error(
+    database: Database,
+    actor: SystemViewer,
+    setup: MatchSetup,
+    item: UploadItem,
+    batch: UploadBatch,
+) -> None:
+    """最後一次重試也出錯時把項目移出 `identifying`（見 `match_upload` 最後一段）：還沒滿放棄外部的
+    時間 → `lookup_deferred`；滿了 → `needs_manual`（`not_found`）或 `over_quota`（交易之後放掉）。
+    都只走既有轉換表的邊（`identifying` → `lookup_deferred`／`needs_manual`／`over_quota`）。這一步
+    自己出錯只記警告（項目留在 `identifying`，由 sweep 的那一條補排）。"""
+    give_up = timedelta(hours=setup.config.lookup_give_up_hours)
+    gave_up = setup.clock() - item.created_at >= give_up
+    target: UploadStatus | None = None
     error_type: str | None = None
     try:
         with database.transaction() as connection:
-            _change_if_still(
-                connection, actor, item_id, {UploadStatus.IDENTIFYING}, UploadStatus.LOOKUP_DEFERRED
-            )
+            if not gave_up:
+                _change_if_still(
+                    connection,
+                    actor,
+                    item.id,
+                    {UploadStatus.IDENTIFYING},
+                    UploadStatus.LOOKUP_DEFERRED,
+                )
+            else:
+                Database.transaction_lock(connection, upload_owner_lock_key(item.owner_id))
+                state = find_upload_item_state(actor, connection, item.id, lock=True)
+                if (
+                    state is not None
+                    and state.released_at is None
+                    and state.status is UploadStatus.IDENTIFYING
+                ):
+                    target = _to_manual(
+                        connection, actor, state, item, ManualReason.NOT_FOUND, setup.config
+                    )
     except Exception as exc:
         error_type = type(exc).__name__
     if error_type is not None:
         log.warning(
-            "對論文：出錯之後沒能改成稍後再查", upload_item_id=str(item_id), error_type=error_type
+            "對論文：出錯之後沒能移出處理中", upload_item_id=str(item.id), error_type=error_type
+        )
+        return
+    if target is not None:
+        log.info(
+            "對論文：放棄外部之後還是出錯，改成手動處理",
+            upload_item_id=str(item.id),
+            outcome=target.value,
+        )
+        if batch.declared and target is UploadStatus.OVER_QUOTA:
+            _release_quietly(database, setup, item)
+
+
+def _release_quietly(database: Database, setup: MatchSetup, item: UploadItem) -> None:
+    # 出錯的收尾裡放掉保存的那一份：再出錯只記警告（原本的例外照樣往上丟；重跑時由
+    # `_release_again_if_settled` 補放）。
+    try:
+        release_stored_pdf(
+            database,
+            setup.object_store,
+            prefix=setup.prefix,
+            owner_id=item.owner_id,
+            object_id=item.id,
+        )
+    except Exception as exc:
+        log.warning(
+            "對論文：出錯的收尾沒能放掉保存的 PDF",
+            upload_item_id=str(item.id),
+            error_type=type(exc).__name__,
         )
 
 
@@ -1031,67 +1125,7 @@ def _apply_match(
                 assert plan.reason is not None
                 target = _to_manual(connection, actor, state, item, plan.reason, setup.config)
             case _PlanKind.KNOWN | _PlanKind.WRITE:
-                paper_id = plan.paper_id
-                if plan.kind is _PlanKind.WRITE:
-                    assert plan.paper is not None
-                    written = upsert_by_external_id(
-                        connection,
-                        plan.paper,
-                        origin=PaperOrigin.IMPORT,
-                        excluded_reason=None,
-                        scope=setup.scope,
-                        # repo 那兩行警告帶 DOI 與論文 ID（看得出有人私下匯入過）：這條路不記，
-                        # 改記下面那一行（只有上傳項目 ID 與原因代碼）。
-                        log_identifiers=False,
-                    )
-                    if written.outcome in (
-                        UpsertOutcome.IDENTIFIERS_SPLIT,
-                        UpsertOutcome.SAME_SCHEME_MISMATCH,
-                    ):
-                        log.warning(
-                            "對論文：識別碼對不上既有的論文，改成手動處理",
-                            upload_item_id=str(item.id),
-                            reason=ManualReason.IDENTIFIER_CONFLICT.value,
-                        )
-                        paper_id = None
-                    else:
-                        paper_id = written.paper_id
-                if paper_id is None:
-                    target = _to_manual(
-                        connection,
-                        actor,
-                        state,
-                        item,
-                        ManualReason.IDENTIFIER_CONFLICT,
-                        setup.config,
-                    )
-                else:
-                    exists, excluded = find_paper_excluded_reason(
-                        actor, connection, paper_id, lock=True
-                    )
-                    if not exists or excluded is not None:
-                        target = _to_manual(
-                            connection,
-                            actor,
-                            state,
-                            item,
-                            ManualReason.NON_RESEARCH if exists else ManualReason.NOT_FOUND,
-                            setup.config,
-                        )
-                    else:
-                        target = settle_upload_match(
-                            actor,
-                            connection,
-                            state=state,
-                            item=item,
-                            batch=batch,
-                            paper_id=paper_id,
-                            config=setup.config,
-                        )
-                        if plan.by_doi and item.title is not None:
-                            band = title_similarity_band(
-                                find_paper_title_similarity(actor, connection, paper_id, item.title)
-                            )
+                target, band = _match_paper(actor, connection, setup, state, item, batch, plan)
     if band is not None:
         # DOI 對到之後 PDF 讀出的標題差很多（可能讀到參考文獻的 DOI）：照樣算對到，只記區間。
         log.info("對論文：DOI 對到，標題相似度", upload_item_id=str(item.id), band=band)
@@ -1105,6 +1139,98 @@ def _apply_match(
             object_id=item.id,
         )
     return MatchOutcome(target.value)
+
+
+def _match_paper(
+    actor: SystemViewer,
+    connection: DbConnection,
+    setup: MatchSetup,
+    state: UploadItemState,
+    item: UploadItem,
+    batch: UploadBatch,
+    plan: _Plan,
+) -> tuple[UploadStatus, str | None]:
+    """DOI 對到（`KNOWN`）或外部查到要寫入（`WRITE`）的那一篇：在 `_apply_match` 的交易裡寫結果，回
+    （改成的狀態、標題相似度的區間或 None）。"""
+    paper_id = plan.paper_id
+    if plan.kind is _PlanKind.WRITE:
+        assert plan.paper is not None
+        written = _write_found_paper(connection, actor, setup, state, item, plan.paper)
+        if written is None:
+            # 這次新建的論文放不進配額：保存點已經退回、論文表沒有多一篇。
+            return _change_locked(connection, state, UploadStatus.OVER_QUOTA), None
+        if written.outcome in (UpsertOutcome.IDENTIFIERS_SPLIT, UpsertOutcome.SAME_SCHEME_MISMATCH):
+            log.warning(
+                "對論文：識別碼對不上既有的論文，改成手動處理",
+                upload_item_id=str(item.id),
+                reason=ManualReason.IDENTIFIER_CONFLICT.value,
+            )
+            paper_id = None
+        else:
+            paper_id = written.paper_id
+    if paper_id is None:
+        reason = ManualReason.IDENTIFIER_CONFLICT
+        return _to_manual(connection, actor, state, item, reason, setup.config), None
+    exists, excluded = find_paper_excluded_reason(actor, connection, paper_id, lock=True)
+    if not exists or excluded is not None:
+        reason = ManualReason.NON_RESEARCH if exists else ManualReason.NOT_FOUND
+        return _to_manual(connection, actor, state, item, reason, setup.config), None
+    target = settle_upload_match(
+        actor,
+        connection,
+        state=state,
+        item=item,
+        batch=batch,
+        paper_id=paper_id,
+        config=setup.config,
+    )
+    if not plan.by_doi or item.title is None or target is UploadStatus.OVER_QUOTA:
+        return target, None
+    score = find_paper_title_similarity(actor, connection, paper_id, item.title)
+    return target, title_similarity_band(score)
+
+
+class UploadPaperUnusableError(Exception):
+    """`settle_upload_match` 要放上去的論文不在、或是被排除的非研究文章（呼叫端應該先擋下；這是第二
+    道）。訊息不帶論文 ID。"""
+
+
+class _NewPaperOverQuotaError(Exception):
+    """這次新建的論文放不進配額：丟它讓保存點退回（`_write_found_paper` 自己接住）。"""
+
+
+def _write_found_paper(
+    connection: DbConnection,
+    actor: SystemViewer,
+    setup: MatchSetup,
+    state: UploadItemState,
+    item: UploadItem,
+    paper: ParsedPaper,
+) -> UpsertResult | None:
+    """外部查到的那一篇寫進去（`upsert_by_external_id`，`origin=import`），包在保存點裡：結果是
+    **新建**的、而這一份勾了聲明又放不進配額（`_counted_now`，和 `settle_upload_match` 接著要做的是
+    同一個檢查；新建的論文不可能已經有這位成員的 `pdf_file`，所以一定走到那一步）時，退回保存點、
+    回 None——不留一篇沒有人的文獻庫指著的私人論文（`radar backup --shared-only` 會因它被拒絕）。
+    更新既有論文、`duplicate`／`replace_confirm` 照舊（不在這裡判斷）。"""
+    try:
+        with Database.savepoint(connection):
+            written = upsert_by_external_id(
+                connection,
+                paper,
+                origin=PaperOrigin.IMPORT,
+                excluded_reason=None,
+                scope=setup.scope,
+                # repo 那兩行警告帶 DOI 與論文 ID（看得出有人私下匯入過）：這條路不記，改由
+                # `_apply_match` 記一行只有上傳項目 ID 與原因代碼的。
+                log_identifiers=False,
+            )
+            if written.outcome is UpsertOutcome.CREATED and not _counted_now(
+                connection, actor, state, item, setup.config
+            ):
+                raise _NewPaperOverQuotaError
+    except _NewPaperOverQuotaError:
+        return None
+    return written
 
 
 def _change_locked(
@@ -1144,8 +1270,23 @@ def _to_manual(
     論文（被排除的那一篇也不記：可能是上傳者看不到的）。"""
     if not _counted_now(connection, actor, state, item, config):
         return _change_locked(connection, state, UploadStatus.OVER_QUOTA)
-    update_upload_item_outcome(connection, item.id, paper_id=None, manual_reason=reason)
+    _record_outcome(connection, item.id, paper_id=None, manual_reason=reason)
     return _change_locked(connection, state, UploadStatus.NEEDS_MANUAL)
+
+
+def _record_outcome(
+    connection: DbConnection,
+    item_id: uuid.UUID,
+    *,
+    paper_id: uuid.UUID | None,
+    manual_reason: ManualReason | None,
+) -> None:
+    """記下對到的論文與原因；改不到那一列（已經放掉）就丟 `UploadItemChangedError`（和改狀態一樣，
+    交易由呼叫端退回）。"""
+    if not update_upload_item_outcome(
+        connection, item_id, paper_id=paper_id, manual_reason=manual_reason
+    ):
+        raise UploadItemChangedError
 
 
 def settle_upload_match(
@@ -1162,7 +1303,13 @@ def settle_upload_match(
     PDF」第 9 點、Story 6.4 驗收條件；6.5 的「是這一篇」「存檔」也用這一個）。回改成的狀態。
 
     呼叫端要先在**同一個交易**裡依序拿：上傳者的配額鎖（`upload_owner_lock_key`）→ 鎖住這一列重讀
-    （`state`）；論文已經確認存在、沒有被排除（鎖住或剛寫入）。這裡不 commit。
+    （`state`）；論文已經確認存在、沒有被排除（鎖住或剛寫入）。這裡再鎖一次論文
+    （`find_paper_excluded_reason`，`FOR NO KEY UPDATE`）確認一次（第二道），不在或被排除就丟
+    `UploadPaperUnusableError`、什麼都不寫。這裡不 commit。
+
+    **`paper_id` 來自成員的請求時**（6.5 的「是這一篇」「放在這一篇」），呼叫端要先用上傳者的
+    `MemberViewer` 確認看得到這篇（例如重算候選、比對是同一篇）：這裡加入文獻庫用的是不看可見條件的
+    `create_upload_library_item`，不先確認的話，送一個別人私人論文的 ID 就能把它加進自己的文獻庫。
 
     - 勾了聲明（狀態函式另外擋「還沒保存好的」）：這位上傳者對這篇沒有還沒刪的 `pdf_file` → 還沒算配
       額的先準確檢查一次（超過 → `over_quota`，交易之後由呼叫端放掉），通過才建 `pdf_file`（接手同一
@@ -1177,7 +1324,11 @@ def settle_upload_match(
     Raises:
         InvalidUploadTransitionError: 這一步不允許（交易由呼叫端退回）。
         UploadItemChangedError: 鎖住之後 UPDATE 沒改到那一列。
+        UploadPaperUnusableError: 論文不在或是被排除的非研究文章（交易由呼叫端退回）。
     """
+    exists, excluded = find_paper_excluded_reason(SystemViewer(), connection, paper_id, lock=True)
+    if not exists or excluded is not None:
+        raise UploadPaperUnusableError
     target = UploadStatus.MATCHED
     if batch.declared:
         existing = find_live_pdf_file(
@@ -1191,7 +1342,7 @@ def settle_upload_match(
             target = UploadStatus.DUPLICATE
         else:
             target = UploadStatus.REPLACE_CONFIRM
-    update_upload_item_outcome(connection, item.id, paper_id=paper_id, manual_reason=None)
+    _record_outcome(connection, item.id, paper_id=paper_id, manual_reason=None)
     _change_locked(connection, state, target)
     if target is UploadStatus.REPLACE_CONFIRM:
         return target
