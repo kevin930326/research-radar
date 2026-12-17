@@ -806,9 +806,13 @@ test("the first-time note: closed once, it stays closed; the browser keeps one m
   expect(await page.evaluate(() => Object.entries(window.localStorage))).toEqual([["research-radar:qa-note-closed", "1"]]);
   const session = await page.evaluate(() => JSON.stringify(Object.entries(window.sessionStorage)));
   expect(session).not.toContain(answers.answer.question);
-  expect(new URL(page.url()).search).toBe("");
+  // 網址只多這一筆紀錄的編號，沒有問題的字；重新整理還是同一題。
+  await expect(page).toHaveURL(`${member.baseURL}/qa?entry=5f1e0000-0000-4000-8000-000000000006`);
+  expect(decodeURIComponent(page.url())).not.toContain(answers.answer.question);
   await page.reload();
-  await expect(page.locator("[data-qa-examples]")).toBeVisible();
+  await expect(page.locator("[data-qa-question]")).toHaveText(answers.answer.question);
+  await expect(run(page)).toHaveAttribute("data-qa-route", "answer");
+  await expect(page.locator("[data-qa-examples]")).toHaveCount(0);
   await expect(note).toHaveCount(0);
 });
 

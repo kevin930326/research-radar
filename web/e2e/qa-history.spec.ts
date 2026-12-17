@@ -994,7 +994,7 @@ test.describe("phone: two tabs", () => {
     await expect(input(page)).toBeHidden();
     await expect(page.locator("[data-qa-examples]")).toBeHidden();
     await openButton(page, 1).click();
-    await expect(page).toHaveURL(`${member.baseURL}/qa`);
+    await expect(page).toHaveURL(`${member.baseURL}/qa?entry=${few[1]!.id}`);
     await expect(tab(page, "ask")).toHaveAttribute("aria-pressed", "true");
     await expect(page.locator("[data-qa-answer]")).toBeVisible();
     await expect(question(page)).toBeFocused();
