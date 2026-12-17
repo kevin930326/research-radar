@@ -174,6 +174,7 @@
 #   2026-12-07 22:43 開工、23:51 收尾、2026-12-08 約 00:03（台北）兩個 PR 合併，約 1.3 小時。Kevin 2026-12-08 回報自己動手「大概 20 分鐘」，記成 0.3。
 # epic-5a 到 2026-12-16 換版的那十四筆：時數是 Kevin 2026-12-16 給的，前兩筆是幾輪合起來記的。
 #   elapsed_h 寫 null 表示那一輪沒有經過時間的紀錄。estimate_h 都沒有填；裡面的 Story 在 epics.md 有各自的估計，要算倍率時另外加總。
+# qa-url-cube-1216 那一筆：時數是 Kevin 2026-12-17 給的（約 5 小時、自己約 15 分鐘）。
 # 重估的倍率只用 kevin_h_low、kevin_h_high（見上面「怎麼重估」第 1 點），elapsed_h 只留著對照。
 # 這個區塊要留在 generated 上面，重跑 skill 才不會洗掉註解（2026-11-14 測過）。
 actual_hours:
@@ -226,9 +227,10 @@ actual_hours:
   - {round: "epic-5f", stories: "5.4、5.5，加上每週自動送 AI 的小修（PR 244～246；246 不是 Story）", estimate_h: null, elapsed_h: 8.5, kevin_h_low: 0.33, kevin_h_high: 0.33, rough: true}
   - {round: "9.7：2026-12-14 換版", stories: "9.7（不開 PR，主機 4d2b3661）", estimate_h: null, elapsed_h: 0.5, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
   - {round: "5.7、9.7：2026-12-16 換版與量測", stories: "5.7、9.7（不開 PR，主機 86523693）", estimate_h: null, elapsed_h: 0.5, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
+  - {round: "qa-url-cube-1216", stories: "計數方塊加快、Epic 5／9 收尾文件（PR 247、248，不是 Story；問答網址那一個停下、留到 epic-6c-1217）", estimate_h: null, elapsed_h: 5, kevin_h_low: 0.25, kevin_h_high: 0.25, rough: true}
 
 generated: 11-14-2026 03:46
-last_updated: 12-17-2026 00:41
+last_updated: 12-17-2026 18:50
 project: research-radar
 project_key: NOKEY
 tracking_system: file-system
@@ -304,7 +306,7 @@ development_status:
   5-5-我的問答紀錄與問答的入口: done  # PR 245 已合併（epic-5f PR 2）；我的問答紀錄、刪除、四個入口
   5-6-問答的安全測試與冒煙題: done  # PR 222 已合併；2026-12-09 分支 feat/qa-safety-and-smoke（疊在 5-3 上）；注入金絲雀與淨化測試、radar eval qa-smoke（ADR-0077）；12-09 Kevin 決定疑似規則只當粗篩、報告另列「要人工看」的題號；12-10 不管怎麼結束（含 Ctrl+C、關閉連線出錯）都印已跑完的題目（Codex R5-H1／H2／L1），R5-M1、R5-M2 列為已知限制；12-10 Kevin 決定甲：Codex 第七次複查的 R7 六條（Ctrl+C 落在兩個指令之間的窗口）寫成已知限制、不修（ADR-0077）
   5-7-部署到試用主機並跑冒煙測試: done  # 2026-12-16 主機（版本 86523693）冒煙全過——一般題逐字出現與出處、研究問題被擋與「整理這個方向已有的研究」、計數題連到趨勢頁不扣題數、第一個字約 3 秒、刪紀錄；這次問答花的錢待補
-  epic-5-retrospective: optional
+  epic-5-retrospective: optional  # Kevin 決定不做回顧（Epic 9：2026-12-16；Epic 5：2026-12-17）
 
   epic-6: in-progress
   6-1-上傳的資料表與狀態函式: done  # PR 220 已合併；三張表、狀態函式、放掉 PDF 的唯一入口（ADR-0075）
@@ -348,7 +350,7 @@ development_status:
   9-5-主題交叉: done  # PR 236 已合併（epic-9d PR 2，分支 feat/trend-pairs）；主題交集兩項修正（展開各期刊的欄寬與捲動、讀者選的組合留在網址；epic-9d 決定 8、9）在 epic-9e PR 1
   9-6-示範站預覽的趨勢與接上入口: done  # 示範站趨勢頁與入口 PR 238、成員版首頁第二步的小趨勢圖 PR 239 都已合併；成員版導覽列的「趨勢」9.3 已做；問答的計數題導流搬到 5.4（Kevin 2026-12-12 決定）
   9-7-部署到試用主機並跑冒煙測試: done  # 2026-12-14 換版 4d2b3661、2026-12-16 換版 86523693，冒煙通過；計數方塊端點 20 次 p95 5,738 ms（超過 1 秒，另案 ADR-0081 處理）；api 173.6MiB／350MiB、worker 96.7MiB／400MiB
-  epic-9-retrospective: optional
+  epic-9-retrospective: optional  # Kevin 決定不做回顧（Epic 9：2026-12-16；Epic 5：2026-12-17）
 
   epic-10: backlog
   10-1-合併事件與重算: backlog

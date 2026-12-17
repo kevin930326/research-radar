@@ -164,7 +164,9 @@ jobs:
   web:
     name: web (chromium)
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    # 2026-12-17 40 -> 60（Kevin 決定）：#248 的 webkit 兩次在安裝系統套件時變慢（17.5、23.5 分鐘）撞到 40 分鐘上限；
+    # 近 15 次最長 34.5 分鐘。chromium 這個工作也裝系統套件，一起調。
+    timeout-minutes: 60
     env:
       E2E_BROWSER: chromium
     defaults:
@@ -252,7 +254,8 @@ jobs:
   web-engines:
     name: web (${{ matrix.browser }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    # 2026-12-17 40 -> 60（Kevin 決定）：原因同上面 web 的註解（#248 的 webkit 兩次在安裝系統套件時撞到 40 分鐘上限）。
+    timeout-minutes: 60
     strategy:
       # 一種引擎失敗時，另一種仍跑完，才知道是不是兩種都壞。
       fail-fast: false
