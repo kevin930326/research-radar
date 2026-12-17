@@ -146,11 +146,14 @@ def _ready(db: TestDatabase, item: uuid.UUID) -> None:
     )
 
 
-def _release_as_matched(db: TestDatabase, item: uuid.UUID) -> None:
+def _release_as_matched(db: TestDatabase, item: uuid.UUID, paper: uuid.UUID | None = None) -> None:
+    # 遷移 0032 起 matched 一定要有對到的論文（`ck_upload_item_paper_when_matched`）：同一句補上
+    # `paper_id`（沒給就保留原本的值）。
     _app(
         db,
         "UPDATE upload_item SET status = 'matched', prior_status = 'identifying',"
-        " released_at = now() WHERE id = %s",
+        " released_at = now(), paper_id = COALESCE(%s, paper_id) WHERE id = %s",
+        paper,
         item,
     )
 
@@ -161,7 +164,7 @@ def _handed_over(
     """照交接的順序：項目已保存、還沒放掉時建 `pdf_file`，再把項目放掉成 `matched`。"""
     _ready(db, item)
     pdf = _pdf(db, owner, paper, item, **changes)
-    _release_as_matched(db, item)
+    _release_as_matched(db, item, paper)
     return pdf
 
 
@@ -517,13 +520,17 @@ def _released(db: TestDatabase, owner: uuid.UUID, terminal: str) -> uuid.UUID:
         "UPDATE upload_item SET status = 'identifying', prior_status = 'received' WHERE id = %s",
         item,
     )
+    # 遷移 0032 起 matched、duplicate 一定要有對到的論文：同一句補上 `paper_id`。
+    paper = _paper(db) if terminal in ("matched", "duplicate") else None
     if terminal == "matched":
-        _pdf(db, owner, _paper(db), item)
+        assert paper is not None
+        _pdf(db, owner, paper, item)
     _app(
         db,
-        "UPDATE upload_item SET status = %s, prior_status = 'identifying', released_at = now()"
-        " WHERE id = %s",
+        "UPDATE upload_item SET status = %s, prior_status = 'identifying', released_at = now(),"
+        " paper_id = %s WHERE id = %s",
         terminal,
+        paper,
         item,
     )
     return item
@@ -640,7 +647,7 @@ def test_declared_item_cannot_become_matched_without_a_live_pdf_file(
         "UPDATE upload_item SET status = 'identifying', prior_status = 'received' WHERE id = %s",
         undeclared,
     )
-    _release_as_matched(db, undeclared)
+    _release_as_matched(db, undeclared, _paper(db))
 
 
 def test_handover_in_one_transaction_is_accepted(db: TestDatabase, owner: uuid.UUID) -> None:
@@ -656,8 +663,8 @@ def test_handover_in_one_transaction_is_accepted(db: TestDatabase, owner: uuid.U
         )
         connection.execute(
             "UPDATE upload_item SET status = 'matched', prior_status = 'identifying',"
-            " released_at = now() WHERE id = %s",
-            (item,),
+            " released_at = now(), paper_id = %s WHERE id = %s",
+            (paper, item),
         )
         connection.commit()
 
