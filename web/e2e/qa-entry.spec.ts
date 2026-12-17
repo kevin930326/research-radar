@@ -153,7 +153,6 @@ for (const slow of [false, true]) {
     letGo();
     await expect(page).toHaveURL(qaUrl(NEW_ID));
     await expect(rows(page)).toHaveCount(6);
-    await expect.poll(() => meReads(state)).toBeGreaterThan(before);
     const unchanged = async () => {
       await painted(page);
       const after = await page.evaluate(() => {
@@ -174,12 +173,12 @@ for (const slow of [false, true]) {
       // 換頁超過 0.3 秒才會出現載入中的畫面：把時間撥過去再看。
       await page.clock.fastForward(5_000);
       await unchanged();
-      const checked = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/me");
       letMeGo();
-      await (await checked).finished();
     }
     await expect(current(page)).toHaveText(answers.answer.question);
     await unchanged();
+    // 只換網址參數：不再問「我是誰」（Kevin 2026-12-17 選 B；之前寫上網址會再問一次）。
+    expect(meReads(state)).toBe(before);
     // 回答本來就在頁面裡，沒有為了寫網址換成別的畫面。
     await expectNothingLeaks(page, answers.answer.question, NEW_ID);
     await expectNothingLeaks(page, (await page.locator("[data-qa-answer]").innerText()).slice(0, 12), NEW_ID);
@@ -988,6 +987,153 @@ test("a question answered in the background while a record is on the screen: the
   await expect(question(page)).toHaveText(few[3]!.question);
   await expect(openButton(page, few[3]!.id)).toHaveAttribute("aria-current", "true");
   expect(await stream.aborted()).toBe(0);
+});
+
+// --- 16 只換網址參數時不再問「我是誰」（Kevin 2026-12-17 選 B） -------------------------------------------
+// 四個條件都成立才沿用（routes/qa-member.ts）：這次換頁之前在問答頁、目的地也是問答頁、網址有變、快取裡的成員和畫面上的是同一位。
+// 其他情況照問：數 `/api/v1/me` 的請求次數。
+
+/** 問答頁送出一題時，後端說換了人（409 member_changed）一次；之後照常。登入的人沒變：用來走「換人後重新確認」那一段。 */
+const refuseOnceAsSwitched = (page: Page) =>
+  page.route(
+    "**/api/v1/qa",
+    (route) => route.fulfill({ status: 409, contentType: "application/problem+json", body: JSON.stringify({ type: "about:blank", title: "Conflict", status: 409, code: "member_changed" }) }),
+    { times: 1 },
+  );
+
+/** 切回視窗時讀「我的狀態」，後端說換了人一次；之後照常。 */
+const statusSwitchedOnce = (page: Page) =>
+  page.route(
+    "**/api/v1/me/status",
+    (route) => route.fulfill({ status: 409, contentType: "application/problem+json", body: JSON.stringify({ type: "about:blank", title: "Conflict", status: 409, code: "member_changed" }) }),
+    { times: 1 },
+  );
+
+const navLink = (page: Page) => page.locator("header").getByRole("link", { name: text("nav:nav.links.qa"), exact: true });
+
+test("only the address changes on the questions page: who is signed in is not asked again", async ({ page, apiMock: state }) => {
+  await open(page);
+  await expect(rows(page)).toHaveCount(5);
+  const before = meReads(state);
+  await openButton(page, few[1]!.id).click();
+  await expect(page).toHaveURL(qaUrl(few[1]!.id));
+  await expect(question(page)).toHaveText(few[1]!.question);
+  await openButton(page, few[3]!.id).click();
+  await expect(page).toHaveURL(qaUrl(few[3]!.id));
+  await expect(question(page)).toHaveText(few[3]!.question);
+  // 從紀錄送出新的一題：編號拿掉、答完寫上新的。
+  await ask(page, answers.answer.question);
+  await expect(page).toHaveURL(qaUrl(NEW_ID));
+  await expect(current(page)).toHaveText(answers.answer.question);
+  // 手機的分頁也只是改網址。
+  await page.setViewportSize(PHONE);
+  await tab(page, "history").click();
+  await expect(page).toHaveURL(`${member.baseURL}/qa?entry=${NEW_ID}&tab=history`);
+  await tab(page, "ask").click();
+  await expect(page).toHaveURL(qaUrl(NEW_ID));
+  await painted(page);
+  expect(meReads(state)).toBe(before);
+});
+
+test("who is signed in fails right when a new question is sent from a record: the question goes on and its words stay", async ({ page, apiMock: state }) => {
+  await open(page);
+  await openButton(page, few[1]!.id).click();
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+  await expect(page).toHaveURL(qaUrl(few[1]!.id));
+  const before = meReads(state);
+  state.meFails = true;
+  await ask(page, answers.answer.question);
+  await expect(run(page)).toHaveAttribute("data-qa-run", "done");
+  await expect(question(page)).toHaveText(answers.answer.question);
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+  await expect(page).toHaveURL(qaUrl(NEW_ID));
+  await expect(page.locator("h1")).toHaveText(text("qa:qa.page.title"));
+  await expect(page.getByText(text("common:states.loadFailed.message"))).toHaveCount(0);
+  expect(asked(state)).toBe(1);
+  expect(meReads(state)).toBe(before);
+});
+
+test("asked: a switch is confirmed for the same member (router.invalidate, the same address)", async ({ page, apiMock: state }) => {
+  await open(page);
+  await expect(rows(page)).toHaveCount(5);
+  const before = meReads(state);
+  await refuseOnceAsSwitched(page);
+  await ask(page, answers.answer.question);
+  // 換人的確認問一次，重跑路由（網址沒變）再問一次。
+  await expect.poll(() => meReads(state)).toBe(before + 2);
+  await expectBlank(page);
+  await expect(rows(page)).toHaveCount(5);
+});
+
+test("asked: arriving at the questions page with a record (the first page loaded)", async ({ page, apiMock: state }) => {
+  await open(page, `/qa?entry=${few[1]!.id}`);
+  await expect(question(page)).toHaveText(few[1]!.question);
+  await expect.poll(() => meReads(state)).toBe(1);
+});
+
+test("asked: coming to the questions page from another page", async ({ page, apiMock: state }) => {
+  await page.setViewportSize(DESKTOP);
+  await page.goto(`${member.baseURL}/search`);
+  await expect(navLink(page)).toBeVisible();
+  const before = meReads(state);
+  await navLink(page).click();
+  await expect(rows(page)).toHaveCount(5);
+  await expect.poll(() => meReads(state)).toBe(before + 1);
+});
+
+test("asked: leaving the questions page for a paper", async ({ page, apiMock: state }) => {
+  await open(page);
+  await openButton(page, few[1]!.id).click();
+  await expect(page.locator("[data-qa-source]").first()).toBeVisible();
+  const before = meReads(state);
+  await page.locator("[data-qa-source]").first().getByRole("link").first().click();
+  await expect(page.locator("h1")).not.toHaveText(text("qa:qa.page.title"));
+  await expect.poll(() => meReads(state)).toBe(before + 1);
+});
+
+test("asked: reloading a record", async ({ page, apiMock: state }) => {
+  await open(page);
+  await openButton(page, few[1]!.id).click();
+  await expect(page).toHaveURL(qaUrl(few[1]!.id));
+  const before = meReads(state);
+  await page.reload();
+  await expect(question(page)).toHaveText(few[1]!.question);
+  await expect.poll(() => meReads(state)).toBe(before + 1);
+});
+
+test("asked: the cache was cleared because the check failed; the record leaves the address and the page comes back", async ({ page }) => {
+  await open(page);
+  await openButton(page, few[1]!.id).click();
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+  await expect(page).toHaveURL(qaUrl(few[1]!.id));
+  const sent: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/v1/me") sent.push(request.url());
+  });
+  // 換人的確認時「我是誰」問不到一次：快取清掉，同一位不換。之後的每一次換頁都要再問。
+  await page.route("**/api/v1/me", (route) => route.fulfill({ status: 500, contentType: "application/problem+json", body: JSON.stringify({ type: "about:blank", title: "Internal Server Error", status: 500, code: "internal_error" }) }), { times: 1 });
+  await statusSwitchedOnce(page);
+  await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+  await expect(page).toHaveURL(BLANK);
+  await expect(rows(page)).toHaveCount(5);
+  await expectBlank(page);
+  await expect.poll(() => sent.length).toBeGreaterThanOrEqual(2);
+});
+
+test("asked: the cache already has someone else; their page and a clean address", async ({ page, apiMock: state }) => {
+  state.qa.records[OTHER.member_id] = [{ ...qaRecords("many")[7]! }];
+  await open(page);
+  await openButton(page, few[1]!.id).click();
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+  const before = meReads(state);
+  state.member = OTHER;
+  await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+  await expect(rows(page)).toHaveCount(1);
+  await expectBlank(page);
+  // 換人的確認問一次；快取已經是另一位，拿掉編號與重跑路由都要再問。
+  await expect.poll(() => meReads(state)).toBeGreaterThanOrEqual(before + 2);
+  await page.getByRole("button", { name: text("nav:nav.account.trigger"), exact: true }).click();
+  await expect(page.getByRole("menu")).toContainText(OTHER.display_name);
 });
 
 // --- 15 可點大小與 axe ----------------------------------------------------------------------------------

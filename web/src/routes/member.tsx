@@ -26,11 +26,12 @@ import { TrendPage } from "../pages/TrendPage";
 import { isPaperId } from "../pages/paper-format";
 import { validateSearchParams, type SearchParams } from "../pages/search-filters";
 import { validateTrendParams, type TrendSearch } from "../pages/trend-params";
-import type { ReadAs } from "../datasource/types";
+import type { Member, ReadAs } from "../datasource/types";
 import { classificationFixesQuery, useSendClassificationFix } from "./classification-fix";
 import { useSendSummaryReport } from "./summary-report";
 import { libraryShown, useFollowMemberChange, useLibraryChange } from "./library-change";
 import { useMemberChangeHints } from "./member-broadcast";
+import { isQaPath, memberToKeep } from "./qa-member";
 import { cubeQuery, displayNamesQuery, hasHeldRows, paperQuery, thisWeekQuery } from "./paper-queries";
 import { PAGE_FRAME_CLASS, PlainMain, rootRoute } from "./root";
 import {
@@ -47,7 +48,8 @@ import {
 
 // 成員版的路由表（Story 3.5）：
 // - /login：登入頁（開發與試用期間是假登入頁），不用登入。
-// - 其他成員版的頁面都在「要登入」的外框（app）底下：每次進頁面先問「我是誰」。
+// - 其他成員版的頁面都在「要登入」的外框（app）底下：每次進頁面先問「我是誰」。例外：在問答頁只換網址參數時沿用原本的成員
+//   （Kevin 2026-12-17 選 B，條件見 qa-member.ts）。
 //   沒登入（401）就到登入頁，網址帶 next（登入後回到原本那一頁）；本來在站內（快取裡有上一次的成員）
 //   才是「登入過期」，多帶 expired，登入頁顯示「登入過期，請重新登入」。直接打開網址時快取是空的，不顯示。
 //   「我是誰」問不到（網路、伺服器錯誤）是全站共用的「載入失敗」。
@@ -80,7 +82,16 @@ const loginRoute = createRoute({
  * 掛著的時候聽同一個瀏覽器其他分頁的「身分可能變了」（登出、登入成功；routes/member-broadcast.ts，09-H1）。
  */
 function AppLayout() {
-  const { member } = appRoute.useRouteContext();
+  const { member, queryClient } = appRoute.useRouteContext();
+  const router = useRouter();
+  // 掛著的時候讓 beforeLoad 看得到畫面用的成員與換頁之前的位置（問答頁只換網址參數時沿用成員，見 appRoute）。
+  useEffect(() => {
+    const shown = { member, router };
+    shownFrames.set(queryClient, shown);
+    return () => {
+      if (shownFrames.get(queryClient) === shown) shownFrames.delete(queryClient);
+    };
+  }, [queryClient, member, router]);
   useMemberChangeHints();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   return (
@@ -101,11 +112,30 @@ function AppLayout() {
   );
 }
 
+/**
+ * 已經畫出來的成員版外框（AppLayout 掛著的時候才有；第一次載入、重新整理、外框是「載入失敗」時沒有）：
+ * 它用的成員（appRoute 現在的 context）與路由（beforeLoad 從這裡看換頁之前已解析的位置）。路由只寫用到的欄位，免得路由表的型別繞回自己。
+ */
+type ShownFrame = { member: Member; router: { state: { resolvedLocation?: { pathname: string; href: string } } } };
+const shownFrames = new WeakMap<QueryClient, ShownFrame>();
+
 const appRoute = createRoute({
   getParentRoute: () => rootRoute,
   id: "app",
-  beforeLoad: async ({ context, location }) => {
+  beforeLoad: async ({ context, location, preload }) => {
     const { queryClient } = context;
+    // 問答頁只換網址參數（Kevin 2026-12-17 選 B）：四個條件都成立才不問「我是誰」、沿用快取裡的成員，條件與為什麼安全見
+    // qa-member.ts。看著一筆紀錄時送出新的一題（網址拿掉編號），「我是誰」剛好失敗也不會整頁換成「載入失敗」、中止那一題。
+    // router.invalidate（換人後重新確認，網址沒變）、第一次進來、從別頁過來、重新整理、快取清掉或已經是另一位，都照問。
+    const shown = shownFrames.get(queryClient);
+    const kept = memberToKeep({
+      preload,
+      from: shown?.router.state.resolvedLocation,
+      to: location,
+      cached: queryClient.getQueryData(meQuery.queryKey),
+      shown: shown?.member,
+    });
+    if (kept !== null) return { member: kept };
     // 換了人（另一個分頁換人登入）時 loadMember 先清掉上一位的查詢快取（審查 F1）。
     const { member, wasSignedIn } = await loadMember(queryClient);
     if (member === null) {
@@ -642,7 +672,7 @@ export function validateQaSearch(search: Record<string, unknown>): QaSearch {
 
 /** 網址這一刻的樣子。正要離開問答頁（位置在換頁一開始就換成目的地，頁面還在）是 null。路由比對網址不分大小寫。 */
 function qaAddress({ pathname, search, state }: { pathname: string; search: Record<string, unknown>; state: { __TSR_index: number } }): QaAddress | null {
-  if (!/^\/qa\/*$/i.test(pathname)) return null;
+  if (!isQaPath(pathname)) return null;
   return { step: state.__TSR_index, entry: validateQaSearch(search).entry ?? null };
 }
 
