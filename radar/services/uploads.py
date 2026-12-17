@@ -896,8 +896,9 @@ def match_upload(
     sweep 的 `identifying` 那一條），再原樣往上丟（工作層重試）。整個交易一起退回，所以重跑的結果
     一樣：不會多一篇論文、多一筆文獻庫、多一份 `pdf_file`。
 
-    日誌只有項目 ID、結果與相似度的區間，不帶 DOI、標題、檔名、論文 ID，也不分「本來就在資料庫」與
-    「剛寫入」（不透露有沒有人先匯入過）。
+    日誌只有項目 ID、結果、原因代碼與相似度的區間，不帶 DOI、標題、檔名、論文 ID，也不分「本來就在
+    資料庫」與「剛寫入」（不透露有沒有人先匯入過）；`upsert_by_external_id` 發現識別碼衝突時那兩行
+    帶 DOI 與論文 ID 的警告也關掉（`log_identifiers=False`）。
     """
     with database.transaction() as connection:
         item = find_upload_item(actor, connection, item_id)
@@ -1039,11 +1040,19 @@ def _apply_match(
                         origin=PaperOrigin.IMPORT,
                         excluded_reason=None,
                         scope=setup.scope,
+                        # repo 那兩行警告帶 DOI 與論文 ID（看得出有人私下匯入過）：這條路不記，
+                        # 改記下面那一行（只有上傳項目 ID 與原因代碼）。
+                        log_identifiers=False,
                     )
                     if written.outcome in (
                         UpsertOutcome.IDENTIFIERS_SPLIT,
                         UpsertOutcome.SAME_SCHEME_MISMATCH,
                     ):
+                        log.warning(
+                            "對論文：識別碼對不上既有的論文，改成手動處理",
+                            upload_item_id=str(item.id),
+                            reason=ManualReason.IDENTIFIER_CONFLICT.value,
+                        )
                         paper_id = None
                     else:
                         paper_id = written.paper_id

@@ -7,6 +7,8 @@
    `create_library_item`。
 2. 記對到的論文與手動處理原因的 `repo/uploads.update_upload_item_outcome` 只有
    `radar/services/uploads.py` 用。
+3. 關掉 `upsert_by_external_id` 識別碼警告的參數 `log_identifiers` 在 `radar/repo/papers.py` 以外
+   只有 `radar/services/uploads.py` 帶（上傳的對論文）；每週更新、`reparse` 等用預設值，日誌不變。
 
 每條都另外拿故意寫錯的原始碼證明抓得到。
 """
@@ -94,4 +96,45 @@ def test_the_check_catches_other_callers() -> None:
         "radar/services/library.py：add 用了 create_upload_library_item",
         "radar/services/uploads.py：match 用了 update_paper_shared_by_upload"
         "（只准 settle_upload_match）",
+    ]
+
+
+LOG_FLAG = "log_identifiers"
+LOG_FLAG_HOME = "radar/repo/papers.py"
+
+
+def log_flag_offenders(sources: Mapping[str, str]) -> list[str]:
+    """在 `LOG_FLAG_HOME` 與 `SERVICES` 以外、呼叫時帶 `log_identifiers=` 的檔案。"""
+    problems: list[str] = []
+    for relative, source in sorted(sources.items()):
+        if relative in (LOG_FLAG_HOME, SERVICES):
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Call) and any(k.arg == LOG_FLAG for k in node.keywords):
+                problems.append(f"{relative}：第 {node.lineno} 行帶了 {LOG_FLAG}")
+    return problems
+
+
+def test_only_the_upload_path_turns_off_the_identifier_warnings() -> None:
+    sources = _sources()
+    assert log_flag_offenders(sources) == []
+    # 規則真的看到了上傳那一處（不是名稱寫錯而掃不到）。
+    calls = [
+        node
+        for node in ast.walk(ast.parse(sources[SERVICES]))
+        if isinstance(node, ast.Call) and any(k.arg == LOG_FLAG for k in node.keywords)
+    ]
+    assert len(calls) == 1
+
+
+def test_the_log_flag_check_catches_other_callers() -> None:
+    elsewhere = {
+        "radar/services/weekly_update.py": (
+            "def apply(c, p):\n    upsert_by_external_id(c, p, log_identifiers=False)\n"
+        ),
+        SERVICES: "def match(c, p):\n    upsert_by_external_id(c, p, log_identifiers=False)\n",
+    }
+
+    assert log_flag_offenders(elsewhere) == [
+        "radar/services/weekly_update.py：第 2 行帶了 log_identifiers"
     ]

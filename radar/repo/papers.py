@@ -935,6 +935,7 @@ def upsert_by_external_id(
     origin: PaperOrigin,
     excluded_reason: str | None,
     scope: ScopeSettings,
+    log_identifiers: bool = True,
 ) -> UpsertResult:
     """依識別碼「有就更新、沒有才新增」一篇論文，在呼叫端開好的交易裡做，不 commit。
 
@@ -1007,6 +1008,11 @@ def upsert_by_external_id(
     交易隔離層級要是 READ COMMITTED（PostgreSQL 預設）：第 3 步「退回再重查」靠每個語句重新拿
     快照才讀得到並行交易剛 commit 的論文；改成 REPEATABLE READ／SERIALIZABLE 會失效。
 
+    `log_identifiers`（預設真）：第 5、6 點的警告日誌要不要寫。上傳的對論文（`match_upload`，
+    Story 6.4）傳假：那兩行帶 DOI 與論文 ID，會讓日誌看得出「這篇已經有人私下匯入」；那條路由呼叫端
+    自己記一行只帶上傳項目 ID 與原因代碼的警告。結果（`split`、`mismatch`）照舊回傳，寫入規則不變。
+    每週更新、`reparse` 等其他呼叫端用預設值，日誌和原本一樣。
+
     Raises:
         TypeError: `paper` 不是 `ParsedPaper`（不碰資料庫）。
         ValueError: `origin` 不是 `tracked`／`expansion`／`import`，或 `excluded_reason`
@@ -1075,7 +1081,7 @@ def upsert_by_external_id(
     if paper.source == "crossref":
         # Crossref 只新增、不更新：DOI 已經有主人就什麼都不寫（ADR-0082）。
         return UpsertResult(target, UpsertOutcome.STALE)
-    split = _split_result(owners)
+    split = _split_result(owners, log_identifiers=log_identifiers)
     if split is not None:
         return split
     result = _update_existing(
@@ -1087,16 +1093,20 @@ def upsert_by_external_id(
         paper,
         scope=scope,
         expansion=origin is PaperOrigin.EXPANSION,
+        log_identifiers=log_identifiers,
     )
     if result.outcome is UpsertOutcome.UPDATED:
         _write_abstract(connection, result.paper_id, paper)
     return result
 
 
-def _split_result(owners: Mapping[ExternalId, uuid.UUID]) -> UpsertResult | None:
+def _split_result(
+    owners: Mapping[ExternalId, uuid.UUID], *, log_identifiers: bool
+) -> UpsertResult | None:
     """DOI 與 OpenAlex ID 都有主人、而且是兩篇不同的論文時，記警告並回「識別碼分屬兩篇」。
 
-    日誌只帶兩篇論文的 id 與兩個識別碼（不帶標題、摘要等內容）。
+    日誌只帶兩篇論文的 id 與兩個識別碼（不帶標題、摘要等內容）；`log_identifiers` 為假時不記
+    （見 `upsert_by_external_id`）。
     """
     doi = next((i for i in owners if i.scheme is IdentifierScheme.DOI), None)
     openalex = next((i for i in owners if i.scheme is IdentifierScheme.OPENALEX), None)
@@ -1108,6 +1118,8 @@ def _split_result(owners: Mapping[ExternalId, uuid.UUID]) -> UpsertResult | None
         openalex_id=openalex,
         openalex_paper_id=owners[openalex],
     )
+    if not log_identifiers:
+        return UpsertResult(split.doi_paper_id, UpsertOutcome.IDENTIFIERS_SPLIT, split=split)
     log.warning(
         "DOI 與 OpenAlex ID 屬於兩篇不同的論文，這一筆略過不寫",
         doi=doi.value_norm,
@@ -1144,13 +1156,15 @@ def _same_scheme_mismatch(
     paper_id: uuid.UUID,
     ids: Sequence[ExternalId],
     stored_by_scheme: Mapping[IdentifierScheme, list[str]],
+    *,
+    log_identifiers: bool,
 ) -> UpsertResult | None:
     """這篇已經有和這筆資料同一種、正規化後不同值的識別碼時，記警告並回「同一種識別碼對不上」。
 
     `stored_by_scheme` 是鎖住論文之後讀的（`_stored_identifiers`）。依優先序看這筆資料的每個
     識別碼：這篇有同一種識別碼、但沒有一個等於帶來的值，就是對不上（找到這篇的那個識別碼一定屬於
     它，所以實際上只會是另一種）。這篇同一種有好幾個值時，日誌與結果帶排序後的第一個。日誌只帶
-    論文 id、識別碼的種類與兩個值。
+    論文 id、識別碼的種類與兩個值；`log_identifiers` 為假時不記（見 `upsert_by_external_id`）。
     """
     for external_id in ids:
         stored_values = stored_by_scheme.get(external_id.scheme, [])
@@ -1161,6 +1175,8 @@ def _same_scheme_mismatch(
             stored=ExternalId(external_id.scheme, stored_values[0]),
             incoming=external_id,
         )
+        if not log_identifiers:
+            return UpsertResult(paper_id, UpsertOutcome.SAME_SCHEME_MISMATCH, mismatch=mismatch)
         log.warning(
             "論文已經有同一種、不同值的識別碼，這一筆略過不寫",
             paper_id=str(paper_id),
@@ -1279,6 +1295,7 @@ def _update_existing(
     *,
     scope: ScopeSettings,
     expansion: bool,
+    log_identifiers: bool,
 ) -> UpsertResult:
     """先鎖住論文，看同一種識別碼對不對得上，再比抓取時間；對不上就不寫（`same_scheme_mismatch`），
     比較舊就不寫（`stale`，不掛識別碼），否則先掛上還沒有主人的識別碼、再更新論文。
@@ -1314,7 +1331,7 @@ def _update_existing(
     # 比新舊：比 P 舊先回 STALE；不比 P 舊，認領時查到主人是別篇，照舊回「分屬兩篇」（見
     # `upsert_by_external_id` 第 6 點）。
     stored_ids = _stored_identifiers(connection, paper_id)
-    mismatch = _same_scheme_mismatch(paper_id, ids, stored_ids)
+    mismatch = _same_scheme_mismatch(paper_id, ids, stored_ids, log_identifiers=log_identifiers)
     if mismatch is not None:
         return mismatch
     if stored is not None and fetched_at < stored:
@@ -1331,7 +1348,7 @@ def _update_existing(
             current[external_id] = paper_id
             continue
         current[external_id] = _owner_of(connection, external_id)
-        split = _split_result(current)
+        split = _split_result(current, log_identifiers=log_identifiers)
         if split is not None:
             return split
 

@@ -29,7 +29,7 @@ from radar.adapters.fake import FakeObjectStore
 from radar.config import load_domain_config
 from radar.domain.doi_lookup import DoiLookupOutcome, DoiLookupResult
 from radar.domain.jobs import MATCH_UPLOAD, JobSpec
-from radar.domain.papers import PaperOrigin, ParsedPaper
+from radar.domain.papers import PaperOrigin, ParsedPaper, UpsertOutcome
 from radar.domain.raw_records import RawSource
 from radar.domain.scope import ScopeSettings
 from radar.domain.uploads import MIB, PdfHead, UploadsConfig, UploadStatus
@@ -416,6 +416,78 @@ def test_identifiers_split_between_two_papers_need_manual(
     assert outcome is MatchOutcome.NEEDS_MANUAL
     assert _row(db, item)["reason"] == "identifier_conflict"
     assert _library(db, alice) == []
+
+
+def _conflict(database: Database, kind: str) -> tuple[str, ParsedPaper, list[str]]:
+    """做出一種識別碼衝突，回（上傳的 DOI、外部查到的那一筆、日誌裡不能出現的字）。兩種都是上傳者
+    看不到的論文（範圍外、成員匯入的樣子），所以會走到外部查詢與 `upsert_by_external_id`。
+
+    - `split`：DOI 屬於 A、OpenAlex ID 屬於 B（識別碼分屬兩篇）。
+    - `mismatch`：OpenAlex ID 屬於 P，P 已經有另一個 DOI（同一種識別碼對不上）。
+    """
+    if kind == "split":
+        first = _paper(database, _parsed("10.1/split-log", openalex_id=None, source="crossref"))
+        second = _paper(database, _parsed("10.1/split-other", openalex_id="W7001"))
+        found = _parsed("10.1/split-log", openalex_id="W7001")
+        return "10.1/split-log", found, ["10.1/split-log", "W7001", str(first), str(second)]
+    own = _paper(database, _parsed("10.1/mismatch-own", openalex_id="W7002"))
+    found = _parsed("10.1/mismatch-log", openalex_id="W7002")
+    return "10.1/mismatch-log", found, ["10.1/mismatch-log", "10.1/mismatch-own", "W7002", str(own)]
+
+
+@pytest.mark.parametrize("kind", ["split", "mismatch"])
+def test_an_identifier_conflict_on_the_upload_path_logs_only_the_item_and_reason(
+    db: TestDatabase, database: Database, alice: MemberViewer, kind: str
+) -> None:
+    """上傳這條路：`upsert_by_external_id` 帶 DOI 與論文 ID 的那行警告不記（看得出有人私下匯入
+    過），只記一行帶上傳項目 ID 與原因代碼的警告。"""
+    doi, found, secrets = _conflict(database, kind)
+    store = FakeObjectStore()
+    item = _item(database, store, alice, declared=False, doi=doi)
+
+    with capture_logs() as logs:
+        outcome = _match(database, _setup(store, FakeLookup({doi: _found(found)})), item)
+
+    assert outcome is MatchOutcome.NEEDS_MANUAL
+    assert _row(db, item)["reason"] == "identifier_conflict"
+    text = repr(logs)
+    for secret in secrets:
+        assert secret not in text
+    warnings = [entry for entry in logs if entry["log_level"] == "warning"]
+    assert warnings == [
+        {
+            "event": "對論文：識別碼對不上既有的論文，改成手動處理",
+            "log_level": "warning",
+            "upload_item_id": str(item),
+            "reason": "identifier_conflict",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("kind", "outcome", "keys"),
+    [
+        ("split", UpsertOutcome.IDENTIFIERS_SPLIT, {"doi", "doi_paper_id", "openalex_paper_id"}),
+        ("mismatch", UpsertOutcome.SAME_SCHEME_MISMATCH, {"paper_id", "stored", "incoming"}),
+    ],
+)
+def test_the_same_conflict_on_the_other_paths_still_logs_the_identifiers(
+    database: Database, kind: str, outcome: UpsertOutcome, keys: set[str]
+) -> None:
+    """每週更新、`reparse` 用 `upsert_by_external_id` 的預設值：同一筆衝突的警告照舊帶識別碼與論文
+    ID（和原本一樣；`test_weekly_apply.py` 的兩條也守著）。"""
+    _doi, found, secrets = _conflict(database, kind)
+
+    with capture_logs() as logs, database.transaction() as connection:
+        written = upsert_by_external_id(
+            connection, found, origin=PaperOrigin.TRACKED, excluded_reason=None, scope=SCOPE
+        )
+
+    assert written.outcome is outcome
+    [warning] = [entry for entry in logs if entry["log_level"] == "warning"]
+    assert keys <= set(warning)
+    assert any(secret in repr(warning) for secret in secrets)
+    assert "upload_item_id" not in warning
 
 
 # --- 外部暫時查不了 -----------------------------------------------------------------------------
