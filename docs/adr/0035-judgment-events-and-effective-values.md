@@ -107,3 +107,5 @@ Kevin 決定 3m-K1=A、3m-K4=A：遷移 0025 給 `judgment_event.member_id` 與 
 ## 名詞
 
 新名詞見 `docs/glossary.md`：人工判斷事件（`judgment_event`）、稽核事件（`audit_event`）、有效值、有效值 view（`effective_*`）、已核對、成員意見不同、回報與處理結果、AI 區塊、`AiBlockSettings`（現在的設定）、目前這組鍵、LATERAL、`"C"` 定序、jsonb、`INSERT … SELECT`。
+
+2026-12-17 註：有效分類 view（`effective_classification`）的寫法由 ADR-0081 取代（遷移 0030 改成整批算，每一列的值不變），其他決定不變。

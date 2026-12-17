@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link, Outlet, createRoute, lazyRouteComponent, redirect, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 
 import { BackButton, BackProvider } from "../components/BackButton";
@@ -20,7 +20,7 @@ import { LibraryPage } from "../pages/LibraryPage";
 import { LoginPage } from "../pages/LoginPage";
 import { NoticePage } from "../pages/NoticePage";
 import { PaperPage } from "../pages/PaperPage";
-import { QaPage } from "../pages/QaPage";
+import { QaPage, type QaAddress } from "../pages/QaPage";
 import { SearchPage } from "../pages/SearchPage";
 import { TrendPage } from "../pages/TrendPage";
 import { isPaperId } from "../pages/paper-format";
@@ -31,6 +31,7 @@ import { classificationFixesQuery, useSendClassificationFix } from "./classifica
 import { useSendSummaryReport } from "./summary-report";
 import { libraryShown, useFollowMemberChange, useLibraryChange } from "./library-change";
 import { useMemberChangeHints } from "./member-broadcast";
+import { isQaPath, memberToKeep, type ShownMember } from "./qa-member";
 import { cubeQuery, displayNamesQuery, hasHeldRows, paperQuery, thisWeekQuery } from "./paper-queries";
 import { PAGE_FRAME_CLASS, PlainMain, rootRoute } from "./root";
 import {
@@ -38,6 +39,7 @@ import {
   loadMember,
   meQuery,
   memberGeneration,
+  pendingMemberCheck,
   trackMemberCheck,
   useCachedMemberId,
   useMemberSwaps,
@@ -47,7 +49,8 @@ import {
 
 // 成員版的路由表（Story 3.5）：
 // - /login：登入頁（開發與試用期間是假登入頁），不用登入。
-// - 其他成員版的頁面都在「要登入」的外框（app）底下：每次進頁面先問「我是誰」。
+// - 其他成員版的頁面都在「要登入」的外框（app）底下：每次進頁面先問「我是誰」。例外：在問答頁只換網址參數時沿用原本的成員
+//   （Kevin 2026-12-17 選 B，條件見 qa-member.ts；換人確認、登出、清快取之後的下一次一定照問）。
 //   沒登入（401）就到登入頁，網址帶 next（登入後回到原本那一頁）；本來在站內（快取裡有上一次的成員）
 //   才是「登入過期」，多帶 expired，登入頁顯示「登入過期，請重新登入」。直接打開網址時快取是空的，不顯示。
 //   「我是誰」問不到（網路、伺服器錯誤）是全站共用的「載入失敗」。
@@ -62,7 +65,7 @@ import {
 //   時照登入過期處理。
 // - /trend：趨勢（Story 9.3、9.4）。看的狀態寫進網址（trend-params.ts）；計數方塊與顯示名稱在路由讀，頁面吃 props；
 //   任何一個 API 回 401 時照登入過期處理。示範站沒有這一頁（9.6 再接）。
-// - /qa：問答（Story 5.4）。問題與回答只在頁面裡、不進網址；任何一個 API（含送出的那一題）回 401 時照登入過期處理，
+// - /qa：問答（Story 5.4）。網址只記現在看的是哪一筆紀錄的編號（`entry`，2026-12-16），問題與回答的文字不進網址；任何一個 API（含送出的那一題）回 401 時照登入過期處理，
 //   409 時照「發現換人」處理。示範站沒有這一頁。
 // - 找不到的網址由最外層顯示（routes/root.tsx），不用登入。
 
@@ -80,7 +83,22 @@ const loginRoute = createRoute({
  * 掛著的時候聽同一個瀏覽器其他分頁的「身分可能變了」（登出、登入成功；routes/member-broadcast.ts，09-H1）。
  */
 function AppLayout() {
-  const { member } = appRoute.useRouteContext();
+  const { member, generation, queryClient } = appRoute.useRouteContext();
+  const router = useRouter();
+  // 掛著的時候讓 beforeLoad 看得到畫面用的成員、它是第幾代確認的，與換頁之前的位置（問答頁只換網址參數時沿用成員，見 appRoute）。
+  // 用 useLayoutEffect：在 commit 階段登記與取消，早於子元件的 useEffect（問答頁換網址都在 useEffect 裡），三種時序都不會讀到舊的：
+  // - 初掛（第一次載入、從「載入失敗」或登入頁回來）：問答頁掛上時馬上改網址（收下帶來的句子、拿掉編號），那時已經登記好
+  //   （第一次載入時路由還沒記下已解析的位置，條件 (a) 不成立，那一次照問）。
+  // - 換人重掛（路由換成另一位）：重新掛上的問答頁拿掉上一位的編號時，登記的已經是新的人與新的世代號。
+  // - 卸下（到登入頁、外框換成「載入失敗」）：卸下的同一個 commit 就取消，不留已經不在畫面上的外框。
+  // 這個 effect 不動焦點、捲動，也不畫東西（問答頁自己的 useLayoutEffect 只動焦點）。
+  useLayoutEffect(() => {
+    const shown = { member, generation, router };
+    shownFrames.set(queryClient, shown);
+    return () => {
+      if (shownFrames.get(queryClient) === shown) shownFrames.delete(queryClient);
+    };
+  }, [queryClient, member, generation, router]);
   useMemberChangeHints();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   return (
@@ -101,11 +119,38 @@ function AppLayout() {
   );
 }
 
+/**
+ * 已經畫出來的成員版外框（AppLayout 掛著的時候才有；第一次載入、重新整理、外框是「載入失敗」時沒有）：
+ * 它用的成員與那一位是第幾代確認的（外框畫出來時 appRoute 的 context），與路由（beforeLoad 從這裡看換頁之前已解析的位置）。
+ * 路由只寫用到的欄位，免得路由表的型別繞回自己。
+ */
+type ShownFrame = ShownMember & { router: { state: { resolvedLocation?: { pathname: string; href: string } } } };
+const shownFrames = new WeakMap<QueryClient, ShownFrame>();
+
 const appRoute = createRoute({
   getParentRoute: () => rootRoute,
   id: "app",
-  beforeLoad: async ({ context, location }) => {
+  beforeLoad: async ({ context, location, preload }) => {
     const { queryClient } = context;
+    // 問答頁只換網址參數（Kevin 2026-12-17 選 B）：條件都成立才不問「我是誰」、沿用快取裡的成員，條件與為什麼安全見
+    // qa-member.ts。看著一筆紀錄時送出新的一題（網址拿掉編號），「我是誰」剛好失敗也不會整頁換成「載入失敗」、中止那一題。
+    // 比的是外框登記的成員（外框畫出來時用的那一位），不是這一層 context：beforeLoad 拿到的 context 已經重設成上一層的。
+    // 同一個網址再跑一次（router.invalidate）、換人確認或清快取之後（世代號變了）、「我是誰」正在問或有進行中的「確認登入的人」
+    // （另一個分頁的提示、找論文切回視窗；pendingMemberCheck）、第一次進來、從別頁過來、
+    // 重新整理、快取清掉或已經是另一位，都照問。
+    // `generation`：這一位是第幾代確認的（問之前的世代號；問的途中認出別人、清了快取，下一次換頁會再問一次，往照問那邊錯）。
+    const generation = memberGeneration(queryClient);
+    const shown = shownFrames.get(queryClient);
+    const kept = memberToKeep({
+      preload,
+      checking: queryClient.getQueryState(meQuery.queryKey)?.fetchStatus === "fetching" || pendingMemberCheck(queryClient) !== undefined,
+      from: shown?.router.state.resolvedLocation,
+      to: location,
+      cached: queryClient.getQueryData(meQuery.queryKey),
+      shown,
+      generation,
+    });
+    if (kept !== null) return { member: kept, generation };
     // 換了人（另一個分頁換人登入）時 loadMember 先清掉上一位的查詢快取（審查 F1）。
     const { member, wasSignedIn } = await loadMember(queryClient);
     if (member === null) {
@@ -117,7 +162,7 @@ const appRoute = createRoute({
         replace: true,
       });
     }
-    return { member };
+    return { member, generation };
   },
   component: AppLayout,
   // 還不知道是誰（沒有導覽列）時的載入中與載入失敗：用沒有導覽列的外框。
@@ -616,22 +661,34 @@ const libraryRoute = createRoute({
 
 /**
  * 問答頁的網址參數（Story 5.5）：`tab=history` 是手機的「紀錄」分頁（帳號選單與使用須知的「我的問答紀錄」）；`q`、`scope` 是
- * 找論文「把這句話帶到問答」帶來的（scope 的字和找論文相同，所有追蹤期刊不寫），頁面收下之後就從網址拿掉。看不懂的丟掉。
+ * 找論文「把這句話帶到問答」帶來的（scope 的字和找論文相同，所有追蹤期刊不寫），頁面收下之後就從網址拿掉；`entry` 是回答區
+ * 現在畫的那一筆紀錄的編號（2026-12-16），重新整理、按「返回」回得到同一題。看不懂的丟掉；`q` 與 `entry` 同時有就照 `q`。
  */
 export interface QaSearch {
   tab?: "history";
   q?: string;
   scope?: "lab" | "personal";
+  entry?: string;
 }
+/** 紀錄編號只收標準寫法的 UUID（小寫、有連字號），其他的不送請求。 */
+const QA_ENTRY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export function validateQaSearch(search: Record<string, unknown>): QaSearch {
-  const { tab, q, scope } = search;
+  const { tab, q, scope, entry } = search;
+  // 路由會把看起來像數字、true／false 的 q 先轉掉（同找論文）。
+  const carried = ["string", "number", "boolean"].includes(typeof q) && String(q).trim() !== "" ? String(q) : undefined;
   // 看不懂的要明確寫成 undefined：只是不回傳的話，路由會把網址上原本的值接回來。
   return {
     tab: tab === "history" ? tab : undefined,
-    // 路由會把看起來像數字、true／false 的 q 先轉掉（同找論文）。
-    q: ["string", "number", "boolean"].includes(typeof q) && String(q).trim() !== "" ? String(q) : undefined,
+    q: carried,
     scope: scope === "lab" || scope === "personal" ? scope : undefined,
+    entry: carried === undefined && typeof entry === "string" && QA_ENTRY.test(entry) ? entry : undefined,
   };
+}
+
+/** 網址這一刻的樣子。正要離開問答頁（位置在換頁一開始就換成目的地，頁面還在）是 null。路由比對網址不分大小寫。 */
+function qaAddress({ pathname, search, state }: { pathname: string; search: Record<string, unknown>; state: { __TSR_index: number } }): QaAddress | null {
+  if (!isQaPath(pathname)) return null;
+  return { step: state.__TSR_index, entry: validateQaSearch(search).entry ?? null };
 }
 
 const qaRoute = createRoute({
@@ -640,24 +697,49 @@ const qaRoute = createRoute({
   validateSearch: validateQaSearch,
   component: function QaRoute() {
     const navigate = qaRoute.useNavigate();
+    const router = useRouter();
     const queryClient = useQueryClient();
     const href = useLocation({ select: (location) => location.href });
+    const address = useLocation({ select: qaAddress, structuralSharing: true });
     // 換了人（另一個分頁換人登入）：整頁重新掛上，上一位的問題與回答不留、還在讀的串流中止（同我的文獻庫）。
     const swaps = useMemberSwaps(queryClient);
     const { tab, q, scope } = qaRoute.useSearch();
     const { member } = qaRoute.useRouteContext();
     const follow = useFollowMemberChange();
     const paused = useMemberSwapPending(queryClient, member.member_id);
+    const shownFor = `${member.member_id}-${swaps}`;
+    const [arrivedAs] = useState(shownFor);
+    // 最近一次換到別步是按連結還是上一頁、下一頁：步數看不出來（退一步再按連結，步數一樣）。改網址（replace）不算換步。
+    const walked = useRef(false);
+    useEffect(
+      () =>
+        router.history.subscribe(({ action }) => {
+          if (action.type !== "REPLACE") walked.current = action.type !== "PUSH";
+        }),
+      [router],
+    );
     return (
       <QaPage
-        key={`${member.member_id}-${swaps}`}
+        key={shownFor}
         memberId={member.member_id}
         paused={paused}
         onMemberChanged={follow}
         historyTab={tab === "history"}
-        onHistoryTab={(history) => void navigate({ search: history ? { tab: "history" } : {}, replace: true, resetScroll: false })}
+        onHistoryTab={(history) =>
+          void navigate({ search: (now: QaSearch) => ({ ...now, tab: history ? "history" : undefined }), replace: true, resetScroll: false })
+        }
         carried={q === undefined ? null : { question: q, scope: scope ?? "tracked" }}
-        onCarried={() => void navigate({ search: {}, replace: true, resetScroll: false })}
+        onCarried={() => void navigate({ search: (now: QaSearch) => ({ ...now, q: undefined, scope: undefined }), replace: true, resetScroll: false })}
+        address={address}
+        // 在這一頁上換了人：網址上的是上一位的紀錄，不讀，頁面會把它拿掉。
+        openAddress={shownFor === arrivedAs}
+        walkedBack={() => walked.current}
+        onEntry={(entry, step) => {
+          // 照最新的位置再看一次：已經是這個編號、或使用者剛按了別的連結或上一頁，就不寫（會把那一次換頁取消掉）。
+          const now = qaAddress(router.latestLocation);
+          if (now === null || now.step !== step || now.entry === entry) return;
+          void navigate({ search: (rest: QaSearch) => ({ ...rest, entry: entry ?? undefined }), replace: true, resetScroll: false });
+        }}
         onSignedOut={() =>
           void (async () => {
             await clearMemberQueries(queryClient);
