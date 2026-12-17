@@ -515,3 +515,4 @@ FR-49 的兩個驗收測試各對應第 1、2 道：處理完後儲存空間裡�
 5. **稍後再查**：外部暫時查不了或額度用完 → `lookup_deferred`；sweep 每 1 小時排一次 `match_upload`，工作一開始先改回 `identifying`。從收下算起滿 `lookup_give_up_hours`（48）就不再問外部、改用標題，所以一項最多問外部 48 次。工作出錯時先改成 `lookup_deferred` 再丟例外；改不了就留在 `identifying`，sweep 另一條（2 小時）排 `identify_upload` 當入口（讀過的不重讀、直接排對論文）。
 6. **鎖的順序**：上傳者的配額鎖（`upload_owner:<成員 ID>`）→ 上傳項目那一列 → 論文那一列。對到的那一刻（建 `pdf_file`、`duplicate`、`replace_confirm`、加入文獻庫、勾了分享設成全實驗室看得到、稽核事件）在同一個交易、同一個函式（`settle_upload_match`）；配額超過的改 `over_quota`、交易之後才放掉保存的那一份。
 7. **加入文獻庫**記來源的上傳項目（`library_item.source_upload_item_id`）；這條寫入不看可見條件、只給上傳對到論文那一刻用（架構測試守著）。一般的加入照舊只能加看得到的論文。
+8. **已知限制**（Kevin 2026-12-18 決定）：(a) 只有 Crossref 查得到、剛好是追蹤期刊（期刊與出版年對得上）的論文，照樣算追蹤範圍內（全實驗室看得到、之後算進統計），寫入規則不改；OpenAlex 之後查得到同一篇時照原規則更新。(b) DOI 帶 `#`、`?`、`%` 的對不上 OpenAlex，不修。
