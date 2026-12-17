@@ -30,6 +30,7 @@ NOW = datetime(2026, 12, 17, 3, 0, tzinfo=UTC)
 DOI = "10.1234/test.0001"
 ABSTRACT_SENTINEL = "SENTINEL-ABSTRACT-TEXT"
 LINK_SENTINEL = "SENTINEL-LINK-TARGET"
+ONE_DAY = 86_400.0
 
 type Handler = Callable[[httpx2.Request], httpx2.Response]
 
@@ -428,6 +429,42 @@ def test_declared_content_length_over_the_limit_fails_before_reading() -> None:
     assert [call.http_status for call in caught.value.calls] == [200]
 
 
+@pytest.mark.parametrize("encoding", ["gzip", "br", "deflate", "GZIP", " gzip ", "identity, gzip"])
+def test_compressed_200_is_a_failure_without_reading_or_retrying(encoding: str) -> None:
+    # 對方不理 `Accept-Encoding: identity`、照樣壓縮：不讀本文（不先解壓才數），不重試。
+    seen: list[httpx2.Request] = []
+    reads: list[int] = []
+
+    def exploding_body() -> Iterator[bytes]:
+        reads.append(1)
+        raise AssertionError("不該讀本文")
+        yield b""  # pragma: no cover
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request)
+        return httpx2.Response(
+            200, content=exploding_body(), headers={"Content-Encoding": encoding}
+        )
+
+    with pytest.raises(PaperSourceError) as caught:
+        _source(handler).lookup_doi(DOI)
+
+    assert caught.value.reason == "回應有壓縮"
+    assert reads == []
+    assert len(seen) == 1
+    assert [call.http_status for call in caught.value.calls] == [200]
+
+
+@pytest.mark.parametrize("encoding", ["identity", "Identity", " identity ", ""])
+def test_identity_or_empty_content_encoding_is_accepted(encoding: str) -> None:
+    body = _work_body()
+
+    found = _source(_sequence([_ok(body, **{"Content-Encoding": encoding})], [])).lookup_doi(DOI)
+
+    assert found.record is not None
+    assert found.record.content == body
+
+
 @pytest.mark.parametrize(
     "declared", ["\u00b2".encode("latin-1"), "\u0663".encode(), b" 12 ", b"abc", b"-1"]
 )
@@ -543,6 +580,37 @@ def test_retry_after_over_the_cap_blocks_the_next_doi_without_sending() -> None:
 
     assert len(seen) == 2
     assert found.record is not None
+
+
+@pytest.mark.parametrize("retry_after", ["1000000000", "9" * 400])
+def test_huge_retry_after_blocks_at_most_one_day(retry_after: str) -> None:
+    # `"9" * 400` 轉成 float 是 inf。記住的時間截成 1 天：之後可以再送，物件不會永遠不送。
+    seen: list[httpx2.Request] = []
+    clock = FakeClock()
+    responses: list[httpx2.Response | Exception] = [
+        httpx2.Response(429, headers={"Retry-After": retry_after}),
+        _ok(_work_body("10.1234/next")),
+    ]
+    source = _source(_sequence(responses, seen), sleep=clock.sleep, monotonic=clock.monotonic)
+
+    with pytest.raises(PaperSourceError) as first:
+        source.lookup_doi(DOI)
+    assert [call.http_status for call in first.value.calls] == [429]
+
+    # 1 天內：不送。
+    clock.now = ONE_DAY - 121
+    with pytest.raises(PaperSourceError) as blocked:
+        source.lookup_doi("10.1234/next")
+    assert blocked.value.calls == ()
+    assert len(seen) == 1
+
+    # 1 天後：照常送。
+    clock.now = ONE_DAY
+    found = source.lookup_doi("10.1234/next")
+
+    assert len(seen) == 2
+    assert found.record is not None
+    assert clock.slept == []
 
 
 # --- 節流與同時一個 -----------------------------------------------------------------------------
