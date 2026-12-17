@@ -123,7 +123,7 @@ class ParsedPaper(BaseModel):
     來自外部服務（或 LLM）的資料一律經過這裡驗證，看不懂的識別碼直接擋下。
 
     `source` 是 `crossref` 時（Story 6.4a、ADR-0082）只能有書目：一定要有 DOI，不能有 OpenAlex ID、
-    摘要、引用清單、被引用次數、關鍵字、授權與出版社（v1 的摘要來源只有 OpenAlex）。
+    撤稿標記、摘要、引用清單、被引用次數、關鍵字、授權與出版社（v1 的摘要來源只有 OpenAlex）。
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -247,6 +247,7 @@ class ParsedPaper(BaseModel):
             raise ValueError("Crossref 的資料一定要有 doi")
         extras = {
             "openalex_id": self.openalex_id is not None,
+            "is_retracted": self.is_retracted,
             "abstract": self.abstract is not None or self.abstract_source is not None,
             "referenced_works": bool(self.referenced_works),
             "cited_by_count": self.cited_by_count is not None,

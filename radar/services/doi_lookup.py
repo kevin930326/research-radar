@@ -6,10 +6,14 @@ Story 用 `upsert_by_external_id` 做）。查資料庫那一步也由呼叫端�
 
 - 外部查詢不包在開著的資料庫交易裡：每一步各用自己的短交易（讀用量、寫 `api_call`、查原始資料
   存過沒有、寫 `raw_fetch`）。
-- 先存再解析（AD-25）：找到的原始內容先 put 進物件儲存、寫 `raw_fetch`，再解析。
-- 每次 HTTP 嘗試（成功、沒有、失敗都算）都寫進 `api_call`。
-- OpenAlex 的額度和每週更新共用同一個上限（`OpenAlexQuota`，今天的用量到 `stop_at_usd` 就停），
-  不另開。
+- 先存再解析（AD-25）：找到的原始內容先 put 進物件儲存、寫 `raw_fetch`，再解析。Crossref 完整
+  收到、大小合格、是 JSON 的 200 都算「找到的原始內容」：形狀或 DOI 不對也先存、再回暫時查不了。
+- 每次 HTTP 嘗試（成功、沒有、失敗都算）都寫進 `api_call`；寫的時間點和每週更新一樣，是一次查詢
+  （含重試）結束後一起寫（ADR-0082 的取捨）。
+- OpenAlex 的額度和每週更新共用同一個上限：今天（UTC）OpenAlex 所有 `api_call`（每週更新的
+  `list_works` 也算）的用量到 `stop_at_usd` 就停，不另開。`quota` 要傳 `config/openalex.yaml` 的
+  那一份（`load_domain_config().openalex.quota`，和建 OpenAlex adapter 的是同一份，每週更新也是
+  這樣接）。
 """
 
 from collections.abc import Callable, Collection
@@ -75,8 +79,9 @@ def lookup_paper_by_doi(
        （不然會存到比較差的書目，之後 OpenAlex 回來了也不會被換掉的情況會變多）。
     3. OpenAlex 找到：原始內容先存（物件儲存＋`raw_fetch`）再解析；解析失敗回 `UNAVAILABLE`。
     4. OpenAlex 沒有：問 Crossref（`calls` 一樣寫進 `api_call`）。失敗回 `UNAVAILABLE`；沒有
-       回 `NOT_FOUND`；找到就先存再解析（`journal_issn_ls` 是追蹤期刊的 ISSN-L，只有對得上才填
-       期刊），解析失敗回 `UNAVAILABLE`，標題清完是空的回 `NOT_FOUND`。
+       回 `NOT_FOUND`；收到 200 就先存再解析（`journal_issn_ls` 是追蹤期刊的 ISSN-L，只有對得上
+       才填期刊），解析失敗（形狀不對、DOI 不一樣、標題型別不對）回 `UNAVAILABLE`，標題格式對但
+       清完是空的回 `NOT_FOUND`。
 
     解析出來的 DOI 和問的不一樣也當解析失敗（adapter 已經比過一次，這裡再守一次）。
 
@@ -136,7 +141,7 @@ def lookup_paper_by_doi(
         found.record,
         wanted,
         lambda content, fetched_at: parse_crossref_work(
-            content, fetched_at=fetched_at, journal_issn_ls=journal_issn_ls
+            content, doi=wanted, fetched_at=fetched_at, journal_issn_ls=journal_issn_ls
         ),
     )
 

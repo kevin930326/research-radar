@@ -4,6 +4,9 @@
 - 降到 0030：沒有 `crossref` 的列時成功、CHECK 回到原本的條件；有 `crossref` 的列（`raw_fetch` 或
   `api_call` 任一張）時降版失敗、停在 0031、資料一列都沒少。
 - 其他表的約束不動（比對升版前後 `pg_constraint` 裡這兩張表以外的定義）。
+- 升版做到一半失敗（第一張表的 CHECK 換好了、第二張表等鎖等到放棄）：整個退回、停在 0030、
+  兩張表都還是舊的 CHECK、資料一列不少；放開之後重跑同一個指令就升好（遷移在一個交易裡，
+  `migrations/env.py`；寫法同 `test_migration_guards.py` 的等鎖上限）。
 
 資料全是測試自己編的。
 """
@@ -13,7 +16,7 @@ from typing import Any
 import psycopg
 import pytest
 
-from tests.database import TestDatabase, connect_admin, head_revision, migrate
+from tests.database import APP_ROLE, TestDatabase, connect_admin, head_revision, migrate
 from tests.integration.test_migration_0016 import _alembic
 
 SHA = "a" * 64
@@ -161,6 +164,37 @@ def test_downgrade_with_crossref_rows_fails_and_keeps_every_row(
 
     assert down.returncode != 0
     assert "check constraint" in (down.stdout + down.stderr).lower()
+    assert db.revisions() == {"0031"}
+    assert _checks(db) == NEW_CHECKS
+    assert _data(db) == before
+
+
+def test_upgrade_failing_halfway_rolls_back_and_a_rerun_finishes(at_0030: TestDatabase) -> None:
+    db = at_0030
+    _insert_raw(db, "openalex", "W1")
+    _insert_call(db, "openalex")
+    before = _data(db)
+
+    # 像開著交易的 psql：讀過 api_call、交易沒結束，拿著 ACCESS SHARE 鎖。0031 先換 raw_fetch 的
+    # CHECK（拿得到鎖），再換 api_call 的（等鎖等到 lock_timeout 放棄）。
+    with db.connect(APP_ROLE, autocommit=False) as holder:
+        holder.execute("SELECT count(*) FROM api_call").fetchone()
+        halfway = _alembic(db, "upgrade", "0031")
+        holder.rollback()
+
+    assert halfway.returncode != 0
+    output = (halfway.stdout + halfway.stderr).lower()
+    assert "lock" in output
+    # 卡在第二步（api_call），也就是 raw_fetch 那一步已經做了。
+    assert "alter table api_call" in output
+    assert db.revisions() == {"0030"}
+    # raw_fetch 那一步也跟著退回：兩張表都還是舊的條件。
+    assert _checks(db) == OLD_CHECKS
+    assert _data(db) == before
+
+    rerun = _alembic(db, "upgrade", "0031")
+
+    assert rerun.returncode == 0, rerun.stdout + rerun.stderr
     assert db.revisions() == {"0031"}
     assert _checks(db) == NEW_CHECKS
     assert _data(db) == before

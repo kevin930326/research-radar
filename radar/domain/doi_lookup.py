@@ -14,7 +14,7 @@ class DoiLookupOutcome(StrEnum):
     """用 DOI 查論文的四種結果。"""
 
     FOUND = "found"  # 找到（`source` 是哪個來源）
-    NOT_FOUND = "not_found"  # OpenAlex 與 Crossref 都沒有
+    NOT_FOUND = "not_found"  # OpenAlex 與 Crossref 都沒有（含 Crossref 那篇的標題清完是空的）
     UNAVAILABLE = "unavailable"  # 暫時查不了（重試之後還是失敗、回應看不懂）
     QUOTA_EXHAUSTED = "quota_exhausted"  # 今天的 OpenAlex 額度用完
 

@@ -4,9 +4,11 @@
 清單時）、出版年、卷、期、頁、類型。摘要、全文與其他連結、授權、出版社、引用清單都不讀
 （v1 的摘要來源只有 OpenAlex），所以解析結果與日誌裡都不會有。
 
-內容是外部的不可信輸入：整份不是 UTF-8 的 JSON 物件、`message` 不是物件、`message.DOI` 看不懂
-就丟 `ParseError`。其他欄位型別不對、空白或存不進資料庫時當作沒有（不讓一篇論文因為一個書目
-欄位整篇失敗）。標題清不出字時回 None（當作沒有這篇）。
+內容是外部的不可信輸入（AD-25：服務先存原文再呼叫這裡）：整份不是 UTF-8 的 JSON 物件、`status`
+不是 `ok`、`message-type` 不是 `work`、`message` 不是物件、`message.DOI` 看不懂或和問的不一樣、
+`title` 的型別不對，就丟 `ParseError`（服務當「暫時查不了」）。其他欄位型別不對、空白或存不進
+資料庫時當作沒有（不讓一篇論文因為一個書目欄位整篇失敗）。標題格式對、但清完沒有字時回 None
+（當作沒有這篇）。
 """
 
 import json
@@ -24,8 +26,13 @@ from radar.domain.parsers import ParseError
 from radar.domain.validators.text_checks import normalize_text, strip_invisible
 
 # 標籤樣的寫法：`<i>`、`</sub>`、`<mml:math xmlns:mml="…">`、`<br/>`。只認 `<` 後面接英文字母
-# （或 `/` 再接字母），所以「x < y」這類比較式不會被當成標籤。
-_TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9:_.-]*(?:\s[^<>]*)?/?>")
+# （或 `/` 再接字母），所以「x < y」這類比較式不會被當成標籤。屬性值認得引號：`"…"`、`'…'` 裡的
+# `>` 不算標籤結尾（`<i data-note="a > b">` 整個是一個標籤）。
+_TAG = re.compile(
+    r"</?[A-Za-z][A-Za-z0-9:_.-]*"
+    r"""(?:\s(?:[^<>"']|"[^"]*"|'[^']*')*)?"""
+    r"/?>"
+)
 _WORK_TYPE = re.compile(WORK_TYPE_PATTERN)
 # 出版年依序看這幾個日期（Crossref 的 `issued` 是最早的那一個）。
 _DATE_FIELDS = ("issued", "published", "published-print", "published-online")
@@ -43,35 +50,39 @@ def plain_text(value: str) -> str:
 
 
 def parse_crossref_work(
-    content: bytes, *, fetched_at: datetime, journal_issn_ls: Collection[str]
+    content: bytes, *, doi: str, fetched_at: datetime, journal_issn_ls: Collection[str]
 ) -> ParsedPaper | None:
     """把 Crossref `GET /works/{DOI}` 的整份回應解析成 `ParsedPaper`（`source` 是 `crossref`）。
 
-    欄位對應（都在 `message` 底下）：
-    - `doi`←`DOI`（必要）。
-    - `title`←`title` 陣列裡第一個清成純文字（`plain_text`）後不是空的；都沒有回 None。
+    `doi` 是查詢用的（正規化後的）DOI：回應的 `message.DOI` 正規化後要和它一樣。
+
+    最上層要是 `status` 為 `ok`、`message-type` 為 `work`、`message` 是物件。欄位對應（都在
+    `message` 底下）：
+    - `doi`←`DOI`（必要，要和查詢的一樣）。
+    - `title`←沒有、字串、或字串陣列（其他型別丟 `ParseError`）；取第一個清成純文字
+      （`plain_text`）後不是空的；都沒有回 None。
     - `authors`←`author[]`：有 `family` 時是「`given` `family`」，沒有時用 `name`（機構作者），
       清成純文字，空的略過；保持順序。
     - `journal_issn_l`←`ISSN` 與 `issn-type[].value` 依序正規化後，第一個在 `journal_issn_ls`
       （追蹤期刊的 ISSN-L）裡的；都對不上就是 None（Crossref 給的不一定是 ISSN-L，不自己猜）。
-    - `publication_year`←`issued`（沒有再看 `published`、`published-print`、`published-online`）
-      的 `date-parts[0][0]`，1000–9999 的整數才收。
+    - `publication_year`←依序看 `issued`、`published`、`published-print`、`published-online`，第一個
+      `date-parts[0][0]` 是 1000–9999 整數的（前一個沒有或不合法就看下一個）。
     - `volume`、`issue`←同名欄位；`first_page`、`last_page`←`page`（`a-b` 拆成兩段，否則整段是
       `first_page`）。
     - `work_type`←`type`（例如 `journal-article`；不符合格式當作沒有）。
 
     Raises:
-        ParseError: 不是 UTF-8 的 JSON 物件、沒有 `message` 物件、`DOI` 看不懂（訊息只有欄位路徑
-            與原因，不含內容值）。
+        ParseError: 不是 UTF-8 的 JSON 物件、不是一篇 work、沒有 `message` 物件、`DOI` 看不懂或
+            和查詢的不一樣、`title` 型別不對（訊息只有欄位路徑與原因，不含內容值）。
     """
     try:
-        return _parse(content, fetched_at, journal_issn_ls)
+        return _parse(content, doi, fetched_at, journal_issn_ls)
     except RecursionError:
         raise ParseError("（最上層）", "巢狀太深") from None
 
 
 def _parse(
-    content: bytes, fetched_at: datetime, journal_issn_ls: Collection[str]
+    content: bytes, wanted: str, fetched_at: datetime, journal_issn_ls: Collection[str]
 ) -> ParsedPaper | None:
     if not isinstance(content, bytes):
         raise ParseError("（最上層）", "內容要是位元組")
@@ -83,6 +94,10 @@ def _parse(
         raise ParseError("（最上層）", "不是合法的 JSON") from None
     if not isinstance(whole, dict):
         raise ParseError("（最上層）", "要是 JSON 物件")
+    if whole.get("status") != "ok":
+        raise ParseError("status", "不是 ok")
+    if whole.get("message-type") != "work":
+        raise ParseError("message-type", "不是 work")
     message = whole.get("message")
     if not isinstance(message, dict):
         raise ParseError("message", "要是物件")
@@ -93,6 +108,8 @@ def _parse(
         doi = normalize_doi(doi_value)
     except InvalidIdentifierError:
         raise ParseError("message.DOI", "看不懂的識別碼") from None
+    if doi != wanted:
+        raise ParseError("message.DOI", "和查詢的不一樣")
 
     title = _title(message)
     if title is None:
@@ -114,7 +131,9 @@ def _parse(
         "last_page": last_page,
         "work_type": (
             work_type
-            if isinstance(work_type, str) and len(work_type) <= 64 and _WORK_TYPE.match(work_type)
+            if isinstance(work_type, str)
+            and len(work_type) <= 64
+            and _WORK_TYPE.fullmatch(work_type)
             else None
         ),
     }
@@ -142,11 +161,14 @@ def _text(value: object) -> str | None:
 
 
 def _title(message: Mapping[str, Any]) -> str | None:
+    """第一個清完不是空的標題；沒有或都清空回 None。不是字串或字串陣列丟 `ParseError`。"""
     titles = message.get("title")
+    if titles is None:
+        return None
     if isinstance(titles, str):
         titles = [titles]
-    if not isinstance(titles, list):
-        return None
+    if not isinstance(titles, list) or not all(isinstance(item, str) for item in titles):
+        raise ParseError("message.title", "要是字串或字串陣列")
     for candidate in titles:
         text = _text(candidate)
         if text is not None:

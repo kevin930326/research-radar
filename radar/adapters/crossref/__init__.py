@@ -5,21 +5,27 @@
   `/..` 不會變成別的路徑。不帶任何查詢參數、不帶 `mailto`、不帶任何人的 email 或專案名稱；
   User-Agent 是設定檔裡的通用名稱。
 - 不跟著轉址（`follow_redirects=False`）：3xx 當查詢失敗、不重試，不會被帶到別的網域。
-- 節流：每秒最多 `requests_per_second` 個請求（含重試）；同一個 adapter 物件一次只送一個。
+- 節流：每秒最多 `requests_per_second` 個請求（含重試）。同一個 adapter 物件同時只有一個請求在路上
+  （一把鎖包住「等節流＋送出＋讀完本文」，多條執行緒共用同一個物件也一樣）；不同行程各自的物件
+  不互相知道，由呼叫端只在一個地方呼叫（ADR-0082）。
 - 429、5xx、連線錯誤與逾時由 stamina 指數退避重試；帶 `Retry-After` 時照對方給的秒數等，要等的
   超過 `retry_after_max_seconds` 就不再重試、丟 `PaperSourceError`（不提早重送，同 OpenAlex，
   ADR-0021）。404＝沒有這篇（不是錯誤）。其他狀態碼不重試、丟 `PaperSourceError`。
-- 回 200 也要驗：本文最多 `max_response_bytes` 個位元組（邊讀邊數，超過就停）、UTF-8 的 JSON 物件、
-  `status` 是 `ok`、`message-type` 是 `work`、`message` 是物件、`message.DOI` 正規化後和問的一樣。
-  不符合當查詢失敗（`PaperSourceError`，不重試）。
-- 找到時回整份回應的原樣位元組當原始紀錄（`external_key` 是正規化後的 DOI）；解析在
-  `radar.domain.parsers.crossref`，只取書目。這裡不讀 `message` 的其他欄位，摘要與全文連結不碰、
-  不寫進日誌。
+- `Retry-After` 跨查詢有效：物件記住「最早可以再送的時間」，下一次查別的 DOI 也先等到那時；
+  還要等的超過 `retry_after_max_seconds` 就不送、直接丟 `PaperSourceError`（暫時查不了）。
+- 送 `Accept-Encoding: identity`：不收壓縮的回應，大小上限數的就是實際收到的位元組（不會先解壓
+  才數）。
+- 回 200 時：本文最多 `max_response_bytes` 個位元組（看 `Content-Length` 先擋、再邊讀邊數，超過就
+  停、不讀完）、要是 UTF-8 的 JSON。符合就把整份回應的原樣位元組當原始紀錄回傳（`external_key` 是
+  問的 DOI，AD-25：先存再驗）；形狀（`status`、`message-type`、`message`）與 DOI 一不一樣由解析
+  （`radar.domain.parsers.crossref`）驗，不符合時服務照樣先存了原文、回「暫時查不了」。這裡不讀
+  `message` 的任何欄位，摘要與全文連結不碰、不寫進日誌。
 - 每次 HTTP 嘗試都記一筆 `ApiCall`（`operation` 是 `get_work`，Crossref 不收費，`cost_usd` 是 0）；
   失敗時 `PaperSourceError` 帶著它們。錯誤訊息只有固定的原因（狀態碼、錯誤類別），不含網址與 DOI。
 """
 
 import json
+import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -88,11 +94,14 @@ class CrossrefSource:
         self._clock = clock
         self._interval = 1.0 / config.requests_per_second
         self._last_request: float | None = None
+        # 對方用 `Retry-After` 要求的「最早可以再送的時間」（monotonic）；跨查詢有效。
+        self._not_before: float | None = None
+        self._lock = threading.Lock()
         self._client = httpx2.Client(
             timeout=config.timeout_seconds,
             transport=transport,
             follow_redirects=False,
-            headers={"User-Agent": config.user_agent},
+            headers={"User-Agent": config.user_agent, "Accept-Encoding": "identity"},
         )
 
     def __repr__(self) -> str:
@@ -115,10 +124,12 @@ class CrossrefSource:
     def lookup_doi(self, doi: str) -> SourceLookup:
         """查一篇。`doi` 要是正規化後的 DOI。沒有這篇（404）回 `SourceLookup(None, calls)`。
 
+        回 200 且大小合格、是 UTF-8 的 JSON 時，原樣回傳整份回應（形狀與 DOI 由解析驗）。
+
         Raises:
             ValueError: `doi` 不是正規化後的 DOI（不送出）。
-            PaperSourceError: 重試用完、不重試的狀態碼（含 3xx）、回應太大或形狀不對、DOI 不一樣；
-                `calls` 帶著每次嘗試。
+            PaperSourceError: 重試用完、不重試的狀態碼（含 3xx）、回應太大或不是 UTF-8 的 JSON、
+                前一次的 `Retry-After` 還要等太久（不送）；`calls` 帶著每次嘗試。
         """
         if _normalized_doi(doi) != doi:
             raise ValueError("doi 要是正規化後的 DOI")
@@ -152,7 +163,7 @@ class CrossrefSource:
         if status == NOT_FOUND_STATUS:
             return SourceLookup(None, tuple(calls))
         try:
-            _check_work(body, doi)
+            _check_json(body)
         except PaperSourceError as exc:
             raise PaperSourceError(exc.reason, calls=calls) from None
         record = RawRecord(RawSource.CROSSREF, doi, body, calls[-1].called_at)
@@ -176,18 +187,40 @@ class CrossrefSource:
         )
 
     def _throttle(self) -> None:
-        """離上一個請求不到 1 / requests_per_second 秒就先等。"""
+        """等到「離上一個請求滿 1 / requests_per_second 秒」與「`Retry-After` 要求的時間」都過了。
+
+        還要等的超過 `retry_after_max_seconds` 就不等也不送，丟 `PaperSourceError`。
+        """
+        now = self._monotonic()
+        ready = now
         if self._last_request is not None:
-            wait = self._last_request + self._interval - self._monotonic()
-            if wait > 0:
-                self._sleep(wait)
+            ready = max(ready, self._last_request + self._interval)
+        if self._not_before is not None:
+            if self._not_before - now > self._config.retry.retry_after_max_seconds:
+                raise PaperSourceError("對方要求的等待還沒過")
+            ready = max(ready, self._not_before)
+        if ready > now:
+            self._sleep(ready - now)
         self._last_request = self._monotonic()
+
+    def _remember_retry_after(self, retry_after: float | None) -> None:
+        """記下對方要求的「最早可以再送的時間」（只往後延，不提早）。"""
+        if retry_after is None:
+            return
+        not_before = self._monotonic() + retry_after
+        if self._not_before is None or not_before > self._not_before:
+            self._not_before = not_before
 
     def _get_once(self, url: str, calls: list[ApiCall]) -> tuple[int, bytes]:
         """送一次請求並記一筆 `ApiCall`；回（狀態碼, 本文）。200 才讀本文（邊讀邊數大小）。
 
-        可重試的失敗丟 `RetryableCrossrefError`；不重試的丟 `PaperSourceError`。
+        同一個物件同時只有一個請求在路上（鎖包住等節流、送出、讀完本文）。可重試的失敗丟
+        `RetryableCrossrefError`；不重試的丟 `PaperSourceError`。
         """
+        with self._lock:
+            return self._get_once_locked(url, calls)
+
+    def _get_once_locked(self, url: str, calls: list[ApiCall]) -> tuple[int, bytes]:
         self._throttle()
         status: int | None = None
         try:
@@ -195,10 +228,11 @@ class CrossrefSource:
                 status = response.status_code
                 calls.append(self._call(status))
                 if status in RETRY_STATUSES or status >= 500:
-                    raise RetryableCrossrefError(
-                        f"HTTP {status}",
-                        retry_after=parse_retry_after(response.headers.get("Retry-After")),
+                    retry_after = parse_retry_after(
+                        response.headers.get("Retry-After"), now=self._clock()
                     )
+                    self._remember_retry_after(retry_after)
+                    raise RetryableCrossrefError(f"HTTP {status}", retry_after=retry_after)
                 if status == NOT_FOUND_STATUS:
                     return status, b""
                 if status != 200:
@@ -222,8 +256,11 @@ class CrossrefSource:
         """邊讀邊數，超過 `max_response_bytes` 就停、丟 `PaperSourceError`（不讀完）。"""
         limit = self._config.max_response_bytes
         declared = response.headers.get("Content-Length")
-        if declared is not None and declared.strip().isdigit() and int(declared) > limit:
-            raise PaperSourceError("回應太大")
+        if declared is not None:
+            # 只收 ASCII 數字（`"²".isdigit()` 是 True，但 `int("²")` 會丟 ValueError）。
+            text = declared.strip()
+            if text.isascii() and text.isdigit() and int(text) > limit:
+                raise PaperSourceError("回應太大")
         chunks: list[bytes] = []
         size = 0
         for chunk in response.iter_bytes():
@@ -254,25 +291,16 @@ def _normalized_doi(value: object) -> str | None:
         return None
 
 
-def _check_work(body: bytes, doi: str) -> None:
-    """200 的本文要是「一篇 work、DOI 和問的一樣」。不是就丟 `PaperSourceError`（不重試）。
+def _check_json(body: bytes) -> None:
+    """200 的本文要是 UTF-8 的 JSON（任何值）。不是就丟 `PaperSourceError`（不重試、不存）。
 
-    只看 `status`、`message-type`、`message.DOI` 三個值，其他欄位不讀。
+    內容一個欄位都不讀：形狀與 DOI 由解析驗（AD-25：先存再驗）。
     """
     try:
-        whole = json.loads(body.decode("utf-8"))
+        json.loads(body.decode("utf-8"))
     except UnicodeDecodeError:
         raise PaperSourceError("回應不是 UTF-8") from None
     except ValueError:
         raise PaperSourceError("回應不是 JSON") from None
     except RecursionError:
         raise PaperSourceError("回應的 JSON 巢狀太深") from None
-    if not isinstance(whole, dict):
-        raise PaperSourceError("回應不是 JSON 物件")
-    if whole.get("status") != "ok" or whole.get("message-type") != "work":
-        raise PaperSourceError("回應不是一篇 work")
-    message = whole.get("message")
-    if not isinstance(message, dict):
-        raise PaperSourceError("回應沒有 message 物件")
-    if _normalized_doi(message.get("DOI")) != doi:
-        raise PaperSourceError("回應的 DOI 和查詢的不一樣")

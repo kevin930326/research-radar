@@ -1,6 +1,7 @@
 """Crossref 的單篇回應 → `ParsedPaper`（`radar.domain.parsers.crossref`，Story 6.4a、ADR-0082）：
-只取書目、標題清成純文字、清完是空的當作沒有、ISSN 只在對得上期刊清單時才填、摘要與全文連結
-不出現在解析結果裡。回應都是這裡自己造的書目。
+只取書目、標題清成純文字、清完是空的當作沒有（標題型別不對是看不懂）、ISSN 只在對得上期刊清單
+時才填、摘要與全文連結不出現在解析結果裡；外層形狀（`status`、`message-type`）與 DOI 和查詢的一樣
+由這裡驗（AD-25：服務先存原文再解析）。回應都是這裡自己造的書目。
 """
 
 import json
@@ -17,6 +18,12 @@ DOI = "10.1234/test.0001"
 TRACKED = frozenset({"0276-7783", "1047-7047"})
 ABSTRACT_SENTINEL = "SENTINEL-ABSTRACT-TEXT"
 LINK_SENTINEL = "SENTINEL-LINK-TARGET"
+
+
+def _whole(message: dict[str, Any], **outer: Any) -> bytes:
+    return json.dumps(
+        {"status": "ok", "message-type": "work", "message": message, **outer}
+    ).encode()
 
 
 def _body(**message: Any) -> bytes:
@@ -46,8 +53,8 @@ def _body(**message: Any) -> bytes:
     return json.dumps({"status": "ok", "message-type": "work", "message": values}).encode()
 
 
-def _parse(content: bytes, issn_ls: frozenset[str] = TRACKED) -> Any:
-    return parse_crossref_work(content, fetched_at=FETCHED_AT, journal_issn_ls=issn_ls)
+def _parse(content: bytes, issn_ls: frozenset[str] = TRACKED, doi: str = DOI) -> Any:
+    return parse_crossref_work(content, doi=doi, fetched_at=FETCHED_AT, journal_issn_ls=issn_ls)
 
 
 def test_parses_bibliography_only() -> None:
@@ -96,6 +103,9 @@ def test_abstract_and_links_never_appear_in_the_result() -> None:
         ('<mml:math xmlns:mml="http://x"><mml:mi>k</mml:mi></mml:math>-means', "k-means"),
         ("Line\nbreak\tand​zero width", "Line break andzero width"),
         ("Nul\x00char", "Nul char"),
+        ('<i data-note="a > b">Trust</i>', "Trust"),
+        ("<span title='x>y' class=\"c\">Fit</span> of x < y", "Fit of x < y"),
+        ('Open <i data-note="never closed>Trust', 'Open <i data-note="never closed>Trust'),
     ],
 )
 def test_title_is_cleaned_to_plain_text(raw: str, expected: str) -> None:
@@ -105,10 +115,18 @@ def test_title_is_cleaned_to_plain_text(raw: str, expected: str) -> None:
 
 @pytest.mark.parametrize(
     "title",
-    [[], [""], ["   "], ["<i></i>"], ["&nbsp;"], [None], None, "", ["<br/>", "  "], 5],
+    [[], [""], ["   "], ["<i></i>"], ["&nbsp;"], None, "", ["<br/>", "  "]],
 )
 def test_title_empty_after_cleaning_is_none(title: Any) -> None:
     assert _parse(_body(title=title)) is None
+
+
+@pytest.mark.parametrize("title", [5, {"en": "x"}, [None], ["ok", 3], True])
+def test_title_of_the_wrong_type_is_a_parse_error(title: Any) -> None:
+    with pytest.raises(ParseError) as caught:
+        _parse(_body(title=title))
+
+    assert caught.value.path == "message.title"
 
 
 def test_first_non_empty_title_wins() -> None:
@@ -178,7 +196,7 @@ def test_pages(page: Any, pages: tuple[str | None, str | None]) -> None:
     assert (paper.first_page, paper.last_page) == pages
 
 
-@pytest.mark.parametrize("value", ["Journal Article", "", 5, "x" * 65])
+@pytest.mark.parametrize("value", ["Journal Article", "", 5, "x" * 65, "journal-article\n"])
 def test_bad_work_type_is_none(value: Any) -> None:
     assert _parse(_body(type=value)).work_type is None
 
@@ -201,9 +219,14 @@ def test_bad_optional_fields_are_dropped_not_fatal() -> None:
         (b"\xff", "（最上層）"),
         (b"not json", "（最上層）"),
         (b"[]", "（最上層）"),
-        (json.dumps({"status": "ok"}).encode(), "message"),
-        (json.dumps({"message": {"title": ["x"]}}).encode(), "message.DOI"),
-        (json.dumps({"message": {"DOI": "nope", "title": ["x"]}}).encode(), "message.DOI"),
+        (json.dumps({"status": "ok", "message-type": "work"}).encode(), "message"),
+        (_whole([]), "message"),  # type: ignore[arg-type]
+        (_whole({"title": ["x"]}), "message.DOI"),
+        (_whole({"DOI": "nope", "title": ["x"]}), "message.DOI"),
+        (_whole({"DOI": "10.1234/other", "title": ["x"]}), "message.DOI"),
+        (_whole({"DOI": DOI, "title": ["x"]}, status="error"), "status"),
+        (json.dumps({"message-type": "work", "message": {"DOI": DOI}}).encode(), "status"),
+        (_whole({"DOI": DOI, "title": ["x"]}, **{"message-type": "work-list"}), "message-type"),
         (b"[" * 100_000 + b"]" * 100_000, "（最上層）"),
     ],
 )
@@ -212,3 +235,18 @@ def test_unreadable_content_raises_parse_error(content: bytes, path: str) -> Non
         _parse(content)
 
     assert caught.value.path == path
+
+
+def test_doi_mismatch_is_caught_even_when_the_title_is_empty() -> None:
+    with pytest.raises(ParseError) as caught:
+        _parse(_whole({"DOI": "10.1234/other", "title": []}))
+
+    assert caught.value.path == "message.DOI"
+
+
+def test_unreadable_content_never_shows_the_values() -> None:
+    with pytest.raises(ParseError) as caught:
+        _parse(_whole({"DOI": "10.1234/other", "title": [ABSTRACT_SENTINEL]}))
+
+    assert "10.1234/other" not in str(caught.value)
+    assert ABSTRACT_SENTINEL not in str(caught.value)

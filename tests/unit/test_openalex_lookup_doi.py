@@ -81,13 +81,14 @@ def _sequence(responses: list[httpx2.Response | Exception], seen: list[httpx2.Re
     return handler
 
 
-def _source(handler: Handler) -> OpenAlexSource:
+def _source(handler: Handler, **kwargs: Any) -> OpenAlexSource:
+    kwargs.setdefault("sleep", lambda _seconds: None)
     return OpenAlexSource(
         FAKE_KEY,
         _config(),
         transport=httpx2.MockTransport(handler),
-        sleep=lambda _seconds: None,
         clock=lambda: NOW,
+        **kwargs,
     )
 
 
@@ -119,6 +120,32 @@ def test_special_characters_stay_inside_the_quoted_filter_value(doi: str) -> Non
     _source(_sequence([_ok([])], seen)).lookup_doi(doi)
 
     assert _params(seen[0])["filter"] == f'doi:"{doi}"'
+
+
+def test_non_ascii_doi_is_sent_as_utf8_percent_encoding() -> None:
+    seen: list[httpx2.Request] = []
+    doi = "10.1234/café-ü"
+
+    _source(_sequence([_ok([])], seen)).lookup_doi(doi)
+
+    [request] = seen
+    assert b"caf%C3%A9-%C3%BC" in request.url.raw_path
+    assert _params(request)["filter"] == f'doi:"{doi}"'
+
+
+def test_lookups_share_the_journal_fetch_throttle() -> None:
+    # 單篇查詢和抓期刊走同一個 `_send`：同一個物件上，離上一個請求不到 1 / 每秒個數 就先等。
+    slept: list[float] = []
+    now = [0.0]
+    source = _source(
+        _sequence([_ok([]), _ok([])], []), sleep=slept.append, monotonic=lambda: now[0]
+    )
+
+    source.lookup_doi(DOI)
+    now[0] = 0.05
+    source.lookup_doi(DOI)
+
+    assert slept == [pytest.approx(0.15)]
 
 
 def test_doi_with_a_double_quote_is_not_sent_and_counts_as_not_found() -> None:

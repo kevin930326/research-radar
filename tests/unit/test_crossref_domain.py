@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from radar.config import ConfigError, load_crossref_config
 from radar.domain.doi_lookup import DoiLookupOutcome, DoiLookupResult
-from radar.domain.domain_config import CrossrefConfig
+from radar.domain.domain_config import CROSSREF_API_BASE_URL, CrossrefConfig
 from radar.domain.papers import AbstractSource, ParsedKeyword, ParsedPaper
 from radar.domain.raw_records import RawFetchRef, RawRecord, RawSource, SourceLookup
 from radar.domain.storage_keys import raw_object_key
@@ -96,6 +96,7 @@ def test_crossref_paper_with_bibliography_only_is_accepted() -> None:
     [
         {"doi": None, "openalex_id": "W1"},
         {"openalex_id": "W1"},
+        {"is_retracted": True},
         {"abstract": "text", "abstract_source": AbstractSource.OPENALEX},
         {"referenced_works": ("W2",)},
         {"cited_by_count": 3},
@@ -132,7 +133,7 @@ def test_openalex_paper_is_not_affected() -> None:
 
 def _config(**changes: Any) -> CrossrefConfig:
     values: dict[str, Any] = {
-        "base_url": "https://api.crossref.example/",
+        "base_url": CROSSREF_API_BASE_URL + "/",
         "requests_per_second": 1,
         "timeout_seconds": 20,
         "max_response_bytes": 4096,
@@ -150,7 +151,8 @@ def _config(**changes: Any) -> CrossrefConfig:
 
 
 def test_config_strips_the_trailing_slash() -> None:
-    assert _config().base_url == "https://api.crossref.example"
+    assert _config().base_url == CROSSREF_API_BASE_URL
+    assert _config(base_url=CROSSREF_API_BASE_URL).base_url == CROSSREF_API_BASE_URL
 
 
 @pytest.mark.parametrize(
@@ -158,6 +160,15 @@ def test_config_strips_the_trailing_slash() -> None:
     [
         {"base_url": "http://api.crossref.example"},
         {"base_url": "https://api.crossref.example/?mailto=x"},
+        # 只收官方的那一個：別的網域、別的主機、路徑前綴、http、帶埠號都擋。
+        {"base_url": "https://api.crossref.example"},
+        {"base_url": "https://crossref.org"},
+        {"base_url": CROSSREF_API_BASE_URL.replace("https://", "https://evil.example/")},
+        {"base_url": CROSSREF_API_BASE_URL + "/v1"},
+        {"base_url": CROSSREF_API_BASE_URL + "/works/10.1/x?"},
+        {"base_url": CROSSREF_API_BASE_URL.replace("https://", "http://")},
+        {"base_url": CROSSREF_API_BASE_URL + ":8443"},
+        {"base_url": CROSSREF_API_BASE_URL + ".example"},
         {"requests_per_second": 6},
         {"requests_per_second": 0},
         {"max_response_bytes": 10},
@@ -169,6 +180,14 @@ def test_config_strips_the_trailing_slash() -> None:
         {"user_agent": "中文"},
         {"user_agent": ""},
         {"user_agent": "x" * 101},
+        # 只收通用的「名稱/版本」：帶專案名稱、網址、空白分隔的其他字都擋。
+        {"user_agent": "research-radar/1.0"},
+        {"user_agent": "doi-lookup/1.0 (+https://example.org/x)"},
+        {"user_agent": "doi-lookup/1.0 lab-tool"},
+        {"user_agent": "Doi-Lookup/1.0"},
+        {"user_agent": "doi-lookup"},
+        {"user_agent": "doi-lookup/1.0/extra"},
+        {"user_agent": "mailto/1.0"},
         {"unexpected": 1},
     ],
 )
@@ -180,7 +199,8 @@ def test_config_rejects_bad_values(changes: dict[str, Any]) -> None:
 def test_repo_config_loads_and_stays_conservative() -> None:
     config = load_crossref_config({"RADAR_CONFIG_DIR": str(ROOT / "config")})
 
-    assert config.base_url == "https://api.crossref.org"
+    assert config.base_url == CROSSREF_API_BASE_URL
+    assert config.user_agent == "doi-lookup/1.0"
     assert config.requests_per_second <= 1
     assert "@" not in config.user_agent
     assert "mailto" not in config.user_agent.lower()

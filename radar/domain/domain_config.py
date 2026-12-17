@@ -192,8 +192,14 @@ def _check_https_base_url(value: str) -> str:
     return value.rstrip("/")
 
 
-# User-Agent：可印出的 ASCII、不含空白以外的控制字元；不能放 email 或 `mailto`（ADR-0082）。
-_USER_AGENT = re.compile(r"[!-~]+(?: [!-~]+)*")
+# Crossref 官方 REST API 的基底網址（ADR-0082）：`base_url` 只收這一個（不收別的主機、不收路徑
+# 前綴），DOI 不會被送到別的地方。
+CROSSREF_API_BASE_URL = "https://api.crossref.org"
+# User-Agent：只收通用的「名稱/版本」一個字（例如 `doi-lookup/1.0`），不收空白分隔的其他字（括號裡的
+# 網址、email、專案說明都放不進來，ADR-0082）。
+_USER_AGENT = re.compile(r"[a-z][a-z0-9-]{0,39}/[0-9]+(?:\.[0-9]+){0,3}")
+# 「名稱」也不能是這個專案的名字。
+_PROJECT_NAME_PARTS = ("radar",)
 
 
 class CrossrefConfig(BaseModel):
@@ -208,22 +214,24 @@ class CrossrefConfig(BaseModel):
     timeout_seconds: float = Field(gt=0, le=300)
     # 一份回應最多幾個位元組；超過就當查詢失敗（不讀完）。
     max_response_bytes: int = Field(ge=1024, le=10 * 1024 * 1024)
-    # 送出的 User-Agent：通用的名稱，不放人名、email、專案名稱。
-    user_agent: str = Field(min_length=1, max_length=100)
+    # 送出的 User-Agent：通用的「名稱/版本」，不放人名、email、專案名稱。
+    user_agent: str = Field(min_length=1, max_length=60)
     retry: OpenAlexRetry
 
     @field_validator("base_url")
     @classmethod
     def _check_base_url(cls, value: str) -> str:
-        return _check_https_base_url(value)
+        if _check_https_base_url(value) != CROSSREF_API_BASE_URL:
+            raise ValueError(f"只能是 Crossref 官方的 {CROSSREF_API_BASE_URL}")
+        return CROSSREF_API_BASE_URL
 
     @field_validator("user_agent")
     @classmethod
     def _check_user_agent(cls, value: str) -> str:
         if not _USER_AGENT.fullmatch(value):
-            raise ValueError("只能是可印出的 ASCII，字之間最多一個空白")
-        if "@" in value or "mailto" in value.lower():
-            raise ValueError("不能放 email 或 mailto")
+            raise ValueError("只收通用的「名稱/版本」（小寫英文與連字號／數字與點），不收其他字")
+        if "mailto" in value or any(part in value for part in _PROJECT_NAME_PARTS):
+            raise ValueError("不能放 mailto 或專案名稱")
         return value
 
 
