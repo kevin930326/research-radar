@@ -1,7 +1,8 @@
 """程式裡沒有下載付費全文的路徑（AD-9、ADR-0029、epic 2「付費全文不送雲端」）。
 
 AST 掃 `radar/`：
-1. 能連網路的套件只能在允許清單的模組 import（清單每項寫用途）。
+1. 能連網路的套件只能在允許清單的模組 import（清單每項寫用途；Crossref 單篇查詢由 Story 6.4a 加進
+   清單，它的請求規則另外在 `tests/arch/test_crossref_requests.py`）。
 2. OpenAlex adapter 對 HTTP client 送出的請求只有 `get`，網址以 `/works` 結尾；
    `config/openalex.yaml` 的 `base_url` 是 `https://api.openalex.org`。
 3. 識別字與字串常數（docstring 除外）不出現全文下載相關的字（不分大小寫）。
@@ -41,6 +42,7 @@ NETWORK_PACKAGES = frozenset(
 # 可以 import 能連網路的套件的模組（含子模組）與用途。
 NETWORK_ALLOWED: dict[str, str] = {
     "radar.adapters.openalex": "OpenAlex 書目與摘要（只用 GET /works）",
+    "radar.adapters.crossref": "Crossref 單篇書目（只用 GET /works/{DOI}，不拿摘要與全文連結）",
     "radar.adapters.heartbeat": "排程成功後對監看服務送心跳 GET",
     "radar.adapters.object_store": "自己的物件儲存（R2／RustFS，存原始資料）",
     "radar.adapters.anthropic": "Anthropic Messages API（只送已放行的 CloudSafeText）",

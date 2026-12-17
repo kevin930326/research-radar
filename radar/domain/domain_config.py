@@ -6,11 +6,15 @@
 - `keyword_sources.yaml`：目前用哪個關鍵字來源（`KeywordSourcesConfig`，ADR-0016）。
 - `demo_publishers.yaml`：示範站不放完整內容的出版社與期刊（`DemoPublishersConfig`，ADR-0052）。
 
+另外 `crossref.yaml`（`CrossrefConfig`，Story 6.4a、ADR-0082）不在 `DomainConfig` 裡，只有用 DOI
+查單篇的地方讀（`radar.config.load_crossref_config`）。
+
 檔案只由 `radar/config.py` 讀（YAML safe load、重複的鍵也算錯），讀進來後用這裡的模型驗證；
 api、worker 啟動時與 CLI 每個指令執行前都驗證一次，錯了就不啟動。
 """
 
 import dataclasses
+import re
 from decimal import Decimal
 from typing import Self
 from urllib.parse import urlsplit
@@ -119,7 +123,11 @@ class JournalsConfig(BaseModel):
 
 
 class OpenAlexRetry(BaseModel):
-    """409、429、5xx、連線錯誤與逾時的重試（只在 adapter 裡，stamina）。"""
+    """409、429、5xx、連線錯誤與逾時的重試（只在 adapter 裡，stamina）。
+
+    Crossref 的設定（`CrossrefConfig.retry`）也用這個形狀（Crossref 重試 429、5xx、連線錯誤
+    與逾時）。
+    """
 
     model_config = _FROZEN
 
@@ -169,14 +177,54 @@ class OpenAlexConfig(BaseModel):
     @field_validator("base_url")
     @classmethod
     def _check_base_url(cls, value: str) -> str:
-        parts = urlsplit(value)
-        if parts.scheme != "https":
-            raise ValueError("開頭必須是 https://")
-        if not parts.hostname:
-            raise ValueError("缺少主機名稱")
-        if parts.query or parts.fragment or parts.username or parts.password:
-            raise ValueError("不能帶查詢字串、錨點或帳號密碼")
-        return value.rstrip("/")
+        return _check_https_base_url(value)
+
+
+def _check_https_base_url(value: str) -> str:
+    """`https://` 開頭、有主機名稱、不帶查詢字串／錨點／帳號密碼；去掉結尾的 `/`。"""
+    parts = urlsplit(value)
+    if parts.scheme != "https":
+        raise ValueError("開頭必須是 https://")
+    if not parts.hostname:
+        raise ValueError("缺少主機名稱")
+    if parts.query or parts.fragment or parts.username or parts.password:
+        raise ValueError("不能帶查詢字串、錨點或帳號密碼")
+    return value.rstrip("/")
+
+
+# User-Agent：可印出的 ASCII、不含空白以外的控制字元；不能放 email 或 `mailto`（ADR-0082）。
+_USER_AGENT = re.compile(r"[!-~]+(?: [!-~]+)*")
+
+
+class CrossrefConfig(BaseModel):
+    """`config/crossref.yaml`（Story 6.4a、ADR-0082）。Crossref 不用 key，也不帶任何聯絡方式。"""
+
+    model_config = _FROZEN
+
+    base_url: str
+    # Crossref 公開（不留聯絡方式）的用量：DOI 單篇查詢每秒 5 個、同時 1 個（2026-12-17 查官方
+    # 文件，ADR-0082）；設定檔驗證不收超過 5 的值。
+    requests_per_second: float = Field(gt=0, le=5)
+    timeout_seconds: float = Field(gt=0, le=300)
+    # 一份回應最多幾個位元組；超過就當查詢失敗（不讀完）。
+    max_response_bytes: int = Field(ge=1024, le=10 * 1024 * 1024)
+    # 送出的 User-Agent：通用的名稱，不放人名、email、專案名稱。
+    user_agent: str = Field(min_length=1, max_length=100)
+    retry: OpenAlexRetry
+
+    @field_validator("base_url")
+    @classmethod
+    def _check_base_url(cls, value: str) -> str:
+        return _check_https_base_url(value)
+
+    @field_validator("user_agent")
+    @classmethod
+    def _check_user_agent(cls, value: str) -> str:
+        if not _USER_AGENT.fullmatch(value):
+            raise ValueError("只能是可印出的 ASCII，字之間最多一個空白")
+        if "@" in value or "mailto" in value.lower():
+            raise ValueError("不能放 email 或 mailto")
+        return value
 
 
 class ExclusionRule(BaseModel):

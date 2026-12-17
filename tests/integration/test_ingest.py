@@ -613,7 +613,7 @@ def test_repo_reads_are_for_system_only(database: Database) -> None:
         ),
         (
             "INSERT INTO raw_fetch (source, external_key, sha256, fetched_at)"
-            " VALUES ('crossref', 'W1', %s, now())",
+            " VALUES ('not_a_source', 'W1', %s, now())",
             ("a" * 64,),
         ),
         (
@@ -633,7 +633,7 @@ def test_repo_reads_are_for_system_only(database: Database) -> None:
         ),
         (
             "INSERT INTO api_call (source, operation, http_status, cost_usd, called_at)"
-            " VALUES ('crossref', 'list_works', %s, 0, now())",
+            " VALUES ('not_a_source', 'list_works', %s, 0, now())",
             (200,),
         ),
         (

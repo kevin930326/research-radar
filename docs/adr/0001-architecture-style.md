@@ -46,7 +46,7 @@ port 寫在 `radar/ports.py`，用 Python 的 `Protocol`（只描述「要有哪
 
 | port | 為什麼現在就建 |
 |---|---|
-| `PaperSource`（論文來源） | 現在就有兩個真的來源：OpenAlex 與 Crossref。**2026-12-08 註**：現在只有 OpenAlex 一個實作（`radar/adapters/openalex`）；Crossref 排在 Story 6.4（上傳的 PDF 補書目時依序查資料庫、OpenAlex、Crossref），還沒做 |
+| `PaperSource`（論文來源） | 現在就有兩個真的來源：OpenAlex 與 Crossref。**2026-12-08 註**：現在只有 OpenAlex 一個實作（`radar/adapters/openalex`）；Crossref 排在 Story 6.4（上傳的 PDF 補書目時依序查資料庫、OpenAlex、Crossref），還沒做。**2026-12-17 註**：Story 6.4a 加了 Crossref 的單篇查詢（`radar/adapters/crossref`），但它只有「用 DOI 查一篇」、不抓期刊，所以沒有實作 `PaperSource`；服務層用函式注入收兩個來源的 `lookup_doi`（ADR-0082） |
 | `LlmProvider` | 設計原則文件點名；換模型供應商是預期中的事（情境 C2），本機模型排在 Should |
 | `EmbeddingProvider` | 設計原則文件點名；雲端（Workers AI）與本機算的向量要並存（ARCH-13） |
 | `ObjectStore`（物件儲存） | **例外**，理由見下面 |

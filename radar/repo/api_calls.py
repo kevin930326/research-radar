@@ -68,7 +68,8 @@ api_call_table = Table(
     # （沒有送出）和「連不上」。背景向量化與 OpenAlex 的列是 NULL。
     Column("outcome", Text),
     Index("ix_api_call_source_called_at", "source", "called_at"),
-    CheckConstraint("source IN ('openalex', 'workers_ai')", name="source"),
+    # 遷移 0031 加 `crossref`（Story 6.4a、ADR-0082；Crossref 不收費，`cost_usd` 記 0）。
+    CheckConstraint("source IN ('openalex', 'workers_ai', 'crossref')", name="source"),
     CheckConstraint("operation ~ '^[a-z][a-z0-9_]*$'", name="operation_format"),
     CheckConstraint(
         "http_status IS NULL OR http_status BETWEEN 100 AND 599", name="http_status_range"

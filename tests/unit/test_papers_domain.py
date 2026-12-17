@@ -70,7 +70,7 @@ def test_external_ids_in_priority_order() -> None:
         {"journal_issn_l": "1234"},
         {"title": "   "},
         {"fetched_at": datetime(2026, 11, 14, 3, 0)},  # 沒有時區
-        {"source": "crossref"},
+        {"source": "not_a_source"},
         {"unexpected": 1},
         {"doi": 10.1},
         {"publication_year": 0},

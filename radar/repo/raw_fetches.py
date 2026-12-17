@@ -27,7 +27,7 @@ from radar.domain.viewer import SystemViewer
 from radar.repo.models import Base
 from radar.repo.visibility import visible_to_system_only
 
-# --- 表的定義（`alembic check` 拿來和資料庫比對；遷移 0004 建表） ---------------------------
+# --- 表的定義（`alembic check` 拿來和資料庫比對；遷移 0004 建表、0031 改來源 CHECK） ---------
 
 raw_fetch_table = Table(
     "raw_fetch",
@@ -40,7 +40,8 @@ raw_fetch_table = Table(
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
     UniqueConstraint("source", "external_key", "fetched_at"),
     Index("ix_raw_fetch_source_sha256", "source", "sha256"),
-    CheckConstraint("source IN ('openalex')", name="source"),
+    # 遷移 0031 加 `crossref`（Story 6.4a、ADR-0082）。
+    CheckConstraint("source IN ('openalex', 'crossref')", name="source"),
     CheckConstraint("external_key <> ''", name="external_key_not_empty"),
     CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="sha256_format"),
 )

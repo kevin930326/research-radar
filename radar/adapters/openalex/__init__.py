@@ -2,6 +2,8 @@
 
 - 只用清單端點 `GET {base_url}/works`：依期刊 ISSN-L 與起始年篩、cursor 分頁、帶 API key；
   不用 search 端點，也不加 type／DOI 篩選（那是解析後的過濾）。
+- 用 DOI 查單篇（`lookup_doi`，Story 6.4a、ADR-0082）用同一個清單端點，只加 DOI 的篩選；
+  節流、重試、額度和抓期刊共用同一個 adapter 物件與同一套寫法。
 - 回傳逐篇的原始紀錄：回應原文裡那一篇的原樣位元組切片，不解析、不重新序列化。
 - 節流：每秒最多 `requests_per_second` 個請求（含重試）。
 - 409、429、5xx、連線錯誤與逾時由 stamina 指數退避重試；帶 `Retry-After` 時照對方給的秒數等
@@ -32,7 +34,7 @@ import stamina
 
 from radar.adapters.heartbeat import parse_retry_after
 from radar.domain.domain_config import OpenAlexConfig
-from radar.domain.identifiers import InvalidIdentifierError, normalize_openalex_id
+from radar.domain.identifiers import InvalidIdentifierError, normalize_doi, normalize_openalex_id
 from radar.domain.raw_records import (
     MAX_USD,
     ApiCall,
@@ -41,10 +43,12 @@ from radar.domain.raw_records import (
     QuotaReachedError,
     RawRecord,
     RawSource,
+    SourceLookup,
     SourcePage,
 )
 
 LIST_WORKS = "list_works"
+LOOKUP_DOI = "lookup_doi"
 FIRST_CURSOR = "*"
 COST_HEADER = "x-ratelimit-cost-usd"
 REMAINING_HEADER = "x-ratelimit-remaining-usd"
@@ -145,6 +149,50 @@ class OpenAlexSource:
             "api_key": self._api_key,
         }
         calls: list[ApiCall] = []
+        response = self._send(params, LIST_WORKS, calls)
+        fetched_at = calls[-1].called_at
+        try:
+            return _parse_page(response.content, sent_cursor, fetched_at, calls)
+        except PaperSourceError as exc:
+            raise PaperSourceError(exc.reason, calls=calls) from None
+
+    def lookup_doi(self, doi: str) -> SourceLookup:
+        """用 DOI 查單篇（Story 6.4a、ADR-0082）：同一個清單端點 `GET /works`，只加 DOI 的篩選。
+
+        `doi` 要是正規化後的 DOI。篩選值一律加雙引號（OpenAlex 官方文件：值裡有逗號要加雙引號，
+        逗號編成 `%2C` 也一樣會被當成分隔）；DOI 本身有雙引號就包不起來，不送出、當作沒有（記在
+        ADR-0082 的取捨）。回應的 `results` 裡取第一個 `doi` 正規化後和問的一樣的那篇，切出原文
+        （`slice_results`）當原始紀錄；沒有一樣的（含 `results` 是空的）＝沒有，不是錯誤。
+        節流、重試、額度與每次嘗試的紀錄和 `fetch_journal_page` 同一套（`operation` 記
+        `lookup_doi`）。
+
+        Raises:
+            ValueError: `doi` 不是正規化後的 DOI（不送出）。
+            QuotaReachedError: 重試途中對方回報額度已到停下的比例；`calls` 帶著每次嘗試。
+            PaperSourceError: 重試用完、不重試的狀態碼或回應看不懂；`calls` 帶著每次嘗試。
+        """
+        if _normalized_doi(doi) != doi:
+            raise ValueError("doi 要是正規化後的 DOI")
+        if '"' in doi:
+            return SourceLookup(None, ())
+        params = {"filter": f'doi:"{doi}"', "api_key": self._api_key}
+        calls: list[ApiCall] = []
+        response = self._send(params, LOOKUP_DOI, calls)
+        try:
+            record = _matching_work(response.content, doi, calls[-1].called_at)
+        except PaperSourceError as exc:
+            raise PaperSourceError(exc.reason, calls=calls) from None
+        return SourceLookup(record, tuple(calls))
+
+    def _send(
+        self, params: Mapping[str, str], operation: str, calls: list[ApiCall]
+    ) -> httpx2.Response:
+        """送 `GET /works`（含重試），每次嘗試記進 `calls`；回最後一次的 200 回應。
+
+        Raises:
+            QuotaReachedError: 重試途中對方回報額度已到停下的比例；`calls` 帶著每次嘗試。
+            PaperSourceError: 重試用完或不重試的錯誤；`calls` 帶著每次嘗試。
+        """
         retry = self._config.retry
         try:
             for attempt in stamina.retry_context(
@@ -156,7 +204,7 @@ class OpenAlexSource:
                 wait_jitter=retry.wait_jitter_seconds,
             ):
                 with attempt:
-                    response = self._get_once(params, calls)
+                    response = self._get_once(params, operation, calls)
         except RetryableOpenAlexError as exc:
             if self._retry_after_too_long(exc):
                 raise PaperSourceError(
@@ -171,12 +219,7 @@ class OpenAlexSource:
             raise QuotaReachedError(exc.reason, calls=calls) from None
         except PaperSourceError as exc:
             raise PaperSourceError(exc.reason, calls=calls) from None
-
-        fetched_at = calls[-1].called_at
-        try:
-            return _parse_page(response.content, sent_cursor, fetched_at, calls)
-        except PaperSourceError as exc:
-            raise PaperSourceError(exc.reason, calls=calls) from None
+        return response
 
     def _backoff(self, error: Exception) -> bool | float:
         """stamina 的退避判斷：不重試回 False；照一般退避回 True；照 `Retry-After` 回秒數。
@@ -207,28 +250,30 @@ class OpenAlexSource:
                 self._sleep(wait)
         self._last_request = self._monotonic()
 
-    def _get_once(self, params: Mapping[str, str], calls: list[ApiCall]) -> httpx2.Response:
+    def _get_once(
+        self, params: Mapping[str, str], operation: str, calls: list[ApiCall]
+    ) -> httpx2.Response:
         """送一次請求並記一筆 `ApiCall`；可重試的失敗丟 `RetryableOpenAlexError`。"""
         self._throttle()
         try:
             response = self._client.get(f"{self._config.base_url}/works", params=params)
         except (httpx2.ConnectError, httpx2.ConnectTimeout) as exc:
             # 連線都沒建立：請求確定沒送出，不花額度。
-            call = self._record(calls, self._call(None, {}, cost=Decimal(0)))
+            call = self._record(calls, self._call(operation, None, {}, cost=Decimal(0)))
             self._stop_if_quota_reached(call, type(exc).__name__)
             raise RetryableOpenAlexError(type(exc).__name__) from None
         except httpx2.TransportError as exc:
             # 讀寫逾時、連線中斷等：請求可能已經送到對方、被計費，照預設單價算（寧可高估）。
-            call = self._record(calls, self._call(None, {}))
+            call = self._record(calls, self._call(operation, None, {}))
             self._stop_if_quota_reached(call, type(exc).__name__)
             raise RetryableOpenAlexError(type(exc).__name__) from None
         except httpx2.HTTPError as exc:
             # 例如回應的壓縮格式解不開（DecodingError）：對方已經回應，照預設單價算，不重試。
-            self._record(calls, self._call(None, {}))
+            self._record(calls, self._call(operation, None, {}))
             raise PaperSourceError(type(exc).__name__) from None
 
         status = response.status_code
-        call = self._record(calls, self._call(status, response.headers))
+        call = self._record(calls, self._call(operation, status, response.headers))
         if status in RETRY_STATUSES or status >= 500:
             self._stop_if_quota_reached(call, f"HTTP {status}")
             raise RetryableOpenAlexError(
@@ -269,7 +314,12 @@ class OpenAlexSource:
         return reported.used_usd + reported.cost_since_usd >= self._config.quota.stop_at_usd
 
     def _call(
-        self, status: int | None, headers: Mapping[str, str], *, cost: Decimal | None = None
+        self,
+        operation: str,
+        status: int | None,
+        headers: Mapping[str, str],
+        *,
+        cost: Decimal | None = None,
     ) -> ApiCall:
         if cost is None:
             cost = _usd_header(headers, COST_HEADER)
@@ -277,7 +327,7 @@ class OpenAlexSource:
                 cost = self._config.quota.default_request_cost_usd
         return ApiCall(
             source=RawSource.OPENALEX,
-            operation=LIST_WORKS,
+            operation=operation,
             http_status=status,
             cost_usd=cost,
             remaining_usd=_usd_header(headers, REMAINING_HEADER),
@@ -335,6 +385,37 @@ def _parse_page(
         if next_cursor == sent_cursor:
             raise PaperSourceError("next_cursor 沒有前進")
     return SourcePage(tuple(records), next_cursor, tuple(calls))
+
+
+def _normalized_doi(value: object) -> str | None:
+    """正規化後的 DOI；不是字串或看不懂回 None。"""
+    if not isinstance(value, str):
+        return None
+    try:
+        return normalize_doi(value)
+    except InvalidIdentifierError:
+        return None
+
+
+def _matching_work(body: bytes, doi: str, fetched_at: datetime) -> RawRecord | None:
+    """`results` 裡第一個 `doi` 正規化後等於 `doi` 的那篇（原樣切片）；沒有回 None。
+
+    其他篇的內容不看（`doi` 看不懂或不一樣就略過）。對上的那篇沒有 `id`、或 `id` 不是論文
+    （W…）丟 `PaperSourceError`。
+    """
+    slices, whole = slice_results(body)
+    for content, item in zip(slices, whole["results"], strict=True):
+        if not isinstance(item, dict) or _normalized_doi(item.get("doi")) != doi:
+            continue
+        work_id = item.get("id")
+        try:
+            external_key = normalize_openalex_id(work_id) if isinstance(work_id, str) else None
+        except InvalidIdentifierError:
+            external_key = None
+        if external_key is None or not external_key.startswith("W"):
+            raise PaperSourceError("DOI 對上的那篇 id 看不懂")
+        return RawRecord(RawSource.OPENALEX, external_key, content, fetched_at)
+    return None
 
 
 def slice_results(body: bytes) -> tuple[list[bytes], dict[str, Any]]:

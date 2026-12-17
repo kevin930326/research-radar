@@ -863,6 +863,13 @@ def upsert_by_external_id(
     這裡，所以都會記；ADR-0028）。
     CREATED 時 `source_changed_at` 留 NULL、`source_changed` 為假。
 
+    Crossref 的資料（`paper.source == "crossref"`，只有 DOI 與書目；Story 6.4a、ADR-0082）：
+    論文上沒有 Crossref 的抓取時間欄位，新舊比不了，所以**只新增、不更新**。DOI 還沒有主人：照
+    第 3 步新增，`openalex_fetched_at` 留 NULL（「沒有 OpenAlex 的資料」）、不寫摘要；DOI 已經屬於
+    某一篇（不論那篇有沒有 OpenAlex 的資料、是不是第 3 步退回後才查到的）：什麼都不寫、不鎖，
+    回 `stale`。之後 OpenAlex 查得到同一篇時，因為 `openalex_fetched_at` 是 NULL，照第 2 步整篇
+    更新（書目換成 OpenAlex 的、掛上 OpenAlex ID、寫摘要）。
+
     交易隔離層級要是 READ COMMITTED（PostgreSQL 預設）：第 3 步「退回再重查」靠每個語句重新拿
     快照才讀得到並行交易剛 commit 的論文；改成 REPEATABLE READ／SERIALIZABLE 會失效。
 
@@ -900,7 +907,9 @@ def upsert_by_external_id(
         "in_scope": in_scope,
         "excluded_reason": excluded_reason,
         "shares_with_lab": in_scope or origin is PaperOrigin.EXPANSION,
-        "fetched_at": paper.fetched_at,
+        # `openalex_fetched_at`：只有 OpenAlex 的資料寫（每個來源一欄，ADR-0020）；Crossref
+        # 寫 NULL。
+        "fetched_at": paper.fetched_at if paper.source == "openalex" else None,
         "work_type": paper.work_type,
         "is_retracted": paper.is_retracted,
         "volume": paper.volume,
@@ -929,6 +938,9 @@ def upsert_by_external_id(
         target = _first_owner(ids, owners)
         if target is None:
             raise RuntimeError("識別碼認領失敗，卻找不到擁有它的論文")
+    if paper.source == "crossref":
+        # Crossref 只新增、不更新：DOI 已經有主人就什麼都不寫（ADR-0082）。
+        return UpsertResult(target, UpsertOutcome.STALE)
     split = _split_result(owners)
     if split is not None:
         return split
@@ -1236,7 +1248,8 @@ def _write_abstract(connection: Connection, paper_id: uuid.UUID, paper: ParsedPa
 
     - 有摘要：這個來源（`paper.abstract_source`）的那一列「有就更新、沒有才新增」。
     - 沒有摘要：刪掉這個資料來源對應的那一列（例如 OpenAlex 的資料 → `openalex` 那一列）。
-      原始資料都還在，需要時可以 reparse 找回（ADR-0022）。
+      原始資料都還在，需要時可以 reparse 找回（ADR-0022）。沒有對應摘要來源的資料（Crossref，
+      ADR-0082）不刪任何列。
     - 接著依 `ABSTRACT_SOURCE_PRIORITY` 選出目前的那一筆：先把其他列的 `is_current` 清掉、
       再設這一筆（部分唯一索引不允許同時有兩筆）；`uploaded_pdf` 永遠不是目前的。
     """
@@ -1255,10 +1268,10 @@ def _write_abstract(connection: Connection, paper_id: uuid.UUID, paper: ParsedPa
                 "content": paper.abstract,
             },
         )
-    else:
+    elif (own_source := _ABSTRACT_SOURCE_OF.get(paper.source)) is not None:
         connection.execute(
             text("DELETE FROM paper_abstract WHERE paper_id = :paper_id AND source = :source"),
-            {"paper_id": paper_id, "source": _ABSTRACT_SOURCE_OF[paper.source].value},
+            {"paper_id": paper_id, "source": own_source.value},
         )
     _choose_current_abstract(connection, paper_id)
 
