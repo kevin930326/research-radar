@@ -79,28 +79,91 @@ describe("display numbers", () => {
 
   it("while the answer streams in, a number already shown never changes", () => {
     const full = [text("one "), cite(6, "pc"), text("two\n"), cite(2, "pa"), cite(6, "pc"), text("three "), cite(4, "pb"), cite(2, "pa"), text("end")];
-    let before: (readonly [number, string])[] = [];
-    let sourcesBefore: { number: number; paperId: string }[] = [];
-    for (let length = 0; length <= full.length; length += 1) {
-      const now = shownNumbers(full.slice(0, length));
-      const sourcesNow = answerSources(full.slice(0, length));
-      expect(now.slice(0, before.length)).toEqual(before);
-      expect(sourcesNow.slice(0, sourcesBefore.length)).toEqual(sourcesBefore);
-      before = now;
-      sourcesBefore = sourcesNow;
-    }
-    expect(before.map(([number]) => number)).toEqual([1, 2, 1, 3, 2]);
+    // 每多一個片段之後：內文的編號與論文、出處清單（全部，不只開頭）。
+    const steps: [shown: (readonly [number, string])[], listed: { number: number; paperId: string }[]][] = [
+      [[], []],
+      [[], []],
+      [[[1, "pc"]], [{ number: 1, paperId: "pc" }]],
+      [[[1, "pc"]], [{ number: 1, paperId: "pc" }]],
+      [
+        [
+          [1, "pc"],
+          [2, "pa"],
+        ],
+        [
+          { number: 1, paperId: "pc" },
+          { number: 2, paperId: "pa" },
+        ],
+      ],
+      [
+        [
+          [1, "pc"],
+          [2, "pa"],
+          [1, "pc"],
+        ],
+        [
+          { number: 1, paperId: "pc" },
+          { number: 2, paperId: "pa" },
+        ],
+      ],
+      [
+        [
+          [1, "pc"],
+          [2, "pa"],
+          [1, "pc"],
+        ],
+        [
+          { number: 1, paperId: "pc" },
+          { number: 2, paperId: "pa" },
+        ],
+      ],
+      [
+        [
+          [1, "pc"],
+          [2, "pa"],
+          [1, "pc"],
+          [3, "pb"],
+        ],
+        [
+          { number: 1, paperId: "pc" },
+          { number: 2, paperId: "pa" },
+          { number: 3, paperId: "pb" },
+        ],
+      ],
+      [
+        [
+          [1, "pc"],
+          [2, "pa"],
+          [1, "pc"],
+          [3, "pb"],
+          [2, "pa"],
+        ],
+        [
+          { number: 1, paperId: "pc" },
+          { number: 2, paperId: "pa" },
+          { number: 3, paperId: "pb" },
+        ],
+      ],
+    ];
+    steps.push(steps.at(-1)!);
+    expect(steps).toHaveLength(full.length + 1);
+    steps.forEach(([shown, listed], length) => {
+      expect(shownNumbers(full.slice(0, length)), `after ${length} pieces`).toEqual(shown);
+      expect(answerSources(full.slice(0, length)), `after ${length} pieces`).toEqual(listed);
+    });
   });
 
-  it("the text, the list, the accessible names and the anchors use the same numbers", () => {
+  it("the numbers in the text, their accessible names and anchors match the numbers answerSources gives the list", () => {
     const segments = [text("a"), cite(7, "px"), text("b"), cite(3, "py"), cite(9, "px"), text("see [9]."), cite(12, "pz")];
     const sources = answerSources(segments);
     const html = renderToStaticMarkup(createElement(AnswerText, { segments, onCite: () => undefined }));
-    const links = [...html.matchAll(/<a href="#([^"]+)" data-qa-cite="(\d+)" aria-label="([^"]+)"[^>]*>[^[]*\[(\d+)\]/g)].map(([, anchor, data, label, shown]) => ({
-      anchor,
-      data: Number(data),
-      label,
-      shown: Number(shown),
+    // 一個屬性一個屬性找，不靠屬性的先後順序。
+    const attribute = (tag: string, name: string) => tag.match(new RegExp(`\\s${name}="([^"]*)"`))?.[1];
+    const links = [...html.matchAll(/<a\b([^>]*)>([^<]*)<\/a>/g)].map(([, tag = "", inner = ""]) => ({
+      anchor: attribute(tag, "href")?.replace(/^#/, ""),
+      data: Number(attribute(tag, "data-qa-cite")),
+      label: attribute(tag, "aria-label"),
+      shown: Number(/\[(\d+)\]/.exec(inner)?.[1]),
     }));
     const paperOf = shownNumbers(segments).map(([, paperId]) => paperId);
     expect(links).toHaveLength(4);
@@ -110,10 +173,27 @@ describe("display numbers", () => {
       expect(link.data).toBe(row.number);
       expect(link.shown).toBe(row.number);
       expect(link.label).toBe(i18n.t("qa:qa.answer.cite", { number: row.number }));
+      // 翻譯真的帶入了編號（翻譯沒載入時兩邊都會是同一個鍵名，上一行會空過）。
+      expect(link.label).toContain(String(row.number));
     });
     expect(links.map((link) => link.shown)).toEqual([1, 2, 1, 3]);
     // 文字裡的「[9]」仍然只是字。
     expect(html).toContain("see [9].");
+  });
+
+  it("an answer with only text, or nothing at all, has no numbers and no list", () => {
+    const segments = [text("see [1] and [9].")];
+    expect(answerParagraphs(segments)).toEqual([[{ kind: "text", text: "see [1] and [9]." }]]);
+    expect(answerSources(segments)).toEqual([]);
+    expect(answerSources([])).toEqual([]);
+  });
+
+  it("a text piece that also carries a paper ID is only text and takes no number", () => {
+    const segments = [{ kind: "text" as const, text: "odd ", paper_id: "px" }, cite(5, "py"), text(" end")];
+    expect(answerParagraphs(segments)).toEqual([
+      [{ kind: "text", text: "odd " }, { kind: "citation", number: 1, paperId: "py" }, { kind: "text", text: " end" }],
+    ]);
+    expect(answerSources(segments)).toEqual([{ number: 1, paperId: "py" }]);
   });
 
   it("text that looks like a number stays text and takes no number", () => {

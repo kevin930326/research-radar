@@ -8,7 +8,7 @@ import { MEMBERS } from "./api-mock.ts";
 import { TEXT } from "./expected.ts";
 import { expect, test } from "./fixtures.ts";
 import { SITES } from "./pages.ts";
-import { QA_FIXTURES, qaRecords, type QaEventFixture } from "./qa-mock.ts";
+import { QA_FIXTURES, qaRecords, stepQaStream, type QaEventFixture } from "./qa-mock.ts";
 
 const member = SITES[0]!;
 const ME = MEMBERS[0]!.member_id;
@@ -122,6 +122,46 @@ test("an answer with skipped and repeated numbers is numbered 1, 2, 3 in order o
   await page.locator("[data-qa-send]").click();
   await expect(page.locator("[data-qa-run]")).toHaveAttribute("data-qa-run", "done");
   await expectInOrder(page, clipboard);
+});
+
+test("while the answer streams in, the numbers and the list are already 1, 2, 3 and never change", async ({ page, apiMock: state }) => {
+  const stream = await stepQaStream(page);
+  state.qa.events = EVENTS;
+  await page.goto(`${member.baseURL}/qa`);
+  await expect(page.locator("[data-qa-remaining]")).toBeVisible();
+  await page.getByRole("textbox", { name: text("qa:qa.box.label") }).fill("a question");
+  await page.locator("[data-qa-send]").click();
+  /** 這時候畫面上該有的內文編號（看到的數字、data-qa-cite、錨點）與清單（由上往下）。 */
+  const expectShown = async (shown: readonly (readonly [number, (typeof papers)[number]])[], listed: readonly (typeof papers)[number][]) => {
+    await expect(cites(page)).toHaveText(shown.map(([number]) => `\u2060[${number}]\u2060`));
+    for (const [index, [number]] of shown.entries()) {
+      await expect(cites(page).nth(index)).toHaveAttribute("data-qa-cite", String(number));
+      await expect(cites(page).nth(index)).toHaveAttribute("href", `#qa-source-${number}`);
+    }
+    await expect(sources(page)).toHaveCount(listed.length);
+    for (const [index, paper] of listed.entries()) {
+      await expect(sources(page).nth(index)).toHaveAttribute("data-qa-source", paper.id);
+      await expect(sources(page).nth(index)).toHaveAttribute("id", `qa-source-${index + 1}`);
+      await expect(sources(page).nth(index)).toContainText(`[${index + 1}]`);
+    }
+  };
+  // 兩行狀態、route、第一段字與第一個出處（後端編號 4）。
+  await stream.release(5);
+  await expect(page.locator("[data-qa-run]")).toHaveAttribute("data-qa-run", "asking");
+  await expectShown(SHOWN.slice(0, 1), LISTED.slice(0, 1));
+  // 「beta [9]」與第 1 篇（後端編號 7）。
+  await stream.release(2);
+  await expect(page.locator("[data-qa-answer]")).toContainText("beta [9]");
+  await expectShown(SHOWN.slice(0, 2), LISTED.slice(0, 2));
+  // 第 3 篇又出現一次（後端換成編號 9）：還是 [1]，清單不多一列。
+  await stream.release(1);
+  await expectShown(SHOWN.slice(0, 3), LISTED.slice(0, 2));
+  // 換行、第 5 篇（後端編號 2，比前面的都小）：排在最後，前面的不動。
+  await stream.release(2);
+  await expectShown(SHOWN, LISTED);
+  await stream.release();
+  await expect(page.locator("[data-qa-run]")).toHaveAttribute("data-qa-run", "done");
+  await expectShown(SHOWN, LISTED);
 });
 
 test("an old record with skipped numbers opens numbered 1, 2, 3 as well", async ({ page, apiMock: state }) => {

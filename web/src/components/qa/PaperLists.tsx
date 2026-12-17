@@ -13,7 +13,7 @@ import { sourceAnchor } from "./AnswerText";
 import { journalAndYear, NO_ABSTRACT_MAX, type PaperFact, type PaperFacts } from "./parts";
 
 // 回答下面的兩份論文清單（Story 5.4；設計稿 qa.html 的 .srcs、.noabs）：
-// - 出處：回答用到的論文，照編號排、同一篇只列一次，下面是「複製引用」（APA，和論文頁同一個格式函式；沒有「複製回答」）。
+// - 出處：回答用到的論文，照回答裡第一次出現的順序（也就是畫面上的編號 1、2、3…，answerSources）排、同一篇只列一次，下面是「複製引用」（APA，和論文頁同一個格式函式；沒有「複製回答」）。
 // - 「可能相關、但沒有摘要」：系統沒讀到這幾篇的內容，不算依據——沒有編號、不進「複製引用」（docs/ux/reference/README.md
 //   「2026-12-12 問答：可能相關、但沒有摘要」）。
 // 標題、期刊、年份用論文頁的讀取（一篇一次，同一篇不重複讀；QaPage 的 facts）。還在讀是骨架；讀不到的那一列寫既有的
@@ -126,7 +126,7 @@ export function SourceList({
 }
 
 /**
- * 「複製引用」：讀得到資料的那幾篇的 APA 引用與連結，一篇一段、照編號排。還在讀、期刊名稱還沒讀到時不能按（同論文頁的引用）；
+ * 「複製引用」：讀得到資料的那幾篇的 APA 引用與連結，一篇一段、和出處清單同一個順序（照回答裡第一次出現的順序）。還在讀、期刊名稱還沒讀到時不能按（同論文頁的引用）；
  * 一篇都讀不到就不放。成功後字換成「已複製」2 秒；剪貼簿不能用時什麼都不顯示（同論文頁）。
  */
 function CopyCitations({ papers, names }: { papers: PaperFact[]; names: DisplayNames | null }): ReactNode {

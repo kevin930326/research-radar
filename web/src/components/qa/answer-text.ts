@@ -2,9 +2,17 @@
 // 再照換行分段。出處只從 `citation` 片段來；文字裡長得像「[1]」的字就是字（ADR-0006）。
 // 畫面上的出處編號不用後端給的編號：照回答裡第一次出現的順序從 [1] 連號，同一篇論文永遠同一個編號（後端可能跳號、
 // 同一篇給兩個編號）。內文、出處清單、無障礙名稱、跳轉錨點都用 displayNumbers 這一份對照；顯示時才算，存下來的紀錄不動。
-import type { QaAnswer } from "../../generated/model";
+import type { QaAnswer, QaTextSegment } from "../../generated/model";
 
 export type AnswerPiece = { kind: "text"; text: string } | { kind: "citation"; number: number; paperId: string };
+
+/**
+ * 文字片段還是出處片段：分段與編號都用這一個判斷，同一個片段不會在一邊當文字、另一邊又佔一個編號。
+ * 有 `text` 就是文字（同時帶著 `paper_id` 也一樣），其他都當出處。
+ */
+function isText(segment: QaAnswer["segments"][number]): segment is QaTextSegment {
+  return "text" in segment;
+}
 
 /**
  * 論文 ID → 顯示用的編號：照第一次出現的順序 1、2、3…。串流時片段只會往後加，已經出現的論文編號之後不會變。
@@ -12,7 +20,7 @@ export type AnswerPiece = { kind: "text"; text: string } | { kind: "citation"; n
 function displayNumbers(segments: QaAnswer["segments"]): Map<string, number> {
   const numbers = new Map<string, number>();
   for (const segment of segments) {
-    if ("paper_id" in segment && !numbers.has(segment.paper_id)) numbers.set(segment.paper_id, numbers.size + 1);
+    if (!isText(segment) && !numbers.has(segment.paper_id)) numbers.set(segment.paper_id, numbers.size + 1);
   }
   return numbers;
 }
@@ -27,7 +35,7 @@ export function answerParagraphs(segments: QaAnswer["segments"]): AnswerPiece[][
     open = "";
   };
   for (const segment of segments) {
-    if ("text" in segment) {
+    if (isText(segment)) {
       const [first = "", ...lines] = segment.text.split(/\r?\n/);
       open += first;
       for (const line of lines) {
