@@ -7,6 +7,7 @@ import { gate, KEEP_QA_NOTE, MEMBERS, type ApiMockState } from "./api-mock.ts";
 import { axeSourceFor } from "./axe-source.ts";
 import { TEXT } from "./expected.ts";
 import { expect, test } from "./fixtures.ts";
+import { MEMBER_CHANNEL } from "../src/routes/member-channel.ts";
 import { SITES } from "./pages.ts";
 import { QA_FIXTURES, qaRecords, recordsOf, stepQaStream } from "./qa-mock.ts";
 
@@ -123,6 +124,8 @@ test("ask, open a source, press 'back': the same question, its answer and its so
 });
 
 // --- 2 寫上網址的那一刻畫面不變 -------------------------------------------------------------------------
+// slow：Kevin 2026-12-17 選 B 之後，寫上網址不再問「我是誰」，卡住的那一個請求不會有人送出。這一條留著守的是：
+// 哪天退回每次換頁都問（改壞表 M0），「我是誰」又慢、超過 0.3 秒的載入中畫面時，回答區也不會閃、焦點與捲動不動。
 for (const slow of [false, true]) {
   test(`writing the address after an answer changes nothing on the screen${slow ? ", also while the page check is slow" : ""}`, async ({ page, apiMock: state }) => {
     if (slow) await page.clock.install();
@@ -990,7 +993,8 @@ test("a question answered in the background while a record is on the screen: the
 });
 
 // --- 16 只換網址參數時不再問「我是誰」（Kevin 2026-12-17 選 B） -------------------------------------------
-// 四個條件都成立才沿用（routes/qa-member.ts）：這次換頁之前在問答頁、目的地也是問答頁、網址有變、快取裡的成員和畫面上的是同一位。
+// 條件都成立才沿用（routes/qa-member.ts）：這次換頁之前在問答頁、目的地也是問答頁、網址有變、快取裡的成員和外框登記的是同一位、
+// 沒有正在問的「我是誰」、外框登記之後沒有清過快取（世代號沒變）。
 // 其他情況照問：數 `/api/v1/me` 的請求次數。
 
 /** 問答頁送出一題時，後端說換了人（409 member_changed）一次；之後照常。登入的人沒變：用來走「換人後重新確認」那一段。 */
@@ -1015,6 +1019,8 @@ test("only the address changes on the questions page: who is signed in is not as
   await open(page);
   await expect(rows(page)).toHaveCount(5);
   const before = meReads(state);
+  // 之後的「我是誰」一律失敗：多問一次就會整頁換成「載入失敗」，最後一步才多問也看得出來（不只靠數請求）。
+  state.meFails = true;
   await openButton(page, few[1]!.id).click();
   await expect(page).toHaveURL(qaUrl(few[1]!.id));
   await expect(question(page)).toHaveText(few[1]!.question);
@@ -1032,6 +1038,9 @@ test("only the address changes on the questions page: who is signed in is not as
   await tab(page, "ask").click();
   await expect(page).toHaveURL(qaUrl(NEW_ID));
   await painted(page);
+  await expect(page.locator("h1")).toHaveText(text("qa:qa.page.title"));
+  await expect(question(page)).toHaveText(answers.answer.question);
+  await expect(page.getByText(text("common:states.loadFailed.message"))).toHaveCount(0);
   expect(meReads(state)).toBe(before);
 });
 
@@ -1063,12 +1072,61 @@ test("asked: a switch is confirmed for the same member (router.invalidate, the s
   await expect.poll(() => meReads(state)).toBe(before + 2);
   await expectBlank(page);
   await expect(rows(page)).toHaveCount(5);
+  await painted(page);
+  expect(meReads(state)).toBe(before + 2);
 });
 
+test("asked: a switch is confirmed for the same member while a record is on the screen (the record leaves the address first)", async ({ page, apiMock: state }) => {
+  await open(page);
+  await openButton(page, few[1]!.id).click();
+  await expect(page.locator("[data-qa-answer]")).toBeVisible();
+  await expect(page).toHaveURL(qaUrl(few[1]!.id));
+  const before = meReads(state);
+  await statusSwitchedOnce(page);
+  await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+  await expect(page).toHaveURL(BLANK);
+  await expect(rows(page)).toHaveCount(5);
+  await expectBlank(page);
+  // 換人的確認問一次；清過快取（世代號變了），之後拿掉編號與重跑路由要再問，兩次併成路上同一個請求。
+  // 只看「網址有沒有變」時，拿掉編號那一次和重跑路由都被當成只換網址參數，只有換人確認那一次。
+  await expect.poll(() => meReads(state)).toBe(before + 2);
+  await painted(page);
+  expect(meReads(state)).toBe(before + 2);
+  // 外框用確認過的成員重新登記之後，只換網址參數又不問了。
+  await openButton(page, few[2]!.id).click();
+  await expect(page).toHaveURL(qaUrl(few[2]!.id));
+  await expect(question(page)).toHaveText(few[2]!.question);
+  await painted(page);
+  expect(meReads(state)).toBe(before + 2);
+});
+
+test("asked: who is signed in is already being asked (a hint from another tab): the record waits for that answer", async ({ page, apiMock: state }) => {
+  await open(page);
+  await expect(rows(page)).toHaveCount(5);
+  const before = meReads(state);
+  const [hold, letGo] = gate();
+  state.meGate = hold;
+  // 同一個瀏覽器的另一個分頁說「身分可能變了」：這個分頁重新問「我是誰」，卡在路上。
+  await page.evaluate((name) => new BroadcastChannel(name).postMessage(null), MEMBER_CHANNEL);
+  await expect.poll(() => meReads(state)).toBe(before + 1);
+  await openButton(page, few[1]!.id).click();
+  // 那個答案問不到：點開的那一筆用的是同一個答案（併進路上那一個請求，沒有多送），所以和之前每次都問時一樣是「載入失敗」。
+  // 不等它、直接沿用的話，這一筆照常打開。
+  state.meFails = true;
+  letGo();
+  await expect(page.getByText(text("common:states.loadFailed.message"))).toBeVisible();
+  await painted(page);
+  expect(meReads(state)).toBe(before + 1);
+});
+
+// 下面兩條（第一次載入、重新整理）：頁面是新載入的，外框還沒有登記，怎麼寫都會問。它們守的不是外框登記，而是「沒有上一個
+// 已解析的位置也當成在問答頁、沿用快取」這種改壞（改壞表 M8：快取是空的，頁面壞掉），與「只問一次」的次數。
 test("asked: arriving at the questions page with a record (the first page loaded)", async ({ page, apiMock: state }) => {
   await open(page, `/qa?entry=${few[1]!.id}`);
   await expect(question(page)).toHaveText(few[1]!.question);
   await expect.poll(() => meReads(state)).toBe(1);
+  await painted(page);
+  expect(meReads(state)).toBe(1);
 });
 
 test("asked: coming to the questions page from another page", async ({ page, apiMock: state }) => {
@@ -1079,6 +1137,8 @@ test("asked: coming to the questions page from another page", async ({ page, api
   await navLink(page).click();
   await expect(rows(page)).toHaveCount(5);
   await expect.poll(() => meReads(state)).toBe(before + 1);
+  await painted(page);
+  expect(meReads(state)).toBe(before + 1);
 });
 
 test("asked: leaving the questions page for a paper", async ({ page, apiMock: state }) => {
@@ -1089,6 +1149,8 @@ test("asked: leaving the questions page for a paper", async ({ page, apiMock: st
   await page.locator("[data-qa-source]").first().getByRole("link").first().click();
   await expect(page.locator("h1")).not.toHaveText(text("qa:qa.page.title"));
   await expect.poll(() => meReads(state)).toBe(before + 1);
+  await painted(page);
+  expect(meReads(state)).toBe(before + 1);
 });
 
 test("asked: reloading a record", async ({ page, apiMock: state }) => {
@@ -1099,6 +1161,8 @@ test("asked: reloading a record", async ({ page, apiMock: state }) => {
   await page.reload();
   await expect(question(page)).toHaveText(few[1]!.question);
   await expect.poll(() => meReads(state)).toBe(before + 1);
+  await painted(page);
+  expect(meReads(state)).toBe(before + 1);
 });
 
 test("asked: the cache was cleared because the check failed; the record leaves the address and the page comes back", async ({ page }) => {
@@ -1117,7 +1181,10 @@ test("asked: the cache was cleared because the check failed; the record leaves t
   await expect(page).toHaveURL(BLANK);
   await expect(rows(page)).toHaveCount(5);
   await expectBlank(page);
-  await expect.poll(() => sent.length).toBeGreaterThanOrEqual(2);
+  // 換人的確認問一次（問不到）；快取清掉、世代號變了，拿掉編號與重跑路由再問，兩次併成路上同一個請求。
+  await expect.poll(() => sent.length).toBe(2);
+  await painted(page);
+  expect(sent.length).toBe(2);
 });
 
 test("asked: the cache already has someone else; their page and a clean address", async ({ page, apiMock: state }) => {
@@ -1129,9 +1196,14 @@ test("asked: the cache already has someone else; their page and a clean address"
   state.member = OTHER;
   await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
   await expect(rows(page)).toHaveCount(1);
+  // 網址乾淨：expectBlank 裡有 toHaveURL(BLANK)。
   await expectBlank(page);
-  // 換人的確認問一次；快取已經是另一位，拿掉編號與重跑路由都要再問。
-  await expect.poll(() => meReads(state)).toBeGreaterThanOrEqual(before + 2);
+  // 實際的順序：換人的確認問一次（快取換成另一位）；換人途中問答頁不讀、不拿掉編號；重跑路由（網址沒變）再問一次；
+  // 路由換成另一位之後問答頁重新掛上、拿掉編號，這時外框已經登記了另一位與新的世代號，不再問。共 2 次。
+  // 「快取裡已經是另一位、外框還是上一位」只出現在換人途中，那一段的換頁都會因為世代號照問：條件 (d) 主要由單元測試守。
+  await expect.poll(() => meReads(state)).toBe(before + 2);
+  await painted(page);
+  expect(meReads(state)).toBe(before + 2);
   await page.getByRole("button", { name: text("nav:nav.account.trigger"), exact: true }).click();
   await expect(page.getByRole("menu")).toContainText(OTHER.display_name);
 });
