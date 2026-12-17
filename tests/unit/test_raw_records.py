@@ -57,7 +57,7 @@ def test_raw_record_accepts_source_string() -> None:
 @pytest.mark.parametrize(
     ("changes", "error"),
     [
-        ({"source": "crossref"}, ValueError),
+        ({"source": "not_a_source"}, ValueError),
         ({"external_key": "w1"}, ValueError),
         ({"external_key": "https://openalex.org/W1"}, ValueError),
         ({"external_key": "A1"}, ValueError),
@@ -180,11 +180,11 @@ def test_raw_object_key_shape() -> None:
         ("openalex", "a" * 63),
         ("openalex", "a" * 65),
         ("openalex", "../" + "a" * 61),
-        ("crossref", "a" * 64),
+        ("not_a_source", "a" * 64),
     ],
 )
 def test_raw_object_key_rejects_bad_input(source: str, sha256: str) -> None:
-    with pytest.raises(ValueError, match=r"sha256|crossref"):
+    with pytest.raises(ValueError, match=r"sha256|not_a_source"):
         raw_object_key(source, sha256)
 
 

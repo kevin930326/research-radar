@@ -1,0 +1,25 @@
+# Crossref 的呼叫設定（Story 6.4a、ADR-0082；用 DOI 查單篇的地方由 radar/config.py 讀並驗證）。
+# 只用官方 REST API 的單篇端點 GET /works/{DOI}：OpenAlex 查不到的 DOI 才問這裡，只拿書目、不拿摘要。
+#
+# 不放任何人的 email、不用 mailto、不放專案名稱：走 Crossref 的公開用量（不留聯絡方式）。
+# 數字的來源（2026-12-17 查 Crossref 官方文件「Access and authentication」，ADR-0082）：公開用量的
+# DOI 單篇查詢每秒 5 個、同時 1 個；超過會回 429。這裡更保守：每秒 1 個、一次只送一個。
+base_url: https://api.crossref.org
+# 每秒最多送幾個請求（節流；含重試）。設定檔驗證不收超過 5 的值。
+requests_per_second: 1
+# 單一請求的逾時秒數。
+timeout_seconds: 20
+# 一份回應最多幾個位元組（2 MiB）。超過就當查詢失敗，不讀完。
+max_response_bytes: 2097152
+# 送出的 User-Agent：通用的名稱（不放人名、email、專案名稱）。
+user_agent: doi-lookup/1.0
+# 429、5xx、連線錯誤與逾時的重試（adapter 裡的 stamina 指數退避；寫法同 config/openalex.yaml）。
+retry:
+  # 最多嘗試幾次（含第一次）。
+  attempts: 4
+  # 退避從幾秒開始、每次加倍、最多幾秒，再加 0～jitter 秒的隨機抖動。
+  wait_initial_seconds: 1
+  wait_max_seconds: 30
+  wait_jitter_seconds: 1
+  # 對方回 Retry-After 時照它給的秒數等；要等的超過這個秒數就不再重試，這次查詢算失敗（不提早重送）。
+  retry_after_max_seconds: 120

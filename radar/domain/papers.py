@@ -4,6 +4,7 @@
 Story 1.5 定了識別碼、標題、期刊、出版年；Story 1.7 加了作者、卷期頁碼、類型、撤稿標記、
 摘要與來源、引用清單、被引用次數、關鍵字，以及指紋 `source_hash`（AD-25，算法在
 `domain/fingerprints.py`）；Story 3.7a 加了授權與出版社（ADR-0052，不算進指紋）。新欄位都有預設值。
+Story 6.4a 讓 `source` 收 `crossref`（ADR-0082）：Crossref 的資料只有書目，見 `ParsedPaper` 的說明。
 """
 
 import dataclasses
@@ -120,11 +121,14 @@ class ParsedPaper(BaseModel):
     """解析後的一篇論文。識別碼欄位在建構時就正規化；`doi` 與 `openalex_id` 至少一個。
 
     來自外部服務（或 LLM）的資料一律經過這裡驗證，看不懂的識別碼直接擋下。
+
+    `source` 是 `crossref` 時（Story 6.4a、ADR-0082）只能有書目：一定要有 DOI，不能有 OpenAlex ID、
+    撤稿標記、摘要、引用清單、被引用次數、關鍵字、授權與出版社（v1 的摘要來源只有 OpenAlex）。
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    source: Literal["openalex"]
+    source: Literal["openalex", "crossref"]
     # 這份資料從來源抓下來的時間，必須帶時區；「舊的不蓋掉新的」比的就是它。
     fetched_at: AwareDatetime
     doi: str | None
@@ -233,6 +237,27 @@ class ParsedPaper(BaseModel):
     def _abstract_and_source_together(self) -> Self:
         if (self.abstract is None) != (self.abstract_source is None):
             raise ValueError("abstract 與 abstract_source 要嘛都有、要嘛都沒有")
+        return self
+
+    @model_validator(mode="after")
+    def _crossref_has_bibliography_only(self) -> Self:
+        if self.source != "crossref":
+            return self
+        if self.doi is None:
+            raise ValueError("Crossref 的資料一定要有 doi")
+        extras = {
+            "openalex_id": self.openalex_id is not None,
+            "is_retracted": self.is_retracted,
+            "abstract": self.abstract is not None or self.abstract_source is not None,
+            "referenced_works": bool(self.referenced_works),
+            "cited_by_count": self.cited_by_count is not None,
+            "keywords": bool(self.keywords),
+            "primary_license": self.primary_license is not None,
+            "publishers": bool(self.publisher_ids or self.publisher_names),
+        }
+        found = [name for name, present in extras.items() if present]
+        if found:
+            raise ValueError(f"Crossref 的資料只能有書目，不能有：{'、'.join(found)}")
         return self
 
     @property

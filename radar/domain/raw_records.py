@@ -3,19 +3,26 @@
 - `RawRecord.content` 是回應原文裡那一篇的原樣位元組（不重新序列化、不挑欄位）；
   `sha256` 算在這份位元組上，存檔時壓縮成 `compress_raw` 的結果。
 - `ApiCall` 是一次 HTTP 嘗試（含重試的每一次），寫進 `api_call` 記額度（FR-10、AD-29）。
+- `SourceLookup` 是用 DOI 查單篇的結果（Story 6.4a、ADR-0082）：找到的原始紀錄（沒有是 None）
+  與每次 HTTP 嘗試。
 """
 
 import gzip
 import hashlib
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 from functools import cached_property
 
-from radar.domain.identifiers import normalize_issn_l, normalize_openalex_id
+from radar.domain.identifiers import (
+    InvalidIdentifierError,
+    normalize_doi,
+    normalize_issn_l,
+    normalize_openalex_id,
+)
 
 # numeric(12,6) 放得下的上限（不含）。
 MAX_USD = Decimal(1_000_000)
@@ -26,6 +33,8 @@ class RawSource(StrEnum):
     """原始資料的來源（`raw_fetch.source`、`api_call.source`、物件鍵的第二段）。"""
 
     OPENALEX = "openalex"
+    # 用 DOI 查單篇的備援來源（Story 6.4a、ADR-0082）：只拿書目，不拿摘要。
+    CROSSREF = "crossref"
 
 
 def _require_aware(value: object, name: str) -> None:
@@ -66,8 +75,9 @@ class JournalQuery:
 class RawRecord:
     """一篇論文的原始內容。
 
-    - `external_key`：正規化後的 OpenAlex ID（`W` 開頭）。
-    - `content`：回應原文裡那一篇的原樣位元組，不可為空。
+    - `external_key`：OpenAlex 是正規化後的 OpenAlex ID（`W` 開頭）；Crossref 是正規化後的 DOI
+      （`normalize_doi`，最長 500 字元、全部可印出、不含空白；ADR-0082）。
+    - `content`：回應原文裡那一篇的原樣位元組，不可為空（Crossref 是整份回應）。
     - `fetched_at`：收到那一頁回應的時間，帶時區。
     """
 
@@ -80,8 +90,11 @@ class RawRecord:
         object.__setattr__(self, "source", RawSource(self.source))
         if not isinstance(self.external_key, str):
             raise TypeError("external_key 要是 str")
-        if normalize_openalex_id(
-            self.external_key
+        if self.source is RawSource.CROSSREF:
+            if _normalized_or_none(normalize_doi, self.external_key) != self.external_key:
+                raise ValueError(f"external_key 要是正規化後的 DOI：{self.external_key!r}")
+        elif _normalized_or_none(
+            normalize_openalex_id, self.external_key
         ) != self.external_key or not self.external_key.startswith("W"):
             raise ValueError(f"external_key 要是正規化後的論文 ID（W…）：{self.external_key!r}")
         if not isinstance(self.content, bytes):
@@ -94,6 +107,13 @@ class RawRecord:
     def sha256(self) -> str:
         """未壓縮的 `content` 的 SHA-256（64 位小寫十六進位）。"""
         return hashlib.sha256(self.content).hexdigest()
+
+
+def _normalized_or_none(normalize: Callable[[str], str], value: str) -> str | None:
+    try:
+        return normalize(value)
+    except InvalidIdentifierError:
+        return None
 
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
@@ -168,6 +188,26 @@ class SourcePage:
             not isinstance(self.next_cursor, str) or not self.next_cursor
         ):
             raise ValueError("next_cursor 要是 None 或非空字串")
+
+
+@dataclass(frozen=True)
+class SourceLookup:
+    """用 DOI 查單篇的結果（Story 6.4a、ADR-0082）：找到的原始紀錄（None＝這個來源沒有這篇）與
+    這次每次 HTTP 嘗試的紀錄。
+
+    找到時 `record.external_key` 由 adapter 定：OpenAlex 是那一篇的 W 開頭 ID、Crossref 是正規化後
+    的 DOI。查詢失敗不回這個，丟 `PaperSourceError`（`calls` 帶著每次嘗試）。
+    """
+
+    record: RawRecord | None
+    calls: tuple[ApiCall, ...] = field(default=())
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "calls", tuple(self.calls))
+        if self.record is not None and not isinstance(self.record, RawRecord):
+            raise TypeError("record 要是 RawRecord 或 None")
+        if not all(isinstance(call, ApiCall) for call in self.calls):
+            raise TypeError("calls 只能放 ApiCall")
 
 
 class PaperSourceError(Exception):

@@ -19,6 +19,7 @@ from radar.domain.bench import LIBPQ_TARGET_OVERRIDES
 from radar.domain.budget import BudgetConfig
 from radar.domain.context_values import ContextValues, context_values_registry_problems
 from radar.domain.domain_config import (
+    CrossrefConfig,
     DemoPublishersConfig,
     DomainConfig,
     ExclusionRulesConfig,
@@ -205,6 +206,8 @@ TREND_FILE = "trend.yaml"
 # （`load_retrieval_config`）。
 RETRIEVAL_FILE = "retrieval.yaml"
 UPLOADS_FILE = "uploads.yaml"
+# Crossref（Story 6.4a、ADR-0082）：用 DOI 查單篇的地方讀（`load_crossref_config`）。
+CROSSREF_FILE = "crossref.yaml"
 
 
 def config_dir(environ: Mapping[str, str] | None = None) -> Path:
@@ -443,6 +446,22 @@ def load_uploads_config(environ: Mapping[str, str] | None = None) -> UploadsConf
     """
     problems: list[str] = []
     config = _load_yaml_model(config_dir(environ), UPLOADS_FILE, UploadsConfig, problems)
+    if problems or config is None:
+        raise ConfigError(problems)
+    return config
+
+
+def load_crossref_config(environ: Mapping[str, str] | None = None) -> CrossrefConfig:
+    """讀 `RADAR_CONFIG_DIR` 下的 `crossref.yaml`（網址、速率、逾時、回應大小上限、User-Agent、
+    重試；Story 6.4a、ADR-0082）並驗證。
+
+    讀法與錯誤格式和 `load_domain_config` 相同（「檔名：欄位路徑：原因」）。
+
+    Raises:
+        ConfigError: 缺檔、不是合法 YAML、鍵寫兩次或內容不對。
+    """
+    problems: list[str] = []
+    config = _load_yaml_model(config_dir(environ), CROSSREF_FILE, CrossrefConfig, problems)
     if problems or config is None:
         raise ConfigError(problems)
     return config
