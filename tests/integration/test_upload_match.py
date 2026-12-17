@@ -632,9 +632,10 @@ def test_a_title_only_matches_papers_the_uploader_can_see(
     assert _match(database, _setup(store, lookup), bob_item) is MatchOutcome.MATCHED
     item = _item(database, store, alice, declared=False, doi=None)
     lookup.sent.clear()
+    opened = lookup.opened
 
     assert _match(database, _setup(store, lookup), item) is MatchOutcome.NEEDS_MANUAL
-    assert lookup.sent == []
+    assert (lookup.opened, lookup.sent) == (opened, [])
 
 
 def test_the_candidate_is_the_single_most_similar_visible_unexcluded_paper(
