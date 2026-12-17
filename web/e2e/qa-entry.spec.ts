@@ -9,7 +9,7 @@ import { TEXT } from "./expected.ts";
 import { expect, test } from "./fixtures.ts";
 import { MEMBER_CHANNEL } from "../src/routes/member-channel.ts";
 import { SITES } from "./pages.ts";
-import { QA_FIXTURES, qaRecords, recordsOf, stepQaStream } from "./qa-mock.ts";
+import { QA_FIXTURES, QA_PAGE_SIZE, qaRecords, recordsOf, stepQaStream } from "./qa-mock.ts";
 
 const member = SITES[0]!;
 const DESKTOP = { width: 1280, height: 900 };
@@ -620,6 +620,132 @@ for (const [label, otherScope] of [["the same scope", "tracked"], ["another scop
     await expect(run(page)).toHaveAttribute("data-qa-run", "done");
   });
 }
+
+// 送出之前發出的清單被後端拖到這一題存好之後才讀：回應裡已經有剛問的這一筆，它被算成送出時已經有的。答完之後重讀到了卻認不出，
+// 就不再認：之後清單多出一筆沒見過的同一句（另一個分頁又問一次，或「再載入」出現舊的同一句），網址自始至終不帶編號，
+// 那一筆的快取也不寫進這一題的回答（Opus 確認審查 2）。
+for (const how of ["another tab asks it again", "'more' shows an old one"] as const) {
+  test(`the list sent before the question is read only after it was saved (${how}): the address never gets a record`, async ({ page, apiMock: state }) => {
+    const more = how === "'more' shows an old one";
+    const words = answers.answer.question;
+    if (more) {
+      // 47 筆；第 2 頁的一筆改成同一句（第 1 頁最前面那一筆本來就是同一句）。
+      const many = qaRecords("many");
+      many[QA_PAGE_SIZE + 5] = { ...many[QA_PAGE_SIZE + 5]!, question: words };
+      state.qa.records[ME.member_id] = many;
+    }
+    const records = recordsOf(state.qa, ME.member_id);
+    const idOf = (number: number) => `${NEW_ID.slice(0, -12)}${String(number).padStart(12, "0")}`;
+    const mine = idOf(records.length + 1);
+    const target = more ? records[QA_PAGE_SIZE + 5]!.id : idOf(records.length + 2);
+    // 打開頁面時的那一次清單：記下請求之前先卡住，放行之後假後端才照當時的紀錄回（這一題已經存好了）。
+    const [hold, letGo] = gate();
+    const [arrived, arrive] = gate();
+    let held = false;
+    await page.route(
+      (url) => url.pathname === HISTORY_PATH,
+      async (route) => {
+        if (held) return route.fallback();
+        held = true;
+        arrive();
+        await hold;
+        return route.fallback();
+      },
+    );
+    let finished = 0;
+    page.on("requestfinished", (request) => {
+      if (new URL(request.url()).pathname === HISTORY_PATH) finished += 1;
+    });
+    const lists = () => state.requests.filter((request) => request.method === "GET" && request.path === HISTORY_PATH).length;
+    await open(page);
+    await arrived;
+    const entries: string[] = [];
+    page.on("framenavigated", (frame) => entries.push(new URL(frame.url()).searchParams.get("entry") ?? ""));
+    await ask(page, words);
+    await expect(run(page)).toHaveAttribute("data-qa-run", "done");
+    expect(records[0]!.id).toBe(mine);
+    expect(lists()).toBe(0);
+    letGo();
+    // 送出之前的那一次（已經有這一筆）先到，接著是答完之後的重讀。
+    await expect.poll(lists).toBe(2);
+    await expect.poll(() => finished).toBe(2);
+    await painted(page);
+    await expect(rows(page)).toHaveCount(more ? QA_PAGE_SIZE : 6);
+    await expect(page).toHaveURL(BLANK);
+    if (more) {
+      await page.locator("[data-qa-more]").click();
+      await expect(rows(page)).toHaveCount(QA_PAGE_SIZE * 2);
+      expect(lists()).toBe(3);
+    } else {
+      records.unshift({ ...records[0]!, id: target });
+      await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+      await expect(rows(page)).toHaveCount(7);
+      expect(lists()).toBe(3);
+    }
+    await expect(row(page, target)).toHaveCount(1);
+    await painted(page);
+    await expect(page).toHaveURL(BLANK);
+    expect(entries.filter((entry) => entry !== "")).toEqual([]);
+    await expect(current(page)).toHaveCount(0);
+    await expect(question(page)).toHaveText(words);
+    await expect(page.locator("[data-qa-answer]")).toBeVisible();
+    // 點開那一筆：快取裡沒有這一題的回答，要等讀到（讀取卡住時是「打開中」）。
+    const [holdRecord, letRecordGo] = gate();
+    state.qa.recordGate = holdRecord;
+    await openButton(page, target).click();
+    await expect(page).toHaveURL(qaUrl(target));
+    await expect(run(page)).toHaveAttribute("data-qa-run", "opening");
+    await expect.poll(() => recordReads(state)).toEqual([target]);
+    letRecordGo();
+    await expect(run(page)).toHaveAttribute("data-qa-run", "done");
+  });
+}
+
+// 問的途中按「再載入」：第 2 頁的舊同一句不是送出時清單裡有的，但比送出時已經有的最新一筆舊，不算候選；網址照樣寫上這一題（Opus 確認審查 2 的低 2）。
+test("'more' while the answer is on its way: the old same words on the next page are not taken, the address gets the new record", async ({ page, apiMock: state }) => {
+  const words = answers.answer.question;
+  const many = qaRecords("many");
+  many[QA_PAGE_SIZE + 5] = { ...many[QA_PAGE_SIZE + 5]!, question: words };
+  state.qa.records[ME.member_id] = many;
+  const mine = `${NEW_ID.slice(0, -12)}${String(many.length + 1).padStart(12, "0")}`;
+  await open(page);
+  await expect(rows(page)).toHaveCount(QA_PAGE_SIZE);
+  const [holdAnswer, letAnswer] = gate();
+  state.qa.askGate = holdAnswer;
+  await ask(page, words);
+  await page.locator("[data-qa-more]").click();
+  await expect(rows(page)).toHaveCount(QA_PAGE_SIZE * 2);
+  await expect(row(page, many[QA_PAGE_SIZE + 5]!.id)).toHaveCount(1);
+  letAnswer();
+  await expect(run(page)).toHaveAttribute("data-qa-run", "done");
+  await expect(page).toHaveURL(qaUrl(mine));
+  await expect(openButton(page, mine)).toHaveAttribute("aria-current", "true");
+});
+
+// 答完之後的重讀被刪除停掉（查詢退回讀之前的那一份，看起來也是讀到了）：那一份是舊的，不能當成「重讀到了卻沒有」。
+// 刪除之後的那一次讀到，網址照樣寫上這一題。
+test("another record is deleted while the list is read again after the answer: the address gets the new record once the list is read", async ({ page, apiMock: state }) => {
+  const lists = () => state.requests.filter((request) => request.method === "GET" && request.path === HISTORY_PATH).length;
+  await open(page);
+  await expect(rows(page)).toHaveCount(5);
+  expect(lists()).toBe(1);
+  const [hold, letGo] = gate();
+  state.qa.historyGate = hold;
+  await ask(page, answers.count.question);
+  await expect(run(page)).toHaveAttribute("data-qa-run", "done");
+  await expect.poll(lists).toBe(2);
+  await row(page, few[2]!.id).locator("[data-qa-record-delete]").click();
+  await page.locator("[data-qa-record-confirm]").click();
+  await expect(rows(page)).toHaveCount(4);
+  // 刪好之後的那一次重讀也卡著。
+  await expect.poll(lists).toBe(3);
+  await painted(page);
+  await expect(page).toHaveURL(BLANK);
+  letGo();
+  await expect(rows(page)).toHaveCount(5);
+  await expect(page).toHaveURL(qaUrl(NEW_ID));
+  await expect(openButton(page, NEW_ID)).toHaveAttribute("aria-current", "true");
+});
 
 // --- 6 被擋下 -------------------------------------------------------------------------------------------
 for (const [label, prepare, notice] of [
