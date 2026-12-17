@@ -55,6 +55,10 @@ RETRY_STATUSES = frozenset({429})
 NOT_FOUND_STATUS = 404
 # `Retry-After` 記住的「最早可以再送的時間」最多離現在多久（秒）；超過的截成這個值。
 NOT_BEFORE_MAX_SECONDS = 86_400.0
+# 200 的 JSON 最多幾層（最外層的陣列或物件算第 1 層）。Crossref 單篇的回應只有個位數層；
+# 自己數層數，不靠 `RecursionError`：遞迴上限跟著平台的堆疊大小走，同一份回應在不同機器上
+# 可能一台擋、一台放行。
+MAX_JSON_DEPTH = 100
 
 
 class RetryableCrossrefError(Exception):
@@ -308,13 +312,34 @@ def _check_not_compressed(response: httpx2.Response) -> None:
 def _check_json(body: bytes) -> None:
     """200 的本文要是 UTF-8 的 JSON（任何值）。不是就丟 `PaperSourceError`（不重試、不存）。
 
-    內容一個欄位都不讀：形狀與 DOI 由解析驗（AD-25：先存再驗）。
+    內容一個欄位都不讀，只數層數（超過 `MAX_JSON_DEPTH` 就失敗）：形狀與 DOI 由解析驗
+    （AD-25：先存再驗）。
     """
     try:
-        json.loads(body.decode("utf-8"))
+        value = json.loads(body.decode("utf-8"))
     except UnicodeDecodeError:
         raise PaperSourceError("回應不是 UTF-8") from None
     except ValueError:
         raise PaperSourceError("回應不是 JSON") from None
     except RecursionError:
         raise PaperSourceError("回應的 JSON 巢狀太深") from None
+    if _json_depth_exceeds(value, MAX_JSON_DEPTH):
+        raise PaperSourceError("回應的 JSON 巢狀太深")
+
+
+def _json_depth_exceeds(value: object, limit: int) -> bool:
+    """`value` 的陣列／物件超過 `limit` 層就回 True。用自己的堆疊走，不遞迴。"""
+    pending: list[tuple[object, int]] = [(value, 1)]
+    while pending:
+        item, depth = pending.pop()
+        if isinstance(item, dict):
+            children: list[object] = list(item.values())
+        elif isinstance(item, list):
+            children = item
+        else:
+            continue
+        if depth > limit:
+            return True
+        # 純量不會再往下，不放進清單（寬的回應才不會多吃記憶體）。
+        pending.extend((child, depth + 1) for child in children if isinstance(child, dict | list))
+    return False

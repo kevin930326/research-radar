@@ -21,7 +21,12 @@ import pytest
 import stamina
 from structlog.testing import capture_logs
 
-from radar.adapters.crossref import CrossrefSource, RetryableCrossrefError, work_path
+from radar.adapters.crossref import (
+    MAX_JSON_DEPTH,
+    CrossrefSource,
+    RetryableCrossrefError,
+    work_path,
+)
 from radar.domain.domain_config import CROSSREF_API_BASE_URL, CrossrefConfig
 from radar.domain.raw_records import PaperSourceError, RawSource
 from radar.entrypoints.logging_config import configure_logging
@@ -349,6 +354,27 @@ def test_200_that_is_not_utf8_json_is_a_failure(content: bytes, reason: str) -> 
 
     assert reason in caught.value.reason
     assert len(seen) == 1
+    assert [call.http_status for call in caught.value.calls] == [200]
+
+
+def _nested(kind: str, depth: int) -> bytes:
+    if kind == "list":
+        return b"[" * depth + b"]" * depth
+    return b'{"a": ' * depth + b"1" + b"}" * depth
+
+
+@pytest.mark.parametrize("kind", ["list", "dict"])
+def test_nesting_limit_is_counted_not_left_to_the_recursion_limit(kind: str) -> None:
+    """層數自己數：剛好上限放行、多一層就失敗；不管平台的遞迴上限多大，結果都一樣。"""
+    seen: list[httpx2.Request] = []
+    at_limit = _source(_sequence([_ok(_nested(kind, MAX_JSON_DEPTH))], seen)).lookup_doi(DOI)
+
+    assert at_limit.record is not None
+
+    with pytest.raises(PaperSourceError) as caught:
+        _source(_sequence([_ok(_nested(kind, MAX_JSON_DEPTH + 1)), _ok()], seen)).lookup_doi(DOI)
+
+    assert "巢狀" in caught.value.reason
     assert [call.http_status for call in caught.value.calls] == [200]
 
 
