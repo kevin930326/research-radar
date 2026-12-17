@@ -124,8 +124,9 @@ test("ask, open a source, press 'back': the same question, its answer and its so
 });
 
 // --- 2 寫上網址的那一刻畫面不變 -------------------------------------------------------------------------
-// slow：Kevin 2026-12-17 選 B 之後，寫上網址不再問「我是誰」，卡住的那一個請求不會有人送出。這一條留著守的是：
-// 哪天退回每次換頁都問（改壞表 M0），「我是誰」又慢、超過 0.3 秒的載入中畫面時，回答區也不會閃、焦點與捲動不動。
+// slow：Kevin 2026-12-17 選 B 之後，只寫上網址本身不再問「我是誰」。要讓寫網址的那一次換頁真的卡在「我是誰」上，
+// 先讓另一個分頁的提示叫這個分頁去問、卡在路上：這時換頁照問（qa-member.ts 的條件 (e)），併進同一個請求，一起卡住。
+// 守的是：換頁卡住、超過 0.3 秒的載入中畫面時，回答區也不會閃、焦點與捲動不動（Codex 審查 7：先確認請求真的被卡住）。
 for (const slow of [false, true]) {
   test(`writing the address after an answer changes nothing on the screen${slow ? ", also while the page check is slow" : ""}`, async ({ page, apiMock: state }) => {
     if (slow) await page.clock.install();
@@ -150,9 +151,14 @@ for (const slow of [false, true]) {
       new MutationObserver(note("answer")).observe(area, { subtree: true, childList: true, attributes: true, characterData: true });
       new MutationObserver(note("announce")).observe(says, { subtree: true, childList: true, characterData: true });
     });
-    const [holdMe, letMeGo] = gate();
-    if (slow) state.meGate = holdMe;
     const before = meReads(state);
+    const [holdMe, letMeGo] = gate();
+    if (slow) {
+      state.meGate = holdMe;
+      await page.evaluate((name) => new BroadcastChannel(name).postMessage(null), MEMBER_CHANNEL);
+      // 真的卡住了：請求送出了，還沒有回來。
+      await expect.poll(() => meReads(state)).toBe(before + 1);
+    }
     letGo();
     await expect(page).toHaveURL(qaUrl(NEW_ID));
     await expect(rows(page)).toHaveCount(6);
@@ -180,8 +186,8 @@ for (const slow of [false, true]) {
     }
     await expect(current(page)).toHaveText(answers.answer.question);
     await unchanged();
-    // 只換網址參數：不再問「我是誰」（Kevin 2026-12-17 選 B；之前寫上網址會再問一次）。
-    expect(meReads(state)).toBe(before);
+    // 只換網址參數：不再問「我是誰」（Kevin 2026-12-17 選 B；之前寫上網址會再問一次）。slow 只有提示的那一次（換頁併進它）。
+    expect(meReads(state)).toBe(before + (slow ? 1 : 0));
     // 回答本來就在頁面裡，沒有為了寫網址換成別的畫面。
     await expectNothingLeaks(page, answers.answer.question, NEW_ID);
     await expectNothingLeaks(page, (await page.locator("[data-qa-answer]").innerText()).slice(0, 12), NEW_ID);
@@ -285,10 +291,14 @@ test("leaving for a paper before the new record is known: the way to the paper i
   await ask(page, answers.answer.question);
   await expect(page.locator("[data-qa-source]").first()).toContainText(papers[0]!.title);
   // 換頁卡在「我是誰」：問答頁還在，網址已經是論文頁；清單這時候才讀到。
+  const before = meReads(state);
   const [holdMe, letMeGo] = gate();
   state.meGate = holdMe;
   await page.locator("[data-qa-source]").first().getByRole("link").first().click();
   await expect(page).toHaveURL(`${member.baseURL}/papers/${papers[0]!.id}`);
+  // 真的卡住了：到別頁照問，請求送出了；問答頁還在。
+  await expect.poll(() => meReads(state)).toBe(before + 1);
+  await expect(page.locator("h1")).toHaveText(text("qa:qa.page.title"));
   letListGo();
   await expect(rows(page)).toHaveCount(6);
   await painted(page);
@@ -310,8 +320,14 @@ test("'back' is on its way when the new record becomes known: the step it goes t
   await expect(run(page)).toHaveAttribute("data-qa-run", "done");
   await expect(page).toHaveURL(BLANK);
   // 上一頁卡在「我是誰」，清單這時候才讀到：網址已經是上一步的，不准寫上新的編號。
+  // 選 B 之後在問答頁裡上一頁不再問；先讓另一個分頁的提示叫這個分頁去問、卡在路上，上一頁照問（條件 (e)），一起卡住。
+  // 這裡確認的是那個請求真的卡住（送出了、沒回來）；換頁途中路由已經把位置換成上一步，畫面看不出上一頁有沒有卡住，
+  // 「正在問時換頁會等那個答案」由第 16 組「who is signed in is already being asked」守。
+  const before = meReads(state);
   const [holdMe, letMeGo] = gate();
   state.meGate = holdMe;
+  await page.evaluate((name) => new BroadcastChannel(name).postMessage(null), MEMBER_CHANNEL);
+  await expect.poll(() => meReads(state)).toBe(before + 1);
   await page.evaluate(() => window.history.back());
   await expect(page).toHaveURL(qaUrl(few[1]!.id));
   letListGo();
@@ -321,6 +337,8 @@ test("'back' is on its way when the new record becomes known: the step it goes t
   letMeGo();
   await expect(question(page)).toHaveText(few[1]!.question);
   await expect(page).toHaveURL(qaUrl(few[1]!.id));
+  // 上一頁併進卡住的那一個請求，沒有多送。
+  expect(meReads(state)).toBe(before + 1);
 });
 
 // --- 3 點開一筆、重新整理 -------------------------------------------------------------------------------
@@ -565,6 +583,43 @@ test("the same words asked again in another tab: the address keeps the one on th
   await expect(page).toHaveURL(qaUrl(NEW_ID));
   await expect(openButton(page, NEW_ID)).toHaveAttribute("aria-current", "true");
 });
+
+// 另一個分頁在這一題答完、清單重讀之前也問了同一句（同一個範圍、或別的範圍）：清單裡有兩筆沒見過的同一句，認不出是哪一筆。
+// 網址不寫編號（不會寫成另一筆的），那一筆的快取也不寫進這一題的回答；畫面照舊是這一題的回答（Codex 審查 6）。
+for (const [label, otherScope] of [["the same scope", "tracked"], ["another scope", "lab"]] as const) {
+  test(`the same words asked in another tab before the list is read again (${label}): the address does not get the other record`, async ({ page, apiMock: state }) => {
+    const other = NEW_ID.replace(/6$/, "7");
+    const [hold, letGo] = gate();
+    state.qa.historyGate = hold;
+    await open(page);
+    await expect.poll(() => state.requests.filter((request) => request.path === HISTORY_PATH).length).toBe(1);
+    await ask(page, answers.answer.question);
+    await expect(run(page)).toHaveAttribute("data-qa-run", "done");
+    // 這一題存好了；答完之後的重讀排在送出之前那一次（卡住）的後面，還沒發出。另一個分頁這時存好的同一句排在最前面。
+    const records = recordsOf(state.qa, ME.member_id);
+    expect(records[0]!.id).toBe(NEW_ID);
+    records.unshift({ ...records[0]!, id: other, scope: otherScope });
+    const entries: string[] = [];
+    page.on("framenavigated", (frame) => entries.push(new URL(frame.url()).searchParams.get("entry") ?? ""));
+    letGo();
+    await expect(rows(page)).toHaveCount(7);
+    await painted(page);
+    await expect(page).toHaveURL(BLANK);
+    expect(entries.filter((entry) => entry !== "")).toEqual([]);
+    await expect(current(page)).toHaveCount(0);
+    await expect(question(page)).toHaveText(answers.answer.question);
+    await expect(page.locator("[data-qa-answer]")).toBeVisible();
+    // 點開另一筆：快取裡沒有這一題的回答，要等讀到（讀取卡住時是「打開中」，不是馬上畫出這一題的回答）。
+    const [holdRecord, letRecordGo] = gate();
+    state.qa.recordGate = holdRecord;
+    await openButton(page, other).click();
+    await expect(page).toHaveURL(qaUrl(other));
+    await expect(run(page)).toHaveAttribute("data-qa-run", "opening");
+    await expect.poll(() => recordReads(state)).toEqual([other]);
+    letRecordGo();
+    await expect(run(page)).toHaveAttribute("data-qa-run", "done");
+  });
+}
 
 // --- 6 被擋下 -------------------------------------------------------------------------------------------
 for (const [label, prepare, notice] of [
@@ -1134,9 +1189,14 @@ test("asked: coming to the questions page from another page", async ({ page, api
   await page.goto(`${member.baseURL}/search`);
   await expect(navLink(page)).toBeVisible();
   const before = meReads(state);
+  // 滑鼠先移到連結上、再點：分開數，才知道是哪一個動作問的（成員版沒有開預先載入，移上去不問）。
+  await navLink(page).hover();
+  await painted(page);
+  expect(meReads(state)).toBe(before);
   await navLink(page).click();
+  // 問答頁畫出來（路由完成）時，換頁的那一次「我是誰」已經問完、記下了。
   await expect(rows(page)).toHaveCount(5);
-  await expect.poll(() => meReads(state)).toBe(before + 1);
+  expect(meReads(state)).toBe(before + 1);
   await painted(page);
   expect(meReads(state)).toBe(before + 1);
 });

@@ -148,14 +148,20 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
   const record = useQuery({ ...qaRecordQuery(viewing?.id ?? "", memberId), enabled: viewing !== null && !paused });
   // 剛問完的是清單裡的哪一筆：同一句話、而且送出時還不在清單裡的（後端的回答沒有帶紀錄的 ID）。清單還沒重讀到就是 null，讀到了自己對上。
   // 只照答完之後重讀的那一份認：之前的清單裡沒有它，以前問過同一句的話會認成舊的那一筆。認出來就記住：別的分頁又問了同一句也不換。
-  const [known, setKnown] = useState<{ askedAt: string; id: string } | null>(null);
+  // 符合的不只一筆（同一位在別的分頁也問了同一句，在這一次重讀之前存好）：認不出是哪一筆，記成 null，網址不寫編號、
+  // 那一筆的快取也不寫，畫面照舊是這一題的回答。清單的每一筆沒有範圍（後端的 QaHistoryItem 只有編號、問題、路由、時間），
+  // 範圍不同的也一樣分不出來，所以一律只看是不是唯一的一筆（Codex 審查 6）。
+  const [known, setKnown] = useState<{ askedAt: string; id: string | null } | null>(null);
   const answered = run?.state.kind === "done" ? run : null;
+  const candidates =
+    answered === null || known?.askedAt === answered.askedAt || reread?.askedAt !== answered.askedAt || pages[0] === reread.stale ? null
+    : listed.filter((item) => item.question === answered.question && !before.has(item.id));
   const askedRecord =
     answered === null ? null
     : known?.askedAt === answered.askedAt ? known.id
-    : reread?.askedAt !== answered.askedAt || pages[0] === reread.stale ? null
-    : (listed.find((item) => item.question === answered.question && !before.has(item.id))?.id ?? null);
-  if (answered !== null && askedRecord !== null && known?.askedAt !== answered.askedAt) setKnown({ askedAt: answered.askedAt, id: askedRecord });
+    : candidates?.length === 1 ? candidates[0]!.id
+    : null;
+  if (answered !== null && candidates !== null && candidates.length > 0) setKnown({ askedAt: answered.askedAt, id: askedRecord });
   // 手上的回答就是那一筆的內容：先放進這一位的查詢快取，從論文頁回來馬上畫得出來（捲動位置才對），接著照樣重讀。
   const entryNow = answered === null || askedRecord === null ? null : (listed.find((item) => item.id === askedRecord) ?? null);
   useEffect(() => {
@@ -412,7 +418,16 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
       return false;
     };
     if (typed) setText("");
-    setBefore(new Set(listed.map((item) => item.id)));
+    const listedBefore = new Set(listed.map((item) => item.id));
+    setBefore(listedBefore);
+    // 送出時清單正在讀：那一次是送出之前發出的，讀到的也都是以前的紀錄（同一句的舊紀錄、上一次沒送完卻存好的那一筆），一起算進去。
+    // 否則同一句話有兩筆沒見過的，會認不出是哪一筆。
+    if (queryClient.isFetching({ queryKey: qaHistoryQuery(memberId).queryKey, exact: true }) > 0) {
+      void refetchHistory({ cancelRefetch: false }).then(({ data }) => {
+        const ids = (data?.pages ?? []).flatMap((page) => (page.kind === "found" ? page.page.items.map((item) => item.id) : []));
+        setBefore((current) => (current === listedBefore ? new Set([...listedBefore, ...ids]) : current));
+      });
+    }
     setRun({ ...started, state: { kind: "asking", progress: { phase: "searching", segments: [] } } });
 
     if (asked.scope === "personal") {
