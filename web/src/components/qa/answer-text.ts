@@ -1,10 +1,25 @@
 // 回答的片段（文字與出處交錯）→ 一段一段（Story 5.4）。串流一次來幾個字，同一句會切成很多片段：先把連著的文字接起來，
 // 再照換行分段。出處只從 `citation` 片段來；文字裡長得像「[1]」的字就是字（ADR-0006）。
+// 畫面上的出處編號不用後端給的編號：照回答裡第一次出現的順序從 [1] 連號，同一篇論文永遠同一個編號（後端可能跳號、
+// 同一篇給兩個編號）。內文、出處清單、無障礙名稱、跳轉錨點都用 displayNumbers 這一份對照；顯示時才算，存下來的紀錄不動。
 import type { QaAnswer } from "../../generated/model";
 
 export type AnswerPiece = { kind: "text"; text: string } | { kind: "citation"; number: number; paperId: string };
 
+/**
+ * 論文 ID → 顯示用的編號：照第一次出現的順序 1、2、3…。串流時片段只會往後加，已經出現的論文編號之後不會變。
+ */
+function displayNumbers(segments: QaAnswer["segments"]): Map<string, number> {
+  const numbers = new Map<string, number>();
+  for (const segment of segments) {
+    if ("paper_id" in segment && !numbers.has(segment.paper_id)) numbers.set(segment.paper_id, numbers.size + 1);
+  }
+  return numbers;
+}
+
+/** 一段一段的片段；出處的 `number` 是顯示用的編號（displayNumbers）。 */
 export function answerParagraphs(segments: QaAnswer["segments"]): AnswerPiece[][] {
+  const numbers = displayNumbers(segments);
   const paragraphs: AnswerPiece[][] = [[]];
   let open = "";
   const flush = () => {
@@ -22,7 +37,7 @@ export function answerParagraphs(segments: QaAnswer["segments"]): AnswerPiece[][
       }
     } else {
       flush();
-      paragraphs.at(-1)!.push({ kind: "citation", number: segment.number, paperId: segment.paper_id });
+      paragraphs.at(-1)!.push({ kind: "citation", number: numbers.get(segment.paper_id)!, paperId: segment.paper_id });
     }
   }
   flush();
@@ -41,12 +56,7 @@ export function plainStart(text: string): string {
     .replace(/^(?=>|[-+*#](?:[\s#]|$)|([-*_])\s*(?:\1\s*){2,}$|\[[^\]]*\]:|`{3}|~{3})/, "\\");
 }
 
-/** 用到的論文：照編號排，同一篇只列一次（留最小的編號）。 */
+/** 用到的論文：照回答裡第一次出現的順序，同一篇只列一次；`number` 是顯示用的編號（和內文同一份對照）。 */
 export function answerSources(segments: QaAnswer["segments"]): { number: number; paperId: string }[] {
-  const sources: { number: number; paperId: string }[] = [];
-  const cited = segments.flatMap((segment) => ("paper_id" in segment ? [{ number: segment.number, paperId: segment.paper_id }] : []));
-  for (const entry of cited.sort((a, b) => a.number - b.number)) {
-    if (!sources.some((source) => source.paperId === entry.paperId)) sources.push(entry);
-  }
-  return sources;
+  return [...displayNumbers(segments)].map(([paperId, number]) => ({ number, paperId }));
 }
