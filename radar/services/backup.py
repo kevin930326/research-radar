@@ -67,7 +67,7 @@ from radar.repo.backup import (
     get_restore_request,
 )
 from radar.repo.db import Database
-from radar.repo.papers import count_abstracts_from_source
+from radar.repo.papers import count_abstracts_from_source, count_private_papers
 
 log = structlog.get_logger(__name__)
 
@@ -109,7 +109,8 @@ def run_backup(
 
     Raises:
         PgDumpTooOldError: `pg_dump` 的大版本比資料庫舊（沒有備份）。
-        SharedOnlyBackupRefusedError: `SHARED_ONLY` 而有成員上傳的 PDF 摘要（沒有備份）。
+        SharedOnlyBackupRefusedError: `SHARED_ONLY` 而有成員上傳的 PDF 摘要或成員私下加入的論文
+            （沒有備份）。
         BackupToolError: `pg_dump` 或 `age` 找不到、失敗或逾時（`backup/` 不留這個鍵）。
         BackupError: 資料庫沒有 pgvector。
     """
@@ -129,8 +130,10 @@ def run_backup(
                 uploaded = count_abstracts_from_source(
                     viewer, connection, AbstractSource.UPLOADED_PDF
                 )
-                if uploaded:
-                    raise SharedOnlyBackupRefusedError(uploaded)
+                # 成員私下加入的論文（上傳或推薦清單對到、沒勾分享；Story 6.4、Kevin 決定 10）。
+                private = count_private_papers(viewer, connection)
+                if uploaded or private:
+                    raise SharedOnlyBackupRefusedError(uploaded, private)
             snapshot_id = get_exported_snapshot(viewer, connection)
             counts, member_rows = count_backup_rows(viewer, connection, MEMBER_TABLES)
             if mode is BackupMode.SHARED_ONLY:

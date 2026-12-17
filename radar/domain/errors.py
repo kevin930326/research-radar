@@ -239,6 +239,8 @@ class ErrorCode(StrEnum):
 
     # 上傳 PDF 的收檔（Story 6.2、ADR-0013「上傳」、ADR-0078）：api 回應的代碼（照字母順序）。
     # 不接受的檔案不建紀錄、暫存的部分刪掉
+    # 記「這一批看過了」時還有項目在處理中（Story 6.4；409），不記
+    UPLOAD_BATCH_PROCESSING = "upload_batch_processing"
     UPLOAD_NOT_CONFIGURED = "upload_not_configured"  # 上傳路由沒有組進 api（503）
     UPLOAD_NOT_PDF = "upload_not_pdf"  # 內容開頭不是 `%PDF-`（含空的；422）
     UPLOAD_QUOTA_EXCEEDED = "upload_quota_exceeded"  # 勾了聲明：超過「配額＋寬限」（409）

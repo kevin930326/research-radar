@@ -61,6 +61,7 @@ from radar.repo.qa_history import (
     list_qa_logs,
     upsert_qa_usage,
 )
+from radar.repo.uploads import count_member_upload_status
 from radar.services.budget import get_budget_status
 from radar.services.qa import QaCompleted
 from radar.services.retrieval import MemberScope
@@ -214,7 +215,8 @@ def get_member_status(
     viewer: MemberViewer, database: Database, setup: QaHistorySetup
 ) -> MemberStatus:
     """`GET /api/v1/me/status` 的內容：今天還能問幾題、每天的上限、問答是不是熔斷了（只檢索；
-    `services/budget.get_budget_status`，和問答開始時看的同一個判斷）。
+    `services/budget.get_budget_status`，和問答開始時看的同一個判斷），以及自己上傳的三個數字
+    （`repo/uploads.count_member_upload_status`，Story 6.4）。
 
     Raises:
         TypeError: `viewer` 不是 `MemberViewer`。
@@ -224,6 +226,8 @@ def get_member_status(
     day = usage_date(now)
     with database.transaction() as connection:
         used = get_qa_usage_count(viewer, connection, day)
+        # 上傳的三個數字（Story 6.4）：同一個交易、只算 `viewer` 自己的。
+        uploads = count_member_upload_status(viewer, connection)
     retrieval_only = get_budget_status(
         SystemViewer(), database, setup.budget, now=now
     ).retrieval_only
@@ -231,6 +235,9 @@ def get_member_status(
         remaining_questions=_remaining(setup, used),
         daily_question_limit=setup.daily_limit,
         qa_retrieval_only=retrieval_only,
+        processing_uploads=uploads.processing,
+        unseen_uploads=uploads.unseen,
+        awaiting_confirmation=uploads.awaiting,
     )
 
 

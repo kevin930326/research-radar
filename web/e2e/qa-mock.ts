@@ -84,7 +84,7 @@ export function recordsOf(state: QaMockState, memberId: string): QaHistoryEntry[
 
 export function createQaState(): QaMockState {
   return {
-    status: { remaining_questions: 97, daily_question_limit: 100, qa_retrieval_only: false },
+    status: { remaining_questions: 97, daily_question_limit: 100, qa_retrieval_only: false, processing_uploads: 0, unseen_uploads: 0, awaiting_confirmation: 0 },
     statusResult: "ok",
     statusGate: null,
     ask: "auto",

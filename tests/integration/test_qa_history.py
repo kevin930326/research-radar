@@ -1387,6 +1387,9 @@ def test_history_and_status_work_without_an_anthropic_key(
         "remaining_questions": LIMIT,
         "daily_question_limit": LIMIT,
         "qa_retrieval_only": False,
+        "processing_uploads": 0,
+        "unseen_uploads": 0,
+        "awaiting_confirmation": 0,
     }
 
 
@@ -1433,11 +1436,17 @@ def test_my_used_questions_do_not_change_what_another_member_sees(
         "remaining_questions": LIMIT - 3,
         "daily_question_limit": LIMIT,
         "qa_retrieval_only": False,
+        "processing_uploads": 0,
+        "unseen_uploads": 0,
+        "awaiting_confirmation": 0,
     }
     assert theirs.json() == {
         "remaining_questions": LIMIT,
         "daily_question_limit": LIMIT,
         "qa_retrieval_only": False,
+        "processing_uploads": 0,
+        "unseen_uploads": 0,
+        "awaiting_confirmation": 0,
     }
 
 

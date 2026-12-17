@@ -33,3 +33,19 @@ receive_idle_seconds: 30
 # 收一份最多幾秒（從開始讀內容算起）：一直慢慢送、每塊都沒超過上面的閒置時限的，到這裡也當成斷線。
 # 600 秒收完 50 MiB 要平均約 85 KiB/s，理由寫在 ADR-0078 §2a。
 receive_total_seconds: 600
+
+# --- 對論文（Story 6.4、ADR-0013「2026-12-17 補」） ---------------------------------------------
+
+# 沒有 DOI 時用推測的標題在資料庫裡比對（pg_trgm：similarity 與 word_similarity 取大的）。分數要
+# 「大於」這個值才列為候選、請使用者確認（不會自動當成對到）。取捨是寧可多問一次、不要漏：自己產生的
+# 標題量過，真的同一篇最低 0.736（PDF 標題前後多了雜字），不同的論文最高 0.483，取 0.5。
+title_match_min_similarity: 0.5
+
+# 標題太短不比對：正規化後少於幾個字元、少於幾個字。通用的標題（Editorial 這類）與追蹤期刊的名稱
+# 另外擋（清單在 radar/domain/uploads.py 的 GENERIC_TITLES 與 config/journals.yaml）。
+title_match_min_chars: 12
+title_match_min_words: 2
+
+# 外部暫時查不了（lookup_deferred）的項目每小時再查一次；從收下算起超過幾小時就不再查外部，改用標題
+# 比對（對不到就請使用者手填）。48 小時至少跨過一次 OpenAlex 額度重置（UTC 午夜）。
+lookup_give_up_hours: 48

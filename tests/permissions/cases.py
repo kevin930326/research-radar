@@ -538,3 +538,16 @@ def _upload_item(ctx: PermissionContext) -> EndpointRequest:
         headers={"X-Radar-Filename": UPLOAD_FILENAME, "Content-Type": "application/pdf"},
         owner_status=201,
     )
+
+
+@REGISTRY.case("POST", "/api/v1/uploads/{batch_id}/seen")
+def _mark_upload_batch_seen(ctx: PermissionContext) -> EndpointRequest:
+    # 不豁免（Story 6.4）：A 建一批（經 API，還沒有項目、沒有處理中的），B 把 A 的批次記成看過要得到
+    # 和不存在一樣的 404、什麼都不寫；A 自己送同一份請求記得下（200）。
+    created = ctx.as_owner(
+        "POST",
+        "/api/v1/uploads",
+        json={"declared": False, "share_out_of_scope": False, "file_count": 1},
+    )
+    assert created.status_code == 201, created.text
+    return EndpointRequest(path_params={"batch_id": created.json()["id"]}, owner_status=200)

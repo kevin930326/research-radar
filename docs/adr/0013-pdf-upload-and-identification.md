@@ -503,3 +503,15 @@ FR-49 的兩個驗收測試各對應第 1、2 道：處理完後儲存空間裡�
 ## 2026-12-09 補：收檔與讀前幾頁怎麼做（Story 6.2、6.3）
 
 收檔的端點、配額寫紀錄時鎖住上傳者（`upload_owner:<成員 ID>`）、勾了聲明的固定順序與每一步當掉的結果表、讀 PDF 的子行程（環境、行程群組、記憶體與時間上限、輸出驗證），寫在 ADR-0078。原文不改。
+
+## 2026-12-17 補：對論文怎麼做（Story 6.4）
+
+原文不改；這一段補 Story 6.4 實作時定下的細節。細的理由與量測在 `docs/runs/epic-6c-1217/reviews/pr5-decisions.md`。
+
+1. **兩個工作**：`identify_upload`（`pdf` 佇列，讀前幾頁）讀完就排入 `match_upload(upload_item_id)`（`ingest` 佇列，帶 `match_upload` 這把鎖、同時只跑一個）。對論文要等外部服務，放 `ingest` 才不會佔著讀 PDF 的那把鎖；同時只跑一個，worker 的兩個位置一定留一個給每週更新或讀 PDF，Crossref「同時一個請求」也靠它。每個工作自己建 OpenAlex 與 Crossref 的 adapter、用完關掉（adapter 會記住對方要求的等待時間，常駐時一次很長的要求會一直擋著之後的工作）。
+2. **DOI**：先用上傳者的身分查資料庫（看得到的才算，不透露別人私下匯入過）；沒有才問外部（只送 DOI）。找到的照排除規則與收錄過濾判斷是不是非研究文章（收錄過濾只套 OpenAlex、會落在追蹤範圍內的那幾筆；Crossref 的類型不套），是 → 手動處理；否則用 `origin=import` 寫入。DOI 對到、PDF 讀出的標題差很多：照樣算對到，日誌只記相似度的區間。
+3. **標題**：沒有 DOI、或兩邊都查不到時才比。分數是 `GREATEST(similarity(title, 讀出的標題), word_similarity(讀出的標題, title))`，門檻 0.5（`config/uploads.yaml` 的 `title_match_min_similarity`；自己產生的 10,404 篇標題量過：真的同一篇最低 0.736、不同篇最高 0.483）。少於 12 個字元或 2 個字、通用的標題（Editorial 之類）、等於追蹤期刊的名稱都不比。只取最像的一篇（同分照論文 ID），候選不存、畫面即時查；永遠不自動對到（`needs_confirm`）。沒有索引時 10,400 篇中位數約 225 ms，所以 `paper.title` 加三連字元的 GIN 索引（約 6 ms）。
+4. **手動處理的原因**（`upload_item.manual_reason`，三個代碼）：`not_found` 查不到、`non_research` 非研究文章、`identifier_conflict` 外部的識別碼在資料庫裡分屬兩篇或同一種識別碼對不上。
+5. **稍後再查**：外部暫時查不了或額度用完 → `lookup_deferred`；sweep 每 1 小時排一次 `match_upload`，工作一開始先改回 `identifying`。從收下算起滿 `lookup_give_up_hours`（48）就不再問外部、改用標題，所以一項最多問外部 48 次。工作出錯時先改成 `lookup_deferred` 再丟例外；改不了就留在 `identifying`，sweep 另一條（2 小時）排 `identify_upload` 當入口（讀過的不重讀、直接排對論文）。
+6. **鎖的順序**：上傳者的配額鎖（`upload_owner:<成員 ID>`）→ 上傳項目那一列 → 論文那一列。對到的那一刻（建 `pdf_file`、`duplicate`、`replace_confirm`、加入文獻庫、勾了分享設成全實驗室看得到、稽核事件）在同一個交易、同一個函式（`settle_upload_match`）；配額超過的改 `over_quota`、交易之後才放掉保存的那一份。
+7. **加入文獻庫**記來源的上傳項目（`library_item.source_upload_item_id`）；這條寫入不看可見條件、只給上傳對到論文那一刻用（架構測試守著）。一般的加入照舊只能加看得到的論文。

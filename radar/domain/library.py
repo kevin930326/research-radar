@@ -71,6 +71,8 @@ class LibraryItem:
     paper_id: uuid.UUID
     added_via: AddedVia
     added_at: datetime
+    # 來源的上傳項目（Story 6.4、AD-4）：上傳對到論文而加入的；其他加入方式是 None。
+    source_upload_item_id: uuid.UUID | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "added_via", AddedVia(self.added_via))

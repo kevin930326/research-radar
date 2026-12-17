@@ -19,6 +19,7 @@ from datetime import timedelta
 
 from radar.domain.jobs import (
     IDENTIFY_UPLOAD,
+    MATCH_UPLOAD,
     RUN_DEMO_EXPORT,
     RUN_WEEKLY_UPDATE,
     SUBMIT_LLM_BATCH,
@@ -36,6 +37,22 @@ DEMO_EXPORT_RUNNING_STUCK = timedelta(hours=6)
 
 # 上傳的項目停在 `received` 多久算卡住（Story 6.2、ADR-0078）。
 UPLOAD_RECEIVED_STUCK = timedelta(minutes=30)
+
+# 上傳的項目停在 `identifying` 多久算卡住（Story 6.4）。要比兩個工作最長的執行時間加全部重試都長：
+# - 讀檔（`identify_upload`）：約 15～20 分鐘（見下面 `received` 那一列的算式）。
+# - 對論文（`match_upload`）一次最久：OpenAlex 5 次嘗試 × 逾時 30 秒＋4 次等待 × `Retry-After` 上限
+#   120 秒 ＝ 630 秒；OpenAlex 回「沒有」才問 Crossref：4 × 20 ＋ 3 × 120 ＝ 440 秒；Crossref 上一次
+#   留下的 `Retry-After` 最多再等 120 秒；合計約 1,190 秒（約 20 分鐘），資料庫幾秒。
+# - 工作層重試 3 次（`job_max_retries`）、等 30＋60＋90 秒：4 × 20 分鐘 ＋ 3 分鐘 ≈ 83 分鐘。
+# 2 小時比它長。排在 `match_upload` 鎖後面等的項目不在執行中，被再排一次只會碰到排隊鎖（同一項還在
+# 排隊就不再排一筆）。
+UPLOAD_IDENTIFYING_STUCK = timedelta(hours=2)
+
+# 外部暫時查不了（`lookup_deferred`）的項目多久再查一次（Story 6.4；預設 1 小時）。工作一開始就把項
+# 目改回 `identifying`（移出起始狀態），所以不會在執行中被再排。最壞情況（外部一直連不上）：每一項每
+# 小時查一次，從收下算起滿 `lookup_give_up_hours`（預設 48）就不再查外部、改用標題比對，所以一項最多
+# 查 48 次；額度用完時服務先看用量、一個請求都不送。
+UPLOAD_LOOKUP_RETRY_AFTER = timedelta(hours=1)
 
 # 一張表一次最多重新排入幾列；剩下的下一輪（15 分鐘後）再排。
 SWEEP_BATCH_LIMIT = 500
@@ -131,7 +148,6 @@ SWEEP_REGISTRY: tuple[SweepEntry, ...] = (
     # 不會多排；執行中的再排一次，工作開頭會看狀態，已經不是 `received` 的不做。
     # 補排的工作找不到暫存檔（勾了聲明而 `stored_at` 空的、或沒勾聲明的）會把項目標成 `expired`，
     # 移出 `received`。限制：物件儲存一直連不上時同一項每 30 分鐘被補排一次，直到 6.6 的清理。
-    # `identifying` 卡住的補排留給 6.4（那時工作才有終點；現在登記會讓讀好的項目每一輪都被重讀）。
     SweepEntry(
         "upload_item",
         "status",
@@ -139,5 +155,26 @@ SWEEP_REGISTRY: tuple[SweepEntry, ...] = (
         "status_changed_at",
         IDENTIFY_UPLOAD,
         UPLOAD_RECEIVED_STUCK,
+    ),
+    # `identifying`（Story 6.4）：兩種卡住的都排 `identify_upload` 當入口——還沒讀（頁數空的）就讀，
+    # 已經讀過就不重讀、直接排 `match_upload`（同一個工作看頁數決定，sweep 不用分兩種）。
+    # `match_upload`不管成功失敗最後都把項目移出 `identifying`（出錯時改成 `lookup_deferred`）；只有
+    # 行程整個不在了或資料庫連不上時才會留在這裡，等這一條補排。
+    SweepEntry(
+        "upload_item",
+        "status",
+        "identifying",
+        "status_changed_at",
+        IDENTIFY_UPLOAD,
+        UPLOAD_IDENTIFYING_STUCK,
+    ),
+    # `lookup_deferred`（Story 6.4）：到了再查的時間就排 `match_upload`。
+    SweepEntry(
+        "upload_item",
+        "status",
+        "lookup_deferred",
+        "status_changed_at",
+        MATCH_UPLOAD,
+        UPLOAD_LOOKUP_RETRY_AFTER,
     ),
 )

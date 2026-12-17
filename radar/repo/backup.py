@@ -29,6 +29,7 @@ from radar.domain.backup import (
 from radar.domain.papers import AbstractSource
 from radar.domain.viewer import SystemViewer
 from radar.repo.ai_outputs import count_active_ai_results
+from radar.repo.papers import PRIVATE_PAPER_COLUMNS, PRIVATE_PAPER_CONDITION
 from radar.repo.stats import list_cube_counts
 from radar.repo.visibility import visible_to_system_only
 
@@ -188,8 +189,9 @@ def get_restore_request(
     - BEGIN 之後、備份的 SQL 之前：目標還是空的（和 `find_user_relations` 同一個定義）；
     - COMMIT 之前：每一個使用者的 relation 都是這個交易建的（`pg_class.xmin` 是目前的交易）、
       沒有大型物件；`SHARED_ONLY` 另外檢查 `member_tables`（存在的話）沒有任何一列、
-      `paper_abstract` 沒有成員上傳的 PDF 摘要（`uploaded_pdf`）；最後確認沒有別的用戶端連著
-      目標資料庫（審查第 2 輪 R2，見 `_OTHER_CLIENTS`）。
+      `paper_abstract` 沒有成員上傳的 PDF 摘要（`uploaded_pdf`）、`paper` 沒有成員私下加入的論文
+      （`repo/papers.PRIVATE_PAPER_CONDITION`，Kevin 決定 10；舊版的表沒有那兩欄時不查）；最後確認
+      沒有別的用戶端連著目標資料庫（審查第 2 輪 R2，見 `_OTHER_CLIENTS`）。
 
     Raises:
         TypeError: `viewer` 不是 `SystemViewer`。
@@ -220,6 +222,9 @@ def get_restore_request(
         "radar restore: large objects are not restored",
     )
     if mode is BackupMode.SHARED_ONLY:
+        private_columns = ", ".join(f"'{column}'" for column in PRIVATE_PAPER_COLUMNS)
+        # 放進 EXECUTE 的字串常值裡：單引號要寫兩次。
+        private_condition = PRIVATE_PAPER_CONDITION.replace("'", "''")
         names = ", ".join(f"'{check_table_name(t)}'" for t in sorted(set(member_tables)))
         checks += (
             f" FOREACH t IN ARRAY ARRAY[{names}]::text[] LOOP"
@@ -233,6 +238,17 @@ def get_restore_request(
             f" WHERE {visible} AND source = ''{AbstractSource.UPLOADED_PDF.value}'')'"
             " INTO has_rows;"
             + _guard("has_rows", MEMBER_ROWS_SQLSTATE, "radar restore: uploaded abstracts")
+            + " END IF;"
+            # 成員私下加入的論文（Story 6.4、Kevin 決定 10）：表在、兩欄都在才查。
+            " IF to_regclass('public.paper') IS NOT NULL AND NOT EXISTS ("
+            f"SELECT 1 FROM unnest(ARRAY[{private_columns}]::text[]) AS wanted(name)"
+            " WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute"
+            f" WHERE {visible} AND attrelid = to_regclass('public.paper')"
+            " AND attname = wanted.name AND NOT attisdropped)) THEN"
+            " EXECUTE 'SELECT EXISTS (SELECT 1 FROM public.paper"
+            f" WHERE {visible} AND {private_condition})'"
+            " INTO has_rows;"
+            + _guard("has_rows", MEMBER_ROWS_SQLSTATE, "radar restore: member-private papers")
             + " END IF;"
         )
     # 放最後：前面的檢查出錯時先報那一項（例如別的連線建了表，報 RR003）。

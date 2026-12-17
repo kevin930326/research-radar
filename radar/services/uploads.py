@@ -12,28 +12,47 @@
   `discard_tmp`，而那個方法只收暫存區的鍵）。
 - `start_upload_batch`、`receive_upload`（Story 6.2）：建批次、收一份；收下之後勾了聲明的由
   `store_declared_upload` 搬到保存的位置，才排入辨認工作（ADR-0013「傳到一半的檔案」第 4 點）。
-- `identify_upload`（Story 6.3）：辨認工作這一輪做到讀前幾頁（ADR-0078）。
+- `identify_upload`（Story 6.3）：辨認工作這一輪做到讀前幾頁（ADR-0078）；`identify_and_queue_match`
+  （Story 6.4）讀完再排入對論文。
+- `match_upload`（Story 6.4）：用 DOI 或標題對論文；`settle_upload_match` 是「變成 `matched`
+  那一刻」的唯一函式（建 `pdf_file`、`duplicate`、`replace_confirm`、加入文獻庫、勾了分享的設成全
+  實驗室看得到）。
+- `find_upload_candidate`、`mark_upload_batch_seen`（Story 6.4）：給畫面即時查的候選、這一批看過
+  了。
 - 日誌只有 ID，不帶原始檔名，也不帶 PDF 的內文。
 """
 
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Final
 
 import structlog
 
+from radar.domain.audit import system_audit_event
+from radar.domain.collection import COLLECTED_WORK_TYPES
+from radar.domain.doi_lookup import DoiLookupOutcome, DoiLookupResult
+from radar.domain.domain_config import ExclusionRulesConfig
 from radar.domain.errors import ErrorCode
+from radar.domain.exclusion import exclusion_reason
 from radar.domain.fingerprints import StreamingSha256
-from radar.domain.jobs import IDENTIFY_UPLOAD, Enqueue
+from radar.domain.jobs import IDENTIFY_UPLOAD, MATCH_UPLOAD, Enqueue
+from radar.domain.library import AddedVia
+from radar.domain.papers import PaperOrigin, ParsedPaper, UpsertOutcome
 from radar.domain.permissions import Action, require
+from radar.domain.scope import ScopeSettings, is_in_scope_for_dois
 from radar.domain.storage_keys import ObjectNotFoundError, stored_pdf_key, upload_tmp_key
 from radar.domain.uploads import (
+    PENDING_STATUSES,
+    ManualReason,
     PdfHead,
     PdfMemoryGuard,
     PdfReadError,
     PdfReadFailure,
+    TitleCandidate,
     UploadBatch,
     UploadItem,
     UploadItemState,
@@ -42,20 +61,37 @@ from radar.domain.uploads import (
     counted_quota_allows,
     decode_upload_filename,
     receive_quota_allows,
+    title_similarity_band,
     upload_owner_lock_key,
+    usable_match_title,
 )
 from radar.domain.viewer import MemberViewer, SystemViewer, Viewer
 from radar.ports import ObjectStore
+from radar.repo.audit import create_audit_event
 from radar.repo.db import Database, DbConnection
+from radar.repo.library import create_upload_library_item
+from radar.repo.papers import (
+    find_paper_excluded_reason,
+    find_paper_ids_by_dois,
+    find_paper_title_similarity,
+    find_title_candidate,
+    update_paper_shared_by_upload,
+    upsert_by_external_id,
+)
 from radar.repo.uploads import (
     count_upload_batch_items,
     count_upload_quota,
+    create_pdf_file,
     create_upload_batch,
     create_upload_item,
+    find_live_pdf_file,
     find_object_wanted,
     find_upload_batch,
+    find_upload_batch_for_seen,
     find_upload_item,
     find_upload_item_state,
+    update_upload_batch_seen,
+    update_upload_item_outcome,
     update_upload_item_reading,
     update_upload_item_status,
     update_upload_item_stored,
@@ -740,3 +776,485 @@ def _fail_reading(
             owner_id=item.owner_id,
             object_id=item.id,
         )
+
+
+# --- 辨認工作讀完之後排入對論文（Story 6.4） ------------------------------------------------------
+
+
+def identify_and_queue_match(
+    actor: SystemViewer,
+    database: Database,
+    setup: IdentifySetup,
+    enqueue: Enqueue,
+    item_id: uuid.UUID,
+) -> bool:
+    """`identify_upload` 工作的全部：先 `identify_upload`（只讀檔，讀完停在 `identifying`），
+    再看這一項：還沒放掉、是 `identifying`、頁數有值（讀過了）就排入 `match_upload`，回有沒有排
+    （同一項還在排隊算沒排）。
+
+    sweep 補排停在 `identifying` 太久的項目也走這裡：已經讀過的不重讀、直接排對論文；還沒讀的照常
+    讀。`match_upload` 已經在排隊時排隊鎖擋住、不多排一筆。
+
+    Raises:
+        排入失敗或資料庫的錯誤原樣往上丟（工作層重試：重跑時已經讀過、不重讀，只再排一次）。
+    """
+    identify_upload(actor, database, setup, item_id)
+    with database.transaction() as connection:
+        item = find_upload_item(actor, connection, item_id)
+    if (
+        item is None
+        or item.released_at is not None
+        or item.status is not UploadStatus.IDENTIFYING
+        or item.page_count is None
+    ):
+        return False
+    return enqueue(MATCH_UPLOAD, {"upload_item_id": item_id})
+
+
+# --- 對論文（Story 6.4、ADR-0013「辨認」第 3～5 點、「同一篇的第二份 PDF」、「2026-12-17 補」）---
+
+# 用 DOI 查外部：收正規化後的 DOI，回四種結果之一（`services/doi_lookup.lookup_paper_by_doi` 綁好
+# 物件儲存、兩個來源與額度）。**只送 DOI**：PDF 的內文、檔名、讀出的標題都不送外部（FR-13）。
+type LookupDoi = Callable[[str], DoiLookupResult]
+
+
+@dataclass(frozen=True)
+class MatchSetup:
+    """對論文要的東西（worker 組）。`open_lookup` 要查外部時才呼叫：建這一個工作自己的 OpenAlex 與
+    Crossref adapter（不做成 worker 常駐的物件：adapter 會記住對方要求的「最早可以再送的時間」），
+    離開時關掉。`journal_names` 是追蹤期刊的名稱（標題等於期刊名的不比對）。"""
+
+    config: UploadsConfig
+    object_store: ObjectStore
+    prefix: str
+    open_lookup: Callable[[], AbstractContextManager[LookupDoi]]
+    scope: ScopeSettings
+    exclusion_rules: ExclusionRulesConfig
+    journal_names: frozenset[str]
+    clock: Callable[[], datetime]
+
+
+class MatchOutcome(StrEnum):
+    """`match_upload` 的結果（只寫日誌與給測試看；不透露論文本來在不在資料庫）。"""
+
+    MATCHED = "matched"
+    DUPLICATE = "duplicate"
+    REPLACE_CONFIRM = "replace_confirm"
+    NEEDS_CONFIRM = "needs_confirm"
+    NEEDS_MANUAL = "needs_manual"
+    OVER_QUOTA = "over_quota"
+    LOOKUP_DEFERRED = "lookup_deferred"
+    SKIPPED = "skipped"  # 不存在、已經放掉、不在對論文的狀態、還沒讀過，或處理期間被別人改掉
+
+
+class _PlanKind(StrEnum):
+    KNOWN = "known"  # 上傳者看得到的論文（DOI 在資料庫裡）
+    WRITE = "write"  # 外部查到、要寫入（或對到同一篇）的
+    CONFIRM = "confirm"  # 標題比對有候選
+    MANUAL = "manual"
+    DEFER = "defer"
+
+
+@dataclass(frozen=True)
+class _Plan:
+    kind: _PlanKind
+    paper_id: uuid.UUID | None = None
+    paper: ParsedPaper | None = None
+    reason: ManualReason | None = None
+    by_doi: bool = False
+
+
+_MATCHABLE: Final = frozenset({UploadStatus.IDENTIFYING, UploadStatus.LOOKUP_DEFERRED})
+# 稽核事件：上傳批次勾了分享而把論文設成全實驗室看得到（誰分享的只記在這裡，Kevin 決定 6）。
+SHARE_UPLOAD_PAPER_ACTION: Final = "share_upload_paper"
+
+
+def match_upload(
+    actor: SystemViewer, database: Database, setup: MatchSetup, item_id: uuid.UUID
+) -> MatchOutcome:
+    """對論文工作 `match_upload(upload_item_id)`（Story 6.4）。
+
+    1. 只處理還沒放掉、頁數有值的 `identifying` 與 `lookup_deferred`（先改回 `identifying`）；其他
+       安靜結束（`SKIPPED`）。
+    2. 決定怎麼對（交易外；外部查詢不連著資料庫交易）：
+       - 有 DOI：用上傳者的 `MemberViewer` 查資料庫 → 有就是那一篇（不重查外部、不覆寫書目）；沒有、
+         而從收下算起還沒超過 `lookup_give_up_hours`，就問外部（`open_lookup`，只送 DOI）：找到的照
+         排除規則／收錄過濾是非研究文章 → 手動處理（`non_research`，不寫論文）；否則要寫入。兩邊都
+         沒有 → 用標題比對。暫時查不了、額度用完 → `lookup_deferred`。
+       - 沒有 DOI（或外部放棄了）：標題能比對（`usable_match_title`）就用上傳者的身分找最像的一篇，
+         有就 `needs_confirm`，沒有就手動處理（`not_found`）。
+    3. 一個交易寫結果，鎖的順序固定：**上傳者的配額鎖 → 上傳項目那一列 → 論文**
+       （`upsert_by_external_id` 或 `find_paper_excluded_reason` 鎖論文）。和收檔、
+       `identify_upload`、每週更新、移出文獻庫同時跑都只會等、不會互等成死結（每週更新一個交易鎖
+       很多篇，但不拿前兩把鎖）。鎖住之後項目已經不是 `identifying` 或已經放掉就什麼都不寫。要寫入
+       的用 `upsert_by_external_id`（`origin=import`）；回「識別碼分屬兩篇」「同一種識別碼對不上」
+       時什麼都沒寫，項目手動處理（`identifier_conflict`）。對到的論文是被排除的非研究文章 → 手動
+       處理（`non_research`）。其他照 `settle_upload_match`。
+    4. 交易完成之後：`over_quota`、`duplicate` 用 `release_stored_pdf` 放掉這一份（勾了聲明才有）。
+
+    中間任何一步丟例外：先把項目從 `identifying` 改成 `lookup_deferred`（盡力；資料庫不通時留給
+    sweep 的 `identifying` 那一條），再原樣往上丟（工作層重試）。整個交易一起退回，所以重跑的結果
+    一樣：不會多一篇論文、多一筆文獻庫、多一份 `pdf_file`。
+
+    日誌只有項目 ID、結果與相似度的區間，不帶 DOI、標題、檔名、論文 ID，也不分「本來就在資料庫」與
+    「剛寫入」（不透露有沒有人先匯入過）。
+    """
+    with database.transaction() as connection:
+        item = find_upload_item(actor, connection, item_id)
+        batch = None if item is None else find_upload_batch(actor, connection, item.batch_id)
+    if (
+        item is None
+        or batch is None
+        or item.released_at is not None
+        or item.status not in _MATCHABLE
+        or item.page_count is None
+    ):
+        log.info("對論文：項目不在對論文的狀態，不做", upload_item_id=str(item_id))
+        return MatchOutcome.SKIPPED
+    if item.status is UploadStatus.LOOKUP_DEFERRED:
+        with database.transaction() as connection:
+            changed = _change_if_still(
+                connection,
+                actor,
+                item_id,
+                {UploadStatus.LOOKUP_DEFERRED},
+                UploadStatus.IDENTIFYING,
+            )
+        if changed is None:
+            log.info("對論文：項目已經被改掉，不做", upload_item_id=str(item_id))
+            return MatchOutcome.SKIPPED
+    try:
+        plan = _plan_match(database, setup, item)
+        outcome = _apply_match(actor, database, setup, item, batch, plan)
+    except Exception:
+        _defer_after_error(database, actor, item_id)
+        raise
+    log.info("對論文", upload_item_id=str(item_id), outcome=outcome.value)
+    return outcome
+
+
+def _defer_after_error(database: Database, actor: SystemViewer, item_id: uuid.UUID) -> None:
+    """出錯時把項目移出 `identifying`（改成 `lookup_deferred`，sweep 一小時後再查）。這一步自己出錯
+    只記警告（項目留在 `identifying`，由 sweep 的那一條補排）。"""
+    error_type: str | None = None
+    try:
+        with database.transaction() as connection:
+            _change_if_still(
+                connection, actor, item_id, {UploadStatus.IDENTIFYING}, UploadStatus.LOOKUP_DEFERRED
+            )
+    except Exception as exc:
+        error_type = type(exc).__name__
+    if error_type is not None:
+        log.warning(
+            "對論文：出錯之後沒能改成稍後再查", upload_item_id=str(item_id), error_type=error_type
+        )
+
+
+def _owner_viewer(item: UploadItem) -> MemberViewer:
+    # 比對一律用上傳者的身分（ADR-0013「辨認」第 3 點、ADR-0002）；可見條件不看管理者。
+    return MemberViewer(member_id=item.owner_id, is_admin=False)
+
+
+def _plan_match(database: Database, setup: MatchSetup, item: UploadItem) -> _Plan:
+    """決定怎麼對（見 `match_upload` 第 2 點）。外部查詢不在資料庫交易裡。"""
+    owner = _owner_viewer(item)
+    doi = item.doi
+    if doi is not None:
+        with database.transaction() as connection:
+            known = find_paper_ids_by_dois(owner, connection, [doi]).get(doi)
+        if known is not None:
+            return _Plan(_PlanKind.KNOWN, paper_id=known, by_doi=True)
+        give_up = timedelta(hours=setup.config.lookup_give_up_hours)
+        if setup.clock() - item.created_at < give_up:
+            with setup.open_lookup() as lookup:
+                result = lookup(doi)
+            if result.outcome in (DoiLookupOutcome.UNAVAILABLE, DoiLookupOutcome.QUOTA_EXHAUSTED):
+                return _Plan(_PlanKind.DEFER)
+            if result.outcome is DoiLookupOutcome.FOUND:
+                assert result.paper is not None
+                if _is_non_research(result.paper, setup):
+                    return _Plan(_PlanKind.MANUAL, reason=ManualReason.NON_RESEARCH)
+                return _Plan(_PlanKind.WRITE, paper=result.paper, by_doi=True)
+    title = usable_match_title(item.title, setup.config, journal_names=setup.journal_names)
+    if title is None:
+        return _Plan(_PlanKind.MANUAL, reason=ManualReason.NOT_FOUND)
+    with database.transaction() as connection:
+        candidate = find_title_candidate(
+            owner, connection, title, min_similarity=setup.config.title_match_min_similarity
+        )
+    if candidate is None:
+        return _Plan(_PlanKind.MANUAL, reason=ManualReason.NOT_FOUND)
+    return _Plan(_PlanKind.CONFIRM)
+
+
+def _is_non_research(paper: ParsedPaper, setup: MatchSetup) -> bool:
+    """外部查到的這一篇是不是非研究文章（Kevin 決定 7）：符合排除規則（`exclusion_rules`，看標題），
+    或是 OpenAlex 的資料、會落在追蹤範圍內、而文章類型不是收錄過濾收的（article／review；例如
+    `paratext`）。收錄過濾是「追蹤期刊收哪些」的規則，範圍外的論文不套（書的章節、預印本照收）；
+    Crossref 的類型是另一套字串（`journal-article`），不套（ADR-0013「2026-12-17 補」）。"""
+    if exclusion_reason(paper, setup.exclusion_rules) is not None:
+        return True
+    if paper.source != "openalex":
+        return False
+    dois = () if paper.doi is None else (paper.doi,)
+    in_scope = is_in_scope_for_dois(paper.journal_issn_l, paper.publication_year, setup.scope, dois)
+    return in_scope and paper.work_type not in COLLECTED_WORK_TYPES
+
+
+def _apply_match(
+    actor: SystemViewer,
+    database: Database,
+    setup: MatchSetup,
+    item: UploadItem,
+    batch: UploadBatch,
+    plan: _Plan,
+) -> MatchOutcome:
+    """一個交易寫結果（見 `match_upload` 第 3、4 點）。"""
+    target: UploadStatus | None = None
+    band: str | None = None
+    with database.transaction() as connection:
+        Database.transaction_lock(connection, upload_owner_lock_key(item.owner_id))
+        state = find_upload_item_state(actor, connection, item.id, lock=True)
+        if (
+            state is None
+            or state.released_at is not None
+            or state.status is not UploadStatus.IDENTIFYING
+        ):
+            return MatchOutcome.SKIPPED
+        match plan.kind:
+            case _PlanKind.DEFER:
+                target = _change_locked(connection, state, UploadStatus.LOOKUP_DEFERRED)
+            case _PlanKind.CONFIRM:
+                target = _change_locked(connection, state, UploadStatus.NEEDS_CONFIRM)
+            case _PlanKind.MANUAL:
+                assert plan.reason is not None
+                target = _to_manual(connection, actor, state, item, plan.reason, setup.config)
+            case _PlanKind.KNOWN | _PlanKind.WRITE:
+                paper_id = plan.paper_id
+                if plan.kind is _PlanKind.WRITE:
+                    assert plan.paper is not None
+                    written = upsert_by_external_id(
+                        connection,
+                        plan.paper,
+                        origin=PaperOrigin.IMPORT,
+                        excluded_reason=None,
+                        scope=setup.scope,
+                    )
+                    if written.outcome in (
+                        UpsertOutcome.IDENTIFIERS_SPLIT,
+                        UpsertOutcome.SAME_SCHEME_MISMATCH,
+                    ):
+                        paper_id = None
+                    else:
+                        paper_id = written.paper_id
+                if paper_id is None:
+                    target = _to_manual(
+                        connection,
+                        actor,
+                        state,
+                        item,
+                        ManualReason.IDENTIFIER_CONFLICT,
+                        setup.config,
+                    )
+                else:
+                    exists, excluded = find_paper_excluded_reason(
+                        actor, connection, paper_id, lock=True
+                    )
+                    if not exists or excluded is not None:
+                        target = _to_manual(
+                            connection,
+                            actor,
+                            state,
+                            item,
+                            ManualReason.NON_RESEARCH if exists else ManualReason.NOT_FOUND,
+                            setup.config,
+                        )
+                    else:
+                        target = settle_upload_match(
+                            actor,
+                            connection,
+                            state=state,
+                            item=item,
+                            batch=batch,
+                            paper_id=paper_id,
+                            config=setup.config,
+                        )
+                        if plan.by_doi and item.title is not None:
+                            band = title_similarity_band(
+                                find_paper_title_similarity(actor, connection, paper_id, item.title)
+                            )
+    if band is not None:
+        # DOI 對到之後 PDF 讀出的標題差很多（可能讀到參考文獻的 DOI）：照樣算對到，只記區間。
+        log.info("對論文：DOI 對到，標題相似度", upload_item_id=str(item.id), band=band)
+    assert target is not None
+    if batch.declared and target in (UploadStatus.OVER_QUOTA, UploadStatus.DUPLICATE):
+        release_stored_pdf(
+            database,
+            setup.object_store,
+            prefix=setup.prefix,
+            owner_id=item.owner_id,
+            object_id=item.id,
+        )
+    return MatchOutcome(target.value)
+
+
+def _change_locked(
+    connection: DbConnection, state: UploadItemState, target: UploadStatus
+) -> UploadStatus:
+    """`state` 是同一個交易裡鎖住重讀的值；改成 `target`。"""
+    if update_upload_item_status(connection, state, target) is None:
+        raise UploadItemChangedError
+    return target
+
+
+def _counted_now(
+    connection: DbConnection,
+    actor: Viewer,
+    state: UploadItemState,
+    item: UploadItem,
+    config: UploadsConfig,
+) -> bool:
+    """這一項要從「還沒算的」變成「算進配額的」時的準確檢查（ADR-0013「保存的 PDF」第 9 點）：沒勾
+    聲明的不檢查；本來就算進配額的（交接）不檢查、不加；否則「已經算的＋這一份」不超過配額。呼叫端
+    已經拿了上傳者的配額鎖。"""
+    if not state.declared or state.status not in PENDING_STATUSES:
+        return True
+    usage = count_upload_quota(actor, connection, owner_id=item.owner_id)
+    return counted_quota_allows(usage, item.size_bytes, config)
+
+
+def _to_manual(
+    connection: DbConnection,
+    actor: Viewer,
+    state: UploadItemState,
+    item: UploadItem,
+    reason: ManualReason,
+    config: UploadsConfig,
+) -> UploadStatus:
+    """改成 `needs_manual` 並記原因；勾了聲明而放不進配額的改成 `over_quota`（交易之後放掉）。不記
+    論文（被排除的那一篇也不記：可能是上傳者看不到的）。"""
+    if not _counted_now(connection, actor, state, item, config):
+        return _change_locked(connection, state, UploadStatus.OVER_QUOTA)
+    update_upload_item_outcome(connection, item.id, paper_id=None, manual_reason=reason)
+    return _change_locked(connection, state, UploadStatus.NEEDS_MANUAL)
+
+
+def settle_upload_match(
+    actor: Viewer,
+    connection: DbConnection,
+    *,
+    state: UploadItemState,
+    item: UploadItem,
+    batch: UploadBatch,
+    paper_id: uuid.UUID,
+    config: UploadsConfig,
+) -> UploadStatus:
+    """**項目對到論文、要變成 `matched` 的那一刻**（ADR-0013「同一篇的第二份 PDF」第 1 點、「保存的
+    PDF」第 9 點、Story 6.4 驗收條件；6.5 的「是這一篇」「存檔」也用這一個）。回改成的狀態。
+
+    呼叫端要先在**同一個交易**裡依序拿：上傳者的配額鎖（`upload_owner_lock_key`）→ 鎖住這一列重讀
+    （`state`）；論文已經確認存在、沒有被排除（鎖住或剛寫入）。這裡不 commit。
+
+    - 勾了聲明（狀態函式另外擋「還沒保存好的」）：這位上傳者對這篇沒有還沒刪的 `pdf_file` → 還沒算配
+      額的先準確檢查一次（超過 → `over_quota`，交易之後由呼叫端放掉），通過才建 `pdf_file`（接手同一
+      個物件、不搬）、`matched`；本來就算進配額的是交接，不檢查。有、SHA-256 相同 → `duplicate`（交
+      易之後放掉新的這一份）。有、內容不同 → `replace_confirm`，不建、不動舊的、這時不動文獻庫。
+    - 沒勾聲明：只 `matched`，完全不看 `pdf_file`。
+    - `matched`、`duplicate`：加入上傳者的文獻庫（勾了聲明 `upload`、沒勾 `shared_list`；已經在的不
+      改原本那一筆；被移出過的照樣加回），記來源的上傳項目。
+    - 批次勾了「也加入實驗室文獻庫」（`share_out_of_scope`，只有沒勾聲明的批次）：同一個交易把論文設
+      成全實驗室看得到、寫一筆系統稽核事件（誰加的只在這裡）。設為真之後不改回。
+
+    Raises:
+        InvalidUploadTransitionError: 這一步不允許（交易由呼叫端退回）。
+        UploadItemChangedError: 鎖住之後 UPDATE 沒改到那一列。
+    """
+    target = UploadStatus.MATCHED
+    if batch.declared:
+        existing = find_live_pdf_file(
+            actor, connection, owner_id=item.owner_id, paper_id=paper_id, lock=True
+        )
+        if existing is None:
+            if not _counted_now(connection, actor, state, item, config):
+                return _change_locked(connection, state, UploadStatus.OVER_QUOTA)
+            create_pdf_file(connection, item, paper_id=paper_id, declared_at=batch.created_at)
+        elif existing.sha256 == item.sha256:
+            target = UploadStatus.DUPLICATE
+        else:
+            target = UploadStatus.REPLACE_CONFIRM
+    update_upload_item_outcome(connection, item.id, paper_id=paper_id, manual_reason=None)
+    _change_locked(connection, state, target)
+    if target is UploadStatus.REPLACE_CONFIRM:
+        return target
+    create_upload_library_item(
+        connection,
+        owner_id=item.owner_id,
+        paper_id=paper_id,
+        added_via=AddedVia.UPLOAD if batch.declared else AddedVia.SHARED_LIST,
+        source_upload_item_id=item.id,
+    )
+    if batch.share_out_of_scope and update_paper_shared_by_upload(connection, paper_id):
+        create_audit_event(
+            connection,
+            system_audit_event(
+                action=SHARE_UPLOAD_PAPER_ACTION,
+                target_type="paper",
+                target_id=paper_id,
+                detail={"member_id": str(item.owner_id), "upload_item_id": str(item.id)},
+            ),
+        )
+    return target
+
+
+# --- 給畫面即時查的候選、這一批看過了（Story 6.4）-------------------------------------------
+
+
+def find_upload_candidate(
+    actor: MemberViewer,
+    database: Database,
+    config: UploadsConfig,
+    item_id: uuid.UUID,
+    *,
+    journal_names: frozenset[str],
+) -> TitleCandidate | None:
+    """`needs_confirm` 的項目現在最像的那一篇（顯示時即時查，候選不存進 `upload_item`；6.5、6.8
+    用）。只查 `actor` 自己的項目、用 `actor` 的身分比對；不是自己的、不存在、不是
+    `needs_confirm`、標題不能比對都回 None。"""
+    with database.transaction() as connection:
+        item = find_upload_item(actor, connection, item_id)
+        if item is None or item.status is not UploadStatus.NEEDS_CONFIRM:
+            return None
+        title = usable_match_title(item.title, config, journal_names=journal_names)
+        if title is None:
+            return None
+        return find_title_candidate(
+            actor, connection, title, min_similarity=config.title_match_min_similarity
+        )
+
+
+class UploadBatchStillProcessingError(Exception):
+    """這一批還有項目在處理中（`received`、`identifying`），不記成看過（api 回 409）。"""
+
+
+def mark_upload_batch_seen(
+    actor: MemberViewer, database: Database, batch_id: uuid.UUID
+) -> UploadBatch:
+    """把 `actor` 自己的這一批記成「看過了」（導覽列的小圓點靠它消失）：只記第一次的時間，重複呼叫
+    不改。
+
+    Raises:
+        PermissionDeniedError: `actor` 不能上傳。
+        UploadBatchNotFoundError: 不存在或是別人的。
+        UploadBatchStillProcessingError: 還有項目在處理中（不記）。
+    """
+    require(actor, Action.UPLOAD_PDF, actor.member_id)
+    with database.transaction() as connection:
+        found = find_upload_batch_for_seen(actor, connection, batch_id)
+        if found is None:
+            raise UploadBatchNotFoundError
+        batch, processing = found
+        if processing:
+            raise UploadBatchStillProcessingError
+        seen_at = update_upload_batch_seen(connection, batch_id)
+    log.info("這一批看過了", upload_batch_id=str(batch_id))
+    return replace(batch, results_seen_at=seen_at)

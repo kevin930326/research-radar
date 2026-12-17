@@ -685,7 +685,11 @@ class CrashingEnqueue(Enqueued):
 
 def _sweep_and_identify(database: Database, store: FakeObjectStore) -> list[uuid.UUID]:
     """sweep 一輪（`received` 卡住的時間設成一瞬間），再把排入的辨認工作直接跑完；回排入的項目。"""
-    (entry,) = [item for item in SWEEP_REGISTRY if item.table == "upload_item"]
+    (entry,) = [
+        item
+        for item in SWEEP_REGISTRY
+        if item.table == "upload_item" and item.start_status == "received"
+    ]
     enqueued = Enqueued()
     sweep(
         database,
@@ -708,7 +712,11 @@ def _sweep_and_identify(database: Database, store: FakeObjectStore) -> list[uuid
 
 
 def test_sweep_registers_received_uploads() -> None:
-    entries = [entry for entry in SWEEP_REGISTRY if entry.table == "upload_item"]
+    entries = [
+        entry
+        for entry in SWEEP_REGISTRY
+        if entry.table == "upload_item" and entry.start_status == "received"
+    ]
     assert entries == [
         SweepEntry(
             "upload_item",
@@ -897,7 +905,11 @@ def test_unknown_commit_keeps_tmp_unless_surely_absent(
 def test_sweep_waits_for_the_real_threshold(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    (entry,) = [item for item in SWEEP_REGISTRY if item.table == "upload_item"]
+    (entry,) = [
+        item
+        for item in SWEEP_REGISTRY
+        if item.table == "upload_item" and item.start_status == "received"
+    ]
     store = FakeObjectStore()
     made = batch(database, alice, declared=False)
     fresh = receive(database, setup_for(store, Enqueued()), alice, made.id, Chunks(SMALL))

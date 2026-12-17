@@ -126,9 +126,18 @@ BACKUP_DATABASE = JobSpec(
 
 # 辨認上傳的 PDF（Story 6.2、6.3、ADR-0013「傳到一半的檔案」第 4 點、ADR-0078）：api 收好一份、
 # 寫好紀錄（勾了聲明的另外搬好）之後排入 `identify_upload(upload_item_id)`；停在 `received` 太久的
-# 由 sweep 補排。`pdf` 佇列，一律帶 `PDF_LOCK`（同時只讀一份）。這一輪做到「讀前幾頁、存 DOI／
-# 標題／頁數」，狀態留在 `identifying`；拿 DOI 對論文是 Story 6.4，接在同一個工作後面。
+# 由 sweep 補排。`pdf` 佇列，一律帶 `PDF_LOCK`（同時只讀一份）。服務只做到「讀前幾頁、存 DOI／
+# 標題／頁數」，狀態留在 `identifying`；讀好了（或補排時發現已經讀過）由同一個工作接著排入
+# `match_upload`（Story 6.4）。停在 `identifying` 太久的也由 sweep 排這個工作當入口（看頁數決定讀檔
+# 還是排對論文）。
 IDENTIFY_UPLOAD = JobSpec("identify_upload", Queue.PDF)
+
+# 對論文（Story 6.4、ADR-0013「2026-12-17 補」）：用讀出的 DOI 查資料庫、OpenAlex、Crossref，或用標
+# 題比對，再把項目改成對到、等確認、手動處理或稍後再查。放 `ingest` 佇列（等外部服務時不佔 `pdf` 佇
+# 列的鎖），帶 `match_upload` 這把鎖、同時只跑一個：worker 同時跑兩個工作，所以另一個位置一定留給每
+# 週更新或讀 PDF；Crossref「同時一個請求」也靠它（ADR-0082）。停在 `lookup_deferred` 一小時的由
+# sweep 補排。
+MATCH_UPLOAD = JobSpec("match_upload", Queue.INGEST, lock="match_upload")
 
 JOBS: tuple[JobSpec, ...] = (
     SWEEP,
@@ -141,6 +150,7 @@ JOBS: tuple[JobSpec, ...] = (
     RUN_DEMO_EXPORT,
     BACKUP_DATABASE,
     IDENTIFY_UPLOAD,
+    MATCH_UPLOAD,
 )
 
 

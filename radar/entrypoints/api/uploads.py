@@ -16,6 +16,10 @@
   就擋，沒宣告的收到超過的那一刻中斷）；開頭不是 `%PDF-` → 422 `upload_not_pdf`；這一批已經滿了
   → 422 `upload_too_many_files`；勾了聲明、超過「配額＋寬限」→ 409 `upload_quota_exceeded`。不接受
   的都不建紀錄、暫存的部分刪掉。
+- `POST /api/v1/uploads/{batch_id}/seen`（operationId `mark_upload_batch_seen`，Story 6.4）：把自己
+  的這一批記成「看過了」（導覽列的小圓點靠它消失），回 200 與第一次記的時間；重複呼叫不改那個時間。
+  不存在、別人的、ID 不是 UUID → 同一個 404；還有項目在處理中（`received`、`identifying`）→ 409
+  `upload_batch_processing`、不記。登入、`Origin`、預期成員的檢查和上面兩個一樣。
 - 收檔在工作執行緒裡跑（`anyio.to_thread.run_sync`）：services 每要一塊內容就經
   `anyio.from_thread.run` 回事件迴圈讀 `request.stream()` 的下一塊，所以記憶體裡只有正在交給物件
   儲存的那一段。同時收幾份有上限（`UploadRoutes.limiter`，`config/uploads.yaml` 的
@@ -23,14 +27,14 @@
   共用的那 40 條裡。瀏覽器中途斷線（`ClientDisconnect`）、等下一塊超過 `receive_idle_seconds`
   沒收到，或從第一次讀本文起超過 `receive_total_seconds` 還沒收完（一直慢慢送、每塊都沒超過閒置
   時限的也擋得住），在讀的那一刻丟出，寫入作廢、暫存檔刪掉、不建列，回 400 `request_rejected`。
-- 上傳路由沒組（`openapi.json`、沒組上傳的測試，或 api 沒有物件儲存的設定）：兩個端點照樣在，
+- 上傳路由沒組（`openapi.json`、沒組上傳的測試，或 api 沒有物件儲存的設定）：三個端點照樣在，
   一律回 503 `upload_not_configured`（端點清單不因為有沒有物件儲存而不同）。
 - 這裡只做形狀轉換與錯誤代碼的對應，權限與檢查在 `services/uploads`。一定要在 `mount_web` 之前裝。
 """
 
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Any, Final
 
 import anyio
@@ -66,6 +70,7 @@ from radar.services import uploads as upload_service
 from radar.services.uploads import (
     InvalidUploadBatchError,
     UploadBatchNotFoundError,
+    UploadBatchStillProcessingError,
     UploadReceiveSetup,
     UploadRejectedError,
 )
@@ -81,13 +86,16 @@ type StartBatch = Callable[[MemberViewer, bool, bool, int], UploadBatch]
 type ReceiveItem = Callable[
     [MemberViewer, uuid.UUID, str, int | None, Callable[[], bytes]], UploadItem
 ]
+# 記看過了：（成員, 批次 ID）→ 記好的這一批。
+type MarkSeen = Callable[[MemberViewer, uuid.UUID], UploadBatch]
 
 
 @dataclass(frozen=True)
 class UploadRoutes:
     """上傳路由要用的函式（`build_upload_routes` 組；測試換成假的函式）。`unavailable` 不是 None
-    時兩個端點一律回這個代碼。`limiter` 是同時收幾份的上限（收檔的執行緒用它、不用共用的那一組）；
-    `idle_seconds` 是等下一塊最多幾秒；`total_seconds` 是從第一次讀本文起、收完一份最多幾秒。"""
+    時三個端點一律回這個代碼。`limiter` 是同時收幾份的上限（收檔的執行緒用它、不用共用的那一組）；
+    `idle_seconds` 是等下一塊最多幾秒；`total_seconds` 是從第一次讀本文起、收完一份最多幾秒；
+    `mark_seen` 記「這一批看過了」（Story 6.4）。"""
 
     unavailable: ErrorCode | None
     start_batch: StartBatch
@@ -95,6 +103,7 @@ class UploadRoutes:
     limiter: anyio.CapacityLimiter
     idle_seconds: float
     total_seconds: float
+    mark_seen: MarkSeen = field(default=lambda *_args: _never_called())
 
 
 def _never_called(*_args: object) -> Any:
@@ -167,6 +176,9 @@ def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) ->
             next_chunk=next_chunk,
         )
 
+    def mark_seen(viewer: MemberViewer, batch_id: uuid.UUID) -> UploadBatch:
+        return upload_service.mark_upload_batch_seen(viewer, database, batch_id)
+
     return UploadRoutes(
         unavailable=None,
         start_batch=start_batch,
@@ -174,6 +186,7 @@ def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) ->
         limiter=limits.limiter,
         idle_seconds=limits.idle_seconds,
         total_seconds=limits.total_seconds,
+        mark_seen=mark_seen,
     )
 
 
@@ -208,6 +221,15 @@ class UploadItemResponse(BaseModel):
     batch_id: uuid.UUID
     status: UploadStatus
     size_bytes: int
+
+
+class UploadBatchSeenResponse(BaseModel):
+    """記好「看過了」的一批：ID 與第一次記的時間（UTC）。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: uuid.UUID
+    results_seen_at: UtcDateTime
 
 
 def _not_found() -> ApiProblemError:
@@ -276,6 +298,11 @@ _ITEM_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
         "檔名或 `Content-Length` 不收、實收的大小和宣告的不同（`request_invalid`）、開頭不是 "
         "`%PDF-`（`upload_not_pdf`）或這一批已經滿了（`upload_too_many_files`）"
     ),
+    503: _problem_response("api 沒有組上傳（`upload_not_configured`）"),
+}
+_SEEN_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
+    404: _problem_response("批次不存在或是別人的（`not_found`）"),
+    409: _problem_response("這一批還有項目在處理中（`upload_batch_processing`）"),
     503: _problem_response("api 沒有組上傳（`upload_not_configured`）"),
 }
 # PUT 的本文是 PDF 的原始內容、檔名標頭由處理函式自己讀（FastAPI 看不到這兩樣），文件在這裡補。
@@ -420,5 +447,32 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         return UploadItemResponse(
             id=item.id, batch_id=item.batch_id, status=item.status, size_bytes=item.size_bytes
         )
+
+    @router.post("/uploads/{batch_id}/seen", responses=_SEEN_RESPONSES)
+    def mark_upload_batch_seen(
+        batch_id: str,
+        member: Annotated[AuthenticatedMember, Depends(acting_member)],
+        response: Response,
+    ) -> UploadBatchSeenResponse:
+        """把自己的這一批記成「看過了」，回 200 與第一次記的時間（重複呼叫不改）。不存在、是別人的
+        404；還有項目在處理中 409 `upload_batch_processing`（不記）；沒登入 401；`Origin` 缺少或不是
+        本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409
+        `member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。"""
+        if routes.unavailable is not None:
+            raise _problem(routes.unavailable)
+        try:
+            batch_uuid = uuid.UUID(batch_id)
+        except ValueError:
+            raise _not_found() from None
+        try:
+            batch = routes.mark_seen(member.viewer, batch_uuid)
+        except UploadBatchNotFoundError:
+            raise _not_found() from None
+        except UploadBatchStillProcessingError:
+            raise _problem(ErrorCode.UPLOAD_BATCH_PROCESSING) from None
+        if batch.results_seen_at is None:  # 服務一定填了；型別上收窄
+            raise RuntimeError("記看過了卻沒有時間")
+        response.headers.update(NO_STORE)
+        return UploadBatchSeenResponse(id=batch.id, results_seen_at=batch.results_seen_at)
 
     app.include_router(router)

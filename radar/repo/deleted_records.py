@@ -121,7 +121,8 @@ def find_deleted_library_item(
                 "SELECT deleted_record.id AS record_id,"
                 " (content->>'id')::uuid AS id, (content->>'owner_id')::uuid AS owner_id,"
                 " (content->>'paper_id')::uuid AS paper_id, content->>'added_via' AS added_via,"
-                " (content->>'added_at')::timestamptz AS added_at"
+                " (content->>'added_at')::timestamptz AS added_at,"
+                " (content->>'source_upload_item_id')::uuid AS source_upload_item_id"
                 f" FROM deleted_record WHERE {visible}"
                 # 比文字、不轉型：別的來源表的內容不一定有能轉成 UUID 的 `paper_id`。
                 " AND source_table = :source AND content->>'paper_id' = :paper_id"
@@ -142,5 +143,6 @@ def find_deleted_library_item(
             paper_id=row["paper_id"],
             added_via=AddedVia(row["added_via"]),
             added_at=row["added_at"],
+            source_upload_item_id=row["source_upload_item_id"],
         ),
     )

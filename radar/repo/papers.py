@@ -14,8 +14,8 @@
 - `in_scope` 由 `upsert_by_external_id` 依 `is_in_scope_for_dois`（這篇寫完之後保有的全部 DOI）寫；
   另外只有 `radar rescope --apply` 呼叫的 `update_papers_out_of_scope`、`update_papers_into_scope`
   依同一個判定重寫（ADR-0065）。
-- `lab_visible` 只由這個模組寫：追蹤範圍內的論文、引用擴展（之後加上傳批次勾了分享）設為真，
-  設為真之後不改回去。
+- `lab_visible` 只由這個模組寫：追蹤範圍內的論文、引用擴展、上傳批次勾了分享
+  （`update_paper_shared_by_upload`，Story 6.4）設為真，設為真之後不改回去。
 - 寫入一律用 `text()` SQL（架構測試掃字串裡的 `INSERT INTO` 等，確認一張表一個寫入者）。
 - 函式收呼叫端開好的交易連線（`Database.transaction()`），不 commit、不 rollback。
 """
@@ -70,6 +70,7 @@ from radar.domain.rescope import ScopeFacts
 from radar.domain.scope import ScopeSettings, is_in_scope_for_dois
 from radar.domain.snapshot import SnapshotStatus
 from radar.domain.trial_runs import TrialCandidate
+from radar.domain.uploads import TitleCandidate
 from radar.domain.viewer import PublicViewer, SystemViewer, Viewer
 from radar.repo.db import Database
 from radar.repo.models import Base
@@ -145,6 +146,13 @@ paper_table = Table(
     ),
     CheckConstraint(
         "primary_license IS NULL OR primary_license <> ''", name="primary_license_not_empty"
+    ),
+    # 遷移 0032 加（Story 6.4）：上傳沒有 DOI 時用標題比對（`find_title_candidate`）的三連字元索引。
+    Index(
+        "ix_paper_title_trgm",
+        "title",
+        postgresql_using="gin",
+        postgresql_ops={"title": "gin_trgm_ops"},
     ),
 )
 
@@ -791,7 +799,133 @@ def find_known_external_ids(
     )
 
 
+def find_title_candidate(
+    viewer: Viewer, connection: Connection, title: str, *, min_similarity: float
+) -> TitleCandidate | None:
+    """用推測的標題找最像的一篇（上傳沒有 DOI 時，Story 6.4、ADR-0013「辨認」第 3 點）：`viewer`
+    看得到、沒有被排除的論文裡，分數＝`similarity(標題, 推測的)` 與 `word_similarity(推測的, 標題)`
+    取大的（`pg_trgm`：不分大小寫、不看標點；後者讓少了副標題的也找得到），**大於** `min_similarity`
+    的最高一篇；同分照論文 ID 排（順序固定）。沒有回 None。
+
+    `viewer` 要是上傳者的 `MemberViewer`（別的成員私下匯入的論文因此不會出現）。先在這個交易裡把
+    `pg_trgm` 的兩個門檻設成 `min_similarity`（`set_config(..., true)`，交易結束就失效），讓
+    `%`／`<%` 能用 `ix_paper_title_trgm` 先篩，再用同一個分數精算。
+
+    Raises:
+        ValueError: `min_similarity` 不在 0～1 之間（不含兩端）。
+    """
+    if not 0 < min_similarity < 1:
+        raise ValueError("min_similarity 要在 0 與 1 之間")
+    visible = visible_papers(viewer, alias="paper")
+    limit = repr(float(min_similarity))
+    connection.execute(
+        text(
+            "SELECT set_config('pg_trgm.similarity_threshold', :limit, true),"
+            " set_config('pg_trgm.word_similarity_threshold', :limit, true)"
+        ),
+        {"limit": limit},
+    )
+    row = connection.execute(
+        text(
+            "SELECT paper.id, GREATEST(similarity(paper.title, :title),"
+            " word_similarity(:title, paper.title)) AS score FROM paper"
+            f" WHERE {visible} AND paper.excluded_reason IS NULL"
+            " AND (paper.title % :title OR :title <% paper.title)"
+            " AND GREATEST(similarity(paper.title, :title),"
+            " word_similarity(:title, paper.title)) > :min_similarity"
+            " ORDER BY score DESC, paper.id LIMIT 1"
+        ),
+        {"title": title, "min_similarity": float(min_similarity)},
+    ).one_or_none()
+    if row is None:
+        return None
+    return TitleCandidate(paper_id=uuid.UUID(str(row[0])), score=float(row[1]))
+
+
+def find_paper_title_similarity(
+    viewer: SystemViewer, connection: Connection, paper_id: uuid.UUID, title: str
+) -> float | None:
+    """`paper_id` 的標題和 `title` 的分數（同 `find_title_candidate` 的算法）；論文不在回 None。只回
+    數字、不回標題（DOI 對到之後只在日誌記區間，Story 6.4）。
+
+    Raises:
+        TypeError: `viewer` 不是 `SystemViewer`。
+    """
+    visible = visible_to_system_only(viewer)
+    value = connection.execute(
+        text(
+            "SELECT GREATEST(similarity(paper.title, :title), word_similarity(:title, paper.title))"
+            f" FROM paper WHERE {visible} AND paper.id = :id"
+        ),
+        {"title": title, "id": paper_id},
+    ).scalar_one_or_none()
+    return None if value is None else float(value)
+
+
+def find_paper_excluded_reason(
+    viewer: SystemViewer, connection: Connection, paper_id: uuid.UUID, *, lock: bool
+) -> tuple[bool, str | None]:
+    """（這篇在不在、它的 `excluded_reason`）。`lock` 為真時鎖住這篇（`FOR UPDATE`；上傳對到論文的
+    交易照「上傳者的配額鎖 → 上傳項目 → 論文」的順序拿）。只給系統工作用（看不到的論文也要查得到；
+    結果不往外送）。
+
+    Raises:
+        TypeError: `viewer` 不是 `SystemViewer`。
+    """
+    visible = visible_to_system_only(viewer)
+    suffix = " FOR UPDATE" if lock else ""
+    row = connection.execute(
+        text(f"SELECT excluded_reason FROM paper WHERE {visible} AND id = :id{suffix}"),
+        {"id": paper_id},
+    ).one_or_none()
+    return (False, None) if row is None else (True, row[0])
+
+
+# 「成員私下加入、全實驗室看不到的論文」的 SQL 條件（Kevin 決定 10）：成員匯入（上傳、推薦清單）
+# 或手填的、`lab_visible` 為假。追蹤期刊抓到但不在追蹤範圍的論文不算（那不是成員的資料）。還原那一側
+# （`repo/backup.get_restore_request`）也用這一份；`lab_visible` 這個欄位名只准出現在這個模組與
+# `repo/visibility.py`（AD-4 架構測試），別的模組從這裡拿。
+PRIVATE_PAPER_COLUMNS: Final = ("origin", "lab_visible")
+PRIVATE_PAPER_CONDITION: Final = (
+    f"origin IN ('{PaperOrigin.IMPORT.value}', '{PaperOrigin.MANUAL.value}') AND NOT lab_visible"
+)
+
+
+def count_private_papers(viewer: SystemViewer, connection: Connection) -> int:
+    """成員私下加入、全實驗室看不到的論文有幾篇（`PRIVATE_PAPER_CONDITION`；Kevin 決定 10：
+    `radar backup --shared-only` 有這種論文就拒絕，訊息只寫篇數）。
+
+    不是統計用的篇數，所以不在 SQL 裡數（篇數只准由統計模組從 `counted_paper` 算，架構測試守著）：
+    讀出這些論文的 ID、在這裡數。一個實驗室成員私下加入的論文是幾百篇的量級，只有備份前讀一次。
+
+    Raises:
+        TypeError: `viewer` 不是 `SystemViewer`。
+    """
+    visible = visible_to_system_only(viewer)
+    rows = connection.execute(
+        text(f"SELECT id FROM paper WHERE {visible} AND {PRIVATE_PAPER_CONDITION}")
+    ).all()
+    return len(rows)
+
+
 # --- 寫入 ---------------------------------------------------------------------------------
+
+
+def update_paper_shared_by_upload(connection: Connection, paper_id: uuid.UUID) -> bool:
+    """上傳批次勾了「也加入實驗室文獻庫」（`share_out_of_scope`）而對到這篇時，把它設成全實驗室看得到
+    （AD-4 的第三種情況、Kevin 決定 6；新論文與既有論文都一樣）。設為真之後不改回去；被排除的非研究
+    文章不設。回有沒有真的從假改成真。誰分享的只由呼叫端寫稽核事件。
+
+    呼叫端在同一個交易裡已經鎖住這篇（`upsert_by_external_id` 或之前的讀取）；不 commit。
+    """
+    row = connection.execute(
+        text(
+            "UPDATE paper SET lab_visible = true"
+            " WHERE id = :id AND NOT lab_visible AND excluded_reason IS NULL RETURNING id"
+        ),
+        {"id": paper_id},
+    ).one_or_none()
+    return row is not None
 
 
 def upsert_by_external_id(
