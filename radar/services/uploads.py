@@ -1027,8 +1027,9 @@ def _leave_identifying_after_error(
 
 
 def _release_quietly(database: Database, setup: MatchSetup, item: UploadItem) -> None:
-    # 出錯的收尾裡放掉保存的那一份：再出錯只記警告（原本的例外照樣往上丟；重跑時由
-    # `_release_again_if_settled` 補放）。
+    # 出錯的收尾裡放掉保存的那一份：再出錯只記警告（原本的例外照樣往上丟）。這裡是最後一次重試，
+    # 工作層不會再跑；只有之後又被排一次（例如手動排入）才由 `_release_again_if_settled` 補放，否則
+    # 物件留到 6.6 的 `pdf/` 補刪（ADR-0013「保存的 PDF」第 6 點；已知限制）。
     try:
         release_stored_pdf(
             database,

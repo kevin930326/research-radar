@@ -14,6 +14,8 @@ PostgreSQL、假的物件儲存與假的外部查詢：
 論文、DOI、標題都是測試自己編的。
 """
 
+import asyncio
+import contextlib
 import threading
 import time
 import uuid
@@ -24,10 +26,12 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import psycopg
 import pytest
 from structlog.testing import capture_logs
 
 from radar.adapters.fake import FakeObjectStore
+from radar.adapters.jobs import create_job_app, defer_job, is_final_attempt, register_job
 from radar.config import load_domain_config
 from radar.domain.doi_lookup import DoiLookupOutcome, DoiLookupResult
 from radar.domain.errors import ErrorCode
@@ -36,6 +40,7 @@ from radar.domain.library import AddedVia
 from radar.domain.papers import PaperOrigin, ParsedPaper, UpsertOutcome
 from radar.domain.raw_records import RawSource
 from radar.domain.scope import ScopeSettings
+from radar.domain.settings import Settings
 from radar.domain.uploads import (
     MIB,
     PdfHead,
@@ -47,6 +52,7 @@ from radar.domain.uploads import (
     upload_owner_lock_key,
 )
 from radar.domain.viewer import MemberViewer, SystemViewer
+from radar.entrypoints.worker.main import worker_options
 from radar.repo.db import Database
 from radar.repo.library import create_upload_library_item
 from radar.repo.papers import (
@@ -88,7 +94,7 @@ from radar.services.uploads import (
     release_stored_pdf,
     settle_upload_match,
 )
-from tests.database import TestDatabase, migrate
+from tests.database import APP_ROLE, TestDatabase, migrate
 from tests.integration.upload_support import (
     CONFIG,
     PREFIX,
@@ -1006,12 +1012,18 @@ def test_quota_invariant_after_identify_and_match(
 ) -> None:
     """配額的通用檢查（ADR-0013「配額的另外幾個測試情境」）用真的辨認＋對論文再跑一次：情境照
     `test_upload_receive.py::test_quota_invariant_holds_while_identification_runs`——已經算進配額的
-    1,480 MiB、三份 30 MiB 同時送出、背景一直用 `count_upload_quota` 取樣兩個不等式（算進的 ≤ 配額；
-    算進的＋等著的 ≤ 配額＋寬限）。收下就辨認（讀出三個不同的 DOI）、讀完就對論文（外部查到三篇不同
-    的新論文），每一份都走「從還沒算變算進」的那一次準確檢查。"""
+    1,480 MiB、三份 30 MiB、內容各不相同的 PDF 同時送出、背景一直用 `count_upload_quota` 取樣兩個
+    不等式（算進的 ≤ 配額；算進的＋等著的 ≤ 配額＋寬限）。收下就辨認（讀出三個不同的 DOI）、讀完就
+    對論文（外部查到三篇不同的新論文），每一份都走「從還沒算變算進」的那一次準確檢查。
+
+    取樣一定落在三份互相競爭的期間（同步點，不靠等幾秒）：三份都讀完內容才一起寫紀錄（barrier，
+    那一刻記下競爭從第幾個取樣開始）；每一份對論文之前，等背景再取兩個樣（第二個一定是在這一份還在
+    「等著的」時候開始的），所以競爭期間至少有一個取樣看得到等著的那一份。"""
     counted_item(database, alice, mib=1480)
     store = FakeObjectStore()
     dois = [f"10.1/inv-{n}" for n in range(3)]
+    contents = [b"%PDF-1.7\n" + bytes([ord("a") + n]) * (30 * MIB - 9) for n in range(3)]
+    assert len(set(contents)) == 3
     lookup = FakeLookup(
         {doi: _found(_parsed(doi, title=f"{TITLE} {n}")) for n, doi in enumerate(dois)}
     )
@@ -1022,11 +1034,23 @@ def test_quota_invariant_after_identify_and_match(
         with reading:
             return PdfHead(doi=next(next_doi), title=None, page_count=2)
 
+    taken: list[QuotaUsage] = []
+    sampled = threading.Condition()
+    race_from: list[int] = []
+    waits_failed: list[uuid.UUID] = []
+
+    def two_fresh_samples(item_id: uuid.UUID) -> None:
+        with sampled:
+            seen = len(taken)
+            if not sampled.wait_for(lambda: len(taken) >= seen + 2, timeout=30):
+                waits_failed.append(item_id)
+
     identify = IdentifySetup(config=CONFIG, object_store=store, read_head=read, prefix=PREFIX)
     match_setup = _setup(store, lookup)
 
     def run_match(job: JobSpec, ids: Any) -> bool:
         assert job is MATCH_UPLOAD
+        two_fresh_samples(ids["upload_item_id"])
         _match(database, match_setup, ids["upload_item_id"])
         return True
 
@@ -1038,15 +1062,15 @@ def test_quota_invariant_after_identify_and_match(
 
     violations: list[QuotaUsage] = []
     watch_errors: list[BaseException] = []
-    samples = 0
     stop = threading.Event()
 
     def watch() -> None:
-        nonlocal samples
         try:
             while not stop.is_set():
                 usage = _usage(database, alice)
-                samples += 1
+                with sampled:
+                    taken.append(usage)
+                    sampled.notify_all()
                 stop.wait(0.001)  # 讓出一下，不要整個佔住連線池
                 if (
                     usage.counted + usage.pending > CONFIG.quota_bytes + CONFIG.grace_bytes
@@ -1059,7 +1083,12 @@ def test_quota_invariant_after_identify_and_match(
     made = batch(database, alice, declared=True)
     receive_setup = setup_for(store, Enqueued(), CONFIG)
     receive_setup = replace(receive_setup, enqueue=run_identify)
-    barrier = threading.Barrier(3, timeout=60)
+
+    def race_starts() -> None:
+        with sampled:
+            race_from.append(len(taken))
+
+    barrier = threading.Barrier(3, action=race_starts, timeout=60)
     accepted: list[uuid.UUID] = []
     rejected: list[ErrorCode] = []
     errors: list[BaseException] = []
@@ -1067,9 +1096,9 @@ def test_quota_invariant_after_identify_and_match(
     def all_read() -> None:
         barrier.wait()
 
-    def one() -> None:
+    def one(content: bytes) -> None:
         try:
-            chunks = Chunks(THIRTY, size=MIB, before_end=all_read)
+            chunks = Chunks(content, size=MIB, before_end=all_read)
             accepted.append(receive(database, receive_setup, alice, made.id, chunks).id)
         except UploadRejectedError as exc:
             rejected.append(exc.code)
@@ -1078,7 +1107,7 @@ def test_quota_invariant_after_identify_and_match(
 
     watcher = threading.Thread(target=watch)
     watcher.start()
-    senders = [threading.Thread(target=one) for _ in range(3)]
+    senders = [threading.Thread(target=one, args=(content,)) for content in contents]
     try:
         for sender in senders:
             sender.start()
@@ -1089,11 +1118,16 @@ def test_quota_invariant_after_identify_and_match(
         watcher.join(timeout=30)
 
     assert not any(thread.is_alive() for thread in [*senders, watcher])
-    assert errors == watch_errors == []
-    assert samples > 0
+    assert errors == watch_errors == waits_failed == []
     assert violations == []
     assert len(accepted) + len(rejected) == 3
     assert len(accepted) in (2, 3)
+    # 競爭開始之後的取樣裡，至少有一個看得到還在等著的那一份（每一份對論文之前都等過兩個取樣）。
+    (start,) = race_from
+    during = taken[start:]
+    assert any(usage.pending >= 30 * MIB for usage in during)
+    shas = app_sql(db, "SELECT sha256 FROM upload_item WHERE batch_id = %s", made.id)
+    assert len({sha for (sha,) in shas}) == len(accepted)
     final = _usage(database, alice)
     assert final.counted == 1480 * MIB
     assert final.pending == 0
@@ -1641,7 +1675,11 @@ def test_items_in_other_states_are_skipped_without_asking_or_writing(
     db: TestDatabase, database: Database, alice: MemberViewer, case: str
 ) -> None:
     # `identifying` 而且讀過（頁數有值）、`lookup_deferred` 以外的一律不做：不問外部、不寫任何東西。
-    # （`identifying` 而 `released_at` 有值的做不出來：0028 的 CHECK 只准終點狀態填它。）
+    # 「已經放掉的 `identifying`」造不出來，所以這裡沒有那一種：0028 的 CHECK
+    # `ck_upload_item_released_iff_terminal`（`released_at` 有值 ＝ 狀態是終點）讓 `released_at`
+    # 有值的列一定是終點狀態，觸發器又不准把填了的 `released_at` 清空，資料庫讀不出這種組合。
+    # `match_upload` 開頭看 `released_at` 是多一道保險；`expired` 那一種雖然已經放掉，但同時也被
+    # 狀態條件擋下，證明不了那一道單獨有效（PR 1 審查 F14）。
     _tracked(database, "10.1/k")
     store = FakeObjectStore()
     item = _skipped_case(db, database, store, alice, case)
@@ -1697,24 +1735,67 @@ def test_a_new_paper_found_outside_is_not_kept_when_over_the_quota(
     assert stored_key(alice, item) not in store.objects
     assert _library(db, alice) == []
     assert not any("band" in entry for entry in logs)
+    assert _usage(database, alice) == QuotaUsage(counted=2 * MIB, pending=0)
 
 
 def test_an_existing_paper_found_outside_stays_when_over_the_quota(
     db: TestDatabase, database: Database, alice: MemberViewer, bob: MemberViewer
 ) -> None:
-    # 既有的論文（乙私下匯入、甲看不到）不是這次新建的：超過配額照樣 `over_quota`，那篇不動。
+    # 既有的論文（乙私下匯入、甲看不到）不是這次新建的：超過配額照樣 `over_quota`，那篇不動——書目
+    # 欄位、全實驗室看得到的旗標、排除原因整列都和之前一樣（外部回的是同一筆資料；`updated_at`
+    # 除外：寫入既有論文照舊是一次更新，和每週更新同一條路），甲還是看不到；甲的配額只有原本的
+    # 2 MiB（這一份已經放掉，不算，也不算兩次）。
     store = FakeObjectStore()
     lookup = FakeLookup({"10.1/bobs": _found(_parsed("10.1/bobs"))})
     bob_item = _item(database, store, bob, declared=False, doi="10.1/bobs")
     assert _match(database, _setup(store, lookup), bob_item) is MatchOutcome.MATCHED
     paper_id = _row(db, bob_item)["paper"]
+    before = _paper_row(db, paper_id)
+    assert _paper_lab_visible(db, paper_id) is False
     counted_item(database, alice, mib=2, status=UploadStatus.FAILED)
     item = _item(database, store, alice, declared=True, doi="10.1/bobs", size=1)
 
     assert _match(database, _setup(store, lookup, config=SMALL), item) is MatchOutcome.OVER_QUOTA
 
     assert app_sql(db, "SELECT id FROM paper") == [(paper_id,)]
+    assert _paper_row(db, paper_id) == before
+    assert _paper_lab_visible(db, paper_id) is False
+    assert not _sees(database, alice, paper_id)
     assert _library(db, bob) == [(paper_id, "shared_list", bob_item)]
+    assert _usage(database, alice) == QuotaUsage(counted=2 * MIB, pending=0)
+
+
+def _paper_row(db: TestDatabase, paper_id: uuid.UUID) -> dict[str, Any]:
+    # 論文那一列除了 `updated_at` 的每一欄。
+    with db.connect(APP_ROLE) as connection:
+        cursor = connection.execute("SELECT * FROM paper WHERE id = %s", (paper_id,))
+        names = [column.name for column in cursor.description or []]
+        (row,) = cursor.fetchall()
+    values = dict(zip(names, row, strict=True))
+    del values["updated_at"]
+    return values
+
+
+def _paper_lab_visible(db: TestDatabase, paper_id: uuid.UUID) -> bool:
+    ((visible,),) = app_sql(db, "SELECT lab_visible FROM paper WHERE id = %s", paper_id)
+    return bool(visible)
+
+
+def test_a_new_paper_found_outside_that_fits_is_counted_once(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 新建、放得進配額：保存點裡查一次額度、結算時再查一次（都不寫），這一份只算一次——交給
+    # `pdf_file` 之後只算它（`count_upload_quota` 是唯一的定義），項目不再算、也不算「等著的」。
+    counted_item(database, alice, mib=1, status=UploadStatus.FAILED)
+    store = FakeObjectStore()
+    lookup = FakeLookup({"10.1/fits": _found(_parsed("10.1/fits", title=OTHER_TITLE))})
+    item = _item(database, store, alice, declared=True, doi="10.1/fits", size=MIB // 2)
+
+    assert _match(database, _setup(store, lookup, config=SMALL), item) is MatchOutcome.MATCHED
+
+    paper_id = _row(db, item)["paper"]
+    assert _pdf_files(db, alice) == [(paper_id, item)]
+    assert _usage(database, alice) == QuotaUsage(counted=MIB + MIB // 2, pending=0)
 
 
 def test_over_the_quota_logs_no_title_band(
@@ -1742,20 +1823,28 @@ def test_a_release_cut_short_after_the_commit_is_done_on_the_rerun(
     kind: str,
 ) -> None:
     # 交易完成之後、放掉保存的那一份之前出錯（物件儲存暫時出錯；當掉也一樣停在這裡）：重跑時項目已經
-    # 是終點狀態，照樣再放一次（冪等），還有人要的那一份不刪。
-    _tracked(database, "10.1/rel")
+    # 是終點狀態，照樣再放一次（冪等），而且照「還有人要就不刪」——這裡讓一筆還沒刪的 `pdf_file`
+    # 指著**同一個**物件（這一項的 ID），重跑不能刪；那筆標成已刪除之後重跑才刪。
+    # 實際的流程裡終點狀態的項目不會有 `pdf_file` 指著它（`pdf_file` 只交接還沒放掉的項目）；這裡在
+    # 項目還沒放掉時先建好那一筆，只為了證明重跑那一次走的是「還有人要」的檢查、不是直接刪。
+    # 重試用完或交易之後當掉、沒有再跑時：沒有持久的入口接手，物件留到 6.6 的 `pdf/` 補刪（ADR-0013
+    # 「保存的 PDF」第 6 點）；這段期間它不算配額、也開不到（已知限制，見決定紀錄「第二輪小修」）。
+    held = _tracked(database, "10.1/rel")
     _tracked(database, "10.1/rel-other", title=OTHER_TITLE)
     store = FakeObjectStore()
-    first = _item(database, store, alice, declared=True, doi="10.1/rel")
-    assert _match(database, _setup(store, FakeLookup()), first) is MatchOutcome.MATCHED
     if kind == "over_quota":
-        # 另一篇、配額已經滿了。
+        # 對到另一篇、配額已經滿了。
         config, doi = SMALL, "10.1/rel-other"
         counted_item(database, alice, size_bytes=SMALL.quota_bytes, status=UploadStatus.FAILED)
     else:
-        # 同一篇、同一份。
+        # 對到同一篇、同一份內容（那筆 `pdf_file` 的 SHA-256 就是這一項的）。
         config, doi = CONFIG, "10.1/rel"
     item = _item(database, store, alice, declared=True, doi=doi, size=1)
+    with database.transaction() as connection:
+        found = find_upload_item(SystemViewer(), connection, item)
+        assert found is not None
+        create_pdf_file(connection, found, paper_id=held, declared_at=found.created_at)
+    assert _pdf_files(db, alice) == [(held, item)]
     real = vars(upload_service)["release_stored_pdf"]
     calls: list[uuid.UUID] = []
 
@@ -1768,19 +1857,26 @@ def test_a_release_cut_short_after_the_commit_is_done_on_the_rerun(
         _match(database, _setup(store, FakeLookup(), config=config), item)
     assert calls == [item]
     assert _row(db, item)["status"] == kind
+    assert _row(db, item)["released"] is not None
     assert stored_key(alice, item) in store.objects
 
     monkeypatch.setattr(upload_service, "release_stored_pdf", real)
+    # 還有 `pdf_file` 指著同一個物件：重跑不刪。
+    assert _match(database, _setup(store, FakeLookup(), config=config), item) is (
+        MatchOutcome.SKIPPED
+    )
+    assert stored_key(alice, item) in store.objects
+    # 那筆標成已刪除（沒人要了）：重跑才刪。
+    app_sql(db, "UPDATE pdf_file SET deleted_at = now() WHERE object_id = %s", item)
     assert _match(database, _setup(store, FakeLookup(), config=config), item) is (
         MatchOutcome.SKIPPED
     )
     assert stored_key(alice, item) not in store.objects
-    assert stored_key(alice, first) in store.objects
     # 再跑一次也一樣（已經不在了，刪除不算錯）。
     assert _match(database, _setup(store, FakeLookup(), config=config), item) is (
         MatchOutcome.SKIPPED
     )
-    assert stored_key(alice, first) in store.objects
+    assert _row(db, item)["status"] == kind
 
 
 def test_an_error_before_the_last_retry_keeps_the_item_processing(
@@ -1808,6 +1904,65 @@ def test_an_error_before_the_last_retry_keeps_the_item_processing(
     assert match_upload(SystemViewer(), database, setup, item, final_attempt=False) is (
         MatchOutcome.MATCHED
     )
+
+
+def _match_job(db: TestDatabase) -> tuple[str, int] | None:
+    with psycopg.connect(db.admin_url, autocommit=True) as connection:
+        rows = connection.execute(
+            "SELECT status::text, attempts FROM procrastinate_jobs WHERE task_name = %s",
+            (MATCH_UPLOAD.name,),
+        ).fetchall()
+    if not rows:
+        return None
+    ((status, attempts),) = rows
+    return str(status), int(attempts)
+
+
+def test_through_the_real_worker_only_the_last_retry_moves_the_item_out(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 真的 Procrastinate worker、`register_job` 與它的重試策略（重試 3 次）跑 `match_upload`，外部
+    # 每次都出錯：前三次執行完項目還是 `identifying`（還在處理中），第四次（最後一次）之後才改成
+    # `lookup_deferred`；工作最後是 `failed`、試了 4 次。工作函式照 `entrypoints/worker/tasks.py`
+    # 的 `match_upload_job` 傳 `final_attempt=is_final_attempt()`（架構測試守著那一行）；那個工作會
+    # 自己建真的 OpenAlex／Crossref adapter，所以這裡換成假的外部查詢，其他照正式的登記方式。
+    store = FakeObjectStore()
+    lookup = FakeLookup({"10.1/w": RuntimeError("連不上")})
+    item = _item(database, store, alice, declared=True, doi="10.1/w")
+    setup = _setup(store, lookup)
+    after: list[tuple[bool, str]] = []
+
+    def match_upload_job(upload_item_id: uuid.UUID) -> None:
+        final = is_final_attempt()
+        try:
+            match_upload(SystemViewer(), database, setup, upload_item_id, final_attempt=final)
+        finally:
+            after.append((final, _row(db, upload_item_id)["status"]))
+
+    job_app = create_job_app(db.app_url, max_connections=2, connect_timeout=5)
+    register_job(job_app.app, MATCH_UPLOAD, match_upload_job, max_retries=3, retry_wait=1)
+    with job_app.opened() as app:
+        assert defer_job(app, MATCH_UPLOAD, {"upload_item_id": item}) is True
+    settings = Settings.model_validate({"database_url": db.app_url, "worker_concurrency": 1})
+    # 重試排在 1～3 秒之後；worker 預設每 5 秒才再找一次到期的工作，改成 0.1 秒只是讓測試快一點。
+    options: dict[str, Any] = {**worker_options(settings), "fetch_job_polling_interval": 0.1}
+
+    async def run_worker_until_failed() -> None:
+        async with job_app.opened_async() as app:
+            worker = asyncio.create_task(app.run_worker_async(**options))
+            deadline = time.monotonic() + 60
+            while _match_job(db) != ("failed", 4):
+                assert time.monotonic() < deadline, (after, _match_job(db))
+                assert not worker.done(), worker
+                await asyncio.sleep(0.1)
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+
+    asyncio.run(run_worker_until_failed())
+
+    assert after == [(False, "identifying")] * 3 + [(True, "lookup_deferred")]
+    assert lookup.sent == ["10.1/w"] * 4
 
 
 @pytest.mark.parametrize("over_quota", [False, True])
@@ -1846,6 +2001,47 @@ def test_an_error_after_the_give_up_time_ends_in_needs_manual(
     else:
         assert (row["status"], row["reason"]) == ("needs_manual", "not_found")
         assert stored_key(alice, item) in store.objects
+
+
+@pytest.mark.parametrize("found", ["in_the_database", "outside"])
+def test_a_found_paper_whose_write_keeps_failing_ends_as_not_found(
+    db: TestDatabase,
+    database: Database,
+    alice: MemberViewer,
+    monkeypatch: pytest.MonkeyPatch,
+    found: str,
+) -> None:
+    # 把現在的行為寫清楚（已知限制）：論文已經找到（資料庫裡看得到、或外部查到），但寫入一直失敗，
+    # 滿放棄外部的時間之後最後一次重試也失敗 → 收尾成 `needs_manual`（`not_found`），畫面會講成
+    # 「認不出來」。沒有另外的原因代碼（不准加），項目也不記那一篇。
+    store = FakeObjectStore()
+    now = datetime.now(UTC)
+    later = now + timedelta(hours=CONFIG.lookup_give_up_hours, minutes=1)
+    if found == "in_the_database":
+        paper = _tracked(database, "10.1/wf")
+        lookup = FakeLookup()
+        broken_name, clock = "settle_upload_match", (lambda: later)
+    else:
+        paper = None
+        lookup = FakeLookup({"10.1/wf": _found(_parsed("10.1/wf"))})
+        # 第一次（決定要不要問外部）還沒滿；出錯之後收尾時已經滿了。
+        times = iter([now])
+        broken_name, clock = "upsert_by_external_id", (lambda: next(times, later))
+    item = _item(database, store, alice, declared=False, doi="10.1/wf")
+    setup = _setup(store, lookup, clock=clock)
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("寫入一直出錯")
+
+    monkeypatch.setattr(upload_service, broken_name, broken)
+    with pytest.raises(RuntimeError):
+        match_upload(SystemViewer(), database, setup, item, final_attempt=True)
+
+    row = _row(db, item)
+    assert (row["status"], row["reason"], row["paper"]) == ("needs_manual", "not_found", None)
+    assert lookup.sent == ([] if paper is not None else ["10.1/wf"])
+    assert _library(db, alice) == []
+    assert _paper_count(db) == (1 if paper is not None else 0)
 
 
 def test_an_error_before_the_give_up_time_still_defers(
