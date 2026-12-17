@@ -46,7 +46,11 @@ from radar.repo.uploads import (
     update_upload_item_stored,
 )
 from radar.services import uploads as upload_service
-from radar.services.library import add_library_item
+from radar.services.library import (
+    add_library_item,
+    remove_library_item,
+    restore_library_item,
+)
 from radar.services.uploads import (
     IdentifySetup,
     LookupDoi,
@@ -584,6 +588,67 @@ def test_a_title_only_matches_papers_the_uploader_can_see(
     assert _match(database, _setup(store, lookup), item) is MatchOutcome.NEEDS_MANUAL
 
 
+def test_the_candidate_is_the_single_most_similar_visible_unexcluded_paper(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    """候選只取最像的一篇；同分照論文 ID（順序固定）；被排除的非研究文章不當候選。"""
+    near = _tracked(database, "10.1/near", title=TITLE.replace("App", "Game"))
+    store = FakeObjectStore()
+    item = _item(database, store, alice, declared=False, doi=None)
+    assert _match(database, _setup(store, FakeLookup()), item) is MatchOutcome.NEEDS_CONFIRM
+
+    def candidate() -> uuid.UUID | None:
+        found = find_upload_candidate(alice, database, CONFIG, item, journal_names=frozenset())
+        return None if found is None else found.paper_id
+
+    assert candidate() == near
+    with database.transaction() as connection:
+        upsert_by_external_id(
+            connection,
+            _parsed("10.1/excluded-same", issn=TRACKED_ISSN),
+            origin=PaperOrigin.TRACKED,
+            excluded_reason="erratum",
+            scope=SCOPE,
+        )
+    assert candidate() == near  # 一模一樣、但被排除的不算
+    same = [_tracked(database, f"10.1/same-{n}") for n in range(3)]
+    assert candidate() == min(same)  # 一模一樣的三篇同分：照論文 ID 取第一篇，每次都一樣
+    assert candidate() == min(same)
+
+
+class _CountingDatabase(Database):
+    """記下現在開著幾個交易（外部查詢的當下要是 0）。"""
+
+    def __init__(self, url: str) -> None:
+        super().__init__(url, connect_timeout=5, pool_size=2)
+        self.open_transactions = 0
+
+    @contextmanager
+    def transaction(self) -> Iterator[Any]:
+        self.open_transactions += 1
+        try:
+            with super().transaction() as connection:
+                yield connection
+        finally:
+            self.open_transactions -= 1
+
+
+def test_the_outside_lookup_is_not_inside_a_database_transaction(
+    db: TestDatabase, alice: MemberViewer
+) -> None:
+    counting = _CountingDatabase(db.app_url)
+    open_during_lookup: list[int] = []
+    lookup = FakeLookup(
+        {"10.1/outside": _found(_parsed("10.1/outside"))},
+        before=lambda: open_during_lookup.append(counting.open_transactions),
+    )
+    store = FakeObjectStore()
+    item = _item(counting, store, alice, declared=True, doi="10.1/outside")
+
+    assert _match(counting, _setup(store, lookup), item) is MatchOutcome.MATCHED
+    assert open_during_lookup == [0]
+
+
 # --- 同一篇的第二份 PDF ---------------------------------------------------------------------------
 
 
@@ -622,6 +687,33 @@ def test_a_duplicate_adds_the_paper_back_to_the_library(
 
     assert _match(database, setup, second) is MatchOutcome.DUPLICATE
     assert _library(db, alice) == [(paper, "upload", second)]
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_a_paper_already_in_the_library_keeps_its_first_entry(
+    db: TestDatabase, database: Database, alice: MemberViewer, declared: bool
+) -> None:
+    """已經在文獻庫的論文：上傳對到時不改原本那一筆（`added_via` 只記第一次、不記來源項目）。"""
+    paper = _tracked(database, "10.1/first")
+    assert add_library_item(alice, database, paper) is not None
+    before = app_sql(
+        db,
+        "SELECT id, added_via, added_at, source_upload_item_id FROM library_item"
+        " WHERE owner_id = %s",
+        alice.member_id,
+    )
+    store = FakeObjectStore()
+    item = _item(database, store, alice, declared=declared, doi="10.1/first")
+
+    assert _match(database, _setup(store, FakeLookup()), item) is MatchOutcome.MATCHED
+    after = app_sql(
+        db,
+        "SELECT id, added_via, added_at, source_upload_item_id FROM library_item"
+        " WHERE owner_id = %s",
+        alice.member_id,
+    )
+    assert after == before
+    assert [row[1:] for row in after] == [("manual", before[0][2], None)]
 
 
 def test_a_different_pdf_of_the_same_paper_waits_for_replace_confirm(
@@ -713,6 +805,30 @@ def test_a_shared_paper_stays_lab_visible_after_the_uploader_removes_it(
     app_sql(db, "DELETE FROM library_item WHERE owner_id = %s", alice.member_id)
 
     assert _sees(database, bob, paper_id)
+
+
+def test_the_source_upload_item_survives_removing_and_restoring(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    """文獻庫那一筆記的來源上傳項目：移出時進封存、復原時照原值寫回（私人論文也一樣）。"""
+    store = FakeObjectStore()
+    lookup = FakeLookup({"10.1/keep": _found(_parsed("10.1/keep"))})
+    item = _item(database, store, alice, declared=False, doi="10.1/keep")
+    assert _match(database, _setup(store, lookup), item) is MatchOutcome.MATCHED
+    paper_id = _row(db, item)["paper"]
+    assert _library(db, alice) == [(paper_id, "shared_list", item)]
+
+    assert remove_library_item(alice, database, paper_id) is not None
+    assert _library(db, alice) == []
+    ((archived,),) = app_sql(
+        db,
+        "SELECT content->>'source_upload_item_id' FROM deleted_record WHERE source_table = %s",
+        "library_item",
+    )
+    assert archived == str(item)
+
+    assert restore_library_item(alice, database, paper_id) is not None
+    assert _library(db, alice) == [(paper_id, "shared_list", item)]
 
 
 # --- 別人先匯入過 ---------------------------------------------------------------------------------
