@@ -25,11 +25,13 @@
 - 換 PDF 與論文頁上傳（Story 6.5b）：`confirm_upload_replace`（確認取代）、`place_upload_on_paper`
   （放在這一篇）；建批次可以帶目標論文（`start_upload_batch` 的 `target_paper_id`），帶了的批次只收
   一份、`match_upload` 只和那一篇比（`_match_target`）。
+- 開啟與刪除自己的 PDF（Story 6.7）：`open_pdf_file`（找不到的四種原因都回 None）、
+  `delete_pdf_file`（標成已刪除、複製到 `deleted_record`、稽核，交易完成後放掉物件；重送一樣）。
 - 日誌只有 ID，不帶原始檔名，也不帶 PDF 的內文。
 """
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -62,6 +64,7 @@ from radar.domain.uploads import (
     PENDING_STATUSES,
     ManualEntry,
     ManualReason,
+    PdfFile,
     PdfHead,
     PdfMemoryGuard,
     PdfReadError,
@@ -108,6 +111,7 @@ from radar.repo.uploads import (
     create_upload_item,
     find_live_pdf_file,
     find_object_wanted,
+    find_pdf_file,
     find_pdf_file_record,
     find_upload_batch,
     find_upload_batch_for_seen,
@@ -2286,10 +2290,15 @@ class _Replaced:
 
 
 def _release_quietly_after(
-    database: Database, setup: UploadReceiveSetup, *, owner_id: uuid.UUID, object_id: uuid.UUID
+    database: Database,
+    setup: UploadReceiveSetup,
+    *,
+    owner_id: uuid.UUID,
+    object_id: uuid.UUID,
+    failed_message: str = "換 PDF：沒能放掉被換掉的那一份，留給下一次",
 ) -> None:
-    """交易完成之後放掉一個物件（被換掉的舊的那一份）：取得物件儲存與刪除的錯誤都只記錯誤類別、
-    不往上丟（紀錄已經改好；下一次按同一個決定或 6.6 的 `pdf/` 補刪會再放）。"""
+    """交易完成之後放掉一個物件（被換掉的舊的那一份、成員刪掉的那一份）：取得物件儲存與刪除的錯誤
+    都只記錯誤類別、不往上丟（紀錄已經改好；下一次按同一個決定或 6.6 的 `pdf/` 補刪會再放）。"""
     error_type: str | None = None
     try:
         release_stored_pdf(
@@ -2302,11 +2311,7 @@ def _release_quietly_after(
     except Exception as exc:
         error_type = type(exc).__name__
     if error_type is not None:
-        log.warning(
-            "換 PDF：沒能放掉被換掉的那一份，留給下一次",
-            object_id=str(object_id),
-            error_type=error_type,
-        )
+        log.warning(failed_message, object_id=str(object_id), error_type=error_type)
 
 
 def _release_again_after_replace(
@@ -2551,3 +2556,104 @@ def place_upload_on_paper(
         _release_after_decision(database, setup, locked.item, declared=True)
     log.info("放在這一篇", upload_item_id=str(item_id), outcome=target.value)
     return _decided(locked.state, target)
+
+
+# --- 開啟與刪除自己的 PDF（Story 6.7、ADR-0013「2026-12-19 補：開啟與刪除」） ------------------
+
+# 成員刪掉自己的 PDF 的那一筆稽核事件（AD-26；對象是那一份 `pdf_file`）。
+DELETE_PDF_FILE_ACTION: Final = "delete_pdf_file"
+
+
+class PdfFileNotFoundError(Exception):
+    """要刪的 `pdf_file` 不存在或是別人的（api 回同一個 404，別人看不出它存在）。"""
+
+
+@dataclass(frozen=True)
+class OpenedPdf:
+    """打開、還沒讀的那一份 PDF：原始檔名（只放進回應標頭，不寫日誌）、位元組數、一段一段的內容。"""
+
+    filename: str
+    size: int
+    chunks: Generator[bytes]
+
+
+def open_pdf_file(
+    viewer: MemberViewer, database: Database, setup: UploadReceiveSetup, pdf_file_id: uuid.UUID
+) -> OpenedPdf | None:
+    """`viewer` 自己的那一份還沒刪的 PDF，打開物件（還不讀內容）。不是擁有者、已刪除、不存在、紀錄
+    還在但物件不見了都回 None（api 轉到同一個「找不到」頁，不分原因）。查紀錄的交易結束之後才打開
+    物件（不在開著的交易裡呼叫物件儲存）。
+
+    Raises:
+        其他物件儲存的錯誤原樣往上丟（api 回 500，不是「找不到」）。
+    """
+    with database.transaction() as connection:
+        pdf = find_pdf_file(viewer, connection, pdf_file_id)
+    if pdf is None or pdf.deleted_at is not None:
+        return None
+    key = stored_pdf_key(pdf.owner_id, pdf.object_id, prefix=setup.prefix)
+    try:
+        opened = setup.object_store().open_stream(key)
+    except ObjectNotFoundError:
+        log.warning("開啟 PDF：紀錄還在，物件不見了", pdf_file_id=str(pdf.id))
+        return None
+    return OpenedPdf(filename=pdf.original_filename, size=opened.size, chunks=opened.chunks)
+
+
+def delete_pdf_file(
+    actor: MemberViewer, database: Database, setup: UploadReceiveSetup, pdf_file_id: uuid.UUID
+) -> PdfFile:
+    """刪掉 `actor` 自己的那一份 PDF（`DELETE /api/v1/pdf-files/{id}`），回刪掉之後的那一列。
+
+    一個交易：上傳者（＝`actor`）的配額鎖 → 鎖住那一列 `pdf_file`（`FOR UPDATE`；順序和確認取代
+    一樣，兩個同時做的會排隊）→ 還沒刪的才整列複製到 `deleted_record`（AD-26）、標成已刪除、寫一筆
+    稽核事件。交易完成之後才放掉物件（`release_stored_pdf`：沒人要才刪；出錯只記錯誤類別，6.6 的
+    `pdf/` 補刪會補上）。已經刪過的（連按兩次、上一次放掉之前當掉）不改紀錄、不寫稽核，只再放一次
+    物件，回同一列。論文留在文獻庫（`added_via` 不變）；配額只算還沒刪的，所以立刻少掉這一份。
+
+    Raises:
+        PdfFileNotFoundError: 不存在或是別人的。
+        PermissionDeniedError: `actor` 不是擁有者（權限表；看得到就是擁有者，所以只是第二道）。
+    """
+    with database.transaction() as connection:
+        Database.transaction_lock(connection, upload_owner_lock_key(actor.member_id))
+        pdf = find_pdf_file(actor, connection, pdf_file_id, lock=True)
+        if pdf is None:
+            raise PdfFileNotFoundError
+        require(actor, Action.DELETE_PDF, pdf.owner_id)
+        if pdf.deleted_at is None:
+            content = find_pdf_file_record(actor, connection, pdf.id)
+            if content is None:
+                raise UploadItemChangedError
+            record_id = create_deleted_record_copy(
+                connection,
+                source=DeletedSource.PDF_FILE,
+                source_id=pdf.id,
+                content=content,
+                owner_id=pdf.owner_id,
+                deleted_by_member_id=actor.member_id,
+            )
+            if not update_pdf_file_deleted(connection, pdf.id):
+                raise UploadItemChangedError
+            create_audit_event(
+                connection,
+                member_audit_event(
+                    actor,
+                    action=DELETE_PDF_FILE_ACTION,
+                    target_type="pdf_file",
+                    target_id=pdf.id,
+                    detail={"paper_id": str(pdf.paper_id), "deleted_record_id": str(record_id)},
+                ),
+            )
+            log.info("已刪除 PDF", pdf_file_id=str(pdf.id))
+            pdf = find_pdf_file(actor, connection, pdf_file_id)
+            if pdf is None:
+                raise UploadItemChangedError
+    _release_quietly_after(
+        database,
+        setup,
+        owner_id=pdf.owner_id,
+        object_id=pdf.object_id,
+        failed_message="刪除 PDF：沒能放掉那一份，留給補刪",
+    )
+    return pdf

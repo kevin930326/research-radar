@@ -1,0 +1,292 @@
+"""開啟自己的 PDF（Story 6.7、ADR-0013「開啟 PDF」第 3、4、6 點），不連資料庫：
+
+- 物件儲存的 `open_stream`（S3 adapter 對 moto、替身各一組）：大小對、內容一段一段（S3 每段最多
+  `GET_CHUNK_BYTES`）、不在丟 `ObjectNotFoundError`；S3 讀到一半斷掉不重試、換成
+  `ObjectStoreUnavailableError`、關掉回應；關掉沒讀完的也放掉連線；404 以外的錯不當成「不在」。
+- 整組固定的回應標頭（`pdf_content_headers`）：`inline` 加兩種檔名（中文檔名的 `filename*` 解得回
+  原名、備用檔名只有 ASCII）、`nosniff`、`private, no-store`、大小；不送 `Accept-Ranges`。
+- 轉址（`pdf_redirect`、`login_redirect`）：303、沒有本文、`no-store`；登入後回來的 `next` 過得了
+  後端的 `safe_next_path`（只有可印出的 ASCII）。
+- 全站安全標頭只對開啟 PDF 的路徑不覆寫路由自己的標頭；其他路徑照舊覆寫。
+"""
+
+import uuid
+from collections.abc import Iterator
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import pytest
+from botocore.exceptions import ClientError, ReadTimeoutError
+from fastapi.responses import Response
+from moto import mock_aws
+
+from radar.adapters import object_store as s3
+from radar.adapters.fake import FakeObjectStore
+from radar.adapters.object_store import S3ObjectStore, create_s3_client
+from radar.domain.auth import safe_next_path
+from radar.domain.storage_keys import ObjectNotFoundError, stored_pdf_key
+from radar.entrypoints.api.uploads import (
+    LOGIN_PATH,
+    PDF_NOT_FOUND_PATH,
+    ascii_filename,
+    login_redirect,
+    pdf_content_headers,
+    pdf_redirect,
+)
+from radar.entrypoints.api.web import apply_security_headers, security_headers
+from radar.ports import ObjectStore
+
+BUCKET = "radar-test"
+ITEM = uuid.UUID("01890000-0000-7000-8000-0000000000bb")
+OWNER = uuid.UUID("01890000-0000-7000-8000-000000000002")
+STORED = stored_pdf_key(OWNER, ITEM, prefix="")
+CHINESE = "論文 草稿（最終版）.pdf"
+
+
+@pytest.fixture
+def s3_store() -> Iterator[S3ObjectStore]:
+    with mock_aws():
+        client: Any = create_s3_client(
+            endpoint_url="https://s3.us-east-1.amazonaws.com",
+            region="us-east-1",
+            access_key_id="test-access-key",
+            secret_access_key="test-secret-key",
+            timeout=5,
+        )
+        client.create_bucket(Bucket=BUCKET)
+        yield S3ObjectStore(client, BUCKET, attempts=1)
+
+
+@pytest.fixture(params=["s3", "fake"])
+def store(request: pytest.FixtureRequest) -> Iterator[ObjectStore]:
+    if request.param == "fake":
+        yield FakeObjectStore()
+    else:
+        yield request.getfixturevalue("s3_store")
+
+
+# --- 物件儲存的 open_stream ---------------------------------------------------------------------
+
+
+def test_open_stream_gives_the_size_and_the_whole_object(store: ObjectStore) -> None:
+    data = bytes(range(256)) * 20_000  # 約 5 MB，比一段大
+    store.put(STORED, data, content_type="application/pdf")
+
+    opened = store.open_stream(STORED)
+
+    assert opened.size == len(data)
+    pieces = list(opened.chunks)
+    assert len(pieces) > 1
+    assert b"".join(pieces) == data
+
+
+def test_open_stream_of_a_missing_key(store: ObjectStore) -> None:
+    with pytest.raises(ObjectNotFoundError):
+        store.open_stream(STORED)
+
+
+def test_open_stream_of_an_empty_object(store: ObjectStore) -> None:
+    store.put(STORED, b"", content_type="application/pdf")
+    opened = store.open_stream(STORED)
+    assert (opened.size, b"".join(opened.chunks)) == (0, b"")
+
+
+def test_s3_open_stream_reads_bounded_pieces(s3_store: S3ObjectStore) -> None:
+    s3_store.put(STORED, b"x" * (3 * s3.GET_CHUNK_BYTES + 5), content_type="application/pdf")
+    sizes = [len(piece) for piece in s3_store.open_stream(STORED).chunks]
+    assert sum(sizes) == 3 * s3.GET_CHUNK_BYTES + 5
+    assert max(sizes) <= s3.GET_CHUNK_BYTES
+
+
+def test_fake_open_stream_is_recorded() -> None:
+    fake = FakeObjectStore()
+    fake.put(STORED, b"%PDF-1.7 x", content_type="application/pdf")
+    fake.open_stream(STORED)
+    assert fake.opens == [STORED]
+
+
+class _Body:
+    """交出一段之後（`broken` 時）斷掉的回應本文；記下有沒有被關掉。"""
+
+    def __init__(self, *, broken: bool) -> None:
+        self.broken = broken
+        self.closed = False
+
+    def iter_chunks(self, _size: int) -> Iterator[bytes]:
+        yield b"%PDF-1.7 part"
+        if self.broken:
+            raise ReadTimeoutError(endpoint_url="https://s3.invalid")
+        yield b" rest"
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _ScriptedClient:
+    """只做 `get_object`：回 `_Body` 或丟給的錯誤；記下呼叫次數。"""
+
+    def __init__(self, *, broken: bool = False, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[str] = []
+        self.body = _Body(broken=broken)
+
+    def get_object(self, **_kwargs: Any) -> dict[str, Any]:
+        self.calls.append("get_object")
+        if self.error is not None:
+            raise self.error
+        return {"Body": self.body, "ContentLength": 18}
+
+
+def _scripted(client: _ScriptedClient) -> S3ObjectStore:
+    return S3ObjectStore(client, BUCKET, attempts=3, wait_initial=0, wait_max=0, wait_jitter=0)
+
+
+def test_s3_open_stream_does_not_retry_a_broken_stream_and_closes_it() -> None:
+    client = _ScriptedClient(broken=True)
+    opened = _scripted(client).open_stream(STORED)
+    received: list[bytes] = []
+    with pytest.raises(s3.ObjectStoreUnavailableError) as caught:
+        received.extend(opened.chunks)
+    assert caught.value.error_type == "ReadTimeoutError"
+    assert "s3.invalid" not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert client.calls == ["get_object"]  # 讀到一半斷掉不重試
+    assert client.body.closed
+    assert received == [b"%PDF-1.7 part"]
+
+
+def test_s3_open_stream_closes_the_body_when_the_reader_stops_early() -> None:
+    client = _ScriptedClient()
+    opened = _scripted(client).open_stream(STORED)
+    assert next(opened.chunks) == b"%PDF-1.7 part"
+    opened.chunks.close()  # 瀏覽器中途關掉分頁
+    assert client.body.closed
+
+
+def test_s3_open_stream_closes_the_body_after_reading_it_all() -> None:
+    client = _ScriptedClient()
+    opened = _scripted(client).open_stream(STORED)
+    assert (opened.size, b"".join(opened.chunks)) == (18, b"%PDF-1.7 part rest")
+    assert client.body.closed
+
+
+def test_s3_open_stream_does_not_mistake_other_errors_for_missing() -> None:
+    denied = ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "Op")
+    with pytest.raises(ClientError) as caught:
+        _scripted(_ScriptedClient(error=denied)).open_stream(STORED)
+    assert caught.value.response["Error"]["Code"] == "AccessDenied"
+
+
+# --- 整組固定的回應標頭 -------------------------------------------------------------------------
+
+
+def test_the_headers_are_exactly_the_fixed_set() -> None:
+    assert pdf_content_headers("report-v2.pdf", 1234) == {
+        "Content-Type": "application/pdf",
+        "Content-Disposition": (
+            "inline; filename=\"report-v2.pdf\"; filename*=UTF-8''report-v2.pdf"
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+        "Content-Length": "1234",
+    }
+
+
+def test_a_chinese_filename_round_trips_through_filename_star() -> None:
+    disposition = pdf_content_headers(CHINESE, 1)["Content-Disposition"]
+    inline, fallback, encoded = (part.strip() for part in disposition.split(";"))
+    assert inline == "inline"
+    assert fallback == 'filename="document.pdf"'
+    prefix = "filename*=UTF-8''"
+    assert encoded.startswith(prefix)
+    assert encoded.isascii()
+    assert unquote(encoded.removeprefix(prefix), encoding="utf-8") == CHINESE
+    assert disposition.isascii()  # 標頭只能放 ASCII；中文只在 filename* 的百分比編碼裡
+
+
+@pytest.mark.parametrize(
+    ("original", "fallback"),
+    [
+        ("report.pdf", "report.pdf"),
+        ("Report 報告.pdf", "Report___.pdf"),
+        (CHINESE, "document.pdf"),
+        ('a"b\\c;d.pdf', "a_b_c_d.pdf"),
+        ("論文", "document"),
+        ("..pdf", "document.pdf"),
+    ],
+)
+def test_the_fallback_filename_is_safe_ascii(original: str, fallback: str) -> None:
+    assert ascii_filename(original) == fallback
+
+
+def test_quotes_and_separators_in_the_filename_cannot_break_the_header() -> None:
+    disposition = pdf_content_headers('x"; filename="evil.html', 1)["Content-Disposition"]
+    # 引號、分號、等號都進不了備用檔名，`filename*` 也全部百分比編碼：只有三段。
+    assert disposition.count(";") == 2
+    assert disposition.count('"') == 2
+    assert disposition.count("filename=") == 1  # 偽造的第二個 filename= 被編碼掉了
+
+
+def test_accept_ranges_is_never_sent() -> None:
+    assert "Accept-Ranges" not in pdf_content_headers("a.pdf", 1)
+
+
+# --- 轉址 ---------------------------------------------------------------------------------------
+
+
+def test_the_not_found_redirect_has_no_body_and_no_store() -> None:
+    response = pdf_redirect(PDF_NOT_FOUND_PATH)
+    assert response.status_code == 303
+    assert response.body == b""
+    assert response.headers["location"] == "/pdf-not-found"
+    assert response.headers["cache-control"] == "no-store"
+    assert "content-disposition" not in response.headers
+
+
+@pytest.mark.parametrize("pdf_file_id", [str(ITEM), "not-a-uuid", "論文", "a/b?c=d"])
+def test_the_login_redirect_comes_back_to_this_url(pdf_file_id: str) -> None:
+    response = login_redirect(pdf_file_id)
+    location = response.headers["location"]
+    parts = urlsplit(location)
+    assert parts.path == LOGIN_PATH
+    (back,) = parse_qs(parts.query)["next"]
+    assert safe_next_path(back) == back  # 站內路徑、只有可印出的 ASCII
+    assert back.startswith("/api/v1/pdf-files/")
+    assert back.endswith("/content")
+    assert back.count("/") == 5  # 路徑參數裡的 / 也編碼了，回不到別的路徑
+    assert response.status_code == 303
+    assert response.body == b""
+
+
+def test_the_login_redirect_for_a_real_id_is_exactly_this_url() -> None:
+    location = login_redirect(str(ITEM)).headers["location"]
+    assert location == f"/login?next=%2Fapi%2Fv1%2Fpdf-files%2F{ITEM}%2Fcontent"
+
+
+# --- 全站安全標頭的例外 -------------------------------------------------------------------------
+
+
+def test_security_headers_do_not_overwrite_the_pdf_response() -> None:
+    response = Response(headers=pdf_content_headers("a.pdf", 1))
+    response.headers["Content-Security-Policy"] = "sandbox-not-used"
+    apply_security_headers(response, f"/api/v1/pdf-files/{ITEM}/content")
+    assert response.headers["content-security-policy"] == "sandbox-not-used"
+    assert response.headers["cache-control"] == "private, no-store"
+    # 它沒有的照樣補上。
+    for name, value in security_headers().items():
+        if name != "Content-Security-Policy":
+            assert response.headers[name] == value
+
+
+@pytest.mark.parametrize(
+    "path",
+    [None, "/api/v1/pdf-files/x", f"/api/v1/pdf-files/{ITEM}/content/more", "/api/v1/library"],
+)
+def test_security_headers_still_overwrite_everything_else(path: str | None) -> None:
+    response = Response()
+    response.headers["Content-Security-Policy"] = "something-else"
+    apply_security_headers(response, path)
+    assert (
+        response.headers["content-security-policy"] == security_headers()["Content-Security-Policy"]
+    )

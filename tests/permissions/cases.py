@@ -36,15 +36,18 @@ from radar.domain.library import AddedVia
 from radar.domain.policy import CloudPolicy, ContentSource, clear_for_cloud
 from radar.domain.qa import QaRoute
 from radar.domain.taxonomy import TaxonomyField
-from radar.domain.uploads import UploadStatus
+from radar.domain.uploads import ManualEntry, UploadStatus
 from radar.domain.viewer import MemberViewer, SystemViewer
 from radar.repo.judgments import create_judgment_event
 from radar.repo.library import create_library_item
+from radar.repo.papers import create_manual
 from radar.repo.qa_history import create_qa_log, upsert_qa_usage
 from radar.repo.uploads import (
     create_pdf_file,
     create_upload_batch,
     create_upload_item,
+    find_upload_batch,
+    find_upload_item,
     update_upload_item_outcome,
     update_upload_item_reading,
     update_upload_item_stored,
@@ -754,3 +757,79 @@ def _place_upload_on_paper(ctx: PermissionContext) -> EndpointRequest:
     for target in (UploadStatus.IDENTIFYING, UploadStatus.MISMATCH_CONFIRM):
         assert change_upload_item_status(SystemViewer(), database, item_id, target) is not None
     return EndpointRequest(path_params={"item_id": str(item_id)})
+
+
+# --- 開啟與刪除自己的 PDF、刪除手填書目（Story 6.7）----------------------------------------------
+
+
+def _owner_pdf_file(
+    ctx: PermissionContext, item_id: uuid.UUID, *, doi: str, openalex_id: str
+) -> uuid.UUID:
+    """A 勾了聲明、在辨認中的那一項交給 A 看得到的一篇（`pdf_file`、`matched`），回 `pdf_file` 的
+    ID。檔名是那一項的原始檔名（有金絲雀）。"""
+    database = ctx.extras["database"]
+    owner = MemberViewer(member_id=uuid.UUID(ctx.owner.member_id), is_admin=False)
+    paper = create_paper(database, doi=doi, openalex_id=openalex_id, title=DECISION_TITLE)
+    with database.transaction() as connection:
+        assert update_upload_item_outcome(connection, item_id, paper_id=paper, manual_reason=None)
+        item = find_upload_item(owner, connection, item_id)
+        assert item is not None
+        batch = find_upload_batch(owner, connection, item.batch_id)
+        assert batch is not None
+        pdf = create_pdf_file(connection, item, paper_id=paper, declared_at=batch.created_at)
+    assert change_upload_item_status(SystemViewer(), database, item_id, UploadStatus.MATCHED)
+    return pdf.id
+
+
+@REGISTRY.case("GET", "/api/v1/pdf-files/{pdf_file_id}/content")
+def _open_pdf_file(ctx: PermissionContext) -> EndpointRequest:
+    # 不豁免：A 經 API 上傳一份（勾了聲明，檔名有金絲雀；收下時搬到保存的位置），交給一篇。B 開同一
+    # 個網址要被 303 轉到「找不到」、拿不到內容與檔名；A 自己開拿到 PDF（框架的 PDF 判定）。
+    created = ctx.as_owner(
+        "POST",
+        "/api/v1/uploads",
+        json={"declared": True, "share_out_of_scope": False, "file_count": 1},
+    )
+    assert created.status_code == 201, created.text
+    received = ctx.as_owner(
+        "PUT",
+        f"/api/v1/uploads/{created.json()['id']}/items",
+        content=UPLOAD_CONTENT,
+        headers={"X-Radar-Filename": UPLOAD_FILENAME, "Content-Type": "application/pdf"},
+    )
+    assert received.status_code == 201, received.text
+    item_id = uuid.UUID(received.json()["id"])
+    database = ctx.extras["database"]
+    assert change_upload_item_status(SystemViewer(), database, item_id, UploadStatus.IDENTIFYING)
+    pdf_file_id = _owner_pdf_file(ctx, item_id, doi="10.1/perm-open", openalex_id="W6701")
+    return EndpointRequest(path_params={"pdf_file_id": str(pdf_file_id)})
+
+
+@REGISTRY.case("DELETE", "/api/v1/pdf-files/{pdf_file_id}")
+def _delete_pdf_file(ctx: PermissionContext) -> EndpointRequest:
+    # 不豁免：B 刪 A 的 PDF 要得到和不存在一樣的 404、什麼都不改；A 自己刪得掉（200）。物件不在假的
+    # 物件儲存裡也沒關係：交易完成之後才放掉物件（不在不算錯）。
+    item = _owner_upload_item(ctx, (UploadStatus.IDENTIFYING,), declared=True)
+    pdf_file_id = _owner_pdf_file(ctx, item, doi="10.1/perm-delete-pdf", openalex_id="W6702")
+    return EndpointRequest(path_params={"pdf_file_id": str(pdf_file_id)})
+
+
+@REGISTRY.case("DELETE", "/api/v1/manual-entries/{paper_id}")
+def _delete_manual_entry(ctx: PermissionContext) -> EndpointRequest:
+    # 不豁免：A 的手填書目（標題有金絲雀、只有 A 看得到、在 A 的文獻庫）；B 刪它要得到和不存在一樣
+    # 的 404、什麼都不改；A 自己刪得掉（200）。
+    database = ctx.extras["database"]
+    entry = ManualEntry(
+        title=f"{CANARY} manual entry", authors=("Tester",), year=2025, venue=None, doi=None
+    )
+    with database.transaction() as connection:
+        paper_id = create_manual(connection, entry)
+        item = create_library_item(
+            connection,
+            SystemViewer(),
+            owner_id=uuid.UUID(ctx.owner.member_id),
+            paper_id=paper_id,
+            added_via=AddedVia.UPLOAD,
+        )
+    assert item is not None
+    return EndpointRequest(path_params={"paper_id": str(paper_id)})

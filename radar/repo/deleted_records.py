@@ -4,7 +4,9 @@
   擁有者、刪的人（空的＝系統）。之後可以從這裡復原。
 - 來源表只能是白名單（`domain/library.DeletedSource`）裡的；每一種一句寫死的 SQL，表名不是變數。
   上傳的 `pdf_file`（Story 6.5b）例外：那張表只在 `repo/uploads.py` 讀，由它讀出整列、這裡的
-  `create_deleted_record_copy` 寫入（內容一樣是 `to_jsonb` 的整列）。
+  `create_deleted_record_copy` 寫入（內容一樣是 `to_jsonb` 的整列）。刪除的手填書目（`paper`，
+  Story 6.7）也一樣：`repo/papers.find_manual_entry_record` 讀出整列、擁有者是刪的那位成員（論文表
+  沒有擁有者欄位）。
 - 不設外鍵到來源表（來源列已經刪掉）；應用程式角色沒有 UPDATE（遷移 0020 收回），所以也不能
   `SELECT … FOR UPDATE`（PostgreSQL 鎖列要 UPDATE 權限）。封存不會被改，復原時以
   `delete_deleted_record` 有沒有真的刪到判斷是不是被同時用掉了。
@@ -77,7 +79,7 @@ _COPY: Final[Mapping[DeletedSource, TextClause]] = {
     # `repo/uploads.find_pdf_file_record` 讀出整列、`create_deleted_record_copy` 寫進來。
 }
 # 呼叫端已經讀好整列內容的來源（`create_deleted_record_copy`）。
-_COPIED: Final = frozenset({DeletedSource.PDF_FILE})
+_COPIED: Final = frozenset({DeletedSource.PDF_FILE, DeletedSource.PAPER})
 _INSERT_COPY: Final = text(
     "INSERT INTO deleted_record"
     " (source_table, source_id, content, owner_id, deleted_by_member_id)"
@@ -190,3 +192,20 @@ def find_deleted_library_item(
             source_upload_item_id=row["source_upload_item_id"],
         ),
     )
+
+
+def find_deleted_manual_entry(
+    viewer: Viewer, connection: Connection, paper_id: uuid.UUID
+) -> uuid.UUID | None:
+    """`viewer` 自己刪掉的手填書目 `paper_id` 那一筆紀錄副本的 id（Story 6.7；最新的一筆）；沒有回
+    None。復原文獻庫的一筆之前看它：刪掉的手填書目不能經「復原」回到文獻庫。"""
+    visible = visible_deleted_records(viewer, alias="deleted_record")
+    value = connection.execute(
+        text(
+            f"SELECT deleted_record.id FROM deleted_record WHERE {visible}"
+            " AND source_table = :source AND source_id = :paper_id"
+            " ORDER BY deleted_record.deleted_at DESC, deleted_record.id DESC LIMIT 1"
+        ),
+        {"source": DeletedSource.PAPER.value, "paper_id": paper_id},
+    ).scalar_one_or_none()
+    return None if value is None else uuid.UUID(str(value))

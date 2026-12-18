@@ -937,6 +937,29 @@ def find_paper_excluded_reason(
     return (False, None) if row is None else (True, row[0])
 
 
+def find_manual_entry_record(
+    viewer: Viewer, connection: Connection, paper_id: uuid.UUID, *, lock: bool
+) -> dict[str, object] | None:
+    """`viewer` 看得到的手填書目（`origin = manual`）`paper_id` 那一列整列（`to_jsonb`，欄位名 →
+    值）；不存在、看不到、不是手填書目都回 None（Story 6.7 刪除手填書目）。
+
+    `lock` 為真時鎖住這篇（`FOR NO KEY UPDATE`，和上傳對論文時鎖論文同一級）：刪除手填書目的
+    交易在「有沒有 PDF」之前鎖住它，正在把 PDF 放到這篇的交易（`settle_upload_match`）先做完或
+    後做。外鍵檢查的 `FOR KEY SHARE` 不受影響（加入、移出、復原文獻庫照常不等）。
+    整列交給 `repo/deleted_records.create_deleted_record_copy` 寫 AD-26 的紀錄副本。
+    """
+    visible = visible_papers(viewer, alias="paper")
+    suffix = " FOR NO KEY UPDATE OF paper" if lock else ""
+    content = connection.execute(
+        text(
+            f"SELECT to_jsonb(paper) FROM paper WHERE {visible} AND paper.id = :id"
+            f" AND paper.origin = :origin{suffix}"
+        ),
+        {"id": paper_id, "origin": PaperOrigin.MANUAL.value},
+    ).scalar_one_or_none()
+    return None if content is None else dict(content)
+
+
 # 「成員私下加入、全實驗室看不到的論文」的 SQL 條件（Kevin 決定 10）：成員匯入（上傳、推薦清單）
 # 或手填的、`lab_visible` 為假。追蹤期刊抓到但不在追蹤範圍的論文不算（那不是成員的資料）。還原那一側
 # （`repo/backup.get_restore_request`）也用這一份；`lab_visible` 這個欄位名只准出現在這個模組與

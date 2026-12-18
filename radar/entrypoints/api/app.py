@@ -80,8 +80,9 @@ def create_app(readiness_check: Callable[[], bool], *, web_dist: Path | None = N
                 apply_security_headers(response)
                 return response
             response.headers[REQUEST_ID_HEADER] = request_id
-            # 全站安全標頭（AD-22）：所有回應都帶，含 404 與上面自己組的 500。
-            apply_security_headers(response)
+            # 全站安全標頭（AD-22）：所有回應都帶，含 404 與上面自己組的 500；開啟 PDF 的回應自己
+            # 固定的那一組不覆寫（ADR-0013「開啟 PDF」第 4 點）。
+            apply_security_headers(response, request.url.path)
             # 只記路徑，不記查詢字串（可能含使用者輸入）。
             log.info(
                 "請求完成",

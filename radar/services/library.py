@@ -17,6 +17,15 @@
   移出、復原排隊做完，交錯不會讓復原拿錯筆。兩張表的應用程式角色都沒有 UPDATE，所以不鎖列
   （PostgreSQL 鎖列要 UPDATE 權限）。第二道防線：移出時複製不到或刪不到、復原時寫不回或封存刪
   不到，就當作另一個請求先做完了，整個交易退回（不留多的封存、不寫稽核），照「不在」回 None。
+- 移出的兩個新檢查（Story 6.7、ADR-0013「2026-12-19 補：開啟與刪除」）：這位成員對這篇有還沒刪
+  的 `pdf_file`（`LibraryItemHasPdfError`，先檢查）、這篇是手填書目（`origin = manual`，
+  `LibraryItemIsManualEntryError`）就拒絕、什麼都不改。只讀、不拿配額鎖、不鎖 `pdf_file`
+  （INVENTORY B15）；等確認中的上傳項目不算。
+- 刪除手填書目（Story 6.7、AD-26）：鎖（成員, 論文）→ 自己的那一筆 → 鎖住這篇手填書目
+  （`FOR NO KEY UPDATE`）→ 還有自己沒刪的 PDF 就拒絕（`ManualEntryHasPdfError`）→ 文獻庫那一筆與
+  論文列都複製到 `deleted_record` → 刪文獻庫那一筆 → 稽核。論文列與跟著它的資料這一輪留著（列為
+  Kevin 的決定）；沒有任何人的文獻庫有它、全實驗室看不到，所以誰都讀不到。復原看到論文列的副本就
+  照「沒有封存」回 None（不把刪掉的書目帶回來）。
 - 清單：`added_at DESC, id DESC` 的 keyset 分頁，一頁 `LIBRARY_PAGE_SIZE` 篇，另給總篇數。
 - 日誌只有 id，不帶論文標題這類內容。
 """
@@ -39,14 +48,17 @@ from radar.domain.library import (
     encode_library_cursor,
     library_item_lock_key,
 )
+from radar.domain.papers import PaperOrigin
 from radar.domain.permissions import Action, require
 from radar.domain.viewer import MemberViewer
 from radar.repo.audit import create_audit_event
 from radar.repo.db import Database, DbConnection
 from radar.repo.deleted_records import (
     create_deleted_record,
+    create_deleted_record_copy,
     delete_deleted_record,
     find_deleted_library_item,
+    find_deleted_manual_entry,
 )
 from radar.repo.library import (
     count_library_items,
@@ -57,6 +69,8 @@ from radar.repo.library import (
     list_library_items,
 )
 from radar.repo.paper_rows import find_paper_rows
+from radar.repo.papers import find_manual_entry_record, find_paper_processing_facts
+from radar.repo.uploads import find_live_pdf_file
 
 log = structlog.get_logger(__name__)
 
@@ -65,11 +79,25 @@ class _ChangedMeanwhileError(Exception):
     """交易裡要動的那一列被另一個請求先刪掉了：丟它讓整個交易退回，外面照「不在」處理。"""
 
 
+class LibraryItemHasPdfError(Exception):
+    """移出：這位成員對這篇有還沒刪的 PDF（api 回 409 `library_item_has_pdf`；什麼都沒改）。"""
+
+
+class LibraryItemIsManualEntryError(Exception):
+    """移出：這篇是手填書目（api 回 409 `library_item_manual_entry`；什麼都沒改）。"""
+
+
+class ManualEntryHasPdfError(Exception):
+    """刪除手填書目：還有這位成員沒刪的 PDF（api 回 409 `manual_entry_has_pdf`；什麼都沒改）。"""
+
+
 # 稽核事件的動作與對象（小寫識別字，寫出去之後不改名）。
 ADD_LIBRARY_ITEM_ACTION = "add_library_item"
 REMOVE_LIBRARY_ITEM_ACTION = "remove_library_item"
 RESTORE_LIBRARY_ITEM_ACTION = "restore_library_item"
+DELETE_MANUAL_ENTRY_ACTION = "delete_manual_entry"
 LIBRARY_ITEM_TARGET = "library_item"
+PAPER_TARGET = "paper"
 
 
 def _entries(
@@ -170,6 +198,8 @@ def remove_library_item(
 
     Raises:
         PermissionDeniedError: `actor` 不是這一筆的擁有者（權限表）。
+        LibraryItemHasPdfError: `actor` 對這篇有還沒刪的 PDF（什麼都沒改）。
+        LibraryItemIsManualEntryError: 這篇是手填書目（什麼都沒改）。
     """
     try:
         with database.transaction() as connection:
@@ -178,6 +208,7 @@ def remove_library_item(
             if item is None:
                 return None
             require(actor, Action.REMOVE_LIBRARY_ITEM, item.owner_id)
+            _refuse_removal(actor, connection, paper_id)
             # 刪掉之前讀論文列：私人論文移出之後就看不到了。
             entry = _entry(actor, connection, item)
             record_id = create_deleted_record(
@@ -227,6 +258,10 @@ def restore_library_item(
         with database.transaction() as connection:
             Database.transaction_lock(connection, library_item_lock_key(actor.member_id, paper_id))
             current = find_library_item(actor, connection, paper_id)
+            deleted_entry = find_deleted_manual_entry(actor, connection, paper_id)
+            if current is None and deleted_entry is not None:
+                # 刪掉的手填書目：文獻庫那一筆的封存還在，但不帶回來（照「沒有封存」）。
+                return None
             if current is not None:
                 require(actor, Action.ADD_LIBRARY_ITEM, current.owner_id)
                 _audit_restore(actor, connection, current, record_id=None)
@@ -254,6 +289,90 @@ def restore_library_item(
         deleted_record_id=str(record.record_id),
     )
     return entry
+
+
+def _refuse_removal(actor: MemberViewer, connection: DbConnection, paper_id: uuid.UUID) -> None:
+    """移出前的兩個檢查（只讀；不拿配額鎖、不鎖 `pdf_file`，INVENTORY B15）。兩種都符合時先回
+    「有 PDF」（EXPERIENCE：先刪 PDF）。
+
+    Raises:
+        LibraryItemHasPdfError: `actor` 對這篇有還沒刪的 PDF。
+        LibraryItemIsManualEntryError: 這篇是手填書目。
+    """
+    owner_id = actor.member_id
+    if (
+        find_live_pdf_file(actor, connection, owner_id=owner_id, paper_id=paper_id, lock=False)
+        is not None
+    ):
+        raise LibraryItemHasPdfError
+    facts = find_paper_processing_facts(actor, connection, paper_id)
+    if facts is not None and facts.origin is PaperOrigin.MANUAL:
+        raise LibraryItemIsManualEntryError
+
+
+def delete_manual_entry(
+    actor: MemberViewer, database: Database, paper_id: uuid.UUID
+) -> uuid.UUID | None:
+    """刪掉 `actor` 自己的手填書目 `paper_id`（AD-26）：文獻庫那一筆與論文列先複製到
+    `deleted_record`，再刪文獻庫那一筆，寫稽核；回刪掉的論文 ID。不在自己的文獻庫、不是手填書目、
+    已經刪過（或同時被另一個請求刪了）回 None（api 回同一個 404）。
+
+    Raises:
+        PermissionDeniedError: `actor` 不是這一筆的擁有者（權限表）。
+        ManualEntryHasPdfError: 還有 `actor` 沒刪的 PDF（什麼都沒改）。
+    """
+    try:
+        with database.transaction() as connection:
+            Database.transaction_lock(connection, library_item_lock_key(actor.member_id, paper_id))
+            item = find_library_item(actor, connection, paper_id)
+            if item is None:
+                return None
+            require(actor, Action.REMOVE_LIBRARY_ITEM, item.owner_id)
+            paper = find_manual_entry_record(actor, connection, paper_id, lock=True)
+            if paper is None:
+                return None
+            owner_id = actor.member_id
+            live = find_live_pdf_file(
+                actor, connection, owner_id=owner_id, paper_id=paper_id, lock=False
+            )
+            if live is not None:
+                raise ManualEntryHasPdfError
+            item_record = create_deleted_record(
+                connection,
+                source=DeletedSource.LIBRARY_ITEM,
+                source_id=item.id,
+                deleted_by_member_id=owner_id,
+            )
+            if item_record is None:
+                raise _ChangedMeanwhileError
+            paper_record = create_deleted_record_copy(
+                connection,
+                source=DeletedSource.PAPER,
+                source_id=paper_id,
+                content=paper,
+                owner_id=owner_id,
+                deleted_by_member_id=owner_id,
+            )
+            if delete_library_item(connection, item.id) is None:
+                raise _ChangedMeanwhileError
+            create_audit_event(
+                connection,
+                member_audit_event(
+                    actor,
+                    action=DELETE_MANUAL_ENTRY_ACTION,
+                    target_type=PAPER_TARGET,
+                    target_id=paper_id,
+                    detail={
+                        "library_item_id": str(item.id),
+                        "deleted_record_ids": [str(item_record), str(paper_record)],
+                    },
+                ),
+            )
+    except _ChangedMeanwhileError:
+        log.info("要刪的手填書目同時被另一個請求改了", paper_id=str(paper_id))
+        return None
+    log.info("已刪除手填書目", paper_id=str(paper_id), library_item_id=str(item.id))
+    return paper_id
 
 
 def _audit_restore(

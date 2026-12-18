@@ -22,6 +22,9 @@
   `ObjectNotFoundError`。`get_into`（Story 6.3）：一段一段寫進呼叫端給的檔案，讀到一半不重試。
   `discard_tmp`（Story 6.2）：只刪暫存區的鍵（`storage_keys.is_upload_tmp_key`），其他鍵丟
   `ValueError`、不送請求。
+- `open_stream`（Story 6.7 開啟 PDF）：`get_object` 照 `_with_retry` 重試，回大小與一段一段
+  （`GET_CHUNK_BYTES`）讀的內容；讀到一半斷掉不重試，換成不含網址的 `ObjectStoreUnavailableError`，
+  讀完或關掉時放掉連線。
 - 定時清理（Story 6.6）：`list_objects` 列上傳的兩區之一（`ListObjectsV2`，一頁一頁接著列）；
   `list_pending_uploads` 列暫存區沒完成的分段上傳（`ListMultipartUploads`）；`abort_pending_upload`
   中止一個、`discard_tmp_leftover` 刪暫存區底下檔名不合格式的物件（兩個都只收暫存區底下的鍵；
@@ -31,7 +34,7 @@
   的 `ObjectStoreUnavailableError`，但 `access` 是 False，`is_store_error` 不認。
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from io import Reader, Writer
 from typing import Any
 
@@ -57,6 +60,7 @@ from radar.adapters.heartbeat import parse_retry_after
 from radar.domain.storage_keys import (
     ListedObject,
     ObjectNotFoundError,
+    OpenedObject,
     PendingUpload,
     is_upload_area,
     is_upload_tmp_area,
@@ -332,6 +336,26 @@ class S3ObjectStore:
         if error is not None:
             raise error from None
 
+    def open_stream(self, key: str) -> OpenedObject:
+        """打開物件（`get_object`，開始讀之前照 `_with_retry` 重試），回大小與還沒讀的內容。
+
+        Raises:
+            ObjectNotFoundError: 沒有這個鍵。
+        """
+        missing = False
+        response: Any = None
+        try:
+            response = self._with_retry(
+                lambda: self._client.get_object(Bucket=self._bucket, Key=key)
+            )
+        except ClientError as exc:
+            if str(exc.response.get("Error", {}).get("Code", "")) not in NOT_FOUND_ERROR_CODES:
+                raise
+            missing = True
+        if missing:
+            raise ObjectNotFoundError(key) from None
+        return OpenedObject(size=int(response["ContentLength"]), chunks=_chunks(response["Body"]))
+
     def discard_tmp(self, key: str) -> None:
         """刪掉暫存區的一個物件（`delete_object`；沒有這個鍵不算錯，可重試的錯誤照
         `_with_retry` 重試）。
@@ -571,3 +595,20 @@ def _retry_after_header(error: Exception) -> str | None:
         if str(name).lower() == "retry-after":
             return str(value)
     return None
+
+
+def _chunks(body: Any) -> Generator[bytes]:
+    """一段一段（每段最多 `GET_CHUNK_BYTES`）讀 `get_object` 的回應；讀完、丟錯或被關掉時放掉連線。
+
+    Raises:
+        ObjectStoreUnavailableError: 讀到一半失敗（不帶原本的例外，訊息不含網址）。
+    """
+    error: Exception | None = None
+    try:
+        yield from body.iter_chunks(GET_CHUNK_BYTES)
+    except (ClientError, BotoCoreError) as exc:
+        error = ObjectStoreUnavailableError(type(exc).__name__, retried=False)
+    finally:
+        body.close()
+    if error is not None:
+        raise error from None

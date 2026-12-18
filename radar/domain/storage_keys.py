@@ -9,10 +9,14 @@
 `parse_stored_pdf_key` 把列出來的鍵拆回 ID，形狀不對（不認得的東西）回 None（`pdf/` 的不刪；
 `tmp/` 的照刪，守門是 `is_upload_tmp_area_key`）。列出來的物件與沒完成的分段上傳是 `ListedObject`、
 `PendingUpload`。
+
+開啟 PDF（Story 6.7、ADR-0013「開啟 PDF」）：`OpenedObject` 是物件儲存打開、還沒讀的物件（大小與
+一段一段的內容），api 一邊讀一邊送。
 """
 
 import re
 import uuid
+from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -126,6 +130,16 @@ def is_upload_tmp_key(key: str) -> bool:
 
 _UPLOAD_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _UPLOAD_AREA = re.compile(r"(?P<prefix>(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/)?)(?:tmp|pdf)/")
+
+
+@dataclass(frozen=True)
+class OpenedObject:
+    """打開、還沒讀的物件：`size` 是物件儲存回報的位元組數，`chunks` 一段一段給內容（讀完或
+    `chunks.close()` 之後放掉連線）。讀到一半失敗時 `chunks` 丟出各實作自己的存取錯誤
+    （`ObjectStore.is_store_error` 認得）。"""
+
+    size: int
+    chunks: Generator[bytes]
 
 
 @dataclass(frozen=True)

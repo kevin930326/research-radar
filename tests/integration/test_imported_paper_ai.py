@@ -68,7 +68,6 @@ from radar.services.imported_paper_ai import (
     ImportedPaperRun,
     process_imported_paper,
 )
-from radar.services.library import remove_library_item
 from radar.services.llm_batches import plan_llm_batches
 from radar.services.llm_gateway import GatewayOutcome
 from radar.services.uploads import MatchOutcome, match_upload
@@ -436,7 +435,7 @@ def _out_of_library(
     是私人論文，移出之後這位成員看不到它，但 `pdf_file` 還在。回論文 ID。"""
     first = _matched(database, owner, FakeJobQueue().enqueue, doi, declared=True)
     paper = _paper_of(db, first)
-    assert remove_library_item(owner, database, paper) is not None
+    app_sql(db, "DELETE FROM library_item WHERE owner_id = %s", owner.member_id)
     return paper
 
 
