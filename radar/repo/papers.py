@@ -1,8 +1,8 @@
 """`paper`、`external_id`、`paper_abstract`、`paper_keyword` 四張表：表的定義與唯一的寫入者
 （AD-4、AD-6、AD-7、AD-31、ADR-0014、ADR-0016、ADR-0020、ADR-0022）。
 
-- 論文只能經 `upsert_by_external_id` 建立（只收 `ParsedPaper`）；沒有識別碼的手填書目之後經
-  `create_manual`（還沒有呼叫端，不建）。
+- 論文只能經 `upsert_by_external_id` 建立（只收 `ParsedPaper`）；沒有識別碼的手填書目經
+  `create_manual`（Story 6.5a：`origin = manual`、不在追蹤範圍、全實驗室看不到、不認領任何識別碼）。
 - 摘要和論文欄位一起在 `upsert_by_external_id` 裡寫（同一個「舊的不蓋掉新的」保護）；同一篇
   最多一筆 `is_current`，由這裡依 `ABSTRACT_SOURCE_PRIORITY` 決定。
 - `first_snapshot_id` 只由 `update_papers_first_snapshot` 寫（每週更新的套用交易呼叫，AD-19、
@@ -70,7 +70,7 @@ from radar.domain.rescope import ScopeFacts
 from radar.domain.scope import ScopeSettings, is_in_scope_for_dois
 from radar.domain.snapshot import SnapshotStatus
 from radar.domain.trial_runs import TrialCandidate
-from radar.domain.uploads import TitleCandidate
+from radar.domain.uploads import ManualEntry, TitleCandidate
 from radar.domain.viewer import MemberViewer, PublicViewer, SystemViewer, Viewer
 from radar.repo.db import Database
 from radar.repo.models import Base
@@ -130,9 +130,20 @@ paper_table = Table(
     Column("publisher_ids", ARRAY(Text), nullable=False, server_default=_EMPTY_TEXT_ARRAY),
     Column("publisher_names", ARRAY(Text), nullable=False, server_default=_EMPTY_TEXT_ARRAY),
     Column("demo_eligible", Boolean, nullable=False, server_default=text("false")),
+    # 由遷移 0033 加（Story 6.5a）：手填書目的期刊或出處、成員填的 DOI（文字，**不是識別碼**，不進
+    # `external_id`）。只有 `create_manual` 寫；其他來源的論文兩欄都是空的（CHECK）。是誰填的不放
+    # 這裡（`paper` 是備份的共用資料，ADR-0051），記在稽核事件。
+    Column("manual_venue", Text),
+    Column("manual_doi", Text),
     CheckConstraint(
         "origin IN ('tracked', 'expansion', 'import', 'manual')",
         name="origin",
+    ),
+    CheckConstraint("manual_venue IS NULL OR manual_venue <> ''", name="manual_venue_not_empty"),
+    CheckConstraint("manual_doi IS NULL OR manual_doi <> ''", name="manual_doi_not_empty"),
+    CheckConstraint(
+        "origin = 'manual' OR (manual_venue IS NULL AND manual_doi IS NULL)",
+        name="manual_fields_only_when_manual",
     ),
     CheckConstraint(
         "excluded_reason IS NULL OR excluded_reason <> ''",
@@ -217,7 +228,7 @@ paper_keyword_table = Table(
     CheckConstraint("display_name <> ''", name="display_name_not_empty"),
 )
 
-# `upsert_by_external_id` 收的 origin；`manual` 只能經之後的 `create_manual`。
+# `upsert_by_external_id` 收的 origin；`manual` 只能經 `create_manual`。
 UPSERT_ORIGINS = frozenset({PaperOrigin.TRACKED, PaperOrigin.EXPANSION, PaperOrigin.IMPORT})
 
 _PAPER_COLUMNS = (
@@ -924,18 +935,48 @@ def count_private_papers(viewer: SystemViewer, connection: Connection) -> int:
 def update_paper_shared_by_upload(connection: Connection, paper_id: uuid.UUID) -> bool:
     """上傳批次勾了「也加入實驗室文獻庫」（`share_out_of_scope`）而對到這篇時，把它設成全實驗室看得到
     （AD-4 的第三種情況、Kevin 決定 6；新論文與既有論文都一樣）。設為真之後不改回去；被排除的非研究
-    文章不設。回有沒有真的從假改成真。誰分享的只由呼叫端寫稽核事件。
+    文章不設；手填書目（`origin = manual`）也不設（Story 6.5a：批次勾了分享也不分享手填書目，它永遠
+    只有本人看得到）。回有沒有真的從假改成真。誰分享的只由呼叫端寫稽核事件。
 
     呼叫端在同一個交易裡已經鎖住這篇（`upsert_by_external_id` 或之前的讀取）；不 commit。
     """
     row = connection.execute(
         text(
             "UPDATE paper SET lab_visible = true"
-            " WHERE id = :id AND NOT lab_visible AND excluded_reason IS NULL RETURNING id"
+            " WHERE id = :id AND NOT lab_visible AND excluded_reason IS NULL"
+            f" AND origin <> '{PaperOrigin.MANUAL.value}' RETURNING id"
         ),
         {"id": paper_id},
     ).one_or_none()
     return row is not None
+
+
+def create_manual(connection: Connection, entry: ManualEntry) -> uuid.UUID:
+    """新增一筆手填書目（Story 6.5a、AD-6、ADR-0013「辨認」第 3 點），回新論文的 ID。**一律是新的
+    一筆**，不找既有的論文、不認領任何識別碼（`external_id` 不寫：成員填的 DOI 存成 `manual_doi`
+    文字，否則會和既有論文撞，也會讓別人上傳同一個 DOI 時對到這一筆而看出它存在）。
+
+    `origin = manual`、不在追蹤範圍、全實驗室看不到（之後也不會：`update_paper_shared_by_upload`
+    不設手填書目）、沒有被排除。`entry` 要是 `domain/uploads.parse_manual_entry` 驗過的。呼叫端在
+    同一個交易裡接著把它交給上傳者（加入文獻庫、記到上傳項目），並寫一筆記著是誰填的稽核事件（AD-6；
+    `paper` 是備份的共用資料，不放成員欄位）；不 commit。"""
+    paper_id: uuid.UUID = connection.execute(
+        text(
+            "INSERT INTO paper (origin, title, publication_year, in_scope, lab_visible,"
+            " authors, manual_venue, manual_doi)"
+            " VALUES (:origin, :title, :year, false, false, CAST(:authors AS text[]),"
+            " :venue, :doi) RETURNING id"
+        ),
+        {
+            "origin": PaperOrigin.MANUAL.value,
+            "title": entry.title,
+            "year": entry.year,
+            "authors": list(entry.authors),
+            "venue": entry.venue,
+            "doi": entry.doi,
+        },
+    ).scalar_one()
+    return paper_id
 
 
 def upsert_by_external_id(

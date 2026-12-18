@@ -12,6 +12,8 @@
   什麼」）。
 - 收檔與讀前幾頁（Story 6.2、6.3、ADR-0078）：上限設定 `UploadsConfig`、兩種配額判斷、檔名標頭的
   解碼、子行程的結束代碼與輸出驗證（`parse_pdf_head`）。
+- 成員的決定（Story 6.5a）：可以「不加入」的狀態（`DECLINABLE_STATUSES`）；手填書目的驗證
+  （`parse_manual_entry`，當使用者輸入：長度、控制字元、年份範圍、DOI 格式，不收的回那一欄）。
 """
 
 import json
@@ -123,6 +125,13 @@ class ManualReason(StrEnum):
     NON_RESEARCH = "non_research"  # 對到的是非研究文章（勘誤、作者介紹這類；Kevin 決定 7）
     IDENTIFIER_CONFLICT = "identifier_conflict"  # 寫入時識別碼分屬兩篇或同一種識別碼對不上
 
+
+# 「不加入」（`POST /api/v1/upload-items/decline`，Story 6.5a、ADR-0013「不加入」第 4 點、「保留
+# 7 天」第 3 點、「同一篇的第二份 PDF」第 5 點）可以變成 `declined` 的四種狀態；其他狀態略過、
+# 不算錯。
+DECLINABLE_STATUSES: Final = frozenset(
+    {_S.NEEDS_MANUAL, _S.REPLACE_CONFIRM, _S.FAILED, _S.MISMATCH_CONFIRM}
+)
 
 # 等使用者確認的狀態（`GET /api/v1/me/status` 的等確認篇數；架構文件「背景進度」：含
 # `replace_confirm`、不含 `declined`）。
@@ -655,3 +664,128 @@ def parse_pdf_head(payload: bytes) -> PdfHead:
         except InvalidIdentifierError:
             doi = None
     return PdfHead(doi=doi, title=title, page_count=page_count)
+
+
+# --- 手填書目（Story 6.5a、ADR-0013「辨認」第 3 點、「2026-12-18 補」） -----------------------
+
+# 每一欄的上限（去頭尾空白之後的字元數）。標題和讀 PDF 推測的標題同一個上限；DOI 和讀出的 DOI
+# 同一個。
+MAX_MANUAL_TITLE_LENGTH: Final = MAX_READ_TITLE_LENGTH
+MAX_MANUAL_AUTHORS: Final = 100
+MAX_MANUAL_AUTHOR_LENGTH: Final = 200
+MAX_MANUAL_VENUE_LENGTH: Final = 300
+MAX_MANUAL_DOI_LENGTH: Final = MAX_READ_DOI_LENGTH
+# 年份的範圍：最早 1800 年，最晚到今年的下一年（已排定、還沒出版的那一期）。
+MIN_MANUAL_YEAR: Final = 1800
+
+
+class ManualField(StrEnum):
+    """手填書目的欄位（不收時 api 回哪一欄的代碼，畫面才指得出是哪一欄）。"""
+
+    TITLE = "title"
+    AUTHORS = "authors"
+    YEAR = "year"
+    VENUE = "venue"
+    DOI = "doi"
+
+
+class InvalidManualEntryError(ValueError):
+    """手填書目有一欄不收。訊息只有欄位名稱，不帶使用者填的值（不寫進日誌與錯誤訊息）。"""
+
+    def __init__(self, field: ManualField) -> None:
+        super().__init__(f"手填書目的欄位不收：{field.value}")
+        self.field = field
+
+
+@dataclass(frozen=True)
+class ManualEntry:
+    """驗過的手填書目（`parse_manual_entry` 的結果）：去頭尾空白、NFC 過的文字；沒填的是 None 或空的
+    tuple。`doi` 是 `normalize_doi` 過的值（只存成使用者輸入的文字，**不是**識別碼，不寫進
+    `external_id`）。"""
+
+    title: str
+    authors: tuple[str, ...]
+    year: int | None
+    venue: str | None
+    doi: str | None
+
+
+def _manual_text(value: object, field: ManualField, max_length: int) -> str | None:
+    """一行文字欄：None 或看起來空白 → None；不是字串、含控制字元或看不見的格式字元（整串、含頭
+    尾）、超過上限 → `InvalidManualEntryError`。"""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InvalidManualEntryError(field)
+    text = unicodedata.normalize("NFC", value)
+    # 先看整串再去頭尾空白：`strip` 會把頭尾的換行等控制字元默默去掉。
+    if any(is_rejected_character(char) for char in text):
+        raise InvalidManualEntryError(field)
+    if looks_blank(text):
+        return None
+    text = text.strip()
+    if len(text) > max_length or not _encodes(text):
+        raise InvalidManualEntryError(field)
+    return text
+
+
+def parse_manual_entry(
+    *,
+    title: object,
+    authors: object,
+    year: object,
+    venue: object,
+    doi: object,
+    current_year: int,
+) -> ManualEntry:
+    """成員送來的手填書目 → `ManualEntry`（當使用者輸入驗證，Story 6.5a、AGENTS.md）。
+
+    - 標題：必填；去頭尾空白之後不能是空的，最多 `MAX_MANUAL_TITLE_LENGTH` 個字元。
+    - 作者：字串的清單（可以沒有），最多 `MAX_MANUAL_AUTHORS` 位、每位最多
+      `MAX_MANUAL_AUTHOR_LENGTH` 個字元；看起來空白的那一格略過。
+    - 年份：整數（不收布林），`MIN_MANUAL_YEAR`～`current_year + 1`；可以沒有。
+    - 期刊或出處：最多 `MAX_MANUAL_VENUE_LENGTH` 個字元；可以沒有。
+    - DOI：可以沒有；有的話最多 `MAX_MANUAL_DOI_LENGTH` 個字元，`normalize_doi` 要認得。
+    - 每一欄都不收控制字元與看不見的格式字元（`member_text_characters` 的共用清單）。
+
+    Raises:
+        InvalidManualEntryError: 第一個不收的欄位（照上面的順序）。
+    """
+    clean_title = _manual_text(title, ManualField.TITLE, MAX_MANUAL_TITLE_LENGTH)
+    if clean_title is None:
+        raise InvalidManualEntryError(ManualField.TITLE)
+    if authors is None:
+        authors = []
+    if not isinstance(authors, list | tuple) or len(authors) > MAX_MANUAL_AUTHORS:
+        raise InvalidManualEntryError(ManualField.AUTHORS)
+    names: list[str] = []
+    for author in authors:
+        if author is None:
+            raise InvalidManualEntryError(ManualField.AUTHORS)
+        name = _manual_text(author, ManualField.AUTHORS, MAX_MANUAL_AUTHOR_LENGTH)
+        if name is not None:
+            names.append(name)
+    clean_year: int | None = None
+    if year is not None:
+        if (
+            not isinstance(year, int)
+            or isinstance(year, bool)
+            or not MIN_MANUAL_YEAR <= year <= current_year + 1
+        ):
+            raise InvalidManualEntryError(ManualField.YEAR)
+        clean_year = year
+    clean_venue = _manual_text(venue, ManualField.VENUE, MAX_MANUAL_VENUE_LENGTH)
+    raw_doi = _manual_text(doi, ManualField.DOI, MAX_MANUAL_DOI_LENGTH)
+    clean_doi: str | None = None
+    if raw_doi is not None:
+        try:
+            clean_doi = normalize_doi(raw_doi)
+        except InvalidIdentifierError:
+            raise InvalidManualEntryError(ManualField.DOI) from None
+    return ManualEntry(
+        title=clean_title,
+        authors=tuple(names),
+        year=clean_year,
+        venue=clean_venue,
+        doi=clean_doi,
+    )

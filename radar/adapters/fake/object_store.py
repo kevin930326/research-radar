@@ -1,4 +1,5 @@
-"""`ObjectStore` 的替身：放在記憶體的 dict，記下每次 put、delete、copy 與 discard_tmp。"""
+"""`ObjectStore` 的替身：放在記憶體的 dict，記下每次 put、delete、copy、discard_tmp 與
+tmp_exists。"""
 
 from dataclasses import dataclass, field
 from io import Reader, Writer
@@ -21,6 +22,7 @@ class FakeObjectStore:
     deletes: list[str] = field(default_factory=list)
     copies: list[tuple[str, str]] = field(default_factory=list)
     discards: list[str] = field(default_factory=list)
+    tmp_checks: list[str] = field(default_factory=list)
 
     def put(self, key: str, data: bytes, *, content_type: str) -> None:
         self.puts.append(FakePut(key, data, content_type))
@@ -69,3 +71,10 @@ class FakeObjectStore:
         self.discards.append(key)
         self.objects.pop(key, None)
         self.content_types.pop(key, None)
+
+    def tmp_exists(self, key: str) -> bool:
+        """只收暫存區的鍵（和真的物件儲存一樣丟 `ValueError`）；回這個鍵在不在。"""
+        if not is_upload_tmp_key(key):
+            raise ValueError("只能查暫存區的物件")
+        self.tmp_checks.append(key)
+        return key in self.objects

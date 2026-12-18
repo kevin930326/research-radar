@@ -253,3 +253,13 @@ class ObjectStore(Protocol):
             ValueError: `key` 不是暫存區的鍵。
         """
         ...
+
+    def tmp_exists(self, key: str) -> bool:
+        """暫存區的這個物件在不在（Story 6.5a：沒勾聲明、處理失敗的項目按「重試」時，看暫存檔實際在
+        不在）。只收 `domain/storage_keys.is_upload_tmp_key` 認得的鍵，其他鍵丟 `ValueError`、不送
+        請求。只看有沒有，不讀內容。
+
+        Raises:
+            ValueError: `key` 不是暫存區的鍵。
+        """
+        ...

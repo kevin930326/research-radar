@@ -155,7 +155,8 @@ def is_retryable(error: Exception) -> bool:
 
 
 class S3ObjectStore:
-    """`put`／`get`／`delete`／`copy`／`get_into`／`discard_tmp` 一個 bucket 裡的物件。"""
+    """`put`／`get`／`delete`／`copy`／`get_into`／`discard_tmp`／`tmp_exists` 一個 bucket 裡的
+    物件。"""
 
     def __init__(
         self,
@@ -318,6 +319,24 @@ class S3ObjectStore:
         except ClientError as exc:
             if str(exc.response.get("Error", {}).get("Code", "")) not in NOT_FOUND_ERROR_CODES:
                 raise
+
+    def tmp_exists(self, key: str) -> bool:
+        """暫存區的這個物件在不在（`head_object`，一個請求；可重試的錯誤照 `_with_retry` 重試）。
+
+        Raises:
+            ValueError: `key` 不是暫存區的鍵（不送任何請求）。
+            ClientError: 「找不到」以外不重試的錯誤回應，或可重試的錯誤回應次數用完。
+            ObjectStoreUnavailableError: 連線類的錯誤次數用完，或其他不重試的 botocore 錯誤。
+        """
+        if not is_upload_tmp_key(key):
+            raise ValueError("只能查暫存區的物件")
+        try:
+            self._with_retry(lambda: self._client.head_object(Bucket=self._bucket, Key=key))
+        except ClientError as exc:
+            if str(exc.response.get("Error", {}).get("Code", "")) not in NOT_FOUND_ERROR_CODES:
+                raise
+            return False
+        return True
 
     def _backoff(self, error: Exception) -> bool | float:
         """stamina 的退避判斷：不重試回 False；照一般退避回 True；照 `Retry-After` 回秒數。
