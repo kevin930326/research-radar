@@ -34,7 +34,9 @@ jobs:
     # （epic-4b 六個 PR 被切 2 次）。Kevin 2026-11-29 決定調到 40。
     # 2026-12-10：併了上傳與問答的測試後 integration 平常約 25～31 分鐘，排到慢的機器被切過一次
     # （run 48329713589）；Kevin 2026-12-10 決定調到 55。integration 平常就超過 35 分鐘時再考慮拆成兩個平行的 job。
-    timeout-minutes: 55
+    # 2026-12-19：這個 job 實跑約 51 分鐘，離 55 只剩幾分鐘，這一輪（epic-6f-1219）還會再加測試；
+    # Kevin 2026-12-19 同意調到 75。只改這個 job，其他 job 的時限不動。
+    timeout-minutes: 75
     steps:
       - name: 取出程式碼（含完整歷史，給 gitleaks 掃）
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
