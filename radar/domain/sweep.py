@@ -58,9 +58,11 @@ UPLOAD_IDENTIFYING_STUCK = timedelta(hours=2)
 # 目改回 `identifying`（移出起始狀態），所以不會在執行中被再排。外部一直連不上時：每一項大約每小時查
 # 一次，從收下算起滿 `lookup_give_up_hours`（預設 48）就不再查外部、改用標題比對；額度用完時服務先看
 # 用量、一個請求都不送。工作丟例外（資料庫、物件儲存這一側出錯）時每一輪還有工作層的 3 次重試。
-# 估算，不是保證——**前提是每一輪最後的收尾交易成功（項目真的改成 `lookup_deferred`／手動處理），
-# 而且 `match_upload` 排隊不長**：一項大約 48 輪、每輪最多 4 次（約 192 次執行；上面 `identifying`
-# 那一條的補排每次最多再多一輪），滿 48 小時之後最後一次重試也出錯就收尾成手動處理，佔著寬限約
+# 估算，不是保證——**前提是每一輪最後的收尾交易成功（項目真的改成 `lookup_deferred`、
+# `needs_manual` 或 `over_quota`），而且 `match_upload` 排隊不長**：一項大約 48 輪、每輪最多 4 次
+# （約 192 次執行；上面 `identifying` 那一條的補排每次最多再多一輪），滿 48 小時之後最後一次重試
+# 也出錯就收尾成 `needs_manual`（`not_found`；勾了聲明而放不進配額的是 `over_quota`，交易之後
+# 放掉），佔著寬限約
 # 48 小時＋1 小時＋一輪 sweep 15 分鐘＋一次工作含重試約 83 分鐘 ≈ 51 小時。前提不成立時：
 # - 收尾交易自己也一直失敗（資料庫這一側一直出錯）：項目留在 `identifying`，由上面那一條每 2 小時
 #   補排一輪，沒有上限，直到資料庫恢復；這段期間一直佔著寬限。
@@ -174,9 +176,9 @@ SWEEP_REGISTRY: tuple[SweepEntry, ...] = (
     # `identifying`（Story 6.4）：兩種卡住的都排 `identify_upload` 當入口——還沒讀（頁數空的）就讀，
     # 已經讀過就不重讀、直接排 `match_upload`（同一個工作看頁數決定，sweep 不用分兩種）。
     # `match_upload` 成功時把項目移出 `identifying`；出錯時只有工作層最後一次重試才移出（還沒滿放棄
-    # 外部的時間改成 `lookup_deferred`，滿了收尾成手動處理）。會留在這裡等這一條補排的：行程整個不在
-    # 了、收尾交易自己也失敗（資料庫一直出錯；沒有上限，見下面 `lookup_deferred` 那段）、重試撞到
-    # 排隊鎖而提前記成失敗。
+    # 外部的時間改成 `lookup_deferred`，滿了收尾成 `needs_manual`，勾了聲明而放不進配額的是
+    # `over_quota`）。會留在這裡等這一條補排的：行程整個不在了、收尾交易自己也失敗（資料庫一直出錯；
+    # 沒有上限，見上面 `UPLOAD_LOOKUP_RETRY_AFTER` 那段）、重試撞到排隊鎖而提前記成失敗。
     SweepEntry(
         "upload_item",
         "status",
