@@ -92,7 +92,8 @@ services:
     # /tmp/radar-bench-llm-library：這次啟動的 worker 行程先 import radar.adapters.anthropic（正式的
     # worker 第一次做 LLM 工作時載入、之後一直留著的那一份），印一行紀錄，再跑同一個 main()（三道保護
     # 照舊在 main() 裡檢查）。只 import：不建 client、不讀金鑰、不送任何請求（量測環境也沒有金鑰）。
-    # tests/arch/test_bench_env.py 守這段的寫法；compose 檔不准有錢字號，所以這裡沒有變數。
+    # tests/arch/test_bench_llm_library.py 守這段的寫法；compose 檔不准有錢字號，所以這裡沒有變數。
+    # 不加 init：exec 之後 python 是容器的主行程（PID 1），量測腳本拿這一點核對是 worker 行程本身載入的。
     command:
       - sh
       - -c
