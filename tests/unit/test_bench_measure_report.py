@@ -1073,6 +1073,7 @@ MEASURES = (
     "measure_worker_read",
     "measure_two_enqueues",
     "measure_read_with_two_enqueues",
+    "measure_read_with_two_enqueues_llm_library",
 )
 
 
@@ -1123,7 +1124,7 @@ def test_entry_all_ok_returns_zero(
     assert _main(entry) == 0
 
     report, table = _written(entry)
-    assert len(entry["calls"]) == 10 * 2  # 十項、每項兩次
+    assert len(entry["calls"]) == 11 * 2  # 十一項、每項兩次
     assert report["stopped"] is None
     assert report["logout_failed"] is False
     assert all(len(runs) == 2 for runs in report["results"].values())
@@ -1137,7 +1138,7 @@ def test_entry_with_a_failed_run_returns_one(entry: dict[str, Any]) -> None:
     assert _main(entry) == 1
 
     _, table = _written(entry)
-    assert len(entry["calls"]) == 20  # 失敗不中止
+    assert len(entry["calls"]) == 22  # 失敗不中止
     assert "試跑-api-receive-50mib 第 1 次：工作是 failed" in table
 
 
@@ -1318,3 +1319,314 @@ def test_read_with_enqueues_fails_on_watcher_problems(
 
     assert run["status"] == "failed"
     assert expected in run["problem"]
+
+
+# --- worker 行程先載入 Anthropic 程式庫（2026-12-19 加，做的事第 10 點） --------------------------
+
+LIBRARY = bench.LLM_LIBRARY_EVENT
+LIBRARY_ITEM = "worker-read-50mib-with-two-enqueues-llm-library"
+
+
+def _library_line(**change: Any) -> str:
+    record: dict[str, Any] = {
+        "event": LIBRARY,
+        "pid": 1,
+        "anthropic_version": "2.7.0",
+        "anthropic_modules": 2759,
+        **change,
+    }
+    return json.dumps(record, ensure_ascii=False)
+
+
+def test_library_record_is_accepted_when_exactly_one_line_is_there() -> None:
+    log = "\n".join(["啟動中", '{"event": "別的事"}', _library_line(), "{不是 JSON"])
+
+    problems, evidence = bench.judge_llm_library(log, expected=True)
+
+    assert problems == []
+    assert evidence == {"pid": 1, "anthropic_modules": 2759, "anthropic_version": "2.7.0"}
+
+
+@pytest.mark.parametrize(
+    ("log", "expected"),
+    [
+        ("", "0 行"),
+        ('{"event": "別的事"}', "0 行"),
+        (_library_line() + "\n" + _library_line(pid=7), "2 行"),
+        (_library_line(pid=0), "不對"),
+        (_library_line(pid="1"), "不對"),
+        (_library_line(anthropic_modules=0), "不對"),
+        (_library_line(anthropic_modules=True), "不對"),
+        (_library_line(anthropic_version=None), "沒有版本"),
+    ],
+)
+def test_library_record_must_be_exactly_one_good_line(log: str, expected: str) -> None:
+    problems, evidence = bench.judge_llm_library(log, expected=True)
+
+    assert evidence is None
+    assert len(problems) == 1
+    assert expected in problems[0]
+
+
+def test_other_items_must_not_have_the_library_loaded() -> None:
+    # 標記沒拿掉（例如上一次中途當掉）：其他項目的這次啟動不能有那一行。
+    problems, evidence = bench.judge_llm_library(_library_line(), expected=False)
+
+    assert evidence is None
+    assert len(problems) == 1
+    assert "不該載入" in problems[0]
+    assert bench.judge_llm_library("worker 起來了\n", expected=False) == ([], None)
+
+
+@pytest.fixture
+def worker_restart_stub(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """`restart("worker")`／`restart_with_llm_library()` 跑得起來的替身：`compose` 依指令回值
+    （標記腳本回實際狀態、`logs` 回 `logs`），`calls` 記下順序。"""
+    state: dict[str, Any] = {"marker": "off", "logs": "", "calls": [], "rows": [3, 3, 4]}
+
+    def compose(*args: str, **_kw: Any) -> str:
+        if args[0] == "exec" and bench.LLM_LIBRARY_SH in args:
+            state["calls"].append(f"marker {args[-1]}")
+            state["marker"] = args[-1] if state.get("marker_works", True) else state["marker"]
+            return f"marker {state['marker']}\n"
+        state["calls"].append(args[0])
+        return str(state["logs"]) if args[0] == "logs" else ""
+
+    infos = [_info(S0), _info(S1)]
+
+    def container_info(_cid: str) -> Any:
+        state["calls"].append("inspect")
+        return infos.pop(0) if len(infos) > 1 else infos[0]
+
+    def latest_worker_row() -> int:
+        rows = state["rows"]
+        return int(rows.pop(0) if len(rows) > 1 else rows[0])
+
+    monkeypatch.setattr(bench, "container_id", lambda _service: CID)
+    monkeypatch.setattr(bench, "container_info", container_info)
+    monkeypatch.setattr(bench, "compose", compose)
+    monkeypatch.setattr(bench, "services", lambda: {"worker": {"State": "running"}})
+    monkeypatch.setattr(bench, "latest_worker_row", latest_worker_row)
+    monkeypatch.setattr(bench, "POLL_SECONDS", 0)
+    monkeypatch.setattr(bench, "LOG_TIMEOUT_SECONDS", 0)
+    return state
+
+
+def test_worker_restart_takes_the_marker_away_first(worker_restart_stub: dict[str, Any]) -> None:
+    instance = bench.restart("worker")
+
+    assert instance == bench.Instance("worker", CID, S1, 0)
+    calls = worker_restart_stub["calls"]
+    # 標記在重啟之前拿掉；就緒之後看這次啟動的日誌（沒有那一行）。
+    assert calls[0] == "marker off"
+    assert calls.index("marker off") < calls.index("restart")
+    assert calls[-1] == "logs"
+
+
+def test_worker_restart_fails_when_the_library_was_loaded_anyway(
+    worker_restart_stub: dict[str, Any],
+) -> None:
+    worker_restart_stub["logs"] = _library_line()
+
+    with pytest.raises(bench.BenchError, match="不該載入"):
+        bench.restart("worker")
+
+
+def test_marker_that_does_not_change_stops(worker_restart_stub: dict[str, Any]) -> None:
+    worker_restart_stub["marker"] = "on"
+    worker_restart_stub["marker_works"] = False
+
+    with pytest.raises(bench.BenchError, match="沒有設成 off"):
+        bench.restart("worker")
+    assert "restart" not in worker_restart_stub["calls"]
+
+
+def test_restart_with_the_library_puts_the_marker_first_and_needs_the_record(
+    worker_restart_stub: dict[str, Any],
+) -> None:
+    worker_restart_stub["logs"] = _library_line()
+
+    instance = bench.restart_with_llm_library()
+
+    assert instance == bench.Instance("worker", CID, S1, 0)
+    calls = worker_restart_stub["calls"]
+    assert calls[0] == "marker on"
+    assert calls.index("marker on") < calls.index("restart")
+
+
+def test_restart_with_the_library_fails_without_the_record(
+    worker_restart_stub: dict[str, Any],
+) -> None:
+    with pytest.raises(bench.BenchError, match="載入 Anthropic 程式庫的紀錄"):
+        bench.restart_with_llm_library()
+
+
+def test_api_restart_never_touches_the_marker(restart_stub: dict[str, Any]) -> None:
+    restart_stub["infos"] = [_info(S0), _info(S1)]
+    restart_stub["health"] = ["healthy"]
+
+    bench.restart("api")
+
+    assert "exec" not in restart_stub["calls"]
+    assert "logs" not in restart_stub["calls"]
+
+
+@pytest.mark.parametrize(("argument", "state"), [("on", "marker on"), ("off", "marker off")])
+def test_marker_script_sets_and_reports_the_real_state(
+    tmp_path: Path, argument: str, state: str
+) -> None:
+    # 在本機用暫存資料夾裡的路徑跑同一段 sh（不碰 /tmp）。
+    marker = tmp_path / "marker"
+    script = bench.LLM_LIBRARY_SH.replace(bench.LLM_LIBRARY_MARKER, str(marker))
+    assert script != bench.LLM_LIBRARY_SH
+
+    for _ in range(2):  # 重跑結果一樣
+        result = subprocess.run(
+            ["sh", "-c", script, "radar-bench-llm-library", argument],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == state
+        assert marker.exists() is (argument == "on")
+
+
+def test_marker_script_rejects_other_arguments(tmp_path: Path) -> None:
+    script = bench.LLM_LIBRARY_SH.replace(bench.LLM_LIBRARY_MARKER, str(tmp_path / "marker"))
+
+    result = subprocess.run(
+        ["sh", "-c", script, "radar-bench-llm-library", "maybe"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert not (tmp_path / "marker").exists()
+    assert subprocess.run(["sh", "-n", "-c", bench.LLM_LIBRARY_SH], check=False).returncode == 0
+
+
+def test_library_measurement_restarts_with_the_library_and_keeps_the_evidence(
+    worker_measure: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_restart_with_library() -> Any:
+        worker_measure["calls"].append("restart-with-library")
+        return bench.Instance("worker", CID, S1, 0)
+
+    monkeypatch.setattr(bench, "restart_with_llm_library", fake_restart_with_library)
+    monkeypatch.setattr(bench, "worker_logs", lambda since: _library_line() if since == S1 else "")
+
+    run = bench.measure_read_with_two_enqueues_llm_library("test-token", Path("x.pdf"), KIND)
+
+    assert run["status"] == "ok", run["problem"]
+    assert worker_measure["calls"][:2] == ["idle", "restart-with-library"]
+    assert "restart" not in worker_measure["calls"]
+    assert run["llm_library"] == {
+        "pid": 1,
+        "anthropic_modules": 2759,
+        "anthropic_version": "2.7.0",
+    }
+    assert run["overlap"]["common_ns"] == 3_900
+
+
+def test_library_measurement_fails_when_the_worker_started_again(
+    worker_measure: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 量完再讀一次這次啟動的紀錄：有兩行（中間又啟動一次）就算失敗。
+    monkeypatch.setattr(
+        bench, "restart_with_llm_library", lambda: bench.Instance("worker", CID, S1, 0)
+    )
+    monkeypatch.setattr(
+        bench, "worker_logs", lambda _since: _library_line() + "\n" + _library_line(pid=9)
+    )
+
+    run = bench.measure_read_with_two_enqueues_llm_library("test-token", Path("x.pdf"), KIND)
+
+    assert run["status"] == "failed"
+    assert "2 行" in run["problem"]
+    assert run["llm_library"] is None
+
+
+def test_plain_read_with_enqueues_never_loads_the_library(
+    worker_measure: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def forbidden() -> Any:
+        raise AssertionError("沒載入的那一項不能用 restart_with_llm_library")
+
+    monkeypatch.setattr(bench, "restart_with_llm_library", forbidden)
+
+    run = bench.measure_read_with_two_enqueues("test-token", Path("x.pdf"), KIND)
+
+    assert run["status"] == "ok", run["problem"]
+    assert "llm_library" not in run
+
+
+def test_library_item_is_the_last_one_and_the_others_keep_their_order(
+    entry: dict[str, Any],
+) -> None:
+    assert _main(entry) == 0
+
+    report, _ = _written(entry)
+    assert list(report["results"]) == [
+        f"試跑-{name}"
+        for name in (
+            "api-idle",
+            "api-receive-50mib",
+            "worker-idle",
+            "worker-read-50mib",
+            "worker-two-enqueues",
+            "worker-read-50mib-with-two-enqueues",
+            "worker-read-images-many",
+            "worker-read-images-huge",
+            "worker-read-text-heavy",
+            "worker-read-text-heavy-with-two-enqueues",
+            LIBRARY_ITEM,
+        )
+    ]
+    assert entry["calls"][-2:] == ["measure_read_with_two_enqueues_llm_library"] * 2
+    assert "measure_read_with_two_enqueues_llm_library" not in entry["calls"][:-2]
+
+
+def test_report_lists_the_library_evidence_and_the_difference() -> None:
+    loaded = _run("ok", max_current=380.0, peak=390.0)
+    loaded["llm_library"] = {"pid": 1, "anthropic_modules": 2759, "anthropic_version": "2.7.0"}
+    results = {
+        "worker-read-50mib-with-two-enqueues": [_run("ok", max_current=360.0, peak=373.5)],
+        LIBRARY_ITEM: [loaded, _run("failed", max_current=400.0, peak=400.0, problem="OOM")],
+    }
+
+    table = bench.summarize(_report(results))
+    lines = table.splitlines()
+
+    assert "## worker 行程先載入 Anthropic 程式庫（只 import，不建 client、不送請求）" in lines
+    assert f"- {LIBRARY_ITEM} 第 1 次：Anthropic 2.7.0、2759 個模組、worker 行程 PID 1" in lines
+    assert not any(line.startswith(f"- {LIBRARY_ITEM} 第 2 次：Anthropic") for line in lines)
+    assert (
+        "- 和沒載入的 worker-read-50mib-with-two-enqueues 比：最少剩餘 26.5 → 10.0 MiB"
+        "（少了 16.5 MiB）"
+    ) in lines
+    # 新項目照樣是表裡的一列（成功 1／2），失敗的那次列在「失敗」。
+    assert _row(table, LIBRARY_ITEM)[:2] == [LIBRARY_ITEM, "1／2"]
+    assert f"- {LIBRARY_ITEM} 第 2 次：OOM" in lines
+
+
+@pytest.mark.parametrize(
+    ("results", "expected"),
+    [
+        ({LIBRARY_ITEM: [_run("failed", max_current=400.0, peak=400.0)]}, "沒有成功的一次"),
+        ({LIBRARY_ITEM: [_run("ok", max_current=300.0, peak=320.0)]}, "沒有 worker-read"),
+    ],
+)
+def test_report_says_when_there_is_nothing_to_compare(
+    results: dict[str, Any], expected: str
+) -> None:
+    library = bench.llm_library_summary(results)
+
+    assert any(expected in line for line in library)
+
+
+def test_report_has_no_library_section_without_the_item() -> None:
+    table = bench.summarize(_report({"worker-idle": [_run("ok", max_current=90.0, peak=95.0)]}))
+
+    assert "Anthropic" not in table
