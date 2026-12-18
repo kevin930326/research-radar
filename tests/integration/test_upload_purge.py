@@ -615,6 +615,35 @@ def test_the_retention_query_and_the_rule_agree(
     )
 
 
+def test_the_retention_query_counts_from_the_retention_start_not_the_upload_time(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 查詢只看 retention_started_at：收檔（created_at）是 30 天前、上一次失敗是剛剛的，cutoff 落在
+    # 兩者之間 → 查詢不列、規則也說沒到。（準備資料：把收檔時間往前調。）
+    item = _raw_item(
+        database,
+        alice,
+        declared=True,
+        stored=True,
+        statuses=(UploadStatus.IDENTIFYING, UploadStatus.FAILED),
+    )
+    app_sql(
+        db,
+        "UPDATE upload_item SET created_at = created_at - interval '30 days' WHERE id = %s",
+        item,
+    )
+    cutoff = _now() - timedelta(days=1)
+    with database.transaction() as connection:
+        listed = list_upload_items_past_retention(
+            SystemViewer(), connection, cutoff=cutoff, limit=10
+        )
+        current = find_upload_item(SystemViewer(), connection, item)
+    assert current is not None
+    assert current.created_at < cutoff < (current.retention_started_at or cutoff)
+    assert [found.id for found in listed] == []
+    assert not retention_expired(current, declared=True, cutoff=cutoff)
+
+
 # --- 一筆紀錄一個檔多出來的測試情境（ADR-0013）第 2～11 列 -------------------------------------
 
 
