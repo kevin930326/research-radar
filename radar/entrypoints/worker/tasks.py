@@ -41,6 +41,7 @@ from radar.domain.jobs import (
     PLAN_LLM_BATCHES,
     POLL_BATCHES,
     PROCESS_IMPORTED_PAPER,
+    PURGE_TMP,
     RUN_DEMO_EXPORT,
     RUN_WEEKLY_UPDATE,
     SUBMIT_LLM_BATCH,
@@ -83,6 +84,7 @@ from radar.services.llm_batches import (
 from radar.services.llm_gateway import expire_stale_runs
 from radar.services.scheduled import run_checked_scheduled_job, run_scheduled_job
 from radar.services.sweep import sweep
+from radar.services.upload_purge import PurgeSetup, purge_uploads
 from radar.services.uploads import (
     IdentifySetup,
     LookupDoi,
@@ -157,6 +159,16 @@ class UploadMatchJobError(Exception):
     def __init__(self, error_type: str) -> None:
         self.error_type = error_type
         super().__init__(f"對論文失敗（{error_type}）")
+
+
+class UploadPurgeJobError(Exception):
+    """定時清理（`purge_tmp`）遇到非預期的例外（`ConfigError` 以外）。訊息只有原本的錯誤類別：
+    資料庫例外的 DETAIL 可能帶整列（上傳者 ID、檔名、DOI、標題），物件儲存的錯誤可能帶端點網址；
+    不串原例外，理由同 `AdapterSetupError`。不重試（下一次 cron 15 分鐘後接著做）。"""
+
+    def __init__(self, error_type: str) -> None:
+        self.error_type = error_type
+        super().__init__(f"定時清理失敗（{error_type}）")
 
 
 class AdapterSetupError(Exception):
@@ -505,6 +517,41 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
             # 在 except 外面丟，不串原例外（見 AdapterSetupError）。
             raise UploadIdentifyJobError(error_type)
 
+    def purge_tmp_job() -> None:
+        # 定時清理上傳的 PDF（Story 6.6、ADR-0013「2026-12-19 補」）：cron 每 15 分鐘排入。
+        # 清暫存區、中止沒完成的分段上傳、保留期到了的標成 expired、補刪 pdf/ 沒人要的。
+        # 沒有物件刪不掉、pdf/ 也沒有多到整輪不清，才送 purge-tmp 心跳（不健康時 service 已記
+        # 日誌）。設定每次讀。
+        error_type: str | None = None
+        try:
+            config = load_uploads_config()
+            store = upload_store()
+        except ConfigError:
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if error_type is not None:
+            # 在 except 外面丟，不串原例外（見 AdapterSetupError）。
+            raise AdapterSetupError(error_type)
+        try:
+            purge_uploads(
+                SystemViewer(),
+                parts.database,
+                PurgeSetup(
+                    config=config,
+                    object_store=store,
+                    prefix=settings.object_store_prefix,
+                    clock=lambda: datetime.now(UTC),
+                ),
+                parts.send_heartbeat,
+            )
+        except ConfigError:
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if error_type is not None:
+            raise UploadPurgeJobError(error_type)
+
     def match_upload_job(upload_item_id: uuid.UUID) -> None:
         # 對論文（Story 6.4）：讀完的項目由 `identify_upload` 排入、`lookup_deferred` 一小時由 sweep
         # 補排。設定每次讀（改 config/journals.yaml、uploads.yaml 不用重開 worker）。
@@ -663,3 +710,5 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
     # 秒）：暫時性失敗、資料庫出錯時重跑；做好的那幾項被閘門的 `should_run` 略過，不重付。熔斷、
     # 預算用完、重試用完都正常結束，沒做完的由每週更新的 Batch 規劃補。
     register_job(app, PROCESS_IMPORTED_PAPER, process_imported_paper_job, **retry)
+    # 定時清理不做工作層的重試：每一步都可以重做，下一次 cron（15 分鐘後）接著做；失敗不送心跳。
+    register_job(app, PURGE_TMP, purge_tmp_job, max_retries=0, retry_wait=settings.job_retry_wait)

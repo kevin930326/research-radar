@@ -29,6 +29,9 @@
 # Batch 結果（poll-batches，Story 2.11）：每 15 分鐘查一次供應商的批次、匯入已結束的。
 # 從每小時的第 10 分開始（10、25、40、55 分；2026-12-10 從 0 分改成 10 分，和 sweep 錯開）。
 10-59/15 * * * * docker compose --project-directory /opt/research-radar exec -T worker radar enqueue poll-batches 2>&1 | logger -t radar-cron
+# 定時清理上傳的 PDF（purge-tmp，Story 6.6）：每 15 分鐘清暫存區、中止沒完成的分段上傳、處理保留期到了的、
+# 補刪 pdf/ 沒人要的。從每小時的第 2 分開始（2、17、32、47 分；不能用 */15：第 0 分是備份與每週更新）。
+2-59/15 * * * * docker compose --project-directory /opt/research-radar exec -T worker radar enqueue purge-tmp 2>&1 | logger -t radar-cron
 # 每晚備份（backup，ADR-0073）：主機時區是 UTC 時＝台北時間每天 02:00（UTC 前一天 18:00）。
 # 和每週更新（台北週一 03:00）錯開一小時。做的是 radar backup 的預設模式（含成員資料）。
 0 18 * * * docker compose --project-directory /opt/research-radar exec -T worker radar enqueue backup 2>&1 | logger -t radar-cron
