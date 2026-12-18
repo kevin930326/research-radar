@@ -39,7 +39,7 @@ from radar.domain.domain_config import ExclusionRulesConfig
 from radar.domain.errors import ErrorCode
 from radar.domain.exclusion import exclusion_reason
 from radar.domain.fingerprints import StreamingSha256
-from radar.domain.jobs import IDENTIFY_UPLOAD, MATCH_UPLOAD, Enqueue
+from radar.domain.jobs import IDENTIFY_UPLOAD, MATCH_UPLOAD, PROCESS_IMPORTED_PAPER, Enqueue
 from radar.domain.library import AddedVia
 from radar.domain.papers import PaperOrigin, ParsedPaper, UpsertOutcome
 from radar.domain.permissions import Action, require
@@ -73,6 +73,7 @@ from radar.repo.library import create_upload_library_item
 from radar.repo.papers import (
     find_paper_excluded_reason,
     find_paper_ids_by_dois,
+    find_paper_processing_facts,
     find_paper_title_similarity,
     find_title_candidate,
     update_paper_shared_by_upload,
@@ -822,7 +823,10 @@ type LookupDoi = Callable[[str], DoiLookupResult]
 class MatchSetup:
     """對論文要的東西（worker 組）。`open_lookup` 要查外部時才呼叫：建這一個工作自己的 OpenAlex 與
     Crossref adapter（不做成 worker 常駐的物件：adapter 會記住對方要求的「最早可以再送的時間」），
-    離開時關掉。`journal_names` 是追蹤期刊的名稱（標題等於期刊名的不比對）。"""
+    離開時關掉。`journal_names` 是追蹤期刊的名稱（標題等於期刊名的不比對）。
+
+    `enqueue`：外部查到、寫進資料庫而對到論文之後，交易完成才排入 `process_imported_paper`
+    （Story 6.4c；見 `match_upload` 第 5 點）。None 時不排（worker 一定帶；舊的測試沒帶）。"""
 
     config: UploadsConfig
     object_store: ObjectStore
@@ -832,6 +836,7 @@ class MatchSetup:
     exclusion_rules: ExclusionRulesConfig
     journal_names: frozenset[str]
     clock: Callable[[], datetime]
+    enqueue: Enqueue | None = None
 
 
 class MatchOutcome(StrEnum):
@@ -902,6 +907,14 @@ def match_upload(
        （`identifier_conflict`）。對到的論文是被排除的非研究文章 → 手動處理（`non_research`）。
        其他照 `settle_upload_match`。
     4. 交易完成之後：`over_quota`、`duplicate` 用 `release_stored_pdf` 放掉這一份（勾了聲明才有）。
+    5. 交易完成之後、第 4 點放掉之前（Story 6.4c）：第 3 點「要寫入的」那一條路對到了論文（項目
+       記了論文：`matched`、`duplicate`、`replace_confirm`），而那篇不是手填書目（交易裡讀
+       `origin`），就排入 `process_imported_paper(upload_item_id)`，用互動呼叫做 AI（放掉出錯時
+       例外往上丟，排在它前面才不會漏排）。資料庫裡上傳者本來就看得到的
+       那一條路（`KNOWN`）不排：那些由每週更新處理。「要寫入的」包含新建的與別人私下匯入過的那一篇
+       （`upsert` 回 `updated`／`stale`）——兩種都排，日誌才分不出「之前有沒有人匯入過」；後者通常
+       已經做完，工作裡被 `should_run` 略過、不付錢。排入失敗只記警告、不丟例外（項目已經對到；
+       重跑這個工作會 `SKIPPED`，排不回來），由每週更新的 Batch 規劃補。
 
     中間任何一步丟例外：整個交易一起退回，所以重跑的結果一樣（不會多一篇論文、多一筆文獻庫、多一份
     `pdf_file`），例外原樣往上丟。`final_attempt`（工作層傳：這次是不是最後一次重試）為假時項目
@@ -1111,6 +1124,7 @@ def _apply_match(
     """一個交易寫結果（見 `match_upload` 第 3、4 點）。"""
     target: UploadStatus | None = None
     band: str | None = None
+    queue_ai = False
     with database.transaction() as connection:
         Database.transaction_lock(connection, upload_owner_lock_key(item.owner_id))
         state = find_upload_item_state(actor, connection, item.id, lock=True)
@@ -1130,10 +1144,16 @@ def _apply_match(
                 target = _to_manual(connection, actor, state, item, plan.reason, setup.config)
             case _PlanKind.KNOWN | _PlanKind.WRITE:
                 target, band = _match_paper(actor, connection, setup, state, item, batch, plan)
+                if plan.kind is _PlanKind.WRITE and target in _WITH_PAPER:
+                    queue_ai = _needs_imported_paper_ai(actor, connection, item.id)
     if band is not None:
         # DOI 對到之後 PDF 讀出的標題差很多（可能讀到參考文獻的 DOI）：照樣算對到，只記區間。
         log.info("對論文：DOI 對到，標題相似度", upload_item_id=str(item.id), band=band)
     assert target is not None
+    if queue_ai:
+        # 先排 AI 再放掉 PDF（`duplicate`）：放掉那一步出錯時例外往上丟、工作重跑會 `SKIPPED`，
+        # 排在後面就再也排不到（審查後 K3）。排入失敗只記警告，不擋後面的放掉。
+        _queue_imported_paper_ai(setup, item.id)
     if batch.declared and target in (UploadStatus.OVER_QUOTA, UploadStatus.DUPLICATE):
         release_stored_pdf(
             database,
@@ -1143,6 +1163,41 @@ def _apply_match(
             object_id=item.id,
         )
     return MatchOutcome(target.value)
+
+
+# 項目記了論文的三種結果（0032 的 CHECK）。
+_WITH_PAPER: Final = frozenset(
+    {UploadStatus.MATCHED, UploadStatus.DUPLICATE, UploadStatus.REPLACE_CONFIRM}
+)
+
+
+def _needs_imported_paper_ai(
+    actor: SystemViewer, connection: DbConnection, item_id: uuid.UUID
+) -> bool:
+    """（`_apply_match` 的交易裡）這一項記的論文要不要排 `process_imported_paper`：手填書目不排
+    （`plan_for` 不做 AI；手填書目在 6.5a 才會出現，這裡先守住）。"""
+    recorded = find_upload_item(actor, connection, item_id)
+    if recorded is None or recorded.paper_id is None:
+        return False
+    facts = find_paper_processing_facts(actor, connection, recorded.paper_id)
+    return facts is not None and PaperOrigin(facts.origin) is not PaperOrigin.MANUAL
+
+
+def _queue_imported_paper_ai(setup: MatchSetup, item_id: uuid.UUID) -> None:
+    """交易完成之後排入 `process_imported_paper`；失敗只記警告（見 `match_upload` 第 5 點）。"""
+    if setup.enqueue is None:
+        return
+    error_type: str | None = None
+    try:
+        setup.enqueue(PROCESS_IMPORTED_PAPER, {"upload_item_id": item_id})
+    except Exception as exc:
+        error_type = type(exc).__name__
+    if error_type is not None:
+        log.warning(
+            "對論文：排入 AI 處理失敗，留給每週更新",
+            upload_item_id=str(item_id),
+            error_type=error_type,
+        )
 
 
 def _match_paper(
