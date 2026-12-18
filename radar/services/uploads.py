@@ -301,11 +301,10 @@ def start_upload_batch(
     if file_count > _batch_limit(config, target_paper_id):
         raise UploadRejectedError(ErrorCode.UPLOAD_TOO_MANY_FILES)
     with database.transaction() as connection:
-        if target_paper_id is not None:
-            owner = MemberViewer(member_id=actor.member_id, is_admin=False)
-            target = find_upload_target(owner, connection, target_paper_id)
-            if target is None or target.excluded:
-                raise UploadTargetNotFoundError
+        if target_paper_id is not None and not _lock_usable_target(
+            connection, actor, target_paper_id
+        ):
+            raise UploadTargetNotFoundError
         batch = create_upload_batch(
             connection,
             owner_id=actor.member_id,
@@ -320,6 +319,25 @@ def start_upload_batch(
         has_target=target_paper_id is not None,
     )
     return batch
+
+
+def _lock_usable_target(connection: DbConnection, actor: MemberViewer, paper_id: uuid.UUID) -> bool:
+    """（建批次的交易裡、寫入批次之前）先鎖住目標論文（`FOR NO KEY UPDATE`），再用上傳者本人
+    （`is_admin=False`）看一次：在、看得到、沒有被排除才回真（審查 Q1）。
+
+    鎖住之後到交易結束，別的交易刪不掉這篇（`DELETE` 要 `FOR UPDATE`）、改不了 `excluded_reason`
+    （每週更新的 `FOR UPDATE`、rescope 的 `FOR NO KEY UPDATE`），所以「查完才被刪 → 外鍵錯 → 500」
+    「查完才被排除 → 照樣建成批次」都不會發生；正在刪或排除的交易先做完，這邊鎖住之後看到的是
+    做完的結果。這個交易只鎖這一篇、之後只新增 `upload_batch` 那一列（外鍵檢查對這篇拿
+    `FOR KEY SHARE`，和自己的鎖相容），不拿配額鎖也不鎖項目，所以不會和「配額鎖 → 項目 → 論文」
+    那幾條路反向互等；文獻庫的加入、移出、復原不鎖論文列，也不用等（所以「移出文獻庫讓私人論文
+    變成看不到」不在這把鎖擋的範圍：之後對論文、放在這一篇都會在鎖內再看一次）。"""
+    exists, _reason = find_paper_excluded_reason(SystemViewer(), connection, paper_id, lock=True)
+    if not exists:
+        return False
+    owner = MemberViewer(member_id=actor.member_id, is_admin=False)
+    target = find_upload_target(owner, connection, paper_id)
+    return target is not None and not target.excluded
 
 
 def _batch_limit(config: UploadsConfig, target_paper_id: uuid.UUID | None) -> int:
