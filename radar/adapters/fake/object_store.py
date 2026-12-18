@@ -150,6 +150,12 @@ class FakeObjectStore:
         self.aborts.append((key, upload_id))
         self.pending_uploads.pop((key, upload_id), None)
 
+    @staticmethod
+    def is_store_error(error: BaseException) -> bool:
+        """替身自己不會出錯；測試模擬物件儲存暫時出錯時丟 `OSError`（`TimeoutError`、
+        `ConnectionError`），這裡只把它當成物件儲存的錯誤，其他例外（程式錯誤）都不是。"""
+        return isinstance(error, OSError)
+
     def start_pending_upload(self, key: str, *, initiated: datetime | None = None) -> str:
         """（測試用）開一個沒完成的分段上傳（收到一半就中斷：物件不出現、只留分段）；回上傳 ID。"""
         upload_id = f"upload-{next(self._upload_ids)}"

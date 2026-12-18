@@ -303,3 +303,9 @@ class ObjectStore(Protocol):
             ValueError: `key` 不在暫存區底下。
         """
         ...
+
+    def is_store_error(self, error: BaseException) -> bool:
+        """`error` 是不是這個物件儲存自己的存取錯誤（連不上、重試用完、錯誤回應）。給定時清理分辨
+        「物件儲存暫時出錯：記一筆、接著做」和「其他錯誤（程式錯誤、資料庫）：整輪停下」用
+        （Story 6.6 第二輪修正）：服務層不 import 各實作的例外類別。不送請求。"""
+        ...

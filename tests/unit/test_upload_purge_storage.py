@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 
 from radar.adapters.fake import FakeObjectStore
 from radar.adapters.object_store import ObjectStoreUnavailableError, S3ObjectStore
@@ -451,6 +451,36 @@ def test_s3_pending_uploads_that_say_truncated_without_a_marker_fail(
     with pytest.raises(ObjectStoreUnavailableError):
         s3_store.list_pending_uploads("tmp/")
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (ClientError({"Error": {"Code": "AccessDenied"}}, "DeleteObject"), True),
+        (EndpointConnectionError(endpoint_url="test-endpoint"), True),
+        (ObjectStoreUnavailableError("EndpointConnectionError"), True),
+        (ValueError("只能刪暫存區的物件"), False),
+        (RuntimeError("程式錯誤"), False),
+        (TimeoutError("不是 botocore 的"), False),
+    ],
+    ids=["client-error", "botocore-error", "unavailable", "value-error", "runtime", "os-error"],
+)
+def test_s3_store_errors_are_only_its_own_access_errors(error: Exception, expected: bool) -> None:
+    # 第二輪修正（Codex R4）：清理只把這些當成「物件儲存暫時出錯、記一筆接著做」，其他整輪停下。
+    assert S3ObjectStore.is_store_error(error) is expected
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (TimeoutError("暫時連不上"), True),
+        (ConnectionError("暫時連不上"), True),
+        (RuntimeError("程式錯誤"), False),
+        (ValueError("只能刪暫存區的物件"), False),
+    ],
+)
+def test_the_fake_store_errors_are_os_errors(error: Exception, expected: bool) -> None:
+    assert FakeObjectStore.is_store_error(error) is expected
 
 
 def test_the_fake_records_modified_times_listings_and_aborts() -> None:

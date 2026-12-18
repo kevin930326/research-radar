@@ -26,6 +26,7 @@
   `list_pending_uploads` 列暫存區沒完成的分段上傳（`ListMultipartUploads`）；`abort_pending_upload`
   中止一個、`discard_tmp_leftover` 刪暫存區底下檔名不合格式的物件（兩個都只收暫存區底下的鍵；
   已經不在不算錯）。每一頁、每一次中止與刪除各照 `_with_retry` 重試；說沒列完卻沒給記號時丟錯。
+  `is_store_error` 告訴清理哪些例外是這裡的存取錯誤（其他的整輪停下）。
 """
 
 from collections.abc import Callable
@@ -464,6 +465,12 @@ class S3ObjectStore:
         except ClientError as exc:
             if str(exc.response.get("Error", {}).get("Code", "")) not in NO_SUCH_UPLOAD_ERROR_CODES:
                 raise
+
+    @staticmethod
+    def is_store_error(error: BaseException) -> bool:
+        """`error` 是不是這裡丟得出來的存取錯誤：`ClientError`（錯誤回應）、`BotoCoreError`、
+        `ObjectStoreUnavailableError`（連線類重試用完）。`ValueError`（鍵不合規）與其他例外都不是。"""
+        return isinstance(error, (ClientError, BotoCoreError, ObjectStoreUnavailableError))
 
     def _backoff(self, error: Exception) -> bool | float:
         """stamina 的退避判斷：不重試回 False；照一般退避回 True；照 `Retry-After` 回秒數。
