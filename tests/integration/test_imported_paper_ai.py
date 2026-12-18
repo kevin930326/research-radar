@@ -1190,8 +1190,17 @@ def test_logs_carry_no_paper_title_doi_uploader_or_filename(
     assert len(warnings) == 2, mine
     for entry in mine:
         assert set(entry) <= {"event", "log_level", "upload_item_id", "tasks", "error_type"}, entry
-    for entry in warnings:
-        assert set(entry) >= {"upload_item_id", "tasks"}, entry
+    # 兩行警告逐欄比值（不只看欄位名稱）：工作代碼只有逾時的那一項、上傳項目 ID 是這一項、
+    # 沒有錯誤類別。
+    assert [
+        {key: value for key, value in entry.items() if key != "event"} for entry in warnings
+    ] == [
+        {
+            "log_level": "warning",
+            "upload_item_id": str(item),
+            "tasks": [LlmTask.EXTRACT_MODEL.value],
+        }
+    ] * 2
 
 
 # --- 佇列 ---------------------------------------------------------------------------------------
@@ -1500,6 +1509,12 @@ def test_through_the_real_worker_a_database_error_is_retried_without_the_paper_i
     assert str(item) in failed.getMessage()
     assert failed.exc_info is not None
     assert str(failed.exc_info[1]) == "上傳的新論文 AI 處理失敗（UniqueViolation）"
+    # 不串原例外：`raise … from None` 只把 `__suppress_context__` 設成真，`__context__` 還留著
+    # 原例外。
+    error = failed.exc_info[1]
+    assert error is not None
+    assert error.__cause__ is None
+    assert error.__context__ is None
     assert "UniqueViolation" in caplog.text
     # 工作照樣重試，第二次做完。
     assert seen == [(False, "ImportedPaperJobError"), (True, None)]
