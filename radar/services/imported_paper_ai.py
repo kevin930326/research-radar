@@ -11,6 +11,9 @@ ID）。這裡只做「照 `plan_for` 依序問既有的三個服務、再排入
    `run_classification`、`run_research_model`（互動呼叫，同一個閘門：放行、`BudgetGuard`、
    `should_run`、驗證、記帳都在閘門裡）。計畫說不做的那一項不呼叫服務（沒有摘要的只做分類；
    被排除的三項都不做）。要做的項目才建 provider（`open_provider`；三項都不做時不建、不需要金鑰）。
+   計畫說要做、但閘門會略過或延後的（重複排入、別人先做過、熔斷）照樣先建：閘門要先拿到
+   provider，而模型只准在閘門裡呼叫（`tests/arch/test_llm_gateway_rules.py`），這裡不能包一層
+   「第一次呼叫才建」的替身（審查後 K15，見決定紀錄）。
    - 熔斷、這個工作的預算用完：閘門回 `deferred_budget`（不呼叫、不寫列），這一項就停在這裡，不丟
      例外；三項各自問（預算是分工作算的），熔斷時三項都一樣停。
    - 已經有結果、平常流程被拒收過、或每週的 Batch 正在做同一組鍵（`running`）：閘門回 `skipped`，
@@ -20,6 +23,9 @@ ID）。這裡只做「照 `plan_for` 依序問既有的三個服務、再排入
      （做好的那幾項重試時被 `should_run` 略過）；重試用完就停下、不丟例外。
    - 其他例外（金鑰或模型設定錯、資料庫出錯、記帳後寫結果失敗）原樣往上丟，由工作層重試（次數有
      上限，`job_max_retries`）；記帳後才失敗的那一項下一次從存下的輸出接續、不再付錢（ADR-0030）。
+   - 只有服務說「找不到論文」（`LookupError`）**而且**用系統身分再讀一次論文真的不在了，才當成
+     處理期間被刪掉（`NOT_FOUND`）；論文還在（例如某一步丟 `KeyError`、`IndexError`，它們也是
+     `LookupError`）就原樣往上丟，讓工作層重試、記帳後的那一項照樣接續。
 4. 計畫說要做向量的（被排除的以外），排入既有的 `embed_papers`（沒有參數；排隊鎖讓同時最多一筆在
    排隊）：它照 `plan_for` 找出還沒有向量的論文（含這一篇）一批一批做，額度、放行、指紋都照它的
    規則。排入失敗只記警告：下一次每週更新排入的那一次會補做。
@@ -159,7 +165,10 @@ def process_imported_paper(
     try:
         tasks = _run_llm_tasks(database, open_provider, setup, plan, paper_id, clock=clock)
     except LookupError:
-        # 處理期間論文被刪掉（服務讀不到論文）：和一開始就不在一樣。
+        # 服務讀不到論文（處理期間被刪掉）才和一開始就不在一樣；論文還在就是別的錯
+        # （`KeyError` 這類也是 `LookupError`），原樣往上丟（見模組說明第 3 點）。
+        if _paper_exists(database, paper_id):
+            raise
         log.info("上傳的新論文：論文在處理期間不見了，不做", upload_item_id=str(item_id))
         return ImportedPaperRun(ImportedPaperOutcome.NOT_FOUND)
     embed_queued = plan.for_task(ProcessingTask.EMBED).runs and _queue_embedding(enqueue, item_id)
@@ -211,6 +220,11 @@ def _run_llm_tasks(
         if result is not None:
             done.append((task, result.outcome))
     return tuple(done)
+
+
+def _paper_exists(database: Database, paper_id: uuid.UUID) -> bool:
+    with database.transaction() as connection:
+        return find_paper_processing_facts(SystemViewer(), connection, paper_id) is not None
 
 
 def _call_service(

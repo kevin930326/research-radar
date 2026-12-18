@@ -907,9 +907,10 @@ def match_upload(
        （`identifier_conflict`）。對到的論文是被排除的非研究文章 → 手動處理（`non_research`）。
        其他照 `settle_upload_match`。
     4. 交易完成之後：`over_quota`、`duplicate` 用 `release_stored_pdf` 放掉這一份（勾了聲明才有）。
-    5. 交易完成之後（Story 6.4c）：第 3 點「要寫入的」那一條路對到了論文（項目記了論文：`matched`、
-       `duplicate`、`replace_confirm`），而那篇不是手填書目（交易裡讀 `origin`），就排入
-       `process_imported_paper(upload_item_id)`，用互動呼叫做 AI。資料庫裡上傳者本來就看得到的
+    5. 交易完成之後、第 4 點放掉之前（Story 6.4c）：第 3 點「要寫入的」那一條路對到了論文（項目
+       記了論文：`matched`、`duplicate`、`replace_confirm`），而那篇不是手填書目（交易裡讀
+       `origin`），就排入 `process_imported_paper(upload_item_id)`，用互動呼叫做 AI（放掉出錯時
+       例外往上丟，排在它前面才不會漏排）。資料庫裡上傳者本來就看得到的
        那一條路（`KNOWN`）不排：那些由每週更新處理。「要寫入的」包含新建的與別人私下匯入過的那一篇
        （`upsert` 回 `updated`／`stale`）——兩種都排，日誌才分不出「之前有沒有人匯入過」；後者通常
        已經做完，工作裡被 `should_run` 略過、不付錢。排入失敗只記警告、不丟例外（項目已經對到；
@@ -1149,6 +1150,10 @@ def _apply_match(
         # DOI 對到之後 PDF 讀出的標題差很多（可能讀到參考文獻的 DOI）：照樣算對到，只記區間。
         log.info("對論文：DOI 對到，標題相似度", upload_item_id=str(item.id), band=band)
     assert target is not None
+    if queue_ai:
+        # 先排 AI 再放掉 PDF（`duplicate`）：放掉那一步出錯時例外往上丟、工作重跑會 `SKIPPED`，
+        # 排在後面就再也排不到（審查後 K3）。排入失敗只記警告，不擋後面的放掉。
+        _queue_imported_paper_ai(setup, item.id)
     if batch.declared and target in (UploadStatus.OVER_QUOTA, UploadStatus.DUPLICATE):
         release_stored_pdf(
             database,
@@ -1157,8 +1162,6 @@ def _apply_match(
             owner_id=item.owner_id,
             object_id=item.id,
         )
-    if queue_ai:
-        _queue_imported_paper_ai(setup, item.id)
     return MatchOutcome(target.value)
 
 
