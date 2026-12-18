@@ -49,6 +49,53 @@ GUARD_PRELUDE = (
 )
 
 
+# 從還沒載入 Anthropic 的乾淨子行程開始（2026-12-19 第二輪）：先確認 anthropic 不在 sys.modules，
+# 同樣的稽核掛勾擋連線；建 client 的攔截不先 import anthropic，而是掛在匯入系統上
+# （`anthropic._base_client` **第一次**載入完時換掉兩種 client 的建構函式），所以第一次載入發生在
+# 受測片段裡。`_watch` 記下有沒有攔到第一次載入。
+CLEAN_PRELUDE = (
+    "import sys\n"
+    "assert not any(n == 'anthropic' or n.startswith('anthropic.') for n in sys.modules)\n"
+    "def _deny(event, _args):\n"
+    "    if event.startswith(('socket.connect', 'socket.getaddrinfo', 'socket.gethostbyname',"
+    " 'socket.sendto', 'socket.sendmsg')):\n"
+    "        raise RuntimeError('連線：' + event)\n"
+    "sys.addaudithook(_deny)\n"
+    "import atexit, importlib.abc, importlib.machinery, json as _json\n"
+    "_watch = {'patched': 0}\n"
+    "def _no_client(self, *_args, **_kwargs):\n"
+    "    raise RuntimeError('建了 client：' + type(self).__name__)\n"
+    "class _FirstLoad(importlib.abc.MetaPathFinder):\n"
+    "    def find_spec(self, name, path, target=None):\n"
+    "        if name != 'anthropic._base_client':\n"
+    "            return None\n"
+    "        spec = importlib.machinery.PathFinder.find_spec(name, path)\n"
+    "        original = spec.loader.exec_module\n"
+    "        def exec_module(module):\n"
+    "            original(module)\n"
+    "            module.SyncAPIClient.__init__ = _no_client\n"
+    "            module.AsyncAPIClient.__init__ = _no_client\n"
+    "            _watch['patched'] += 1\n"
+    "        spec.loader.exec_module = exec_module\n"
+    "        return spec\n"
+    "sys.meta_path.insert(0, _FirstLoad())\n"
+    "atexit.register(lambda: print('WATCH ' + _json.dumps(_watch), flush=True))\n"
+)
+# 受測片段開始前那一刻 anthropic 有沒有已經載入（要是沒有：第一次載入發生在片段裡）。
+BEFORE_SNIPPET = (
+    "_watch['loaded_before'] = any("
+    "n == 'anthropic' or n.startswith('anthropic.') for n in sys.modules)\n"
+)
+
+
+def _watch(output: str) -> dict[str, Any]:
+    marked = [line for line in output.splitlines() if line.startswith("WATCH ")]
+    assert len(marked) == 1, output[-2000:]
+    watch = json.loads(marked[0].removeprefix("WATCH "))
+    assert isinstance(watch, dict)
+    return watch
+
+
 def _load_measure() -> ModuleType:
     spec = importlib.util.spec_from_file_location("bench_measure_llm_library", BENCH_MEASURE)
     assert spec is not None
@@ -219,10 +266,13 @@ MAIN_STUBS = (
 )
 
 
-def _run_marker_path(tmp_path: Path, case: str) -> tuple[int, list[str], str]:
+def _run_marker_path(
+    tmp_path: Path, case: str, *, clean: bool = False
+) -> tuple[int, list[str], str]:
     source = _preload_source(_worker_script())
+    prelude = CLEAN_PRELUDE + MAIN_STUBS + BEFORE_SNIPPET if clean else GUARD_PRELUDE + MAIN_STUBS
     result = subprocess.run(
-        [sys.executable, "-I", "-c", GUARD_PRELUDE + MAIN_STUBS + source, case],
+        [sys.executable, "-I", "-c", prelude + source, case],
         capture_output=True,
         text=True,
         check=False,
@@ -252,6 +302,42 @@ def test_marker_path_runs_the_guards_before_starting(tmp_path: Path) -> None:
         "guards:bench",
         "start",
     ]
+
+
+def test_marker_path_from_a_clean_process_loads_the_library_for_the_first_time(
+    tmp_path: Path,
+) -> None:
+    # 和正式啟動一樣從還沒載入 Anthropic 的行程開始：受測片段開始時程式庫還沒載入（第一次載入發生在
+    # 片段裡）、攔截在第一次載入時就掛上、整條路（含 main()）沒有建 client、沒有連線。
+    code, calls, output = _run_marker_path(tmp_path, "pass", clean=True)
+
+    assert code == 0, output[-2000:]
+    assert _watch(output) == {"patched": 1, "loaded_before": False}
+    assert len(bench.llm_library_events(output)) == 1
+    assert calls[-2:] == ["guards:bench", "start"]
+
+
+@pytest.mark.parametrize("client", ["Anthropic", "AsyncAnthropic"])
+def test_clean_prelude_really_stops_building_a_client(tmp_path: Path, client: str) -> None:
+    # 上一條的攔截真的有效：乾淨的行程第一次 import anthropic 之後建 client 就丟錯。
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            CLEAN_PRELUDE + f"import anthropic\nanthropic.{client}(api_key='test-audience')\n",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_clean_environment(),
+        cwd=tmp_path,
+        timeout=120,
+    )
+
+    assert result.returncode != 0
+    assert f"RuntimeError: 建了 client：{client}" in result.stderr
+    assert _watch(result.stdout) == {"patched": 1}
 
 
 @pytest.mark.parametrize("case", ["第一道", "第二道", "第三道"])
@@ -372,12 +458,43 @@ def test_only_the_last_item_puts_the_marker() -> None:
     )
     (plain_call,) = _calls_in(plain, "measure_read_with_two_enqueues")
     assert [ast.unparse(a) for a in plain_call.args] == ["token", "*large"]
-    # large-50mib 是幾種 PDF 裡最大的（圖的 bytes 加第一頁文字的 bytes）。
-    sizes = {
-        kind.name: kind.total_image_bytes + kind.first_page_text_bytes
-        for kind in bench.pdf_kinds(1.0)
-    }
-    assert max(sizes, key=lambda name: sizes[name]) == "large-50mib"
+
+
+def test_large_pdf_is_strictly_the_biggest_one_written(tmp_path: Path) -> None:
+    # 最後一項（和沒載入的同一情境）讀的 large-50mib，是正式量測（scale 1）**寫出來**的幾份 PDF 裡
+    # 最大的：比其他每一份都大（嚴格大於，並列不算）。量的是產出的檔案大小，不是輸入的 bytes。
+    sizes: dict[str, int] = {}
+    for kind in bench.pdf_kinds(1.0):
+        path = tmp_path / f"{kind.name}.pdf"
+        bench.write_pdf(path, kind)
+        sizes[kind.name] = path.stat().st_size
+        path.unlink()
+
+    large = sizes.pop("large-50mib")
+    assert sizes
+    assert all(large > size for size in sizes.values()), (large, sizes)
+
+
+def test_worker_start_event_is_what_the_worker_logs_before_taking_jobs() -> None:
+    # 量測腳本判「這次啟動沒有載入」的正面證據（`WORKER_START_EVENT`）就是 worker 開始接工作之前
+    # 記的那一行：run_until_signal 裡 `log.info(...)` 的第一個參數，而且在 build_worker 之前。
+    tree = ast.parse(inspect.getsource(worker_main.run_until_signal))
+    logged = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "log.info"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+    ]
+    assert [ast.literal_eval(node.args[0]) for node in logged] == [bench.WORKER_START_EVENT]
+    builds = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "build_worker"
+    ]
+    assert len(builds) == 1
+    assert logged[0].lineno < builds[0].lineno
 
 
 def test_preflight_puts_the_worker_back_to_normal_after_the_guards() -> None:
