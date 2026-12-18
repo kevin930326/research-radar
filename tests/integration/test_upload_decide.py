@@ -840,6 +840,7 @@ def _alice_uploads_the_doi(doi: str, *, bob_filled: bool) -> str:
             save_upload_manual_entry(bob, database, _decide(store), bob_item, entry)
             ((bobs, *_rest),) = _manual_papers(world)
             hidden = [str(bob.member_id), str(bob_item), str(bobs)]
+            bobs_library = _library(world, bob)
 
         item = _item(database, store, alice, declared=True, doi=doi, title=None)
         before = _side_effects(world, alice)
@@ -852,6 +853,8 @@ def _alice_uploads_the_doi(doi: str, *, bob_filled: bool) -> str:
                 alice, database, _decide(store, enqueue), item, entry
             )
         after = _side_effects(world, alice)
+        # 辨認前後副作用完全一樣（論文、識別碼、甲的文獻庫、稽核事件都沒變；審查複查第 5 點補回）。
+        assert identified[1] == before
         saved = _row(world, item)
         (mine,) = [row for row in _manual_papers(world) if row[0] == saved["paper"]]
 
@@ -884,6 +887,8 @@ def _alice_uploads_the_doi(doi: str, *, bob_filled: bool) -> str:
             # 乙那篇甲還是看不到；兩篇各自的手填書目，DOI 一樣、不撞。
             assert not _sees(database, alice, uuid.UUID(hidden[2]))
             assert [row[6] for row in _manual_papers(world)] == [doi, doi]
+            # 乙的文獻庫維持原樣（審查複查第 5 點補回）。
+            assert _library(world, bob) == bobs_library
         for real, code in ((alice.member_id, "<甲>"), (item, "<項目>"), (mine[0], "<論文>")):
             text = text.replace(str(real), code)
         return text
