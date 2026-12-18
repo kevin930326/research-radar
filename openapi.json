@@ -1059,7 +1059,7 @@
     "/api/v1/uploads": {
       "post": {
         "summary": "Create Upload Batch",
-        "description": "建一批上傳（擁有者是登入的成員自己），回 201。勾了聲明又要分享、份數小於 1 →\n422 `request_invalid`；份數超過上限 → 422 `upload_too_many_files`；沒登入 401；`Origin`\n缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409\n`member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。",
+        "description": "建一批上傳（擁有者是登入的成員自己），回 201。勾了聲明又要分享、份數小於 1 →\n422 `request_invalid`；份數超過上限 → 422 `upload_too_many_files`；沒登入 401；`Origin`\n缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409\n`member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。\n帶 `target_paper_id`（論文頁上傳）：沒勾聲明 422 `request_invalid`；份數不是 1 422\n`upload_too_many_files`；那一篇不存在、看不到、被排除 404（三種一樣）。",
         "operationId": "create_upload_batch",
         "requestBody": {
           "content": {
@@ -1084,6 +1084,16 @@
           },
           "default": {
             "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "帶的目標論文不存在、看不到或被排除（`not_found`）",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1634,6 +1644,146 @@
           },
           "409": {
             "description": "項目已經不是失敗（`upload_item_status_changed`）或 PDF 已經不在（`upload_file_gone`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "api 沒有組上傳（`upload_not_configured`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/upload-items/{item_id}/confirm-replace": {
+      "post": {
+        "summary": "Confirm Upload Replace",
+        "description": "確認取代：等確認取代的項目換掉這一篇原本的 PDF（`matched`；原本那一份剛好也是同一份內容的\n`duplicate`）。超過配額 409 `upload_quota_exceeded`（兩份都不動）；那一篇被排除了 409\n`upload_paper_unavailable`。項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409\n`upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403\n`origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對\n400 `expected_member_invalid`；api 沒有組上傳 503。",
+        "operationId": "confirm_upload_replace",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Item Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadItemDecisionResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "項目不存在或是別人的（`not_found`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "項目已經不在等確認取代（`upload_item_status_changed`）、超過配額（`upload_quota_exceeded`，兩份都不動）或那一篇被排除了（`upload_paper_unavailable`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "api 沒有組上傳（`upload_not_configured`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/upload-items/{item_id}/place-on-paper": {
+      "post": {
+        "summary": "Place Upload On Paper",
+        "description": "「放在這一篇」：論文頁上傳、讀出來像是另一篇的項目照樣放在當初那一篇（論文取自批次，本文不收\n論文 ID）。回 200 與改成的狀態（`matched`；已經有內容不同的 PDF `replace_confirm`；同一份\n`duplicate`）。那一篇被排除或看不到了 409 `upload_paper_unavailable`。項目不存在、是別人的、\nID 不是 UUID 都回同一個 404；狀態不對 409\n`upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403\n`origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對\n400 `expected_member_invalid`；api 沒有組上傳 503。",
+        "operationId": "place_upload_on_paper",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Item Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadItemDecisionResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "項目不存在或是別人的（`not_found`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "項目已經不在內容不符等確認（`upload_item_status_changed`）或那一篇被排除、看不到了（`upload_paper_unavailable`）",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3106,6 +3256,7 @@
               "upload_manual_year_invalid",
               "upload_not_configured",
               "upload_not_pdf",
+              "upload_paper_unavailable",
               "upload_quota_exceeded",
               "upload_too_large",
               "upload_too_many_files"
@@ -3821,6 +3972,18 @@
             "type": "integer",
             "minimum": 1.0,
             "title": "File Count"
+          },
+          "target_paper_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Paper Id"
           }
         },
         "additionalProperties": false,

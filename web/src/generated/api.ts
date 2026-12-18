@@ -1443,6 +1443,11 @@ export type createUploadBatchResponse201 = {
   status: 201
 }
 
+export type createUploadBatchResponse404 = {
+  data: ProblemDetails
+  status: 404
+}
+
 export type createUploadBatchResponse422 = {
   data: ProblemDetails
   status: 422
@@ -1455,13 +1460,13 @@ export type createUploadBatchResponse503 = {
 
 export type createUploadBatchResponseDefault = {
   data: ProblemDetails
-  status: Exclude<HTTPStatusCodes, 201 | 422 | 503>
+  status: Exclude<HTTPStatusCodes, 201 | 404 | 422 | 503>
 }
 
 export type createUploadBatchResponseSuccess = (createUploadBatchResponse201) & {
   headers: Headers;
 };
-export type createUploadBatchResponseError = (createUploadBatchResponse422 | createUploadBatchResponse503 | createUploadBatchResponseDefault) & {
+export type createUploadBatchResponseError = (createUploadBatchResponse404 | createUploadBatchResponse422 | createUploadBatchResponse503 | createUploadBatchResponseDefault) & {
   headers: Headers;
 };
 
@@ -1480,6 +1485,8 @@ export const getCreateUploadBatchUrl = () => {
  * 422 `request_invalid`；份數超過上限 → 422 `upload_too_many_files`；沒登入 401；`Origin`
  * 缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409
  * `member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。
+ * 帶 `target_paper_id`（論文頁上傳）：沒勾聲明 422 `request_invalid`；份數不是 1 422
+ * `upload_too_many_files`；那一篇不存在、看不到、被排除 404（三種一樣）。
  * @summary Create Upload Batch
  */
 export const createUploadBatch = async (uploadBatchBody: UploadBatchBody, options?: RequestInit): Promise<createUploadBatchResponse> => {
@@ -2071,4 +2078,147 @@ export const retryUploadItem = async (itemId: string, options?: RequestInit): Pr
 
   const data: retryUploadItemResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as retryUploadItemResponse
+}
+
+
+
+export type confirmUploadReplaceResponse200 = {
+  data: UploadItemDecisionResponse
+  status: 200
+}
+
+export type confirmUploadReplaceResponse404 = {
+  data: ProblemDetails
+  status: 404
+}
+
+export type confirmUploadReplaceResponse409 = {
+  data: ProblemDetails
+  status: 409
+}
+
+export type confirmUploadReplaceResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type confirmUploadReplaceResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 404 | 409 | 503>
+}
+
+export type confirmUploadReplaceResponseSuccess = (confirmUploadReplaceResponse200) & {
+  headers: Headers;
+};
+export type confirmUploadReplaceResponseError = (confirmUploadReplaceResponse404 | confirmUploadReplaceResponse409 | confirmUploadReplaceResponse503 | confirmUploadReplaceResponseDefault) & {
+  headers: Headers;
+};
+
+export type confirmUploadReplaceResponse = (confirmUploadReplaceResponseSuccess | confirmUploadReplaceResponseError)
+
+export const getConfirmUploadReplaceUrl = (itemId: string,) => {
+
+
+
+
+  return `/api/v1/upload-items/${itemId}/confirm-replace`
+}
+
+/**
+ * 確認取代：等確認取代的項目換掉這一篇原本的 PDF（`matched`；原本那一份剛好也是同一份內容的
+ * `duplicate`）。超過配額 409 `upload_quota_exceeded`（兩份都不動）；那一篇被排除了 409
+ * `upload_paper_unavailable`。項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409
+ * `upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403
+ * `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
+ * 400 `expected_member_invalid`；api 沒有組上傳 503。
+ * @summary Confirm Upload Replace
+ */
+export const confirmUploadReplace = async (itemId: string, options?: RequestInit): Promise<confirmUploadReplaceResponse> => {
+
+  const res = await fetch(getConfirmUploadReplaceUrl(itemId),
+  {
+    ...options,
+    method: 'POST'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: confirmUploadReplaceResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as confirmUploadReplaceResponse
+}
+
+
+
+export type placeUploadOnPaperResponse200 = {
+  data: UploadItemDecisionResponse
+  status: 200
+}
+
+export type placeUploadOnPaperResponse404 = {
+  data: ProblemDetails
+  status: 404
+}
+
+export type placeUploadOnPaperResponse409 = {
+  data: ProblemDetails
+  status: 409
+}
+
+export type placeUploadOnPaperResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type placeUploadOnPaperResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 404 | 409 | 503>
+}
+
+export type placeUploadOnPaperResponseSuccess = (placeUploadOnPaperResponse200) & {
+  headers: Headers;
+};
+export type placeUploadOnPaperResponseError = (placeUploadOnPaperResponse404 | placeUploadOnPaperResponse409 | placeUploadOnPaperResponse503 | placeUploadOnPaperResponseDefault) & {
+  headers: Headers;
+};
+
+export type placeUploadOnPaperResponse = (placeUploadOnPaperResponseSuccess | placeUploadOnPaperResponseError)
+
+export const getPlaceUploadOnPaperUrl = (itemId: string,) => {
+
+
+
+
+  return `/api/v1/upload-items/${itemId}/place-on-paper`
+}
+
+/**
+ * 「放在這一篇」：論文頁上傳、讀出來像是另一篇的項目照樣放在當初那一篇（論文取自批次，本文不收
+ * 論文 ID）。回 200 與改成的狀態（`matched`；已經有內容不同的 PDF `replace_confirm`；同一份
+ * `duplicate`）。那一篇被排除或看不到了 409 `upload_paper_unavailable`。項目不存在、是別人的、
+ * ID 不是 UUID 都回同一個 404；狀態不對 409
+ * `upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403
+ * `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
+ * 400 `expected_member_invalid`；api 沒有組上傳 503。
+ * @summary Place Upload On Paper
+ */
+export const placeUploadOnPaper = async (itemId: string, options?: RequestInit): Promise<placeUploadOnPaperResponse> => {
+
+  const res = await fetch(getPlaceUploadOnPaperUrl(itemId),
+  {
+    ...options,
+    method: 'POST'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: placeUploadOnPaperResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as placeUploadOnPaperResponse
 }

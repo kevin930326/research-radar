@@ -13,4 +13,5 @@ export interface UploadBatchBody {
   share_out_of_scope: boolean;
   /** @minimum 1 */
   file_count: number;
+  target_paper_id?: string | null;
 }

@@ -70,7 +70,7 @@ from radar.domain.rescope import ScopeFacts
 from radar.domain.scope import ScopeSettings, is_in_scope_for_dois
 from radar.domain.snapshot import SnapshotStatus
 from radar.domain.trial_runs import TrialCandidate
-from radar.domain.uploads import ManualEntry, TitleCandidate
+from radar.domain.uploads import ManualEntry, TitleCandidate, UploadTarget
 from radar.domain.viewer import MemberViewer, PublicViewer, SystemViewer, Viewer
 from radar.repo.db import Database
 from radar.repo.models import Base
@@ -855,6 +855,41 @@ def find_title_candidate(
     if row is None:
         return None
     return TitleCandidate(paper_id=uuid.UUID(str(row[0])), score=float(row[1]))
+
+
+def find_upload_target(
+    viewer: MemberViewer, connection: Connection, paper_id: uuid.UUID
+) -> UploadTarget | None:
+    """論文頁上傳的目標（Story 6.5b）：`viewer`（上傳者本人）看得到的 `paper_id` 那一篇的 DOI
+    與有沒有被排除；看不到、不存在都回 None（兩種一樣，不透露別人私下匯入的論文存在）。
+    DOI 是 `external_id` 裡的，手填書目另外加上成員自己填的 `manual_doi`（只有本人看得到它，
+    `create_manual` 只給本人）。
+
+    `viewer` 只收 `MemberViewer`（`visible_papers_to_member_only` 把關）。要鎖住這篇時，
+    呼叫端先在同一個交易裡 `find_paper_excluded_reason(..., lock=True)`。
+
+    Raises:
+        TypeError: `viewer` 不是 `MemberViewer`（不碰資料庫）。
+    """
+    visible = visible_papers_to_member_only(viewer, alias="paper")
+    row = connection.execute(
+        text(
+            "SELECT paper.excluded_reason IS NOT NULL AS excluded, paper.manual_doi,"
+            " COALESCE(array_agg(external_id.value_norm ORDER BY external_id.value_norm)"
+            " FILTER (WHERE external_id.value_norm IS NOT NULL), '{}') AS dois"
+            " FROM paper LEFT JOIN external_id"
+            " ON external_id.paper_id = paper.id AND external_id.scheme = :scheme"
+            f" WHERE paper.id = :id AND {visible}"
+            " GROUP BY paper.id"
+        ),
+        {"scheme": IdentifierScheme.DOI.value, "id": paper_id},
+    ).one_or_none()
+    if row is None:
+        return None
+    dois = set(row[2])
+    if row[1] is not None:
+        dois.add(row[1])
+    return UploadTarget(paper_id=paper_id, dois=frozenset(dois), excluded=bool(row[0]))
 
 
 def find_paper_title_similarity(

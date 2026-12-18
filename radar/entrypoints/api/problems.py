@@ -68,6 +68,9 @@ PROBLEM_STATUS: Final[Mapping[ErrorCode, HTTPStatus]] = MappingProxyType(
         ErrorCode.UPLOAD_MANUAL_YEAR_INVALID: HTTPStatus.UNPROCESSABLE_CONTENT,
         ErrorCode.UPLOAD_NOT_CONFIGURED: HTTPStatus.SERVICE_UNAVAILABLE,
         ErrorCode.UPLOAD_NOT_PDF: HTTPStatus.UNPROCESSABLE_CONTENT,
+        # 確認取代、放在這一篇（Story 6.5b）：那一篇被排除或看不到了，什麼都沒改（409）。
+        # 確認取代超過配額沿用 `upload_quota_exceeded`（409）。
+        ErrorCode.UPLOAD_PAPER_UNAVAILABLE: HTTPStatus.CONFLICT,
         ErrorCode.UPLOAD_QUOTA_EXCEEDED: HTTPStatus.CONFLICT,
         ErrorCode.UPLOAD_TOO_LARGE: HTTPStatus.CONTENT_TOO_LARGE,
         ErrorCode.UPLOAD_TOO_MANY_FILES: HTTPStatus.UNPROCESSABLE_CONTENT,
@@ -116,6 +119,7 @@ ProblemCode = Literal[
     "upload_manual_year_invalid",
     "upload_not_configured",
     "upload_not_pdf",
+    "upload_paper_unavailable",
     "upload_quota_exceeded",
     "upload_too_large",
     "upload_too_many_files",

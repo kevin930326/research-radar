@@ -22,6 +22,9 @@
 - 成員的決定（Story 6.5a）：`confirm_upload_candidate`（是這一篇）、`reject_upload_candidate`
   （不是）、`save_upload_manual_entry`（存手填書目）、`decline_upload_items`（不加入）、
   `retry_upload_item`（重試）。只動成員自己的項目；鎖的順序和對論文一樣。
+- 換 PDF 與論文頁上傳（Story 6.5b）：`confirm_upload_replace`（確認取代）、`place_upload_on_paper`
+  （放在這一篇）；建批次可以帶目標論文（`start_upload_batch` 的 `target_paper_id`），帶了的批次只收
+  一份、`match_upload` 只和那一篇比（`_match_target`）。
 - 日誌只有 ID，不帶原始檔名，也不帶 PDF 的內文。
 """
 
@@ -43,7 +46,7 @@ from radar.domain.errors import ErrorCode
 from radar.domain.exclusion import exclusion_reason
 from radar.domain.fingerprints import StreamingSha256
 from radar.domain.jobs import IDENTIFY_UPLOAD, MATCH_UPLOAD, PROCESS_IMPORTED_PAPER, Enqueue
-from radar.domain.library import AddedVia
+from radar.domain.library import AddedVia, DeletedSource
 from radar.domain.papers import PaperOrigin, ParsedPaper, UpsertOutcome
 from radar.domain.permissions import Action, require
 from radar.domain.scope import ScopeSettings, is_in_scope_for_dois
@@ -65,7 +68,9 @@ from radar.domain.uploads import (
     UploadStatus,
     counted_quota_allows,
     decode_upload_filename,
+    fits_target,
     receive_quota_allows,
+    replace_quota_allows,
     title_similarity_band,
     upload_owner_lock_key,
     usable_match_title,
@@ -74,6 +79,7 @@ from radar.domain.viewer import MemberViewer, SystemViewer, Viewer
 from radar.ports import ObjectStore
 from radar.repo.audit import create_audit_event
 from radar.repo.db import Database, DbConnection
+from radar.repo.deleted_records import create_deleted_record
 from radar.repo.library import create_upload_library_item
 from radar.repo.papers import (
     create_manual,
@@ -82,6 +88,7 @@ from radar.repo.papers import (
     find_paper_processing_facts,
     find_paper_title_similarity,
     find_title_candidate,
+    find_upload_target,
     update_paper_shared_by_upload,
     upsert_by_external_id,
 )
@@ -97,6 +104,8 @@ from radar.repo.uploads import (
     find_upload_batch_for_seen,
     find_upload_item,
     find_upload_item_state,
+    list_deleted_pdf_file_objects,
+    update_pdf_file_deleted,
     update_upload_batch_seen,
     update_upload_item_outcome,
     update_upload_item_reading,
@@ -234,7 +243,13 @@ class UploadBatchNotFoundError(Exception):
 
 
 class InvalidUploadBatchError(ValueError):
-    """建批次的參數不合規則（勾了聲明又要分享追蹤範圍外的書目、份數小於 1）。"""
+    """建批次的參數不合規則（勾了聲明又要分享追蹤範圍外的書目、份數小於 1、沒勾聲明卻帶目標
+    論文）。"""
+
+
+class UploadTargetNotFoundError(Exception):
+    """論文頁上傳帶的目標論文不存在、上傳者看不到，或是被排除的非研究文章（三種一樣，api 回和不存在
+    一樣的 404）。訊息不帶論文 ID。"""
 
 
 @dataclass(frozen=True)
@@ -259,29 +274,56 @@ def start_upload_batch(
     declared: bool,
     share_out_of_scope: bool,
     file_count: int,
+    target_paper_id: uuid.UUID | None = None,
 ) -> UploadBatch:
     """建一批（擁有者是 `actor`）。`file_count` 是這一批要傳的份數（只用來先擋超過上限的）。
 
+    `target_paper_id`（論文頁「換成我自己下載的版本」，Story 6.5b）：只有勾了聲明的批次能帶，而且
+    只收一份（`file_count` 要是 1，收第二份也擋）；那一篇要是上傳者本人（不看管理者）看得到、沒有被
+    排除的，否則和不存在一樣（`UploadTargetNotFoundError`）。之後這一批的項目只和這一篇比
+    （`match_upload`）。
+
     Raises:
         PermissionDeniedError: `actor` 不能上傳。
-        InvalidUploadBatchError: 勾了聲明又要分享（ADR-0013：只有沒勾聲明的批次能分享），或份數
-            小於 1。
-        UploadRejectedError: 份數超過上限（`upload_too_many_files`）。
+        InvalidUploadBatchError: 勾了聲明又要分享（ADR-0013：只有沒勾聲明的批次能分享）、份數
+            小於 1，或沒勾聲明卻帶目標。
+        UploadRejectedError: 份數超過上限（`upload_too_many_files`；帶目標的上限是 1）。
+        UploadTargetNotFoundError: 目標不存在、看不到或被排除。
     """
     require(actor, Action.UPLOAD_PDF, actor.member_id)
-    if file_count < 1 or (declared and share_out_of_scope):
+    if (
+        file_count < 1
+        or (declared and share_out_of_scope)
+        or (target_paper_id is not None and not declared)
+    ):
         raise InvalidUploadBatchError("建批次的參數不合規則")
-    if file_count > config.max_files_per_batch:
+    if file_count > _batch_limit(config, target_paper_id):
         raise UploadRejectedError(ErrorCode.UPLOAD_TOO_MANY_FILES)
     with database.transaction() as connection:
+        if target_paper_id is not None:
+            owner = MemberViewer(member_id=actor.member_id, is_admin=False)
+            target = find_upload_target(owner, connection, target_paper_id)
+            if target is None or target.excluded:
+                raise UploadTargetNotFoundError
         batch = create_upload_batch(
             connection,
             owner_id=actor.member_id,
             declared=declared,
             share_out_of_scope=share_out_of_scope,
+            target_paper_id=target_paper_id,
         )
-    log.info("建了一批上傳", upload_batch_id=str(batch.id), declared=declared)
+    log.info(
+        "建了一批上傳",
+        upload_batch_id=str(batch.id),
+        declared=declared,
+        has_target=target_paper_id is not None,
+    )
     return batch
+
+
+def _batch_limit(config: UploadsConfig, target_paper_id: uuid.UUID | None) -> int:
+    """一批最多幾份：帶目標論文的（論文頁上傳）只收一份（Story 6.5b）。"""
+    return 1 if target_paper_id is not None else config.max_files_per_batch
 
 
 class _CheckedUploadStream:
@@ -383,9 +425,9 @@ def receive_upload(
         raise UploadRejectedError(ErrorCode.UPLOAD_TOO_LARGE)
     with database.transaction() as connection:
         batch = find_upload_batch(actor, connection, batch_id)
-        if batch is not None and (
-            count_upload_batch_items(actor, connection, batch_id) >= config.max_files_per_batch
-        ):
+        if batch is not None and count_upload_batch_items(
+            actor, connection, batch_id
+        ) >= _batch_limit(config, batch.target_paper_id):
             raise UploadRejectedError(ErrorCode.UPLOAD_TOO_MANY_FILES)
     if batch is None:
         raise UploadBatchNotFoundError
@@ -412,7 +454,9 @@ def receive_upload(
             locked_batch = find_upload_batch(actor, connection, batch_id)
             if locked_batch is None:
                 raise UploadBatchNotFoundError
-            if count_upload_batch_items(actor, connection, batch_id) >= config.max_files_per_batch:
+            if count_upload_batch_items(actor, connection, batch_id) >= _batch_limit(
+                config, locked_batch.target_paper_id
+            ):
                 rejection = ErrorCode.UPLOAD_TOO_MANY_FILES
             elif locked_batch.declared and not receive_quota_allows(
                 count_upload_quota(actor, connection, owner_id=actor.member_id),
@@ -856,6 +900,7 @@ class MatchOutcome(StrEnum):
     REPLACE_CONFIRM = "replace_confirm"
     NEEDS_CONFIRM = "needs_confirm"
     NEEDS_MANUAL = "needs_manual"
+    MISMATCH_CONFIRM = "mismatch_confirm"
     OVER_QUOTA = "over_quota"
     LOOKUP_DEFERRED = "lookup_deferred"
     SKIPPED = "skipped"  # 不存在、已經放掉、不在對論文的狀態、還沒讀過，或處理期間被別人改掉
@@ -867,6 +912,7 @@ class _PlanKind(StrEnum):
     CONFIRM = "confirm"  # 標題比對有候選
     MANUAL = "manual"
     DEFER = "defer"
+    TARGET = "target"  # 論文頁上傳：只和批次的目標論文比（Story 6.5b）
 
 
 @dataclass(frozen=True)
@@ -925,6 +971,9 @@ def match_upload(
        已經做完，工作裡被 `should_run` 略過、不付錢。排入失敗只記警告、不丟例外（項目已經對到；
        重跑這個工作會 `SKIPPED`，排不回來），由每週更新的 Batch 規劃補。
 
+    論文頁上傳（批次帶目標論文，Story 6.5b）：第 2 點整個不做（不查外部、不列候選、不新建論文，所以
+    不會變成 `lookup_deferred`、`needs_confirm`）；第 3 點的交易裡只和那一篇比（`_match_target`）。
+
     中間任何一步丟例外：整個交易一起退回，所以重跑的結果一樣（不會多一篇論文、多一筆文獻庫、多一份
     `pdf_file`），例外原樣往上丟。`final_attempt`（工作層傳：這次是不是最後一次重試）為假時項目
     留在 `identifying`（還在處理中，等工作層重試）；為真（預設）時盡力把它移出 `identifying`：從
@@ -964,7 +1013,10 @@ def match_upload(
             log.info("對論文：項目已經被改掉，不做", upload_item_id=str(item_id))
             return MatchOutcome.SKIPPED
     try:
-        plan = _plan_match(database, setup, item)
+        if batch.target_paper_id is not None:
+            plan = _Plan(_PlanKind.TARGET, paper_id=batch.target_paper_id)
+        else:
+            plan = _plan_match(database, setup, item)
         outcome = _apply_match(actor, database, setup, item, batch, plan)
     except Exception:
         if final_attempt:
@@ -1005,9 +1057,10 @@ def _leave_identifying_after_error(
     """最後一次重試也出錯時把項目移出 `identifying`（見 `match_upload` 最後一段）：還沒滿放棄外部的
     時間 → `lookup_deferred`；滿了 → `needs_manual`（`not_found`）或 `over_quota`（交易之後放掉）。
     都只走既有轉換表的邊（`identifying` → `lookup_deferred`／`needs_manual`／`over_quota`）。這一步
-    自己出錯只記警告（項目留在 `identifying`，由 sweep 的那一條補排）。"""
+    自己出錯只記警告（項目留在 `identifying`，由 sweep 的那一條補排）。論文頁上傳的項目（批次帶
+    目標）不問外部、不會進 `lookup_deferred`（Story 6.5b）：照「滿了」那一條收尾。"""
     give_up = timedelta(hours=setup.config.lookup_give_up_hours)
-    gave_up = setup.clock() - item.created_at >= give_up
+    gave_up = batch.target_paper_id is not None or setup.clock() - item.created_at >= give_up
     target: UploadStatus | None = None
     error_type: str | None = None
     try:
@@ -1151,6 +1204,8 @@ def _apply_match(
             case _PlanKind.MANUAL:
                 assert plan.reason is not None
                 target = _to_manual(connection, actor, state, item, plan.reason, setup.config)
+            case _PlanKind.TARGET:
+                target = _match_target(actor, connection, setup, state, item, batch)
             case _PlanKind.KNOWN | _PlanKind.WRITE:
                 target, band = _match_paper(actor, connection, setup, state, item, batch, plan)
                 if plan.kind is _PlanKind.WRITE and target in _WITH_PAPER:
@@ -1257,6 +1312,58 @@ def _settle_found(
         return target, None
     score = find_paper_title_similarity(actor, connection, paper_id, item.title)
     return target, title_similarity_band(score)
+
+
+def _match_target(
+    actor: SystemViewer,
+    connection: DbConnection,
+    setup: MatchSetup,
+    state: UploadItemState,
+    item: UploadItem,
+    batch: UploadBatch,
+) -> UploadStatus:
+    """論文頁上傳（Story 6.5b）：在 `_apply_match` 的交易裡（已經拿了配額鎖、鎖住項目）只和批次的
+    目標論文比，回改成的狀態。
+
+    1. 鎖住那篇（`FOR NO KEY UPDATE`），用上傳者本人的身分再看一次：不在或看不到了 → `needs_manual`
+       （`not_found`）；被排除了 → `needs_manual`（`non_research`）。不放上去（看不到的那種不透露
+       原因）。
+    2. 是不是那一篇（`fits_target`，Kevin 決定 6）：兩邊都有 DOI 比 DOI；否則比標題（門檻同標題
+       候選，太短、太通用不比 → 直接放）。
+    3. 是 → `settle_upload_match`（`matched`／`duplicate`／`replace_confirm`／`over_quota`）。不是 →
+       `mismatch_confirm`：這一刻從還沒算的變成算進配額的，放不進就 `over_quota`（交易之後放掉）。
+    """
+    paper_id = batch.target_paper_id
+    assert paper_id is not None
+    exists, _reason = find_paper_excluded_reason(actor, connection, paper_id, lock=True)
+    target = find_upload_target(_owner_viewer(item), connection, paper_id) if exists else None
+    if target is None or target.excluded:
+        reason = ManualReason.NOT_FOUND if target is None else ManualReason.NON_RESEARCH
+        return _to_manual(connection, actor, state, item, reason, setup.config)
+    usable = usable_match_title(item.title, setup.config, journal_names=setup.journal_names)
+    score: float | None = None
+    if usable is not None and not (item.doi is not None and target.dois):
+        score = find_paper_title_similarity(actor, connection, paper_id, usable)
+    fits = fits_target(
+        item_doi=item.doi,
+        target_dois=target.dois,
+        usable_title=usable,
+        title_score=score,
+        min_similarity=setup.config.title_match_min_similarity,
+    )
+    if fits:
+        return settle_upload_match(
+            actor,
+            connection,
+            state=state,
+            item=item,
+            batch=batch,
+            paper_id=paper_id,
+            config=setup.config,
+        )
+    if not _counted_now(connection, actor, state, item, setup.config):
+        return _change_locked(connection, state, UploadStatus.OVER_QUOTA)
+    return _change_locked(connection, state, UploadStatus.MISMATCH_CONFIRM)
 
 
 class UploadPaperUnusableError(Exception):
@@ -1998,3 +2105,293 @@ def _file_still_there(setup: UploadReceiveSetup, item: UploadItem, *, declared: 
     if declared:
         return True
     return setup.object_store().tmp_exists(upload_tmp_key(item.id, prefix=setup.prefix))
+
+
+# --- 換 PDF 與論文頁上傳（Story 6.5b、ADR-0013「同一篇的第二份 PDF」第 4 點、「2026-12-18 補」）---
+#
+# 共同規則和上面的決定一樣（只動自己的、鎖的順序、狀態不對回固定代碼、交易之後才放掉 PDF）。
+
+CONFIRM_UPLOAD_REPLACE_ACTION: Final = "confirm_upload_replace"
+PLACE_UPLOAD_ON_PAPER_ACTION: Final = "place_upload_on_paper"
+# 確認取代時舊的那一份 `pdf_file` 標成已刪除的那一筆稽核事件（AD-26）。
+REPLACE_PDF_FILE_ACTION: Final = "replace_pdf_file"
+
+
+class UploadQuotaExceededError(Exception):
+    """確認取代時「已經算進配額的 − 舊的 ＋ 新的」超過配額：舊的與新的都不動、項目留在
+    `replace_confirm`（api 回 409 `upload_quota_exceeded`）。"""
+
+
+class UploadPaperUnavailableError(Exception):
+    """要放上去的那一篇已經被排除（或「放在這一篇」時上傳者已經看不到它）：什麼都沒改、項目留在原本的
+    狀態（api 回 409 `upload_paper_unavailable`）。訊息不帶論文 ID。"""
+
+
+@dataclass(frozen=True)
+class _Replaced:
+    """確認取代的交易做完之後要放掉的：被換掉的那一份的物件編號（`duplicate` 時是 None）。"""
+
+    old_object_id: uuid.UUID | None
+
+
+def _release_quietly_after(
+    database: Database, setup: UploadReceiveSetup, *, owner_id: uuid.UUID, object_id: uuid.UUID
+) -> None:
+    """交易完成之後放掉一個物件（被換掉的舊的那一份）：取得物件儲存與刪除的錯誤都只記錯誤類別、
+    不往上丟（紀錄已經改好；下一次按同一個決定或 6.6 的 `pdf/` 補刪會再放）。"""
+    error_type: str | None = None
+    try:
+        release_stored_pdf(
+            database,
+            setup.object_store(),
+            prefix=setup.prefix,
+            owner_id=owner_id,
+            object_id=object_id,
+        )
+    except Exception as exc:
+        error_type = type(exc).__name__
+    if error_type is not None:
+        log.warning(
+            "換 PDF：沒能放掉被換掉的那一份，留給下一次",
+            object_id=str(object_id),
+            error_type=error_type,
+        )
+
+
+def _release_again_after_replace(
+    database: Database, setup: UploadReceiveSetup, locked: _Locked
+) -> None:
+    """（交易完成之後）確認取代已經做完、又被按了一次（另一個分頁、上一次交易完成後當掉）：把這位成員對
+    這一篇已經標成已刪除的那幾份再放一次（`release_stored_pdf` 還有人要就不刪、不在不算錯）。"""
+    paper_id = locked.item.paper_id
+    if paper_id is None:
+        return
+    error_type: str | None = None
+    objects: list[uuid.UUID] = []
+    try:
+        with database.transaction() as connection:
+            objects = list_deleted_pdf_file_objects(
+                _owner_viewer(locked.item),
+                connection,
+                owner_id=locked.item.owner_id,
+                paper_id=paper_id,
+            )
+    except Exception as exc:
+        error_type = type(exc).__name__
+    if error_type is not None:
+        log.warning(
+            "換 PDF：沒能查到被換掉的那一份，留給下一次",
+            upload_item_id=str(locked.item.id),
+            error_type=error_type,
+        )
+        return
+    for object_id in objects:
+        _release_quietly_after(database, setup, owner_id=locked.item.owner_id, object_id=object_id)
+
+
+def _paper_usable(connection: DbConnection, paper_id: uuid.UUID) -> bool:
+    """（呼叫端的交易裡、項目那一列已經鎖住）鎖住那篇論文（`FOR NO KEY UPDATE`）：在、沒有被排除才回
+    真。鎖住之後別人改不了 `excluded_reason`，結果到交易結束都成立。"""
+    exists, excluded = find_paper_excluded_reason(SystemViewer(), connection, paper_id, lock=True)
+    return exists and excluded is None
+
+
+def _replace_quota_allows(
+    connection: DbConnection,
+    actor: MemberViewer,
+    item: UploadItem,
+    old_size: int,
+    config: UploadsConfig,
+) -> bool:
+    """確認取代的配額（`replace_quota_allows`）：在舊的標成已刪除**之前**算，呼叫端已經拿了配額鎖。"""
+    usage = count_upload_quota(actor, connection, owner_id=item.owner_id)
+    return replace_quota_allows(usage, old_size=old_size, new_size=item.size_bytes, config=config)
+
+
+def confirm_upload_replace(
+    actor: MemberViewer, database: Database, setup: UploadReceiveSetup, item_id: uuid.UUID
+) -> UploadDecision:
+    """確認取代（`replace_confirm`，`POST /api/v1/upload-items/{id}/confirm-replace`）：一個交易照
+    ADR-0013「同一篇的第二份 PDF」第 4 點的順序，一步都不換：
+
+    1. 鎖住（上傳者, 論文）：上傳者的配額鎖 → 項目那一列 → 論文（`FOR NO KEY UPDATE`）→ 這位成員對
+       這篇還沒刪的 `pdf_file`（`FOR UPDATE`）。
+    2. 重新判斷：項目要是 `replace_confirm`、勾了聲明、新的那一份保存好了而且還沒放掉，否則
+       `UploadItemStatusChangedError`、什麼都不動；論文不在或被排除了 →
+       `UploadPaperUnavailableError`（轉換表沒有往手動處理的邊，項目留著，成員可以按「不換」）。
+       舊的已經沒了 → 照 `matched`；舊的內容變成和新的一樣 → `duplicate`。
+    3. **先算配額**：已經算進配額的 − 舊的 ＋ 新的，超過配額 → `UploadQuotaExceededError`，
+       兩份都不動、狀態留在 `replace_confirm`。
+    4. 通過之後才把舊的 `pdf_file` 標成已刪除：整列複製到 `deleted_record`（AD-26）、寫一筆
+       稽核事件。
+    5. 建新的 `pdf_file`（物件留在原地）、`matched`、論文不在文獻庫的照 `matched` 一樣加入（都在
+       `settle_upload_match`：舊的已經標成已刪除，它看到的是「沒有 PDF」，再檢查一次配額——和第 3 點
+       同一個數字——才建）。
+    6. 交易完成之後放掉舊的那一份（`release_stored_pdf`：舊的項目已經放掉、`pdf_file` 已經標成
+       已刪除，沒人要了才刪）；`duplicate` 放掉新的這一份。出錯只記錯誤類別、回應照常；再按一次
+       （回 409）時補放。
+
+    Raises:
+        PermissionDeniedError: `actor` 不能上傳。
+        UploadItemNotFoundError、UploadItemStatusChangedError、UploadQuotaExceededError、
+        UploadPaperUnavailableError。
+    """
+    require(actor, Action.UPLOAD_PDF, actor.member_id)
+    wrong: _Locked | None = None
+    refused: Exception | None = None
+    replaced = _Replaced(old_object_id=None)
+    with database.transaction() as connection:
+        locked = _lock_own(connection, actor, item_id)
+        if locked is None:
+            raise UploadItemNotFoundError
+        paper_id = locked.item.paper_id
+        if (
+            not locked.state.declared
+            or not _ready_to_settle(locked, UploadStatus.REPLACE_CONFIRM)
+            or paper_id is None
+        ):
+            wrong = locked
+        elif not _paper_usable(connection, paper_id):
+            refused = UploadPaperUnavailableError()
+        else:
+            existing = find_live_pdf_file(
+                actor, connection, owner_id=locked.item.owner_id, paper_id=paper_id, lock=True
+            )
+            if existing is not None and existing.sha256 == locked.item.sha256:
+                pass  # 內容變成一樣：`settle_upload_match` 判成 `duplicate`，不檢查配額
+            elif not _replace_quota_allows(
+                connection,
+                actor,
+                locked.item,
+                0 if existing is None else existing.size_bytes,
+                setup.config,
+            ):
+                refused = UploadQuotaExceededError()
+            elif existing is not None:
+                create_deleted_record(
+                    connection,
+                    source=DeletedSource.PDF_FILE,
+                    source_id=existing.id,
+                    deleted_by_member_id=actor.member_id,
+                )
+                if not update_pdf_file_deleted(connection, existing.id):
+                    raise UploadItemChangedError
+                create_audit_event(
+                    connection,
+                    member_audit_event(
+                        actor,
+                        action=REPLACE_PDF_FILE_ACTION,
+                        target_type="pdf_file",
+                        target_id=existing.id,
+                        detail={"upload_item_id": str(item_id)},
+                    ),
+                )
+                replaced = _Replaced(old_object_id=existing.object_id)
+            if refused is None:
+                target = settle_upload_match(
+                    actor,
+                    connection,
+                    state=locked.state,
+                    item=locked.item,
+                    batch=locked.batch,
+                    paper_id=paper_id,
+                    config=setup.config,
+                )
+                if target not in (UploadStatus.MATCHED, UploadStatus.DUPLICATE):
+                    # 舊的已經標成已刪除、配額也算過，不會是別的結果；是的話整個交易退回。
+                    raise UploadItemChangedError
+                _decision_audit(
+                    connection,
+                    actor,
+                    CONFIRM_UPLOAD_REPLACE_ACTION,
+                    item_id,
+                    locked.state.status,
+                    target,
+                )
+    if wrong is not None:
+        if (
+            wrong.state.status is UploadStatus.MATCHED
+            and wrong.state.prior_status is UploadStatus.REPLACE_CONFIRM
+        ):
+            _release_again_after_replace(database, setup, wrong)
+        raise _reject_wrong_status(database, setup, wrong)
+    if refused is not None:
+        log.info(
+            "確認取代：不換",
+            upload_item_id=str(item_id),
+            reason=type(refused).__name__,
+        )
+        raise refused
+    if replaced.old_object_id is not None:
+        _release_quietly_after(
+            database, setup, owner_id=locked.item.owner_id, object_id=replaced.old_object_id
+        )
+    if target is UploadStatus.DUPLICATE:
+        _release_after_decision(database, setup, locked.item, declared=True)
+    log.info("確認取代", upload_item_id=str(item_id), outcome=target.value)
+    return _decided(locked.state, target)
+
+
+def place_upload_on_paper(
+    actor: MemberViewer, database: Database, setup: UploadReceiveSetup, item_id: uuid.UUID
+) -> UploadDecision:
+    """「放在這一篇」（`mismatch_confirm`，論文頁上傳讀出來像是另一篇，成員說就放在這一篇）：目標取自
+    批次（`upload_batch.target_paper_id`），**不收請求裡的論文 ID**。
+
+    鎖的順序同上；項目要是 `mismatch_confirm`、勾了聲明、保存好了、批次有目標，否則
+    `UploadItemStatusChangedError`。鎖住那篇之後用上傳者本人的身分再看一次：被排除、看不到了 →
+    `UploadPaperUnavailableError`、什麼都沒改（轉換表沒有往手動處理的邊；成員可以按「換一個
+    PDF」）。通過就照 `settle_upload_match`：這位成員對這篇還沒有 PDF → `matched`
+    （`mismatch_confirm` 本來就算進配額：交接，不檢查、不加用量）；已經有、內容不同 →
+    `replace_confirm`（這一份從這一刻起不算配額，等確認取代）；內容相同 → `duplicate`（交易之後
+    放掉這一份）。
+
+    Raises:
+        PermissionDeniedError: `actor` 不能上傳。
+        UploadItemNotFoundError、UploadItemStatusChangedError、UploadPaperUnavailableError。
+    """
+    require(actor, Action.UPLOAD_PDF, actor.member_id)
+    wrong: _Locked | None = None
+    unavailable = False
+    with database.transaction() as connection:
+        locked = _lock_own(connection, actor, item_id)
+        if locked is None:
+            raise UploadItemNotFoundError
+        paper_id = locked.batch.target_paper_id
+        if (
+            not locked.state.declared
+            or not _ready_to_settle(locked, UploadStatus.MISMATCH_CONFIRM)
+            or paper_id is None
+        ):
+            wrong = locked
+        elif not _paper_usable(connection, paper_id) or (
+            find_upload_target(_owner_viewer(locked.item), connection, paper_id) is None
+        ):
+            unavailable = True
+        else:
+            target = settle_upload_match(
+                actor,
+                connection,
+                state=locked.state,
+                item=locked.item,
+                batch=locked.batch,
+                paper_id=paper_id,
+                config=setup.config,
+            )
+            _decision_audit(
+                connection,
+                actor,
+                PLACE_UPLOAD_ON_PAPER_ACTION,
+                item_id,
+                locked.state.status,
+                target,
+            )
+    if wrong is not None:
+        raise _reject_wrong_status(database, setup, wrong)
+    if unavailable:
+        log.info("放在這一篇：那一篇不能放", upload_item_id=str(item_id))
+        raise UploadPaperUnavailableError
+    if target in (UploadStatus.DUPLICATE, UploadStatus.OVER_QUOTA):
+        _release_after_decision(database, setup, locked.item, declared=True)
+    log.info("放在這一篇", upload_item_id=str(item_id), outcome=target.value)
+    return _decided(locked.state, target)

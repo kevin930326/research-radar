@@ -153,6 +153,8 @@ def test_openapi_lists_the_current_endpoints() -> None:
         Endpoint("POST", "/api/v1/upload-items/{item_id}/manual-entry"),
         Endpoint("POST", "/api/v1/upload-items/decline"),
         Endpoint("POST", "/api/v1/upload-items/{item_id}/retry"),
+        Endpoint("POST", "/api/v1/upload-items/{item_id}/confirm-replace"),
+        Endpoint("POST", "/api/v1/upload-items/{item_id}/place-on-paper"),
     }
 
 

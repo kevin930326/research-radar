@@ -70,6 +70,15 @@ _COPY: Final[Mapping[DeletedSource, TextClause]] = {
         " FROM library_item AS s WHERE s.id = :source_id"
         " RETURNING id"
     ),
+    # 確認取代時被換掉的那一份（Story 6.5b）：`pdf_file` 的列留著、只標成已刪除，這裡是 AD-26 的紀錄
+    # 副本（不是 PDF 本身）。
+    DeletedSource.PDF_FILE: text(
+        "INSERT INTO deleted_record"
+        " (source_table, source_id, content, owner_id, deleted_by_member_id)"
+        " SELECT 'pdf_file', s.id, to_jsonb(s), s.owner_id, :deleted_by_member_id"
+        " FROM pdf_file AS s WHERE s.id = :source_id"
+        " RETURNING id"
+    ),
 }
 _DELETE: Final = text("DELETE FROM deleted_record WHERE id = :id RETURNING id")
 
