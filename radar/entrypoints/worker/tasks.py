@@ -81,6 +81,7 @@ from radar.services.uploads import (
     IdentifySetup,
     LookupDoi,
     MatchSetup,
+    UploadTmpNotDiscardedError,
     identify_and_queue_match,
     match_upload,
 )
@@ -116,6 +117,18 @@ class BackupJobError(Exception):
     def __init__(self, error_type: str) -> None:
         self.error_type = error_type
         super().__init__(f"每晚備份失敗（{error_type}）")
+
+
+class UploadIdentifyJobError(Exception):
+    """辨認上傳的 PDF 工作（`identify_upload`）遇到非預期的例外（`UploadTmpNotDiscardedError`、
+    `ConfigError` 以外）。訊息只有原本的錯誤類別：資料庫例外的 DETAIL 可能帶整列（例如 check 約束的
+    `Failing row contains (…)` 帶上傳者 ID、檔名、DOI、標題），而 Procrastinate 記失敗時把例外和工作
+    參數（上傳項目 ID）印在同一行；不串原例外，理由同 `AdapterSetupError`。照工作層的重試策略
+    重試。"""
+
+    def __init__(self, error_type: str) -> None:
+        self.error_type = error_type
+        super().__init__(f"辨認上傳的 PDF 失敗（{error_type}）")
 
 
 class UploadMatchJobError(Exception):
@@ -448,19 +461,32 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
         if error_type is not None:
             # 在 except 外面丟，不串原例外（見 AdapterSetupError）。
             raise AdapterSetupError(error_type)
-        # 讀完（或 sweep 補排時發現已經讀過）接著排 `match_upload`（Story 6.4）。
-        identify_and_queue_match(
-            SystemViewer(),
-            parts.database,
-            IdentifySetup(
-                config=config,
-                object_store=store,
-                read_head=read_head,
-                prefix=settings.object_store_prefix,
-            ),
-            parts.enqueue,
-            upload_item_id,
-        )
+        # 非預期的例外換成只帶錯誤類別的 `UploadIdentifyJobError` 再丟（工作層照樣重試）：資料庫例外
+        # 的 DETAIL 可能帶整列（`Failing row contains (…)`：上傳者 ID、檔名、DOI、標題），
+        # Procrastinate 又把例外和工作參數（上傳項目 ID）記在同一行。
+        try:
+            # 讀完（或 sweep 補排時發現已經讀過）接著排 `match_upload`（Story 6.4）。
+            identify_and_queue_match(
+                SystemViewer(),
+                parts.database,
+                IdentifySetup(
+                    config=config,
+                    object_store=store,
+                    read_head=read_head,
+                    prefix=settings.object_store_prefix,
+                ),
+                parts.enqueue,
+                upload_item_id,
+            )
+        except UploadTmpNotDiscardedError, ConfigError:
+            # 前者是刻意交給工作層重試的（訊息只有上傳項目 ID，就是工作參數）；後者只列變數名稱與
+            # 檔名。
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if error_type is not None:
+            # 在 except 外面丟，不串原例外（見 AdapterSetupError）。
+            raise UploadIdentifyJobError(error_type)
 
     def match_upload_job(upload_item_id: uuid.UUID) -> None:
         # 對論文（Story 6.4）：讀完的項目由 `identify_upload` 排入、`lookup_deferred` 一小時由 sweep
