@@ -1059,7 +1059,7 @@
     "/api/v1/uploads": {
       "post": {
         "summary": "Create Upload Batch",
-        "description": "建一批上傳（擁有者是登入的成員自己），回 201。勾了聲明又要分享、份數小於 1 →\n422 `request_invalid`；份數超過上限 → 422 `upload_too_many_files`；沒登入 401；`Origin`\n缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409\n`member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。\n帶 `target_paper_id`（論文頁上傳）：沒勾聲明 422 `request_invalid`；份數不是 1 422\n`upload_too_many_files`；那一篇不存在、看不到、被排除 404（三種一樣）。",
+        "description": "建一批上傳（擁有者是登入的成員自己），回 201。勾了聲明又要分享、份數小於 1 →\n422 `request_invalid`；份數超過上限 → 422 `upload_too_many_files`；沒登入 401；`Origin`\n缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409\n`member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。\n帶 `target_paper_id`（論文頁上傳）：沒勾聲明 422 `request_invalid`；份數小於 1 一樣是 422\n`request_invalid`，大於 1 422 `upload_too_many_files`；那一篇不存在、看不到、被排除 404\n（三種一樣）。",
         "operationId": "create_upload_batch",
         "requestBody": {
           "content": {

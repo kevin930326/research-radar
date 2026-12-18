@@ -1485,8 +1485,9 @@ export const getCreateUploadBatchUrl = () => {
  * 422 `request_invalid`；份數超過上限 → 422 `upload_too_many_files`；沒登入 401；`Origin`
  * 缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409
  * `member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。
- * 帶 `target_paper_id`（論文頁上傳）：沒勾聲明 422 `request_invalid`；份數不是 1 422
- * `upload_too_many_files`；那一篇不存在、看不到、被排除 404（三種一樣）。
+ * 帶 `target_paper_id`（論文頁上傳）：沒勾聲明 422 `request_invalid`；份數小於 1 一樣是 422
+ * `request_invalid`，大於 1 422 `upload_too_many_files`；那一篇不存在、看不到、被排除 404
+ * （三種一樣）。
  * @summary Create Upload Batch
  */
 export const createUploadBatch = async (uploadBatchBody: UploadBatchBody, options?: RequestInit): Promise<createUploadBatchResponse> => {

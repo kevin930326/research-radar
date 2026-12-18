@@ -47,8 +47,9 @@
     例外的 DETAIL 可能帶手填的標題或 DOI，api 記失敗時會印出例外與它串著的原例外。
 - 換 PDF 與論文頁上傳（Story 6.5b）：
   - `POST /api/v1/uploads` 的本文可以多帶 `target_paper_id`（論文頁「換成我自己下載的版本」）：只有
-    勾了聲明的批次能帶（沒勾 → 422 `request_invalid`）、只收一份（`file_count` 不是 1、收第二份 →
-    422 `upload_too_many_files`）；那一篇不存在、成員看不到、被排除 → 和不存在一樣的 404。
+    勾了聲明的批次能帶（沒勾 → 422 `request_invalid`）、只收一份（`file_count` 小於 1 照全站的
+    本文驗證回 422 `request_invalid`；大於 1、收第二份 → 422 `upload_too_many_files`）；那一篇
+    不存在、成員看不到、被排除 → 和不存在一樣的 404。
   - `/upload-items/{item_id}/confirm-replace`（`confirm_upload_replace`）：確認取代；超過配額 → 409
     `upload_quota_exceeded`（兩份都不動、狀態留著）；那一篇被排除了 → 409
     `upload_paper_unavailable`。
@@ -697,8 +698,9 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         422 `request_invalid`；份數超過上限 → 422 `upload_too_many_files`；沒登入 401；`Origin`
         缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409
         `member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。
-        帶 `target_paper_id`（論文頁上傳）：沒勾聲明 422 `request_invalid`；份數不是 1 422
-        `upload_too_many_files`；那一篇不存在、看不到、被排除 404（三種一樣）。"""
+        帶 `target_paper_id`（論文頁上傳）：沒勾聲明 422 `request_invalid`；份數小於 1 一樣是 422
+        `request_invalid`，大於 1 422 `upload_too_many_files`；那一篇不存在、看不到、被排除 404
+        （三種一樣）。"""
         if routes.unavailable is not None:
             raise _problem(routes.unavailable)
         target = body.target_paper_id
