@@ -654,7 +654,7 @@ FR-49 的兩個驗收測試各對應第 1、2 道：處理完後儲存空間裡�
 
 1. **開啟**（`GET /api/v1/pdf-files/{pdf_file_id}/content`，`services/uploads.open_pdf_file`）：
    - 先在一個讀的交易裡用只給擁有者的查詢（`repo/uploads.find_pdf_file`）讀那一列；交易結束之後才打開物件（`ObjectStore.open_stream`：一次 `GetObject`，拿到大小與一段一段的內容，還沒讀本文）。物件不見了就在這一步知道（「先確認物件還在」），轉到「找不到」。
-   - 一邊讀一邊送：每段 1 MiB（`GET_CHUNK_BYTES`），送完、瀏覽器中途斷線、讀到一半物件儲存出錯都會關掉連線。讀到一半出錯時回應已經送出 200 與標頭，瀏覽器看到的是沒傳完的檔案（`Content-Length` 對不上）。（第一輪修正）回應自己拿著物件儲存的連線（`OpenedObject.close`）：還沒送第一段就斷線或被取消、組回應時出錯，也都關掉，不等垃圾回收。
+   - 一邊讀一邊送：每段 1 MiB（`GET_CHUNK_BYTES`），送完、瀏覽器中途斷線、讀到一半物件儲存出錯都會關掉連線。讀到一半出錯時回應已經送出 200 與標頭，瀏覽器看到的是沒傳完的檔案（`Content-Length` 對不上）。（第一輪修正）回應自己拿著物件儲存的連線（`OpenedObject.close`）：還沒送第一段就斷線或被取消、組回應時出錯，也都關掉，不等垃圾回收。（第二輪修正）物件儲存回了本文、但大小欄位缺了或不是整數時，物件儲存程式先關掉本文再丟錯（路由還拿不到 `close`）。因為出錯而結束時（斷線、取消、組回應失敗），關連線自己又出錯只記一筆錯誤類別（不帶訊息），往外丟、日誌記的還是原本的錯。
    - 標頭照「開啟 PDF」第 4 點，只寫在 `entrypoints/api/uploads.pdf_content_headers`：`Content-Type: application/pdf`、`Content-Disposition: inline; filename="<備用檔名>"; filename*=UTF-8''<百分比編碼的原始檔名>`、`X-Content-Type-Options: nosniff`、`Cache-Control: private, no-store`、`Content-Length`；不送 `Accept-Ranges`。備用檔名只留英數字與 `.`、`_`、`-`，其他換成 `_`；主檔名沒有英數字時（例如全是中文）換成 `document`、副檔名照留。安全標頭中介層對這個路徑不覆寫路由自己設好的標頭（`web.PDF_CONTENT_PATH`，架構文件 384、391 行），其他回應照舊。
    - **四種找不到一樣**：不是擁有者、已刪除、不存在、紀錄還在但物件不見了（加上 ID 不是 UUID）都回 303、`Location: /pdf-not-found`、`Cache-Control: no-store`、沒有本文。前端在 PR 7 做 `/pdf-not-found` 這一頁（文字照「開啟 PDF」第 6 點）。回應時間：別人的、已刪除、不存在都只查一次資料庫、不碰物件儲存；只有「自己的、物件不見了」多一次物件儲存的請求，而那只會發生在擁有者自己身上，別人量時間看不出任何一份別人的 PDF 存在。
    - **沒登入**（沒有 cookie、session 無效或過期）：303 到 `/login?next=<百分比編碼的 /api/v1/pdf-files/<id>/content>`；`<id>` 用正規化的 UUID 寫法。（第一輪修正）ID 不是 UUID 時只轉到 `/login`、不帶 `next`，送來的字不反射進 `Location`。`next` 是 `/api/` 開頭的路徑，前端現在的 `safeNextPath` 會把它當站內路由用 router 導過去，走不通；PR 7 要讓登入後遇到 `/api/` 開頭的 `next` 改用整頁導覽（`location.assign`）。登入頁是假登入頁時一樣。
@@ -669,7 +669,7 @@ FR-49 的兩個驗收測試各對應第 1、2 道：處理完後儲存空間裡�
 6. **新的錯誤代碼**：`library_item_has_pdf`、`library_item_manual_entry`、`manual_entry_has_pdf`（都是 409；INVENTORY 第三節三處照字母序加）。
 7. **換人與金絲雀測試**：權限測試的框架新增一種判定給回 `application/pdf` 的端點（看路由宣告的回應類別）：別人開 → 303 到 `/pdf-not-found`、沒有本文、沒有 `Content-Disposition`；本人開 → 200、`application/pdf`、內容以 `%PDF-` 開頭。既有三種判定不變。
 8. **50 MB 的記憶體**：在同一個行程裡用 `tracemalloc` 量（`tests/unit/test_pdf_open_memory.py`：真的 app、真的 S3 物件儲存程式、假的物件儲存回應，送一份自己產生的約 50 MB PDF），多用的記憶體高峰約 3.4 MiB，測試的上限是 8 MiB；（第一輪修正）同一個量法另一條經過真的 `services/uploads.open_pdf_file` 與測試資料庫（`tests/integration/test_pdf_open_delete.py`），約 3.4 MiB。`mem_limit`（api 350 MB）沒有在容器裡量，原因寫在決定紀錄。
-9. **刪掉的書目不會被上傳加回來**（第一輪修正，原本列在已知限制）：確認取代（`confirm_upload_replace`）鎖住論文之後，論文是手填書目（`origin = manual`）而上傳者的文獻庫沒有它，就照「那一篇不能用」回 409 `upload_paper_unavailable`、什麼都不改（成員可以按「不換」）。只擋手填書目：其他私人論文移出文獻庫之後確認取代照舊換掉、加回（6.5b）。「是這一篇」、「放在這一篇」、對論文本來就用上傳者本人的身分看論文，刪掉的書目誰都看不到，所以本來就擋下。副作用：6.7 之前就被移出文獻庫的手填書目（那時還移得出），確認取代也一樣被擋下。
+9. **刪掉的書目不會被上傳加回來**（第一輪修正，原本列在已知限制）：確認取代（`confirm_upload_replace`）鎖住論文之後，論文是手填書目（`origin = manual`）而上傳者的文獻庫沒有它，就照「那一篇不能用」回 409 `upload_paper_unavailable`、什麼都不改（成員可以按「不換」）。只擋手填書目：其他私人論文移出文獻庫之後確認取代照舊換掉、加回（6.5b）。「是這一篇」、「放在這一篇」、對論文本來就用上傳者本人的身分看論文，刪掉的書目誰都看不到，所以本來就擋下。副作用：6.7 之前就被移出文獻庫的手填書目（那時還移得出），確認取代也一樣被擋下。（第二輪修正）手填書目沒刪、還在文獻庫時，確認取代照常換掉（有測試守著，不會被寫成擋掉所有手填書目）。
 10. **已知限制**：
    - 刪掉的手填書目還算在「私人論文」的數目裡，`radar backup --shared-only` 會因此拒絕。
    - 開啟時物件儲存連不上回 500（不是「找不到」）。
