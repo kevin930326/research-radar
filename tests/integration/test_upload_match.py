@@ -28,6 +28,7 @@ from typing import Any
 
 import psycopg
 import pytest
+from sqlalchemy.exc import IntegrityError
 from structlog.testing import capture_logs
 
 from radar.adapters.fake import FakeObjectStore
@@ -1016,9 +1017,12 @@ def test_quota_invariant_after_identify_and_match(
     不等式（算進的 ≤ 配額；算進的＋等著的 ≤ 配額＋寬限）。收下就辨認（讀出三個不同的 DOI）、讀完就
     對論文（外部查到三篇不同的新論文），每一份都走「從還沒算變算進」的那一次準確檢查。
 
-    取樣一定落在三份互相競爭的期間（同步點，不靠等幾秒）：三份都讀完內容才一起寫紀錄（barrier，
-    那一刻記下競爭從第幾個取樣開始）；每一份對論文之前，等背景再取兩個樣（第二個一定是在這一份還在
-    「等著的」時候開始的），所以競爭期間至少有一個取樣看得到等著的那一份。"""
+    取樣一定落在三份都「等著的」那段期間（同步點，不靠等幾秒；審查 F7）：三份都讀完內容才一起寫
+    紀錄（barrier）；收下的每一份對論文之前都停在一道門前，直到三份都有了結果（收下的都停在門前、
+    還算「等著的」，沒收下的已經被拒）。門打開時，第一個進來的那一份等背景取兩個樣（第二個一定是門
+    打開之後才開始的），這一個樣本完成之前沒有任何一份開始對論文。寬限只放得下兩份等著的
+    （1,480＋30×3＞1,500＋50），所以其中一份可能被拒：斷言這個樣本看到的等著的份數和實際收下的一致、
+    算進的是原本的 1,480 MiB（兩種寫法選這一種，見決定紀錄）。"""
     counted_item(database, alice, mib=1480)
     store = FakeObjectStore()
     dois = [f"10.1/inv-{n}" for n in range(3)]
@@ -1036,21 +1040,37 @@ def test_quota_invariant_after_identify_and_match(
 
     taken: list[QuotaUsage] = []
     sampled = threading.Condition()
-    race_from: list[int] = []
     waits_failed: list[uuid.UUID] = []
+    gate = threading.Condition()
+    at_gate: list[uuid.UUID] = []
+    window: list[QuotaUsage] = []
+    accepted: list[uuid.UUID] = []
+    rejected: list[ErrorCode] = []
+    errors: list[BaseException] = []
 
-    def two_fresh_samples(item_id: uuid.UUID) -> None:
-        with sampled:
-            seen = len(taken)
-            if not sampled.wait_for(lambda: len(taken) >= seen + 2, timeout=30):
+    def sample_while_all_pending(item_id: uuid.UUID) -> None:
+        with gate:
+            at_gate.append(item_id)
+            gate.notify_all()
+            # 有上限的等待：三份都有結果（停在門前、被拒、或出錯）。
+            if not gate.wait_for(lambda: len(at_gate) + len(rejected) + len(errors) >= 3, 60):
                 waits_failed.append(item_id)
+                return
+            if window:  # 第一個進來的已經取過；後面的在它取完之後才拿得到 gate
+                return
+            with sampled:
+                seen = len(taken)
+                if not sampled.wait_for(lambda: len(taken) >= seen + 2, timeout=30):
+                    waits_failed.append(item_id)
+                    return
+                window.append(taken[seen + 1])
 
     identify = IdentifySetup(config=CONFIG, object_store=store, read_head=read, prefix=PREFIX)
     match_setup = _setup(store, lookup)
 
     def run_match(job: JobSpec, ids: Any) -> bool:
         assert job is MATCH_UPLOAD
-        two_fresh_samples(ids["upload_item_id"])
+        sample_while_all_pending(ids["upload_item_id"])
         _match(database, match_setup, ids["upload_item_id"])
         return True
 
@@ -1084,14 +1104,7 @@ def test_quota_invariant_after_identify_and_match(
     receive_setup = setup_for(store, Enqueued(), CONFIG)
     receive_setup = replace(receive_setup, enqueue=run_identify)
 
-    def race_starts() -> None:
-        with sampled:
-            race_from.append(len(taken))
-
-    barrier = threading.Barrier(3, action=race_starts, timeout=60)
-    accepted: list[uuid.UUID] = []
-    rejected: list[ErrorCode] = []
-    errors: list[BaseException] = []
+    barrier = threading.Barrier(3, timeout=60)
 
     def all_read() -> None:
         barrier.wait()
@@ -1101,9 +1114,13 @@ def test_quota_invariant_after_identify_and_match(
             chunks = Chunks(content, size=MIB, before_end=all_read)
             accepted.append(receive(database, receive_setup, alice, made.id, chunks).id)
         except UploadRejectedError as exc:
-            rejected.append(exc.code)
+            with gate:
+                rejected.append(exc.code)
+                gate.notify_all()
         except BaseException as exc:
-            errors.append(exc)
+            with gate:
+                errors.append(exc)
+                gate.notify_all()
 
     watcher = threading.Thread(target=watch)
     watcher.start()
@@ -1122,10 +1139,9 @@ def test_quota_invariant_after_identify_and_match(
     assert violations == []
     assert len(accepted) + len(rejected) == 3
     assert len(accepted) in (2, 3)
-    # 競爭開始之後的取樣裡，至少有一個看得到還在等著的那一份（每一份對論文之前都等過兩個取樣）。
-    (start,) = race_from
-    during = taken[start:]
-    assert any(usage.pending >= 30 * MIB for usage in during)
+    # 門打開之後、任何一份對論文之前完成的那一個樣本：收下的每一份都還算「等著的」。
+    (during,) = window
+    assert during == QuotaUsage(counted=1480 * MIB, pending=len(accepted) * 30 * MIB)
     shas = app_sql(db, "SELECT sha256 FROM upload_item WHERE batch_id = %s", made.id)
     assert len({sha for (sha,) in shas}) == len(accepted)
     final = _usage(database, alice)
@@ -1738,42 +1754,103 @@ def test_a_new_paper_found_outside_is_not_kept_when_over_the_quota(
     assert _usage(database, alice) == QuotaUsage(counted=2 * MIB, pending=0)
 
 
-def test_an_existing_paper_found_outside_stays_when_over_the_quota(
-    db: TestDatabase, database: Database, alice: MemberViewer, bob: MemberViewer
+NEWER = FETCHED + timedelta(days=3)
+NEWER_TITLE = "Platform Governance And Complementor Behavior In Mobile App Markets"
+
+
+def _newer(paper: ParsedPaper, **changes: object) -> ParsedPaper:
+    """同一個 DOI、比較新的外部書目（`fetched_at` 比較晚：`upsert_by_external_id` 會寫的
+    那一種）。"""
+    return paper.model_copy(update={"fetched_at": NEWER, "title": NEWER_TITLE, **changes})
+
+
+def _bobs_private_paper(
+    database: Database, store: FakeObjectStore, bob: MemberViewer, doi: str
+) -> tuple[uuid.UUID, uuid.UUID, ParsedPaper]:
+    """乙私下匯入的一篇（外部查到、不在追蹤範圍、`lab_visible` 為假）：回（論文、乙的項目、那一次
+    外部回的書目）。"""
+    first = _parsed(doi)
+    bob_item = _item(database, store, bob, declared=False, doi=doi)
+    assert _match(database, _setup(store, FakeLookup({doi: _found(first)})), bob_item) is (
+        MatchOutcome.MATCHED
+    )
+    return _row_paper(database, bob_item), bob_item, first
+
+
+def _row_paper(database: Database, item: uuid.UUID) -> uuid.UUID:
+    with database.transaction() as connection:
+        found = find_upload_item(SystemViewer(), connection, item)
+    assert found is not None
+    assert found.paper_id is not None
+    return found.paper_id
+
+
+@pytest.mark.parametrize("into_scope", [False, True], ids=["same_scope", "into_scope"])
+def test_an_existing_paper_found_outside_is_untouched_when_over_the_quota(
+    db: TestDatabase, database: Database, alice: MemberViewer, bob: MemberViewer, into_scope: bool
 ) -> None:
-    # 既有的論文（乙私下匯入、甲看不到）不是這次新建的：超過配額照樣 `over_quota`，那篇不動——書目
-    # 欄位、全實驗室看得到的旗標、排除原因整列都和之前一樣（外部回的是同一筆資料；`updated_at`
-    # 除外：寫入既有論文照舊是一次更新，和每週更新同一條路），甲還是看不到；甲的配額只有原本的
-    # 2 MiB（這一份已經放掉，不算，也不算兩次）。
+    # 既有的論文（乙私下匯入、甲看不到）：甲這一份超過配額 → `over_quota`，外部這一次回的是**比較
+    # 新、會寫**的書目（`into_scope` 時還會讓它進入追蹤範圍），寫入一起退回保存點——那篇整列
+    # （含 `updated_at`、書目、範圍欄位、`lab_visible`）都和之前一樣，甲還是看不到；甲的配額只有
+    # 原本的 2 MiB（這一份已經放掉，不算，也不算兩次）。
     store = FakeObjectStore()
-    lookup = FakeLookup({"10.1/bobs": _found(_parsed("10.1/bobs"))})
-    bob_item = _item(database, store, bob, declared=False, doi="10.1/bobs")
-    assert _match(database, _setup(store, lookup), bob_item) is MatchOutcome.MATCHED
-    paper_id = _row(db, bob_item)["paper"]
-    before = _paper_row(db, paper_id)
+    paper_id, bob_item, first = _bobs_private_paper(database, store, bob, "10.1/bobs")
+    before = _paper_full_row(db, paper_id)
     assert _paper_lab_visible(db, paper_id) is False
     counted_item(database, alice, mib=2, status=UploadStatus.FAILED)
+    # 超額只發生在勾了聲明的批次；「也加入實驗室文獻庫」只准沒勾聲明的批次（0028 的 CHECK），
+    # 所以「勾了分享又超額」寫不進去。
+    with pytest.raises(IntegrityError) as refused:
+        _item(database, store, alice, declared=True, doi="10.1/bobs", share=True, size=1)
+    assert isinstance(refused.value.orig, psycopg.errors.CheckViolation)
+    assert refused.value.orig.diag.constraint_name == (
+        "ck_upload_batch_ck_upload_batch_share_requires_undeclared"
+    )
     item = _item(database, store, alice, declared=True, doi="10.1/bobs", size=1)
+    newer = _newer(first, journal_issn_l=TRACKED_ISSN) if into_scope else _newer(first)
+    lookup = FakeLookup({"10.1/bobs": _found(newer)})
 
     assert _match(database, _setup(store, lookup, config=SMALL), item) is MatchOutcome.OVER_QUOTA
 
+    assert lookup.sent == ["10.1/bobs"]
     assert app_sql(db, "SELECT id FROM paper") == [(paper_id,)]
-    assert _paper_row(db, paper_id) == before
+    assert _paper_full_row(db, paper_id) == before
     assert _paper_lab_visible(db, paper_id) is False
     assert not _sees(database, alice, paper_id)
+    assert _row(db, item)["paper"] is None
+    assert _library(db, alice) == []
     assert _library(db, bob) == [(paper_id, "shared_list", bob_item)]
     assert _usage(database, alice) == QuotaUsage(counted=2 * MIB, pending=0)
 
 
-def _paper_row(db: TestDatabase, paper_id: uuid.UUID) -> dict[str, Any]:
-    # 論文那一列除了 `updated_at` 的每一欄。
+@pytest.mark.parametrize("into_scope", [False, True], ids=["same_scope", "into_scope"])
+def test_an_existing_paper_found_outside_is_updated_as_usual_when_it_fits(
+    db: TestDatabase, database: Database, alice: MemberViewer, bob: MemberViewer, into_scope: bool
+) -> None:
+    # 對照：同樣比較新的書目、放得進配額 → 照 `upsert_by_external_id` 的規則更新（和每週更新同一條
+    # 路）：書目換成新的；新的資料讓它進入追蹤範圍時全實驗室看得到。證明上一條的書目真的會寫。
+    store = FakeObjectStore()
+    paper_id, _bob_item, first = _bobs_private_paper(database, store, bob, "10.1/bobs")
+    counted_item(database, alice, mib=1, status=UploadStatus.FAILED)
+    item = _item(database, store, alice, declared=True, doi="10.1/bobs", size=MIB // 2)
+    newer = _newer(first, journal_issn_l=TRACKED_ISSN) if into_scope else _newer(first)
+    lookup = FakeLookup({"10.1/bobs": _found(newer)})
+
+    assert _match(database, _setup(store, lookup, config=SMALL), item) is MatchOutcome.MATCHED
+
+    assert app_sql(db, "SELECT title FROM paper WHERE id = %s", paper_id) == [(NEWER_TITLE,)]
+    assert _paper_lab_visible(db, paper_id) is into_scope
+    assert _pdf_files(db, alice) == [(paper_id, item)]
+    assert _usage(database, alice) == QuotaUsage(counted=MIB + MIB // 2, pending=0)
+
+
+def _paper_full_row(db: TestDatabase, paper_id: uuid.UUID) -> dict[str, Any]:
+    # 論文那一列的每一欄（含 `updated_at`）。
     with db.connect(APP_ROLE) as connection:
         cursor = connection.execute("SELECT * FROM paper WHERE id = %s", (paper_id,))
         names = [column.name for column in cursor.description or []]
         (row,) = cursor.fetchall()
-    values = dict(zip(names, row, strict=True))
-    del values["updated_at"]
-    return values
+    return dict(zip(names, row, strict=True))
 
 
 def _paper_lab_visible(db: TestDatabase, paper_id: uuid.UUID) -> bool:
@@ -1784,7 +1861,7 @@ def _paper_lab_visible(db: TestDatabase, paper_id: uuid.UUID) -> bool:
 def test_a_new_paper_found_outside_that_fits_is_counted_once(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    # 新建、放得進配額：保存點裡查一次額度、結算時再查一次（都不寫），這一份只算一次——交給
+    # 新建、放得進配額：保存點裡結算時查一次額度（不寫），這一份只算一次——交給
     # `pdf_file` 之後只算它（`count_upload_quota` 是唯一的定義），項目不再算、也不算「等著的」。
     counted_item(database, alice, mib=1, status=UploadStatus.FAILED)
     store = FakeObjectStore()

@@ -41,7 +41,7 @@ from radar.domain.exclusion import exclusion_reason
 from radar.domain.fingerprints import StreamingSha256
 from radar.domain.jobs import IDENTIFY_UPLOAD, MATCH_UPLOAD, Enqueue
 from radar.domain.library import AddedVia
-from radar.domain.papers import PaperOrigin, ParsedPaper, UpsertOutcome, UpsertResult
+from radar.domain.papers import PaperOrigin, ParsedPaper, UpsertOutcome
 from radar.domain.permissions import Action, require
 from radar.domain.scope import ScopeSettings, is_in_scope_for_dois
 from radar.domain.storage_keys import ObjectNotFoundError, stored_pdf_key, upload_tmp_key
@@ -1029,7 +1029,10 @@ def _leave_identifying_after_error(
 def _release_quietly(database: Database, setup: MatchSetup, item: UploadItem) -> None:
     # 出錯的收尾裡放掉保存的那一份：再出錯只記警告（原本的例外照樣往上丟）。這裡是最後一次重試，
     # 工作層不會再跑；只有之後又被排一次（例如手動排入）才由 `_release_again_if_settled` 補放，否則
-    # 物件留到 6.6 的 `pdf/` 補刪（ADR-0013「保存的 PDF」第 6 點；已知限制）。
+    # 物件留到 6.6 的 `pdf/` 補刪（ADR-0013「保存的 PDF」第 6 點；已知限制）。同一個結果的另外兩種：
+    # 交易完成之後、放掉之前行程不在了；最後一次重試時，一般那條路的交易完成（`over_quota`／
+    # `duplicate`）之後放掉出錯——例外往上丟，`_leave_identifying_after_error` 看到已經不是
+    # `identifying` 就什麼都不做，工作也不會再跑。
     try:
         release_stored_pdf(
             database,
@@ -1153,22 +1156,23 @@ def _match_paper(
 ) -> tuple[UploadStatus, str | None]:
     """DOI 對到（`KNOWN`）或外部查到要寫入（`WRITE`）的那一篇：在 `_apply_match` 的交易裡寫結果，回
     （改成的狀態、標題相似度的區間或 None）。"""
-    paper_id = plan.paper_id
     if plan.kind is _PlanKind.WRITE:
         assert plan.paper is not None
-        written = _write_found_paper(connection, actor, setup, state, item, plan.paper)
-        if written is None:
-            # 這次新建的論文放不進配額：保存點已經退回、論文表沒有多一篇。
-            return _change_locked(connection, state, UploadStatus.OVER_QUOTA), None
-        if written.outcome in (UpsertOutcome.IDENTIFIERS_SPLIT, UpsertOutcome.SAME_SCHEME_MISMATCH):
-            log.warning(
-                "對論文：識別碼對不上既有的論文，改成手動處理",
-                upload_item_id=str(item.id),
-                reason=ManualReason.IDENTIFIER_CONFLICT.value,
-            )
-            paper_id = None
-        else:
-            paper_id = written.paper_id
+        return _write_and_settle(actor, connection, setup, state, item, batch, plan)
+    return _settle_found(actor, connection, setup, state, item, batch, plan, plan.paper_id)
+
+
+def _settle_found(
+    actor: SystemViewer,
+    connection: DbConnection,
+    setup: MatchSetup,
+    state: UploadItemState,
+    item: UploadItem,
+    batch: UploadBatch,
+    plan: _Plan,
+    paper_id: uuid.UUID | None,
+) -> tuple[UploadStatus, str | None]:
+    """對到 `paper_id` 那一篇之後的結算（None＝識別碼衝突，改手動處理）。"""
     if paper_id is None:
         reason = ManualReason.IDENTIFIER_CONFLICT
         return _to_manual(connection, actor, state, item, reason, setup.config), None
@@ -1196,42 +1200,60 @@ class UploadPaperUnusableError(Exception):
     道）。訊息不帶論文 ID。"""
 
 
-class _NewPaperOverQuotaError(Exception):
-    """這次新建的論文放不進配額：丟它讓保存點退回（`_write_found_paper` 自己接住）。"""
+class _OverQuotaWriteError(Exception):
+    """外部查到的那一篇寫進去之後，結果是 `over_quota`：丟它讓保存點退回（`_write_and_settle` 自己
+    接住）。"""
 
 
-def _write_found_paper(
-    connection: DbConnection,
+def _write_and_settle(
     actor: SystemViewer,
+    connection: DbConnection,
     setup: MatchSetup,
     state: UploadItemState,
     item: UploadItem,
-    paper: ParsedPaper,
-) -> UpsertResult | None:
-    """外部查到的那一篇寫進去（`upsert_by_external_id`，`origin=import`），包在保存點裡：結果是
-    **新建**的、而這一份勾了聲明又放不進配額（`_counted_now`，和 `settle_upload_match` 接著要做的是
-    同一個檢查；新建的論文不可能已經有這位成員的 `pdf_file`，所以一定走到那一步）時，退回保存點、
-    回 None——不留一篇沒有人的文獻庫指著的私人論文（`radar backup --shared-only` 會因它被拒絕）。
-    更新既有論文、`duplicate`／`replace_confirm` 照舊（不在這裡判斷）。"""
+    batch: UploadBatch,
+    plan: _Plan,
+) -> tuple[UploadStatus, str | None]:
+    """外部查到的那一篇寫進去（`upsert_by_external_id`，`origin=import`）再結算，**整段包在保存點
+    裡**：結果是 `over_quota`（勾了聲明、放不進配額；`settle_upload_match` 或 `_to_manual` 判的，
+    和不寫入時同一個檢查）時退回保存點，再把項目改成 `over_quota`——**新建的、更新既有的都不留**
+    （Opus 確認低 3 (a)）：論文表一列、一個欄位都不變（含 `lab_visible`、追蹤範圍、書目、
+    `updated_at`），不留一篇沒有人的文獻庫指著的私人論文（`radar backup --shared-only` 會因它
+    被拒絕），超額的上傳者也不會因為外部的新資料讓別人私下匯入的那一篇變成全實驗室看得到而看出
+    「之前有人匯入過」。沒超額時照 `upsert_by_external_id` 的規則寫（和每週更新同一條路）。
+
+    保存點退回時，裡面拿的論文列鎖一起放掉；項目那一列的鎖是保存點之前拿的，還在。"""
+    assert plan.paper is not None
     try:
         with Database.savepoint(connection):
             written = upsert_by_external_id(
                 connection,
-                paper,
+                plan.paper,
                 origin=PaperOrigin.IMPORT,
                 excluded_reason=None,
                 scope=setup.scope,
                 # repo 那兩行警告帶 DOI 與論文 ID（看得出有人私下匯入過）：這條路不記，改由
-                # `_apply_match` 記一行只有上傳項目 ID 與原因代碼的。
+                # 下面記一行只有上傳項目 ID 與原因代碼的。
                 log_identifiers=False,
             )
-            if written.outcome is UpsertOutcome.CREATED and not _counted_now(
-                connection, actor, state, item, setup.config
+            paper_id: uuid.UUID | None = written.paper_id
+            if written.outcome in (
+                UpsertOutcome.IDENTIFIERS_SPLIT,
+                UpsertOutcome.SAME_SCHEME_MISMATCH,
             ):
-                raise _NewPaperOverQuotaError
-    except _NewPaperOverQuotaError:
-        return None
-    return written
+                log.warning(
+                    "對論文：識別碼對不上既有的論文，改成手動處理",
+                    upload_item_id=str(item.id),
+                    reason=ManualReason.IDENTIFIER_CONFLICT.value,
+                )
+                paper_id = None
+            result = _settle_found(actor, connection, setup, state, item, batch, plan, paper_id)
+            if result[0] is UploadStatus.OVER_QUOTA:
+                raise _OverQuotaWriteError
+    except _OverQuotaWriteError:
+        # 保存點退回之後項目回到鎖住時的樣子（`state`），從那裡改成 `over_quota`。
+        return _change_locked(connection, state, UploadStatus.OVER_QUOTA), None
+    return result
 
 
 def _change_locked(
