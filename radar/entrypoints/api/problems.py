@@ -56,6 +56,16 @@ PROBLEM_STATUS: Final[Mapping[ErrorCode, HTTPStatus]] = MappingProxyType(
         # 上傳 PDF（Story 6.2、ADR-0078）：不接受的檔案不建紀錄、回固定的代碼。沒有組上傳路由
         # （`openapi.json`、沒組上傳的測試）和問答一樣是 503。
         ErrorCode.UPLOAD_BATCH_PROCESSING: HTTPStatus.CONFLICT,
+        # 確認、手填、不加入、重試（Story 6.5a）：狀態或候選變了、檔案不在是 409（畫面重新讀）；
+        # 手填書目一欄一個 422 代碼。
+        ErrorCode.UPLOAD_CANDIDATE_CHANGED: HTTPStatus.CONFLICT,
+        ErrorCode.UPLOAD_FILE_GONE: HTTPStatus.CONFLICT,
+        ErrorCode.UPLOAD_ITEM_STATUS_CHANGED: HTTPStatus.CONFLICT,
+        ErrorCode.UPLOAD_MANUAL_AUTHORS_INVALID: HTTPStatus.UNPROCESSABLE_CONTENT,
+        ErrorCode.UPLOAD_MANUAL_DOI_INVALID: HTTPStatus.UNPROCESSABLE_CONTENT,
+        ErrorCode.UPLOAD_MANUAL_TITLE_INVALID: HTTPStatus.UNPROCESSABLE_CONTENT,
+        ErrorCode.UPLOAD_MANUAL_VENUE_INVALID: HTTPStatus.UNPROCESSABLE_CONTENT,
+        ErrorCode.UPLOAD_MANUAL_YEAR_INVALID: HTTPStatus.UNPROCESSABLE_CONTENT,
         ErrorCode.UPLOAD_NOT_CONFIGURED: HTTPStatus.SERVICE_UNAVAILABLE,
         ErrorCode.UPLOAD_NOT_PDF: HTTPStatus.UNPROCESSABLE_CONTENT,
         ErrorCode.UPLOAD_QUOTA_EXCEEDED: HTTPStatus.CONFLICT,
@@ -96,6 +106,14 @@ ProblemCode = Literal[
     "search_quota_exhausted",
     "summary_changed",
     "upload_batch_processing",
+    "upload_candidate_changed",
+    "upload_file_gone",
+    "upload_item_status_changed",
+    "upload_manual_authors_invalid",
+    "upload_manual_doi_invalid",
+    "upload_manual_title_invalid",
+    "upload_manual_venue_invalid",
+    "upload_manual_year_invalid",
     "upload_not_configured",
     "upload_not_pdf",
     "upload_quota_exceeded",

@@ -27,21 +27,42 @@
   共用的那 40 條裡。瀏覽器中途斷線（`ClientDisconnect`）、等下一塊超過 `receive_idle_seconds`
   沒收到，或從第一次讀本文起超過 `receive_total_seconds` 還沒收完（一直慢慢送、每塊都沒超過閒置
   時限的也擋得住），在讀的那一刻丟出，寫入作廢、暫存檔刪掉、不建列，回 400 `request_rejected`。
-- 上傳路由沒組（`openapi.json`、沒組上傳的測試，或 api 沒有物件儲存的設定）：三個端點照樣在，
+- 成員的決定（Story 6.5a、ADR-0013「2026-12-18 補」）：都是 `POST`、登入／`Origin`／預期成員的檢查
+  和上面一樣、回 200 與 `{id, status, prior_status}`（「不加入」回 `{items: [...]}`）。項目不存
+  在、是別人的、ID 不是 UUID → 同一個 404；狀態不對（另一個分頁已經做了）→ 409
+  `upload_item_status_changed`、什麼都不改。
+  - `/upload-items/{item_id}/confirm-candidate`（`confirm_upload_candidate`）：「是這一篇」，本文
+    `paper_id`；不是用上傳者身分重算出來的那一篇 → 409 `upload_candidate_changed`。
+  - `/upload-items/{item_id}/reject-candidate`（`reject_upload_candidate`）：「不是」。
+  - `/upload-items/{item_id}/manual-entry`（`save_upload_manual_entry`）：存手填書目；欄位不收 →
+    422 `upload_manual_<欄位>_invalid`（`title`、`authors`、`year`、`venue`、`doi`；缺標題、型別
+    不對也是），本文不回顯送來的值；超過本文的大小上限、多餘欄位是 422 `request_invalid`。
+  - `/upload-items/decline`（`decline_upload_items`）：「不加入」，本文 `item_ids`（最多
+    `MAX_DECLINE_ITEMS` 個）；別人的、不存在的、狀態不對的安靜略過，回傳只列這一次改掉的。關掉頁面
+    時前端用 `fetch(..., {keepalive: true})` 送（瀏覽器自己帶 `Origin`、可以帶預期成員的標頭），所以
+    檢查不用放寬。
+  - `/upload-items/{item_id}/retry`（`retry_upload_item`）：「重試」；PDF 已經不在 → 409
+    `upload_file_gone`、狀態不改。
+  - 非預期的例外換成只帶錯誤類別的 `UploadDecisionError`（在 `except` 之外丟、不串原例外）：資料庫
+    例外的 DETAIL 可能帶手填的標題或 DOI，api 記失敗時會印出例外與它串著的原例外。
+- 上傳路由沒組（`openapi.json`、沒組上傳的測試，或 api 沒有物件儲存的設定）：全部端點照樣在，
   一律回 503 `upload_not_configured`（端點清單不因為有沒有物件儲存而不同）。
 - 這裡只做形狀轉換與錯誤代碼的對應，權限與檢查在 `services/uploads`。一定要在 `mount_web` 之前裝。
 """
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Annotated, Any, Final
 
 import anyio
 import anyio.from_thread
 import anyio.to_thread
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 from starlette.requests import ClientDisconnect
 
 from radar.domain.auth import AuthenticatedMember
@@ -49,11 +70,16 @@ from radar.domain.contracts import UtcDateTime
 from radar.domain.errors import ErrorCode
 from radar.domain.uploads import (
     MAX_FILENAME_HEADER_LENGTH,
+    MAX_MANUAL_AUTHOR_LENGTH,
+    InvalidManualEntryError,
     InvalidUploadFilenameError,
+    ManualEntry,
+    ManualField,
     UploadBatch,
     UploadItem,
     UploadsConfig,
     UploadStatus,
+    parse_manual_entry,
 )
 from radar.domain.viewer import MemberViewer
 from radar.entrypoints.api.auth import (
@@ -68,9 +94,15 @@ from radar.entrypoints.api.web import web_mounted
 from radar.entrypoints.bootstrap import Database
 from radar.services import uploads as upload_service
 from radar.services.uploads import (
+    MAX_DECLINE_ITEMS,
     InvalidUploadBatchError,
     UploadBatchNotFoundError,
     UploadBatchStillProcessingError,
+    UploadCandidateChangedError,
+    UploadDecision,
+    UploadFileGoneError,
+    UploadItemNotFoundError,
+    UploadItemStatusChangedError,
     UploadReceiveSetup,
     UploadRejectedError,
 )
@@ -88,6 +120,11 @@ type ReceiveItem = Callable[
 ]
 # 記看過了：（成員, 批次 ID）→ 記好的這一批。
 type MarkSeen = Callable[[MemberViewer, uuid.UUID], UploadBatch]
+# 成員的決定（Story 6.5a）：（成員, 項目 ID[, 內容]）→ 決定之後的狀態。
+type ConfirmCandidate = Callable[[MemberViewer, uuid.UUID, uuid.UUID], UploadDecision]
+type DecideItem = Callable[[MemberViewer, uuid.UUID], UploadDecision]
+type SaveManualEntry = Callable[[MemberViewer, uuid.UUID, ManualEntry], UploadDecision]
+type DeclineItems = Callable[[MemberViewer, list[uuid.UUID]], list[UploadDecision]]
 
 
 @dataclass(frozen=True)
@@ -106,10 +143,21 @@ class UploadRoutes:
     # 有預設值：既有的呼叫端（上傳做不到時的路由、單元測試的假路由）不用改；預設的那個一呼叫就丟錯，
     # 只有「組了上傳卻沒給這個」的寫錯才會走到（`unavailable` 有值時端點先回 503、不呼叫它）。
     mark_seen: MarkSeen = field(default=lambda *_args: _never_called())
+    confirm_candidate: ConfirmCandidate = field(default=lambda *_args: _never_called())
+    reject_candidate: DecideItem = field(default=lambda *_args: _never_called())
+    save_manual_entry: SaveManualEntry = field(default=lambda *_args: _never_called())
+    decline: DeclineItems = field(default=lambda *_args: _never_called())
+    retry: DecideItem = field(default=lambda *_args: _never_called())
+    # 手填書目的年份上限用「今年」（測試換成固定的時鐘）。
+    current_year: Callable[[], int] = field(default=lambda: _this_year())
 
 
 def _never_called(*_args: object) -> Any:
     raise RuntimeError("上傳沒有組進路由")
+
+
+def _this_year() -> int:
+    return datetime.now(UTC).year
 
 
 def upload_routes_unavailable() -> UploadRoutes:
@@ -181,6 +229,27 @@ def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) ->
     def mark_seen(viewer: MemberViewer, batch_id: uuid.UUID) -> UploadBatch:
         return upload_service.mark_upload_batch_seen(viewer, database, batch_id)
 
+    def confirm_candidate(
+        viewer: MemberViewer, item_id: uuid.UUID, paper_id: uuid.UUID
+    ) -> UploadDecision:
+        return upload_service.confirm_upload_candidate(
+            viewer, database, ready, item_id, paper_id=paper_id
+        )
+
+    def reject_candidate(viewer: MemberViewer, item_id: uuid.UUID) -> UploadDecision:
+        return upload_service.reject_upload_candidate(viewer, database, ready, item_id)
+
+    def save_manual_entry(
+        viewer: MemberViewer, item_id: uuid.UUID, entry: ManualEntry
+    ) -> UploadDecision:
+        return upload_service.save_upload_manual_entry(viewer, database, ready, item_id, entry)
+
+    def decline(viewer: MemberViewer, item_ids: list[uuid.UUID]) -> list[UploadDecision]:
+        return upload_service.decline_upload_items(viewer, database, ready, item_ids)
+
+    def retry(viewer: MemberViewer, item_id: uuid.UUID) -> UploadDecision:
+        return upload_service.retry_upload_item(viewer, database, ready, item_id)
+
     return UploadRoutes(
         unavailable=None,
         start_batch=start_batch,
@@ -189,6 +258,11 @@ def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) ->
         idle_seconds=limits.idle_seconds,
         total_seconds=limits.total_seconds,
         mark_seen=mark_seen,
+        confirm_candidate=confirm_candidate,
+        reject_candidate=reject_candidate,
+        save_manual_entry=save_manual_entry,
+        decline=decline,
+        retry=retry,
     )
 
 
@@ -232,6 +306,160 @@ class UploadBatchSeenResponse(BaseModel):
 
     id: uuid.UUID
     results_seen_at: UtcDateTime
+
+
+class UploadConfirmBody(BaseModel):
+    """「是這一篇」送來的內容：畫面上顯示的那一篇候選的論文 ID。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    paper_id: uuid.UUID
+
+
+class UploadManualEntryBody(BaseModel):
+    """存手填書目送來的內容：標題（必填）、作者（字串的清單）、年份、出處、DOI（選填）。
+
+    這裡只擋形狀（字串、整數、多餘欄位）與過大的請求；必填、長度、字元、年份範圍、DOI 格式由
+    `domain/uploads.parse_manual_entry` 驗，不收的回那一欄的代碼。這裡擋下、定位得到某一欄的（缺
+    標題、型別不對）也回那一欄的代碼（`_ManualEntryRoute`）；超過下面這幾個上限的是過大的請求，回
+    `request_invalid`。
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    title: StrictStr = Field(max_length=5000)
+    # 每位作者也有上限（審查 Q14）：不讓一格極長的字串先被正規化、逐字掃過才擋下。
+    authors: list[Annotated[StrictStr, Field(max_length=MAX_MANUAL_AUTHOR_LENGTH * 10)]] = Field(
+        default_factory=list, max_length=1000
+    )
+    year: StrictInt | None = None
+    venue: StrictStr | None = Field(default=None, max_length=3000)
+    doi: StrictStr | None = Field(default=None, max_length=3000)
+
+
+class UploadDeclineBody(BaseModel):
+    """「不加入」送來的內容：要不加入的項目 ID（最多 `MAX_DECLINE_ITEMS` 個）。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    item_ids: list[uuid.UUID] = Field(min_length=1, max_length=MAX_DECLINE_ITEMS)
+
+
+class UploadItemDecisionResponse(BaseModel):
+    """一個決定之後的項目：ID、現在的狀態、改之前的狀態。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: uuid.UUID
+    status: UploadStatus
+    prior_status: UploadStatus | None
+
+
+class UploadDeclineResponse(BaseModel):
+    """「不加入」這一次改掉的項目（別人的、不存在的、狀態不對的不列）。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    items: list[UploadItemDecisionResponse]
+
+
+class UploadDecisionError(Exception):
+    """成員的決定遇到非預期的例外。訊息只有原本的錯誤類別、不串原例外（資料庫例外的 DETAIL 可能帶
+    手填的標題、DOI 或論文 ID；理由同 worker 的 `UploadMatchJobError`）。api 回 500
+    `internal_error`。"""
+
+    def __init__(self, error_type: str) -> None:
+        self.error_type = error_type
+        super().__init__(f"上傳項目的決定失敗（{error_type}）")
+
+
+_MANUAL_FIELD_CODES: Final = {
+    ManualField.TITLE: ErrorCode.UPLOAD_MANUAL_TITLE_INVALID,
+    ManualField.AUTHORS: ErrorCode.UPLOAD_MANUAL_AUTHORS_INVALID,
+    ManualField.YEAR: ErrorCode.UPLOAD_MANUAL_YEAR_INVALID,
+    ManualField.VENUE: ErrorCode.UPLOAD_MANUAL_VENUE_INVALID,
+    ManualField.DOI: ErrorCode.UPLOAD_MANUAL_DOI_INVALID,
+}
+
+
+# pydantic 擋下的錯誤裡，`loc` 第二格是這幾個名字的，對到那一欄的代碼；「太長、太多」是過大的請求，
+# 不對到欄位（照舊 `request_invalid`）。
+_MANUAL_BODY_FIELDS: Final = {field.value: field for field in ManualField}
+_SIZE_ERROR_TYPES: Final = frozenset({"string_too_long", "too_long"})
+
+
+def manual_body_error_code(errors: Sequence[Mapping[str, Any]]) -> ErrorCode | None:
+    """存手填書目的本文被 pydantic 擋下時回哪一欄的代碼（審查 Q5）：每一個錯誤都定位得到書目的某一欄
+    （`("body", "<欄位>", ...)`）、而且不是過大，才回欄位的代碼（好幾欄時照 `ManualField` 的順序回
+    第一欄，和 `parse_manual_entry` 一樣）；有任何一個是過大、多餘欄位、本文不是物件或 JSON 壞掉，回
+    None（交給全站的處理器回 `request_invalid`）。只看錯誤的種類與位置，不看輸入值。"""
+    fields: set[ManualField] = set()
+    for error in errors:
+        loc = tuple(error.get("loc", ()))
+        name = loc[1] if len(loc) >= 2 and loc[0] == "body" else None
+        if error.get("type") in _SIZE_ERROR_TYPES or name not in _MANUAL_BODY_FIELDS:
+            return None
+        fields.add(_MANUAL_BODY_FIELDS[name])
+    if not fields:
+        return None
+    first = min(fields, key=list(ManualField).index)
+    return _MANUAL_FIELD_CODES[first]
+
+
+class _ManualEntryRoute(APIRoute):
+    """存手填書目的路由：本文在 pydantic 那一層就被擋下、而且定位得到某一欄的（缺標題、標題不是
+    字串、年份不是整數），回那一欄的 `upload_manual_<欄位>_invalid`（422），畫面指得出是哪一欄；
+    其他的原樣交給全站的處理器（`request_invalid`，日誌只記錯誤種類）。回應與日誌都不帶送來的值。"""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def route(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                code = manual_body_error_code(exc.errors())
+                if code is None:
+                    raise
+            # 在 `except` 之外丟：驗證錯誤（帶輸入值）不留在 `__context__`。
+            raise _problem(code)
+
+        return route
+
+
+def _decide[T](call: Callable[[], T]) -> T:
+    """呼叫一個決定，把已知的例外換成固定代碼；其他的換成 `UploadDecisionError`（在 `except` 之外
+    丟，原例外不留在 `__context__`）。"""
+    code: ErrorCode | None = None
+    error_type: str | None = None
+    try:
+        return call()
+    except UploadItemNotFoundError:
+        code = ErrorCode.NOT_FOUND
+    except UploadItemStatusChangedError:
+        code = ErrorCode.UPLOAD_ITEM_STATUS_CHANGED
+    except UploadCandidateChangedError:
+        code = ErrorCode.UPLOAD_CANDIDATE_CHANGED
+    except UploadFileGoneError:
+        code = ErrorCode.UPLOAD_FILE_GONE
+    except Exception as exc:
+        error_type = type(exc).__name__
+    if code is not None:
+        raise _problem(code)
+    raise UploadDecisionError(error_type or "unknown")
+
+
+def _decision_response(decision: UploadDecision) -> UploadItemDecisionResponse:
+    return UploadItemDecisionResponse(
+        id=decision.id, status=decision.status, prior_status=decision.prior_status
+    )
+
+
+def _item_uuid(item_id: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(item_id)
+    except ValueError:
+        raise _not_found() from None
 
 
 def _not_found() -> ApiProblemError:
@@ -300,6 +528,36 @@ _ITEM_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
         "檔名或 `Content-Length` 不收、實收的大小和宣告的不同（`request_invalid`）、開頭不是 "
         "`%PDF-`（`upload_not_pdf`）或這一批已經滿了（`upload_too_many_files`）"
     ),
+    503: _problem_response("api 沒有組上傳（`upload_not_configured`）"),
+}
+_DECISION_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
+    404: _problem_response("項目不存在或是別人的（`not_found`）"),
+    409: _problem_response("項目已經不在這個決定要的狀態（`upload_item_status_changed`）"),
+    503: _problem_response("api 沒有組上傳（`upload_not_configured`）"),
+}
+_CONFIRM_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
+    **_DECISION_RESPONSES,
+    409: _problem_response(
+        "項目已經不在等確認（`upload_item_status_changed`）或送來的不是現在的候選"
+        "（`upload_candidate_changed`）"
+    ),
+}
+_MANUAL_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
+    **_DECISION_RESPONSES,
+    422: _problem_response(
+        "形狀不對（`request_invalid`）或某一欄不收（`upload_manual_title_invalid`、"
+        "`upload_manual_authors_invalid`、`upload_manual_year_invalid`、"
+        "`upload_manual_venue_invalid`、`upload_manual_doi_invalid`）"
+    ),
+}
+_RETRY_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
+    **_DECISION_RESPONSES,
+    409: _problem_response(
+        "項目已經不是失敗（`upload_item_status_changed`）或 PDF 已經不在（`upload_file_gone`）"
+    ),
+}
+_DECLINE_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
+    422: _problem_response("形狀不對、沒有或超過上限的 ID（`request_invalid`）"),
     503: _problem_response("api 沒有組上傳（`upload_not_configured`）"),
 }
 _SEEN_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
@@ -476,5 +734,118 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
             raise RuntimeError("記看過了卻沒有時間")
         response.headers.update(NO_STORE)
         return UploadBatchSeenResponse(id=batch.id, results_seen_at=batch.results_seen_at)
+
+    def _ready() -> None:
+        if routes.unavailable is not None:
+            raise _problem(routes.unavailable)
+
+    @router.post("/upload-items/{item_id}/confirm-candidate", responses=_CONFIRM_RESPONSES)
+    def confirm_upload_candidate(
+        item_id: str,
+        body: UploadConfirmBody,
+        member: Annotated[AuthenticatedMember, Depends(acting_member)],
+        response: Response,
+    ) -> UploadItemDecisionResponse:
+        """「是這一篇」：等確認的項目接上送來的那一篇（要是用上傳者身分重算出來的候選，不是 → 409
+        `upload_candidate_changed`）。回 200 與改成的狀態（`matched`、`duplicate`、
+        `replace_confirm`、`over_quota`）。
+        項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409
+        `upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403
+        `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
+        400 `expected_member_invalid`；api 沒有組上傳 503。"""
+        _ready()
+        item_uuid = _item_uuid(item_id)
+        decision = _decide(
+            lambda: routes.confirm_candidate(member.viewer, item_uuid, body.paper_id)
+        )
+        response.headers.update(NO_STORE)
+        return _decision_response(decision)
+
+    @router.post("/upload-items/{item_id}/reject-candidate", responses=_DECISION_RESPONSES)
+    def reject_upload_candidate(
+        item_id: str,
+        member: Annotated[AuthenticatedMember, Depends(acting_member)],
+        response: Response,
+    ) -> UploadItemDecisionResponse:
+        """「不是」：等確認的項目改成要手動處理（`needs_manual`；勾了聲明而放不進配額的
+        `over_quota`）。回 200 與改成的狀態。
+        項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409
+        `upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403
+        `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
+        400 `expected_member_invalid`；api 沒有組上傳 503。"""
+        _ready()
+        item_uuid = _item_uuid(item_id)
+        decision = _decide(lambda: routes.reject_candidate(member.viewer, item_uuid))
+        response.headers.update(NO_STORE)
+        return _decision_response(decision)
+
+    def save_upload_manual_entry(
+        item_id: str,
+        body: UploadManualEntryBody,
+        member: Annotated[AuthenticatedMember, Depends(acting_member)],
+        response: Response,
+    ) -> UploadItemDecisionResponse:
+        """存手填書目：要手動處理的項目建一篇只有自己看得到的手填書目、加入文獻庫（`matched`）。某一欄
+        不收（含缺標題、型別不對）422 `upload_manual_<欄位>_invalid`（本文不回顯送來的值、什麼都不
+        寫）；超過大小上限、多餘欄位 422 `request_invalid`。
+        項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409
+        `upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403
+        `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
+        400 `expected_member_invalid`；api 沒有組上傳 503。"""
+        _ready()
+        item_uuid = _item_uuid(item_id)
+        try:
+            entry = parse_manual_entry(
+                title=body.title,
+                authors=list(body.authors),
+                year=body.year,
+                venue=body.venue,
+                doi=body.doi,
+                current_year=routes.current_year(),
+            )
+        except InvalidManualEntryError as exc:
+            raise _problem(_MANUAL_FIELD_CODES[exc.field]) from None
+        decision = _decide(lambda: routes.save_manual_entry(member.viewer, item_uuid, entry))
+        response.headers.update(NO_STORE)
+        return _decision_response(decision)
+
+    router.add_api_route(
+        "/upload-items/{item_id}/manual-entry",
+        save_upload_manual_entry,
+        methods=["POST"],
+        responses=_MANUAL_RESPONSES,
+        route_class_override=_ManualEntryRoute,
+    )
+
+    @router.post("/upload-items/decline", responses=_DECLINE_RESPONSES)
+    def decline_upload_items(
+        body: UploadDeclineBody,
+        member: Annotated[AuthenticatedMember, Depends(acting_member)],
+        response: Response,
+    ) -> UploadDeclineResponse:
+        """「不加入」（關掉頁面時也會送）：自己的、要手動處理／等確認取代／失敗／內容不符的項目改成
+        `declined`、放掉 PDF。別人的、不存在的、狀態不對的安靜略過；回 200 與這一次改掉的項目。"""
+        _ready()
+        decisions = _decide(lambda: routes.decline(member.viewer, list(body.item_ids)))
+        response.headers.update(NO_STORE)
+        return UploadDeclineResponse(items=[_decision_response(d) for d in decisions])
+
+    @router.post("/upload-items/{item_id}/retry", responses=_RETRY_RESPONSES)
+    def retry_upload_item(
+        item_id: str,
+        member: Annotated[AuthenticatedMember, Depends(acting_member)],
+        response: Response,
+    ) -> UploadItemDecisionResponse:
+        """「重試」：失敗的項目重新辨認（`identifying`）。PDF 已經不在 409 `upload_file_gone`
+        （狀態不改）。
+        項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409
+        `upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403
+        `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
+        400 `expected_member_invalid`；api 沒有組上傳 503。"""
+        _ready()
+        item_uuid = _item_uuid(item_id)
+        decision = _decide(lambda: routes.retry(member.viewer, item_uuid))
+        response.headers.update(NO_STORE)
+        return _decision_response(decision)
 
     app.include_router(router)

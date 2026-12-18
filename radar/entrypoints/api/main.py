@@ -327,6 +327,8 @@ def _serve(
             object_store=LazyObjectStore(settings),
             enqueue=enqueuer,
             prefix=settings.object_store_prefix,
+            # 「是這一篇」重算候選時，標題等於追蹤期刊名的不比對（和 worker 的 MatchSetup 同值）。
+            journal_names=frozenset(journal.name for journal in paper_setup.journals.journals),
         )
     app = create_app(readiness_check=partial(check_readiness, probes.ping, probes.schema_state))
     # 全部 API 路由只經 install_api_routes 裝（openapi.json 也用它，端點清單一致）；登入、論文頁、

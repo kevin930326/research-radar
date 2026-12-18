@@ -1285,6 +1285,375 @@
           }
         }
       }
+    },
+    "/api/v1/upload-items/{item_id}/confirm-candidate": {
+      "post": {
+        "summary": "Confirm Upload Candidate",
+        "description": "「是這一篇」：等確認的項目接上送來的那一篇（要是用上傳者身分重算出來的候選，不是 → 409\n`upload_candidate_changed`）。回 200 與改成的狀態（`matched`、`duplicate`、\n`replace_confirm`、`over_quota`）。\n項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409\n`upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403\n`origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對\n400 `expected_member_invalid`；api 沒有組上傳 503。",
+        "operationId": "confirm_upload_candidate",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Item Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadConfirmBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadItemDecisionResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "項目不存在或是別人的（`not_found`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "項目已經不在等確認（`upload_item_status_changed`）或送來的不是現在的候選（`upload_candidate_changed`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "api 沒有組上傳（`upload_not_configured`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/upload-items/{item_id}/reject-candidate": {
+      "post": {
+        "summary": "Reject Upload Candidate",
+        "description": "「不是」：等確認的項目改成要手動處理（`needs_manual`；勾了聲明而放不進配額的\n`over_quota`）。回 200 與改成的狀態。\n項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409\n`upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403\n`origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對\n400 `expected_member_invalid`；api 沒有組上傳 503。",
+        "operationId": "reject_upload_candidate",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Item Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadItemDecisionResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "項目不存在或是別人的（`not_found`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "項目已經不在這個決定要的狀態（`upload_item_status_changed`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "api 沒有組上傳（`upload_not_configured`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/upload-items/{item_id}/manual-entry": {
+      "post": {
+        "summary": "Save Upload Manual Entry",
+        "description": "存手填書目：要手動處理的項目建一篇只有自己看得到的手填書目、加入文獻庫（`matched`）。某一欄\n不收（含缺標題、型別不對）422 `upload_manual_<欄位>_invalid`（本文不回顯送來的值、什麼都不\n寫）；超過大小上限、多餘欄位 422 `request_invalid`。\n項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409\n`upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403\n`origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對\n400 `expected_member_invalid`；api 沒有組上傳 503。",
+        "operationId": "save_upload_manual_entry",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Item Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadManualEntryBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadItemDecisionResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "項目不存在或是別人的（`not_found`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "項目已經不在這個決定要的狀態（`upload_item_status_changed`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "api 沒有組上傳（`upload_not_configured`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "形狀不對（`request_invalid`）或某一欄不收（`upload_manual_title_invalid`、`upload_manual_authors_invalid`、`upload_manual_year_invalid`、`upload_manual_venue_invalid`、`upload_manual_doi_invalid`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/upload-items/decline": {
+      "post": {
+        "summary": "Decline Upload Items",
+        "description": "「不加入」（關掉頁面時也會送）：自己的、要手動處理／等確認取代／失敗／內容不符的項目改成\n`declined`、放掉 PDF。別人的、不存在的、狀態不對的安靜略過；回 200 與這一次改掉的項目。",
+        "operationId": "decline_upload_items",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadDeclineBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadDeclineResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "形狀不對、沒有或超過上限的 ID（`request_invalid`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "api 沒有組上傳（`upload_not_configured`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/upload-items/{item_id}/retry": {
+      "post": {
+        "summary": "Retry Upload Item",
+        "description": "「重試」：失敗的項目重新辨認（`identifying`）。PDF 已經不在 409 `upload_file_gone`\n（狀態不改）。\n項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409\n`upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403\n`origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對\n400 `expected_member_invalid`；api 沒有組上傳 503。",
+        "operationId": "retry_upload_item",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Item Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadItemDecisionResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "項目不存在或是別人的（`not_found`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "項目已經不是失敗（`upload_item_status_changed`）或 PDF 已經不在（`upload_file_gone`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "api 沒有組上傳（`upload_not_configured`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2727,6 +3096,14 @@
               "search_quota_exhausted",
               "summary_changed",
               "upload_batch_processing",
+              "upload_candidate_changed",
+              "upload_file_gone",
+              "upload_item_status_changed",
+              "upload_manual_authors_invalid",
+              "upload_manual_doi_invalid",
+              "upload_manual_title_invalid",
+              "upload_manual_venue_invalid",
+              "upload_manual_year_invalid",
               "upload_not_configured",
               "upload_not_pdf",
               "upload_quota_exceeded",
@@ -3510,6 +3887,92 @@
         "title": "UploadBatchSeenResponse",
         "description": "記好「看過了」的一批：ID 與第一次記的時間（UTC）。"
       },
+      "UploadConfirmBody": {
+        "properties": {
+          "paper_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Paper Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "paper_id"
+        ],
+        "title": "UploadConfirmBody",
+        "description": "「是這一篇」送來的內容：畫面上顯示的那一篇候選的論文 ID。"
+      },
+      "UploadDeclineBody": {
+        "properties": {
+          "item_ids": {
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Item Ids"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "item_ids"
+        ],
+        "title": "UploadDeclineBody",
+        "description": "「不加入」送來的內容：要不加入的項目 ID（最多 `MAX_DECLINE_ITEMS` 個）。"
+      },
+      "UploadDeclineResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/UploadItemDecisionResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "UploadDeclineResponse",
+        "description": "「不加入」這一次改掉的項目（別人的、不存在的、狀態不對的不列）。"
+      },
+      "UploadItemDecisionResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "status": {
+            "$ref": "#/components/schemas/UploadStatus"
+          },
+          "prior_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UploadStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "prior_status"
+        ],
+        "title": "UploadItemDecisionResponse",
+        "description": "一個決定之後的項目：ID、現在的狀態、改之前的狀態。"
+      },
       "UploadItemResponse": {
         "properties": {
           "id": {
@@ -3540,6 +4003,66 @@
         ],
         "title": "UploadItemResponse",
         "description": "收下的一份：ID、所在的批次、狀態（剛收下一律是 `received`）、大小（位元組）。"
+      },
+      "UploadManualEntryBody": {
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 5000,
+            "title": "Title"
+          },
+          "authors": {
+            "items": {
+              "type": "string",
+              "maxLength": 2000
+            },
+            "type": "array",
+            "maxItems": 1000,
+            "title": "Authors"
+          },
+          "year": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Year"
+          },
+          "venue": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 3000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Venue"
+          },
+          "doi": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 3000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doi"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "title": "UploadManualEntryBody",
+        "description": "存手填書目送來的內容：標題（必填）、作者（字串的清單）、年份、出處、DOI（選填）。\n\n這裡只擋形狀（字串、整數、多餘欄位）與過大的請求；必填、長度、字元、年份範圍、DOI 格式由\n`domain/uploads.parse_manual_entry` 驗，不收的回那一欄的代碼。這裡擋下、定位得到某一欄的（缺\n標題、型別不對）也回那一欄的代碼（`_ManualEntryRoute`）；超過下面這幾個上限的是過大的請求，回\n`request_invalid`。"
       },
       "UploadStatus": {
         "type": "string",
