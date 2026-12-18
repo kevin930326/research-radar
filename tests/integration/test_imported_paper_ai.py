@@ -19,13 +19,12 @@
 import asyncio
 import contextlib
 import dataclasses
-import re
+import logging
 import shutil
 import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -60,6 +59,7 @@ from radar.entrypoints.worker.main import worker_options
 from radar.ports import LlmProvider
 from radar.repo.db import Database
 from radar.services.ai_results import record_llm_result
+from radar.services.classification import run_classification
 from radar.services.embeddings import embed_papers
 from radar.services.imported_paper_ai import (
     ImportedPaperAiSetup,
@@ -1005,6 +1005,18 @@ def _planned(db: TestDatabase) -> set[tuple[uuid.UUID, str]]:
     }
 
 
+def _batch_items(db: TestDatabase) -> list[tuple[uuid.UUID, str]]:
+    """每一列 Batch 項目的（論文, 工作），一列一筆（不合併）。"""
+    return [
+        (uuid.UUID(str(paper_id)), str(task))
+        for paper_id, task in execute(
+            db,
+            "SELECT r.paper_id, r.task FROM batch_item AS i"
+            " JOIN derivation_run AS r ON r.id = i.run_id",
+        )
+    ]
+
+
 def test_a_weekly_batch_running_the_same_paper_is_not_sent_again(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
@@ -1071,11 +1083,15 @@ def test_the_weekly_planning_while_the_job_waits_on_the_model_sends_each_task_on
         (LlmTask.CLASSIFY, GatewayOutcome.SKIPPED),
         (LlmTask.EXTRACT_MODEL, GatewayOutcome.SKIPPED),
     )
-    batched = {task for _paper, task in _planned(db)}
-    assert batched == {LlmTask.CLASSIFY.value, LlmTask.EXTRACT_MODEL.value}
-    # 每一項：互動呼叫的次數＋Batch 的項目數＝1。
+    # 每一項：互動呼叫的次數＋Batch 項目的列數＝1（直接數列，不先轉成集合：同一項多一列也抓得到）。
+    items = _batch_items(db)
+    assert {paper_id for paper_id, _task in items} == {paper}
     for task in THREE:
-        assert provider.calls[task] + (task.value in batched) == 1, task
+        assert provider.calls[task] + items.count((paper, task.value)) == 1, task
+    assert sorted(task for _paper, task in items) == [
+        LlmTask.CLASSIFY.value,
+        LlmTask.EXTRACT_MODEL.value,
+    ]
     assert sorted(
         execute(
             db,
@@ -1168,6 +1184,14 @@ def test_logs_carry_no_paper_title_doi_uploader_or_filename(
         assert secret not in text
     # 每一行帶的上傳項目 ID 都是這一項（日誌接得起來的只有 `match_upload` 本來就記的這個 ID）。
     assert {entry["upload_item_id"] for entry in logs if "upload_item_id" in entry} == {str(item)}
+    # 工作自己的那幾行（含暫時性失敗的兩行警告）只帶允許的欄位：上傳項目 ID、工作代碼、錯誤類別。
+    mine = [entry for entry in logs if str(entry["event"]).startswith("上傳的新論文")]
+    warnings = [entry for entry in mine if entry["log_level"] == "warning"]
+    assert len(warnings) == 2, mine
+    for entry in mine:
+        assert set(entry) <= {"event", "log_level", "upload_item_id", "tasks", "error_type"}, entry
+    for entry in warnings:
+        assert set(entry) >= {"upload_item_id", "tasks"}, entry
 
 
 # --- 佇列 ---------------------------------------------------------------------------------------
@@ -1332,27 +1356,18 @@ def test_the_worker_job_on_a_manual_paper_builds_no_provider(
     assert queue.queued == []
 
 
-_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-
-
-def _without_ids(logs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """整段日誌（每一行、每一個欄位都留著），只把每次不同的 ID 與時間換成固定的記號：UUID（項目、
-    run、工作）換成 `<id>`、時間換成 `<time>`。"""
-
-    def plain(value: Any) -> Any:
-        if isinstance(value, datetime):
-            return "<time>"
-        if isinstance(value, uuid.UUID):
-            return "<id>"
-        if isinstance(value, str):
-            return _UUID.sub("<id>", value)
-        if isinstance(value, list | tuple):
-            return [plain(part) for part in value]
-        if isinstance(value, dict):
-            return {key: plain(part) for key, part in value.items()}
-        return value
-
-    return [{key: plain(value) for key, value in entry.items()} for entry in logs]
+def _checked_item_replaced(
+    logs: Sequence[Mapping[str, Any]], item: uuid.UUID
+) -> list[dict[str, Any]]:
+    """整段日誌（每一行、每一個欄位都留著），只把已經核對過的 `upload_item_id`（等於 `item`）換成
+    `<item>`；其他值（含別的 UUID、時間）照原樣。"""
+    return [
+        {
+            key: ("<item>" if key == "upload_item_id" and value == str(item) else value)
+            for key, value in entry.items()
+        }
+        for entry in logs
+    ]
 
 
 def _ai_job(db: TestDatabase) -> tuple[str, int] | None:
@@ -1367,17 +1382,13 @@ def _ai_job(db: TestDatabase) -> tuple[str, int] | None:
     return str(status), int(attempts)
 
 
-def test_through_the_real_worker_a_transient_failure_retries_once_then_stops_quietly(
-    db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # 真的 Procrastinate worker 跑 worker 登記的那一個工作函式（`register_tasks` 組的，provider
-    # 換成假的；中文重點每次都逾時）。重試策略照 `register_job`（這裡重試 1 次、等 1 秒，只為了
-    # 測試快）：第一次不是最後一次 → 丟 `ImportedPaperRetryError`、工作層重排；第二次是最後一次 →
-    # 停下、不丟，工作記成 succeeded。兩次都建了 provider、做完都關掉。
-    item = _matched(database, alice, FakeJobQueue().enqueue, "10.1/real-worker")
-    replies = good_replies()
-    replies[LlmTask.ZH_SUMMARY] = LlmTimeoutError("逾時")
-    func, built, _strategy = _worker_task(db, monkeypatch, FakeJobQueue(), replies=replies)
+def _through_the_real_worker(
+    db: TestDatabase, item: uuid.UUID, func: Callable[..., None]
+) -> list[tuple[bool, str | None]]:
+    """真的 Procrastinate worker 跑 worker 登記的那一個工作函式（`func.__wrapped__`）一次：重試策略
+    照 `register_job`（這裡重試 1 次、等 1 秒，只為了測試快）。回每一次執行的（是不是最後一次,
+    丟出的例外類別）。工作一到 succeeded／failed 就停（不等湊滿次數；提早結束由呼叫端的斷言馬上
+    報出來）。"""
     inner: Callable[..., None] = func.__wrapped__  # type: ignore[attr-defined]
     seen: list[tuple[bool, str | None]] = []
 
@@ -1404,8 +1415,8 @@ def test_through_the_real_worker_a_transient_failure_retries_once_then_stops_qui
         async with job_app.opened_async() as app:
             worker = asyncio.create_task(app.run_worker_async(**options))
             deadline = time.monotonic() + 60
-            # 工作結束（succeeded／failed）才停；兩次都記下了才看結果。
-            while (_ai_job(db) or ("todo", 0))[0] not in ("succeeded", "failed") or len(seen) < 2:
+            # 工作一結束（succeeded／failed）就停：每一次執行在工作函式裡就記下了，比狀態先寫。
+            while (_ai_job(db) or ("todo", 0))[0] not in ("succeeded", "failed"):
                 assert time.monotonic() < deadline, (seen, _ai_job(db))
                 assert not worker.done(), worker
                 await asyncio.sleep(0.1)
@@ -1414,6 +1425,21 @@ def test_through_the_real_worker_a_transient_failure_retries_once_then_stops_qui
                 await worker
 
     asyncio.run(run_worker_until_done())
+    return seen
+
+
+def test_through_the_real_worker_a_transient_failure_retries_once_then_stops_quietly(
+    db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 真的 Procrastinate worker 跑 worker 登記的那一個工作函式（`register_tasks` 組的，provider
+    # 換成假的；中文重點每次都逾時）。第一次不是最後一次 → 丟 `ImportedPaperRetryError`、工作層
+    # 重排；第二次是最後一次 → 停下、不丟，工作記成 succeeded。兩次都建了 provider、做完都關掉。
+    item = _matched(database, alice, FakeJobQueue().enqueue, "10.1/real-worker")
+    replies = good_replies()
+    replies[LlmTask.ZH_SUMMARY] = LlmTimeoutError("逾時")
+    func, built, _strategy = _worker_task(db, monkeypatch, FakeJobQueue(), replies=replies)
+
+    seen = _through_the_real_worker(db, item, func)
 
     assert seen == [(False, "ImportedPaperRetryError"), (True, None)]
     assert _ai_job(db) == ("succeeded", 2)
@@ -1421,6 +1447,65 @@ def test_through_the_real_worker_a_transient_failure_retries_once_then_stops_qui
     assert all(provider.closed for provider in built)
     assert [provider.calls[LlmTask.ZH_SUMMARY] for provider in built] == [1, 1]
     assert sum(provider.total_calls for provider in built) == 4  # 第二次只重送中文重點
+
+
+def test_through_the_real_worker_a_database_error_is_retried_without_the_paper_id_in_the_logs(
+    db: TestDatabase,
+    database: Database,
+    alice: MemberViewer,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 服務第一次丟真的資料庫例外（PostgreSQL 丟的 `UniqueViolation`，DETAIL 帶這篇的論文 ID，和
+    # 唯一鍵衝突時的寫法一樣）。Procrastinate 記失敗時把例外（含 traceback）和工作參數（上傳項目
+    # ID）印在同一行：工作層換成只帶錯誤類別的例外，所以 Procrastinate（標準 logging）與 structlog
+    # 的日誌裡都沒有論文 ID；工作照樣重試，第二次做完。
+    item = _matched(database, alice, FakeJobQueue().enqueue, "10.1/db-error")
+    paper = _paper_of(db, item)
+    func, built, _strategy = _worker_task(db, monkeypatch, FakeJobQueue())
+    raised: list[str] = []
+
+    def classify_failing_once(*args: Any, **kwargs: Any) -> Any:
+        if not raised:
+            try:
+                with psycopg.connect(db.admin_url, autocommit=True) as connection:
+                    connection.execute(
+                        "DO $$ BEGIN RAISE unique_violation USING"
+                        " MESSAGE = 'duplicate key value violates unique constraint',"
+                        f" DETAIL = 'Key (paper_id)=({paper}) already exists.'; END $$"
+                    )
+            except psycopg.Error as exc:
+                raised.append(str(exc))
+                raise
+        return run_classification(*args, **kwargs)
+
+    monkeypatch.setattr(imported_paper_ai, "run_classification", classify_failing_once)
+    caplog.set_level(logging.DEBUG)
+
+    with capture_logs() as logs:
+        seen = _through_the_real_worker(db, item, func)
+
+    # 原本的例外訊息真的帶論文 ID（不然這條測試什麼都沒驗到）。
+    [message] = raised
+    assert str(paper) in message
+    # 先看日誌：Procrastinate（標準 logging，含 traceback 與每一筆的附加欄位）、structlog 都沒有
+    # 論文 ID 與原本的 DETAIL。
+    text = "\n".join(
+        [caplog.text, *(repr(record.__dict__) for record in caplog.records), repr(logs)]
+    )
+    assert str(paper) not in text
+    assert "already exists" not in text
+    # Procrastinate 真的記了那一次失敗（例外與 traceback 在同一行、帶上傳項目 ID），只有錯誤類別。
+    [failed] = [record for record in caplog.records if "Error, to retry" in record.getMessage()]
+    assert str(item) in failed.getMessage()
+    assert failed.exc_info is not None
+    assert str(failed.exc_info[1]) == "上傳的新論文 AI 處理失敗（UniqueViolation）"
+    assert "UniqueViolation" in caplog.text
+    # 工作照樣重試，第二次做完。
+    assert seen == [(False, "ImportedPaperJobError"), (True, None)]
+    assert _ai_job(db) == ("succeeded", 2)
+    assert len(built) == 2
+    assert _runs(db, paper) == [(task.value, "interactive", "succeeded") for task in THREE]
 
 
 def test_logs_from_a_first_import_and_a_known_skip_look_the_same(
@@ -1437,13 +1522,18 @@ def test_logs_from_a_first_import_and_a_known_skip_look_the_same(
 
     assert first_run.tasks == tuple((task, GatewayOutcome.ACTIVE) for task in THREE)
     assert second_run.tasks == tuple((task, GatewayOutcome.SKIPPED) for task in THREE)
+    # 先核對每一行的 `upload_item_id` 是那一次的上傳項目（不是論文 ID 或別的），再只把這些已核對
+    # 的值換掉；其餘的 UUID 還在，下面整段比對時不同就會不一樣。
+    for logs, item in ((first_logs, first), (second_logs, second)):
+        assert logs, item
+        assert all(entry.get("upload_item_id") == str(item) for entry in logs), logs
     assert (
-        _without_ids(first_logs)
-        == _without_ids(second_logs)
+        _checked_item_replaced(first_logs, first)
+        == _checked_item_replaced(second_logs, second)
         == [
             {
                 "event": "上傳的新論文：AI 處理問過閘門",
-                "upload_item_id": "<id>",
+                "upload_item_id": "<item>",
                 "log_level": "info",
             }
         ]

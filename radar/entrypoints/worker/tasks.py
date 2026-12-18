@@ -69,7 +69,11 @@ from radar.services.backup import run_backup
 from radar.services.demo_export import DemoExportSetup, fail_demo_export, run_demo_export
 from radar.services.doi_lookup import lookup_paper_by_doi
 from radar.services.embeddings import embed_papers
-from radar.services.imported_paper_ai import ImportedPaperAiSetup, process_imported_paper
+from radar.services.imported_paper_ai import (
+    ImportedPaperAiSetup,
+    ImportedPaperRetryError,
+    process_imported_paper,
+)
 from radar.services.llm_batches import (
     LlmBatchSetup,
     plan_llm_batches,
@@ -118,6 +122,17 @@ class BackupJobError(Exception):
     def __init__(self, error_type: str) -> None:
         self.error_type = error_type
         super().__init__(f"每晚備份失敗（{error_type}）")
+
+
+class ImportedPaperJobError(Exception):
+    """上傳的新論文 AI 工作（`process_imported_paper`）遇到非預期的例外。訊息只有原本的錯誤類別：
+    資料庫例外的 DETAIL 可能帶論文 ID（例如 `Key (paper_id)=(…)`），而 Procrastinate 記失敗時把例外
+    和工作參數（上傳項目 ID）印在同一行，就接得起「這次上傳對到哪篇論文」；不串原例外，理由同
+    `AdapterSetupError`。照工作層的重試策略重試（Procrastinate 對任何例外都重試）。"""
+
+    def __init__(self, error_type: str) -> None:
+        self.error_type = error_type
+        super().__init__(f"上傳的新論文 AI 處理失敗（{error_type}）")
 
 
 class AdapterSetupError(Exception):
@@ -510,8 +525,9 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
 
     def process_imported_paper_job(upload_item_id: uuid.UUID) -> None:
         # 上傳的新論文馬上做 AI（Story 6.4c）：`match_upload` 對到外部查到的論文之後排入。AI 設定
-        # 每次讀（和 Batch 一樣，改設定不用重開 worker），互動呼叫。provider 只在真的要呼叫模型時
-        # 才建（手填書目、被排除的、項目不在時不建、不需要金鑰）；建了就在這個工作結束時關掉。
+        # 每次讀（和 Batch 一樣，改設定不用重開 worker），互動呼叫。provider 在計畫要做的第一項
+        # 交給閘門之前才建（手填書目、被排除的、項目不在時不建、不需要金鑰；閘門之後略過或延後時也
+        # 已經建了）；建了就在這個工作結束時關掉。
         setup = ImportedPaperAiSetup(
             gateway=build_gateway_config(
                 settings, load_models_config(), call_mode=CallMode.INTERACTIVE
@@ -521,18 +537,30 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
             taxonomy=load_taxonomy(),
             context_values=load_context_values(),
         )
-        with ExitStack() as stack:
-            process_imported_paper(
-                SystemViewer(),
-                parts.database,
-                partial(open_llm_provider, stack),
-                setup,
-                parts.enqueue,
-                upload_item_id,
-                clock=lambda: datetime.now(UTC),
-                # 暫時性失敗：還有重試就丟例外讓工作層重試；最後一次就停下、留給每週規劃。
-                final_attempt=is_final_attempt(),
-            )
+        # 非預期的例外換成只帶錯誤類別的 `ImportedPaperJobError` 再丟（工作層照樣重試）：資料庫
+        # 例外的 DETAIL 可能帶論文 ID，Procrastinate 又把例外和工作參數（上傳項目 ID）記在同一行。
+        error_type: str | None = None
+        try:
+            with ExitStack() as stack:
+                process_imported_paper(
+                    SystemViewer(),
+                    parts.database,
+                    partial(open_llm_provider, stack),
+                    setup,
+                    parts.enqueue,
+                    upload_item_id,
+                    clock=lambda: datetime.now(UTC),
+                    # 暫時性失敗：還有重試就丟例外讓工作層重試；最後一次就停下、留給每週規劃。
+                    final_attempt=is_final_attempt(),
+                )
+        except ImportedPaperRetryError, ConfigError:
+            # 前者訊息只有工作代碼；後者只列變數名稱與檔名。
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if error_type is not None:
+            # 在 except 外面丟，不串原例外（見 AdapterSetupError）。
+            raise ImportedPaperJobError(error_type)
 
     register_job(app, SWEEP, sweep_job, **retry)
     register_job(app, WEEKLY_UPDATE, weekly_update_job, **retry)
