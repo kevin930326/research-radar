@@ -118,6 +118,17 @@ class BackupJobError(Exception):
         super().__init__(f"每晚備份失敗（{error_type}）")
 
 
+class UploadMatchJobError(Exception):
+    """對論文工作（`match_upload`）遇到非預期的例外（`ConfigError` 以外）。訊息只有原本的錯誤類別：
+    資料庫例外的 DETAIL 可能帶論文 ID（例如 `Key (paper_id)=(…)`），而 Procrastinate 記失敗時把例外
+    和工作參數（上傳項目 ID）印在同一行，就接得起「這次上傳對到哪篇論文」；不串原例外，理由同
+    `AdapterSetupError`。照工作層的重試策略重試（Procrastinate 對任何例外都重試）。"""
+
+    def __init__(self, error_type: str) -> None:
+        self.error_type = error_type
+        super().__init__(f"對論文失敗（{error_type}）")
+
+
 class AdapterSetupError(Exception):
     """建 adapter 或讀領域設定失敗（`ConfigError` 以外）。訊息只有原本的錯誤類別。
 
@@ -485,23 +496,36 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
                     journal_issn_ls=frozenset(j.issn_l for j in domain_config.journals.journals),
                 )
 
-        match_upload(
-            SystemViewer(),
-            parts.database,
-            MatchSetup(
-                config=config,
-                object_store=store,
-                prefix=settings.object_store_prefix,
-                open_lookup=open_lookup,
-                scope=domain_config.scope_settings(),
-                exclusion_rules=domain_config.exclusion_rules,
-                journal_names=frozenset(j.name for j in domain_config.journals.journals),
-                clock=partial(datetime.now, UTC),
-            ),
-            upload_item_id,
-            # 只有最後一次重試出錯才把項目移出 `identifying`（還在重試的批次照樣算處理中）。
-            final_attempt=is_final_attempt(),
-        )
+        # 非預期的例外換成只帶錯誤類別的 `UploadMatchJobError` 再丟（工作層照樣重試；最後一次出錯
+        # 時服務自己先把項目移出 `identifying` 才丟，不受這裡影響）：資料庫例外的 DETAIL 可能帶論文
+        # ID，Procrastinate 又把例外和工作參數（上傳項目 ID）記在同一行。
+        error_type = None
+        try:
+            match_upload(
+                SystemViewer(),
+                parts.database,
+                MatchSetup(
+                    config=config,
+                    object_store=store,
+                    prefix=settings.object_store_prefix,
+                    open_lookup=open_lookup,
+                    scope=domain_config.scope_settings(),
+                    exclusion_rules=domain_config.exclusion_rules,
+                    journal_names=frozenset(j.name for j in domain_config.journals.journals),
+                    clock=partial(datetime.now, UTC),
+                ),
+                upload_item_id,
+                # 只有最後一次重試出錯才把項目移出 `identifying`（還在重試的批次照樣算處理中）。
+                final_attempt=is_final_attempt(),
+            )
+        except ConfigError:
+            # 要查外部時才建 OpenAlex adapter（缺金鑰）；訊息只列變數名稱與檔名。
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if error_type is not None:
+            # 在 except 外面丟，不串原例外（見 AdapterSetupError）。
+            raise UploadMatchJobError(error_type)
 
     register_job(app, SWEEP, sweep_job, **retry)
     register_job(app, WEEKLY_UPDATE, weekly_update_job, **retry)
