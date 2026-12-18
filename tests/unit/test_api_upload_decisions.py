@@ -4,7 +4,8 @@
   `{items: [...]}`）；上傳沒組都是 503。
 - 項目 ID 不是 UUID → 404、不呼叫 services；services 的例外對到固定代碼（404、409 三種）。
 - 手填書目：某一欄不收（含 pydantic 那一層擋下的缺標題、型別不對）→ 422 那一欄的代碼、不呼叫
-  services；回應與日誌都沒有填的值。過大的請求、多餘欄位、本文不是物件 → 422 `request_invalid`。
+  services；回應與日誌都沒有填的值。過大的請求、多餘欄位、本文不是物件 → 422 `request_invalid`
+  （全站的處理器），回應、標準輸出、標準錯誤也都沒有填的值。
 - 壞 UUID 與不存在、別人的項目：404 的狀態碼、本文、標頭完全一樣。
 - 「不加入」：沒有 ID、超過上限、ID 不是 UUID → 422；只帶 `Origin` 與 session、不帶預期成員的標頭
   （關掉頁面時 `fetch(..., {keepalive: true})` 的送法）照樣收；沒有 `Origin` 403、沒登入 401。
@@ -305,22 +306,38 @@ def test_a_field_the_body_check_rejects_is_named_and_not_echoed(
     assert CANARY not in logs.out + logs.err
 
 
+def _global_422_without_canary(
+    response: httpx.Response, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """交給全站處理器的 422：回 `request_invalid`；回應、標準輸出、標準錯誤都沒有送來的金絲雀，
+    而且處理器那一行日誌真的印了（不是沒印所以找不到）。"""
+    assert (response.status_code, _code(response)) == (422, "request_invalid")
+    assert CANARY not in response.text
+    logs = capsys.readouterr()
+    assert CANARY not in logs.out
+    assert CANARY not in logs.err
+    events = [json.loads(line)["event"] for line in logs.out.splitlines()]
+    assert events.count("請求的格式不對") == 1
+
+
 @pytest.mark.parametrize(
     "body",
     [
-        {"title": "ok title", "owner_id": str(uuid.uuid7())},
-        {"title": "x" * 5001},
-        {"title": "ok title", "authors": ["x" * 2001]},
-        {"title": "ok title", "authors": ["Wang"] * 1001},
-        {"title": "ok title", "venue": "x" * 3001},
-        {"title": "ok title", "doi": "x" * 3001},
+        {"title": f"ok {CANARY}", "owner_id": f"{CANARY}-{uuid.uuid7()}"},
+        {"title": "ok title", f"extra_{CANARY}": CANARY},
+        {"title": CANARY + "x" * 5001},
+        {"title": f"ok {CANARY}", "authors": [CANARY + "x" * 2001]},
+        {"title": f"ok {CANARY}", "authors": [f"Wang {CANARY}"] * 1001},
+        {"title": f"ok {CANARY}", "venue": CANARY + "x" * 3001},
+        {"title": f"ok {CANARY}", "doi": CANARY + "x" * 3001},
         # 一欄型別不對、另一欄過大：整份當成過大的請求。
-        {"title": 123, "venue": "x" * 3001},
-        {"authors": ["Wang"], "extra": True},
-        ["not", "an", "object"],
+        {"title": 123, "venue": CANARY + "x" * 3001},
+        {"authors": [f"Wang {CANARY}"], "extra": CANARY},
+        ["not", CANARY, "object"],
     ],
     ids=[
         "extra",
+        "extra_named",
         "huge_title",
         "huge_author",
         "too_many_authors",
@@ -331,11 +348,16 @@ def test_a_field_the_body_check_rejects_is_named_and_not_echoed(
         "not_an_object",
     ],
 )
-def test_a_malformed_manual_body_is_request_invalid(body: Any) -> None:
-    # 過大的請求、多餘欄位、本文不是物件：照舊 `request_invalid`（全站的處理器，日誌只記錯誤種類）。
+def test_a_malformed_manual_body_is_request_invalid(
+    body: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 過大的請求、多餘欄位、本文不是物件：照舊 `request_invalid`（全站的處理器）。每一種都帶著
+    # 金絲雀（審查 Q5、Q14 複查第 7 點）：回應與日誌都沒有它，處理器只記錯誤種類。
+    configure_logging()
+    capsys.readouterr()
     fake = FakeDecisions()
     response = _post(_client(fake.routes()), REQUESTS[2][0], body)
-    assert (response.status_code, _code(response)) == (422, "request_invalid")
+    _global_422_without_canary(response, capsys)
     assert fake.calls == []
 
 
@@ -371,15 +393,19 @@ def test_a_not_found_is_identical_for_a_bad_id_and_a_missing_or_others_item() ->
     [
         {"item_ids": []},
         {"item_ids": [str(uuid.uuid7()) for _ in range(MAX_DECLINE_ITEMS + 1)]},
-        {"item_ids": ["not-a-uuid"]},
-        {},
+        {"item_ids": [f"not-a-uuid-{CANARY}"]},
+        {f"extra_{CANARY}": CANARY},
     ],
     ids=["empty", "too_many", "bad_id", "missing"],
 )
-def test_a_malformed_decline_is_request_invalid(body: dict[str, Any]) -> None:
+def test_a_malformed_decline_is_request_invalid(
+    body: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure_logging()
+    capsys.readouterr()
     fake = FakeDecisions()
     response = _post(_client(fake.routes()), "/api/v1/upload-items/decline", body)
-    assert (response.status_code, _code(response)) == (422, "request_invalid")
+    _global_422_without_canary(response, capsys)
     assert fake.calls == []
 
 

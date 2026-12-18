@@ -15,6 +15,7 @@
 論文、DOI、標題都是測試自己編的。
 """
 
+import json
 import threading
 import time
 import uuid
@@ -24,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
 from radar.adapters.fake import FakeObjectStore
@@ -43,6 +45,9 @@ from radar.domain.uploads import (
     upload_owner_lock_key,
 )
 from radar.domain.viewer import MemberViewer, SystemViewer
+from radar.entrypoints.api.app import REQUEST_ID_HEADER, create_app
+from radar.entrypoints.api.auth import SESSION_COOKIE
+from radar.entrypoints.api.uploads import build_upload_routes, install_upload_routes
 from radar.repo.db import Database
 from radar.repo.judgments import create_judgment_event, list_classification_fix_events
 from radar.repo.library import create_library_item
@@ -70,7 +75,7 @@ from radar.services.uploads import (
     save_upload_manual_entry,
 )
 from tests.backup_support import Seeded
-from tests.database import TestDatabase, migrate
+from tests.database import TestDatabase, create_database, drop_database, migrate
 from tests.integration.test_backup_service import FakeDump, _backup, seeded, source
 from tests.integration.test_classification_fix_api import OTHER_PICK, OWNER_EMAIL, Api
 from tests.integration.test_effective_views import insert_classification
@@ -105,6 +110,8 @@ from tests.integration.upload_support import (
     stored_key,
     tmp_key,
 )
+from tests.llm_support import create_paper
+from tests.unit.test_api_auth import GOOD_TOKEN, MEMBER_ID, ORIGIN, FakeAuth
 
 __all__ = ["seeded", "source"]
 
@@ -346,6 +353,99 @@ def test_another_members_item_is_not_found_like_a_missing_one(
                 call(target)
 
     assert _snapshot(db) == before
+
+
+def _api_member(db: TestDatabase) -> MemberViewer:
+    """`FakeAuth` 登入的那一位（固定的成員 ID），資料庫裡先建同一個 ID 的成員。"""
+    app_sql(
+        db,
+        "INSERT INTO member (id, display_name, is_admin) VALUES (%s, %s, false)",
+        MEMBER_ID,
+        "測試甲",
+    )
+    return MemberViewer(member_id=MEMBER_ID, is_admin=False)
+
+
+def _api(database: Database, store: FakeObjectStore) -> TestClient:
+    """真的 `build_upload_routes`（真的 services、真的 PostgreSQL、假的物件儲存）。"""
+    app = create_app(readiness_check=lambda: True)
+    install_upload_routes(app, build_upload_routes(database, _decide(store)), FakeAuth().routes())
+    return TestClient(app, base_url=ORIGIN, raise_server_exceptions=False)
+
+
+def _api_post(client: TestClient, path: str, body: object) -> tuple[int, str, dict[str, str]]:
+    """送出、回（狀態碼, 本文, 標頭）；請求 ID 每次都不同，不比。"""
+    client.cookies.clear()
+    response = client.post(
+        path, json=body, headers={"Cookie": f"{SESSION_COOKIE}={GOOD_TOKEN}", "Origin": ORIGIN}
+    )
+    headers = {k: v for k, v in response.headers.items() if k.lower() != REQUEST_ID_HEADER.lower()}
+    return response.status_code, response.text, headers
+
+
+def test_through_the_api_a_bad_missing_or_others_item_is_the_same_404(
+    db: TestDatabase, database: Database, bob: MemberViewer
+) -> None:
+    # 走真的端點（審查 Q17 複查第 5 點）：甲對四個單項的決定，各送壞 UUID、不存在的項目、乙的項目
+    # （每一種都停在那個決定收的狀態）：狀態碼、本文、標頭（除了請求 ID）完全一樣，什麼都沒寫。
+    _api_member(db)
+    paper = _tracked(database, "10.1/candidate")
+    store = FakeObjectStore()
+    bobs = {
+        "confirm-candidate": _to_confirm(database, store, bob, declared=False),
+        "manual-entry": _to_manual(database, store, bob, declared=False),
+        "retry": _to_status(database, store, bob, UploadStatus.FAILED, declared=True),
+    }
+    bobs["reject-candidate"] = bobs["confirm-candidate"]
+    bodies: dict[str, object] = {
+        "confirm-candidate": {"paper_id": str(paper)},
+        "reject-candidate": None,
+        "manual-entry": {"title": MANUAL.title},
+        "retry": None,
+    }
+    client = _api(database, store)
+    before = _snapshot(db)
+
+    for action, body in bodies.items():
+        answers = [
+            _api_post(client, f"/api/v1/upload-items/{target}/{action}", body)
+            for target in ("not-a-uuid", uuid.uuid7(), bobs[action])
+        ]
+        assert answers[0] == answers[1] == answers[2], action
+        assert answers[0][0] == 404
+        assert json.loads(answers[0][1])["code"] == "not_found"
+        assert answers[0][2]["cache-control"] == "no-store"
+
+    assert _snapshot(db) == before
+    assert store.deletes == []
+
+
+def test_through_the_api_confirming_another_members_private_paper_is_like_a_missing_one(
+    db: TestDatabase, database: Database, bob: MemberViewer
+) -> None:
+    # 走真的端點：甲的「是這一篇」送乙的私人論文 ID（標題和甲這一份一樣）與不存在的論文 ID，回應
+    # 完全一樣（409 `upload_candidate_changed`），什麼都沒寫，甲還是看不到乙那篇。
+    alice = _api_member(db)
+    store = FakeObjectStore()
+    bobs, _bob_item, _first = _bobs_private_paper(database, store, bob, "10.1/bobs")
+    _tracked(database, "10.1/candidate", title=f"{TITLE} Revisited")
+    item = _to_confirm(database, store, alice, declared=True)
+    client = _api(database, store)
+    before = _snapshot(db)
+
+    answers = [
+        _api_post(
+            client, f"/api/v1/upload-items/{item}/confirm-candidate", {"paper_id": str(paper)}
+        )
+        for paper in (bobs, uuid.uuid7())
+    ]
+
+    assert answers[0] == answers[1]
+    assert answers[0][0] == 409
+    assert json.loads(answers[0][1])["code"] == "upload_candidate_changed"
+    assert str(bobs) not in answers[0][1]
+    assert _snapshot(db) == before
+    assert not _sees(database, alice, bobs)
 
 
 def test_confirming_an_item_in_another_status_changes_nothing(
@@ -712,7 +812,7 @@ def _without_ids(logs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return [{k: v for k, v in log.items() if k != "upload_item_id"} for log in logs]
 
 
-def _side_effects(db: TestDatabase, owner: MemberViewer) -> tuple[object, ...]:
+def _side_effects(db: TestDatabase, owner: MemberViewer) -> tuple[Any, ...]:
     return (
         _paper_count(db),
         app_sql(db, "SELECT scheme, value_norm FROM external_id ORDER BY scheme, value_norm"),
@@ -721,44 +821,90 @@ def _side_effects(db: TestDatabase, owner: MemberViewer) -> tuple[object, ...]:
     )
 
 
-def test_a_manual_doi_is_never_matched_for_another_member(
-    db: TestDatabase, database: Database, alice: MemberViewer, bob: MemberViewer
-) -> None:
-    # 乙手填了 DOI X。甲上傳一份讀得出 DOI X 的 PDF：資料庫裡查不到（不是識別碼），照常問外部、外部
-    # 也沒有 → 手動處理。對照組（審查 Q11）：甲上傳一份讀得出 DOI Y（沒有人填過）的 PDF，結果、項目
-    # 那一列、送去外部的、日誌、副作用都一模一樣；甲看不到乙那篇，日誌沒有乙的成員、項目、論文 ID。
-    # 甲自己也手填 X：另建一篇，不撞、不報錯。
-    store = FakeObjectStore()
-    assert MANUAL.doi is not None
-    bob_item = _to_manual(database, store, bob, declared=False)
-    save_upload_manual_entry(bob, database, _decide(store), bob_item, MANUAL)
-    ((bobs, *_rest),) = _manual_papers(db)
-    nobody = "10.9999/nobody-filled-41"
+def _alice_uploads_the_doi(doi: str, *, bob_filled: bool) -> str:
+    """在一個全新的資料庫裡（`bob_filled` 時乙先手填 DOI `doi`）：甲上傳一份讀得出 `doi` 的 PDF、
+    辨認、再存手填書目。回甲這一側的一切（辨認結果、送去外部的、項目那一列、日誌、副作用、存手填
+    書目的回應與那篇論文、排入的工作、物件），甲的成員、項目、論文 ID 換成代號（兩個資料庫的 ID
+    不同），才能拿兩個資料庫的結果直接比。乙的成員、項目、論文 ID 不能出現在裡面。"""
+    world = create_database(with_extensions=True)
+    try:
+        migrate(world)
+        database = Database(world.app_url, connect_timeout=5, pool_size=2)
+        alice = new_member(world, "測試甲")
+        bob = new_member(world, "測試乙")
+        store = FakeObjectStore()
+        entry = replace(MANUAL, doi=doi)
+        hidden: list[str] = []
+        if bob_filled:
+            bob_item = _to_manual(database, store, bob, declared=False)
+            save_upload_manual_entry(bob, database, _decide(store), bob_item, entry)
+            ((bobs, *_rest),) = _manual_papers(world)
+            hidden = [str(bob.member_id), str(bob_item), str(bobs)]
 
-    def upload(doi: str) -> tuple[uuid.UUID, tuple[object, ...]]:
         item = _item(database, store, alice, declared=True, doi=doi, title=None)
-        before = _side_effects(db, alice)
+        before = _side_effects(world, alice)
         lookup = FakeLookup()
+        enqueue = Enqueued()
         with capture_logs() as logs:
             outcome = _match(database, _setup(store, lookup), item)
-        after = _side_effects(db, alice)
-        assert lookup.sent == [doi]
-        for secret in (str(bobs), str(bob.member_id), str(bob_item)):
-            assert secret not in str(logs)
-        return item, (outcome, _row(db, item), _without_ids(logs), before, after)
+            identified = (_row(world, item), _side_effects(world, alice))
+            decision = save_upload_manual_entry(
+                alice, database, _decide(store, enqueue), item, entry
+            )
+        after = _side_effects(world, alice)
+        saved = _row(world, item)
+        (mine,) = [row for row in _manual_papers(world) if row[0] == saved["paper"]]
 
-    filled_item, filled = upload(MANUAL.doi)
-    _nobody_item, control = upload(nobody)
+        def effects(now: tuple[Any, ...]) -> tuple[object, ...]:
+            # 論文數、識別碼表、稽核事件數都比「上傳之前」的差（乙那一篇只在一個資料庫裡）。
+            return (
+                now[0] - before[0],
+                now[1] == before[1],
+                now[2],
+                now[3][0][0] - before[3][0][0],
+            )
 
-    assert filled[0] is MatchOutcome.NEEDS_MANUAL
-    assert filled[:3] == control[:3]
-    assert filled[3] == filled[4]
-    assert control[3] == control[4]
-    assert not _sees(database, alice, bobs)
+        seen = {
+            "outcome": outcome,
+            "sent": lookup.sent,
+            "identified_row": identified[0],
+            "identified_effects": effects(identified[1]),
+            "decision": decision,
+            "saved_row": {**saved, "released": saved["released"] is not None},
+            "paper": mine,
+            "saved_effects": effects(after),
+            "enqueued": enqueue.calls,
+            "objects": sorted(store.objects),
+            "logs": logs,
+        }
+        text = json.dumps(seen, default=str, sort_keys=True, ensure_ascii=False)
+        for secret in hidden:
+            assert secret not in text
+        if bob_filled:
+            # 乙那篇甲還是看不到；兩篇各自的手填書目，DOI 一樣、不撞。
+            assert not _sees(database, alice, uuid.UUID(hidden[2]))
+            assert [row[6] for row in _manual_papers(world)] == [doi, doi]
+        for real, code in ((alice.member_id, "<甲>"), (item, "<項目>"), (mine[0], "<論文>")):
+            text = text.replace(str(real), code)
+        return text
+    finally:
+        drop_database(world)
 
-    save_upload_manual_entry(alice, database, _decide(store), filled_item, MANUAL)
-    assert [row[6] for row in _manual_papers(db)] == [MANUAL.doi, MANUAL.doi]
-    assert _library(db, bob) == [(bobs, "shared_list", bob_item)]
+
+def test_a_manual_doi_is_never_matched_for_another_member() -> None:
+    # 同一個 DOI X（審查 Q11、Q17 複查第 5 點）：一次是乙手填過 X、一次沒有人填過，兩次都由甲上傳
+    # 讀得出 X 的 PDF、再存手填書目。甲這一側的結果一模一樣：辨認都是手動處理（資料庫裡查不到，
+    # 照常問外部、外部也沒有）、項目那一列、日誌、副作用、存手填書目的回應與那篇論文、排入的工作、
+    # 物件；裡面沒有乙的成員、項目、論文 ID。
+    assert MANUAL.doi is not None
+    filled = _alice_uploads_the_doi(MANUAL.doi, bob_filled=True)
+    nobody = _alice_uploads_the_doi(MANUAL.doi, bob_filled=False)
+
+    assert filled == nobody
+    seen = json.loads(filled)
+    assert seen["outcome"] == MatchOutcome.NEEDS_MANUAL.value
+    assert seen["sent"] == [MANUAL.doi]
+    assert seen["saved_row"]["status"] == "matched"
 
 
 def test_a_manual_doi_of_an_existing_paper_is_saved_like_any_other(
@@ -864,9 +1010,10 @@ def test_others_cannot_read_classification_fixes_on_a_manual_entry(
     db: TestDatabase, database: Database
 ) -> None:
     # Kevin 決定 4，經成員的 API 讀（審查 Q10）：乙存了手填書目。手填書目不做 AI 分類，成員 API 不收
-    # 修正（什麼都不寫）；所以乙的修正紀錄直接寫事件（和 `test_classification_fix_private` 同一個
-    # 做法），再用成員 API 讀：乙讀得到自己的；甲（就算這篇在甲的文獻庫裡、看得到它）和管理者身分的
-    # 甲都讀不到，回應裡沒有乙的姓名與理由；維運身分讀得到全部。
+    # 修正（422 `request_invalid`、原因「沒有 AI 分類」、什麼都不寫；同一份本文送到一般論文寫得
+    # 進去）；所以乙的修正紀錄直接寫事件（和 `test_classification_fix_private` 同一個做法），再用
+    # 成員 API 讀：乙讀得到自己的；甲（就算這篇在甲的文獻庫裡、看得到它）和管理者身分的甲都讀不
+    # 到，回應裡沒有乙的姓名與理由；維運身分讀得到全部。
     api = Api(database)
     other = MemberViewer(member_id=api.other_id, is_admin=False)
     store = FakeObjectStore()
@@ -878,9 +1025,24 @@ def test_others_cannot_read_classification_fixes_on_a_manual_entry(
     reason = "乙私下的理由"
     pick = {**OTHER_PICK, "reason": reason}
 
-    refused = api.fix(paper, api.other_token, pick)
+    # 不收的原因（審查 Q10 複查第 4 點）：回應是 `request_invalid`，日誌的原因代號是「沒有 AI 分類」
+    # （ADR-0063：分類沒有成功的結果先不收；手填書目照 `plan_for` 不分類）。對照：同一份本文送到
+    # 一篇有 AI 分類的一般論文，乙寫得進去。
+    with capture_logs() as logs:
+        refused = api.fix(paper, api.other_token, pick)
     assert refused.status_code == 422, refused.text
+    assert refused.json()["code"] == "request_invalid"
+    assert [(log["problem"], log["field"]) for log in logs if "problem" in log] == [
+        ("no_ai_classification", "classification")
+    ]
     assert app_sql(db, "SELECT count(*) FROM judgment_event") == [(0,)]
+    ordinary = create_paper(database, doi="10.1/ordinary-fix", openalex_id="W9")
+    insert_classification(db, ordinary, ["e_commerce"], ["experiment"])
+    accepted = api.fix(ordinary, api.other_token, pick)
+    assert accepted.status_code == 200, accepted.text
+    assert app_sql(db, "SELECT count(*) FROM judgment_event WHERE target_id = %s", ordinary) == [
+        (2,)
+    ]
 
     at = datetime.now(UTC)
     with database.transaction() as connection:
@@ -1065,6 +1227,37 @@ def test_declining_again_redoes_what_failed_after_the_transaction(
     assert [row[0] for row in _audit(db)] == ["decline_upload_item"] * 2
 
 
+def test_a_deleted_tmp_whose_time_was_not_recorded_is_recorded_by_the_next_decline(
+    db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 暫存檔已經刪掉、寫刪除時間那一步失敗（寫完就當掉，交易退回；複查第 8 點）：這一次照常回這一
+    # 項、記一筆警告；同一份請求再送一次補記刪除時間，回空的、稽核事件還是一筆。
+    store = FakeObjectStore()
+    item = _to_status(database, store, alice, UploadStatus.FAILED, declared=False)
+    store.put(tmp_key(item), b"%PDF-1.7 tmp", content_type="application/pdf")
+
+    with monkeypatch.context() as patched:
+        _crash_after(patched, "update_upload_item_tmp_deleted")
+        with capture_logs() as logs:
+            first = decline_upload_items(alice, database, _decide(store), [item])
+
+    assert first == [UploadDecision(item, UploadStatus.DECLINED, UploadStatus.FAILED)]
+    assert tmp_key(item) not in store.objects
+    assert app_sql(db, "SELECT tmp_deleted_at FROM upload_item WHERE id = %s", item) == [(None,)]
+    warnings = [log for log in logs if log["log_level"] == "warning"]
+    assert [(log["upload_item_id"], log["error_type"]) for log in warnings] == [
+        (str(item), "RuntimeError")
+    ]
+
+    assert decline_upload_items(alice, database, _decide(store), [item]) == []
+
+    assert app_sql(
+        db, "SELECT tmp_deleted_at IS NOT NULL FROM upload_item WHERE id = %s", item
+    ) == [(True,)]
+    assert _row(db, item)["status"] == "declined"
+    assert [row[0] for row in _audit(db)] == ["decline_upload_item"]
+
+
 def test_declining_when_the_object_store_cannot_be_opened_still_answers(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
@@ -1106,12 +1299,14 @@ def test_a_release_never_deletes_an_object_a_pdf_file_still_points_to(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
     # 決定之後放掉 PDF 用的是同一個 `release_stored_pdf`（審查 Q16）：要放掉的物件鍵還有 `pdf_file`
-    # 指著（這一項已經接上論文）時不刪。
+    # 指著（這一項已經接上論文）時不刪。這一項自己已經放掉了（`matched` 是終點、`released_at` 有
+    # 值），所以保住物件的只有 `pdf_file` 的引用這一道（複查第 6 點：單獨拿掉這一道會紅）。
     paper = _tracked(database, "10.1/kept")
     store = FakeObjectStore()
     item = _item(database, store, alice, declared=True, doi="10.1/kept")
     assert _match(database, _setup(store, FakeLookup()), item) is MatchOutcome.MATCHED
     assert _pdf_files(db, alice) == [(paper, item)]
+    assert _row(db, item)["released"] is not None
 
     released = release_stored_pdf(
         database, store, prefix=PREFIX, owner_id=alice.member_id, object_id=item
