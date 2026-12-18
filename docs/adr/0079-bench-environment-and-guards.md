@@ -210,7 +210,9 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
   拿掉標記、重啟 worker 回到一般狀態。其他 worker 項目重啟前一律拿掉標記，並確認那次啟動沒有載入（要先在那次啟動的日誌看到「worker 啟動」
   那一行才算；日誌查不到就停、寫「無法確認」，不當成沒載入）。前置檢查過了之後、
   第一項之前也先拿掉標記；worker 行程還載入著（上一次量到一半當掉）就重啟，所以重跑結果一樣。worker 沒在跑就停、
-  請先 `deploy/bench.sh up`。
+  請先 `deploy/bench.sh up`。只有通過前置檢查（含三道保護）才會拿掉標記：被保護擋下（例如上一次留下的資料讓資料庫
+  不是空的）就停、標記還留著，照 `docs/bench.md` 重建量測環境（容器重建，標記也一起消失）。這次啟動的紀錄查不到
+  （例如日誌被輪替掉）也停，訊息寫怎麼處理（先 `down` 再 `up`，保護沒過就重建）。
 - **量到的是下限**：沒有建 client、沒有解析回應；正式的 worker 做過 AI 工作之後還會多一些。
 - 守的測試：`tests/arch/test_bench_llm_library.py`（指令寫法、只 import 不連線不建 client、有標記時同一個 `main()`
   先過三道保護才啟動、只有最後一項放標記）與 `tests/unit/test_bench_measure_report.py` 檔尾那一段。

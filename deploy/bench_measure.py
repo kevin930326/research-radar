@@ -60,7 +60,10 @@
    這一項確認恰好一行、PID 是 1（容器的主行程）、模組數大於 0，量完再確認一次（中間沒有又啟動
    一次），接著拿掉標記、重啟 worker 回到一般狀態。中途當掉留下標記（或 worker 行程還
    載入著）：下一次跑在前置檢查過了之後、第一項之前先拿掉標記，worker 行程載入過就重啟
-   （api 收 50 MiB 那一項也要 worker 讀完），結果一樣。報表另列一節：每次的證據、失敗那幾次
+   （api 收 50 MiB 那一項也要 worker 讀完），結果一樣。只有通過前置檢查（含三道保護）才會拿掉
+   標記；被保護擋下（例如上一次留下的資料讓資料庫不是空的）就停在那裡、標記還留著，照
+   docs/bench.md 重建量測環境（容器重建，標記也一起消失）再跑。這次啟動的紀錄查不到（例如日誌被
+   輪替掉）也停，訊息寫怎麼處理（`START_RECORD_MISSING_HINT`）。報表另列一節：每次的證據、失敗那幾次
    已經量到的峰值與 OOM，和沒載入的同一情境比最少剩餘（只比較成功的輪次）少了多少。只 import、
    不建 client、不解析回應，所以量到的是**下限**：正式的 worker 做過 AI 工作之後還會多一些，
    判斷時要留安全距離。
@@ -161,6 +164,13 @@ LLM_LIBRARY_SUFFIX = "-llm-library"
 # worker 開始接工作之前一定記的那一行（radar/entrypoints/worker/main.py 的 run_until_signal；
 # tests/arch/test_bench_llm_library.py 核對兩邊一樣）：判「這次啟動沒有載入」的正面證據。
 WORKER_START_EVENT = "worker 啟動"
+# 等不到這次啟動的紀錄時停下的訊息最後那一段：怎麼處理（2026-12-19 第三輪）。日誌有輪替
+# （compose.bench.yaml 的 `x-logging`），worker 跑很久、那一行被輪替掉也會走到這裡。
+START_RECORD_MISSING_HINT = (
+    "。這次啟動的日誌可能已經被輪替掉（compose.bench.yaml 每個容器只留 3 份、每份 10 MiB）："
+    "先 deploy/bench.sh down 再 deploy/bench.sh up（容器重建，標記也一起消失）再重跑；"
+    "up 時三道保護沒過，照 docs/bench.md「手動刪掉量測資料庫與 bench/ 底下的檔案」重建量測環境"
+)
 
 # 在 sampler 容器裡跑（python -I -c）：找到容器的 cgroup（只收兩種標準路徑），讀開始的值、印
 # `ready <開始的值 JSON>`，之後每 interval 讀一次 memory.current，stdin 關掉就讀結束的值、
@@ -629,7 +639,9 @@ def worker_start_record(since: str, abort: Abort | None = None) -> str:
     try:
         wait_until("worker 這次啟動的紀錄", found, LOG_TIMEOUT_SECONDS, abort=abort)
     except BenchError as exc:
-        raise BenchError(f"無法確認 worker 這次啟動有沒有載入 Anthropic 程式庫：{exc}") from None
+        raise BenchError(
+            f"無法確認 worker 這次啟動有沒有載入 Anthropic 程式庫：{exc}{START_RECORD_MISSING_HINT}"
+        ) from None
     return text
 
 

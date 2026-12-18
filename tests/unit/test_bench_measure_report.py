@@ -1341,6 +1341,8 @@ def _library_line(**change: Any) -> str:
 # worker 這次啟動開始接工作之前記的那一行（radar/entrypoints/worker/main.py）：
 # 判「沒載入」的正面證據。
 STARTED = json.dumps({"event": bench.WORKER_START_EVENT, "service": "worker"}, ensure_ascii=False)
+# 量測腳本本來的期限（替身把它設成 0；日誌晚到的測試要用本來的，查到就提早結束、不會真的等）。
+PROGRAM_LOG_TIMEOUT_SECONDS = bench.LOG_TIMEOUT_SECONDS
 
 
 def test_library_record_is_accepted_when_exactly_one_line_is_there() -> None:
@@ -1415,6 +1417,9 @@ def worker_restart_stub(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         source = state["logs"]
         if isinstance(source, str):
             return source
+        if isinstance(source, list):
+            # 依序回：每查一次回下一段，最後一段之後一直回它（日誌晚到）。
+            return str(source.pop(0) if len(source) > 1 else source[0])
         return "\n".join(text for started, text in sorted(source.items()) if started >= since)
 
     def compose(*args: str, **_kw: Any) -> str:
@@ -1681,6 +1686,12 @@ def test_back_to_normal_cannot_confirm_without_this_start_on_record(
     with pytest.raises(bench.BenchError) as caught:
         bench.worker_back_to_normal()
     assert str(caught.value).startswith("無法確認 worker 這次啟動有沒有載入 Anthropic 程式庫：")
+    # 訊息最後寫怎麼處理（日誌被輪替掉也走到這裡）。
+    assert str(caught.value).endswith(
+        "。這次啟動的日誌可能已經被輪替掉（compose.bench.yaml 每個容器只留 3 份、每份 10 MiB）："
+        "先 deploy/bench.sh down 再 deploy/bench.sh up（容器重建，標記也一起消失）再重跑；"
+        "up 時三道保護沒過，照 docs/bench.md「手動刪掉量測資料庫與 bench/ 底下的檔案」重建量測環境"
+    )
     assert "restart" not in worker_restart_stub["calls"]
     assert worker_restart_stub["marker"] == "off"
 
@@ -1691,6 +1702,39 @@ def test_worker_restart_cannot_confirm_without_this_start_on_record(
     # 其他項目的重啟：就緒後這次啟動的日誌空的，不能當成「沒有載入」。
     with pytest.raises(bench.BenchError, match=r"^無法確認 worker 這次啟動有沒有載入"):
         bench.restart("worker")
+
+
+@pytest.mark.parametrize(
+    "evidence", [STARTED, _library_line()], ids=["start-record", "library-record"]
+)
+def test_start_record_keeps_waiting_when_the_log_is_late(
+    monkeypatch: pytest.MonkeyPatch, evidence: str
+) -> None:
+    # 這次啟動的紀錄晚到：第一次查是空的、第二次才有。要繼續查、第二次查到就回它，不當成查不到。
+    answers = ["", evidence]
+    queried: list[str] = []
+
+    def worker_logs(since: str) -> str:
+        queried.append(since)
+        return answers.pop(0) if len(answers) > 1 else answers[0]
+
+    monkeypatch.setattr(bench, "worker_logs", worker_logs)
+    monkeypatch.setattr(bench, "POLL_SECONDS", 0)
+    monkeypatch.setattr(bench, "LOG_TIMEOUT_SECONDS", PROGRAM_LOG_TIMEOUT_SECONDS)
+
+    assert bench.worker_start_record(S1) == evidence
+    assert queried == [S1, S1]
+
+
+def test_worker_restart_keeps_waiting_when_the_start_record_is_late(
+    worker_restart_stub: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 其他項目的重啟：就緒後第一次查日誌是空的、第二次才有「worker 啟動」：判成沒載入、重啟成功。
+    monkeypatch.setattr(bench, "LOG_TIMEOUT_SECONDS", PROGRAM_LOG_TIMEOUT_SECONDS)
+    worker_restart_stub["logs"] = ["", STARTED]
+
+    assert bench.restart("worker") == bench.Instance("worker", CID, S1, 0)
+    assert worker_restart_stub["since"] == [S1, S1]
 
 
 def test_back_to_normal_restarts_a_worker_that_still_has_the_library(
@@ -2042,9 +2086,12 @@ def test_report_lists_partial_numbers_of_a_failed_run(
     }
 
     library = bench.llm_library_summary({LIBRARY_ITEM: [failed]})
+    report = bench.summarize(_report({LIBRARY_ITEM: [failed]}))
 
-    assert library[0] == f"- {LIBRARY_ITEM} 第 1 次失敗：{expected}"
-    assert bench.summarize(_report({LIBRARY_ITEM: [failed]}))
+    line = f"- {LIBRARY_ITEM} 第 1 次失敗：{expected}"
+    assert library[0] == line
+    # 整份報表也要有這一行（不是只有小節的函式回得出來）。
+    assert line in report.splitlines()
 
 
 @pytest.mark.parametrize(
