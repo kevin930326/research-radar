@@ -435,7 +435,13 @@ def _out_of_library(
     是私人論文，移出之後這位成員看不到它，但 `pdf_file` 還在。回論文 ID。"""
     first = _matched(database, owner, FakeJobQueue().enqueue, doi, declared=True)
     paper = _paper_of(db, first)
-    app_sql(db, "DELETE FROM library_item WHERE owner_id = %s", owner.member_id)
+    removed = app_sql(
+        db,
+        "DELETE FROM library_item WHERE owner_id = %s AND paper_id = %s RETURNING id",
+        owner.member_id,
+        paper,
+    )
+    assert len(removed) == 1
     return paper
 
 

@@ -746,7 +746,13 @@ def test_a_duplicate_adds_the_paper_back_to_the_library(
     assert _match(
         database, setup, _item(database, store, alice, declared=True, doi="10.1/dup")
     ) is (MatchOutcome.MATCHED)
-    app_sql(db, "DELETE FROM library_item WHERE owner_id = %s", alice.member_id)
+    removed = app_sql(
+        db,
+        "DELETE FROM library_item WHERE owner_id = %s AND paper_id = %s RETURNING id",
+        alice.member_id,
+        paper,
+    )
+    assert len(removed) == 1
     second = _item(database, store, alice, declared=True, doi="10.1/dup")
 
     assert _match(database, setup, second) is MatchOutcome.DUPLICATE

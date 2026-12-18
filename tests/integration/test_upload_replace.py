@@ -302,7 +302,13 @@ def test_a_private_paper_moved_out_of_the_library_is_still_replaced_and_added_ba
     assert app_sql(db, "SELECT origin, lab_visible FROM paper WHERE id = %s", paper) == [
         ("import", False)
     ]
-    app_sql(db, "DELETE FROM library_item WHERE owner_id = %s", alice.member_id)
+    removed = app_sql(
+        db,
+        "DELETE FROM library_item WHERE owner_id = %s AND paper_id = %s RETURNING id",
+        alice.member_id,
+        paper,
+    )
+    assert len(removed) == 1
     with database.transaction() as connection:
         assert find_upload_target(alice, connection, paper) is None
 
@@ -674,7 +680,13 @@ def test_a_crash_after_adding_the_paper_back_rolls_back_and_a_rerun_adds_it_once
     # 開得到、文獻庫還是沒有這一篇），重做只換一次、只加一筆。
     store = FakeObjectStore()
     paper, old, new = _old_and_new(database, store, alice)
-    app_sql(db, "DELETE FROM library_item WHERE owner_id = %s", alice.member_id)
+    removed = app_sql(
+        db,
+        "DELETE FROM library_item WHERE owner_id = %s AND paper_id = %s RETURNING id",
+        alice.member_id,
+        paper,
+    )
+    assert len(removed) == 1
     before = _snapshot(db)
     with monkeypatch.context() as patched:
         _crash_after(patched, "create_upload_library_item")
@@ -1380,7 +1392,13 @@ def test_library_changes_on_the_same_paper_during_replace_do_not_wait(
             alice.member_id,
         )
     if library in ("add", "restore"):
-        app_sql(db, "DELETE FROM library_item WHERE owner_id = %s", alice.member_id)
+        removed = app_sql(
+            db,
+            "DELETE FROM library_item WHERE owner_id = %s AND paper_id = %s RETURNING id",
+            alice.member_id,
+            paper,
+        )
+        assert len(removed) == 1
     action = {
         "add": lambda: add_library_item(alice, database, paper),
         "remove": lambda: _refused_removal(alice, database, paper),
