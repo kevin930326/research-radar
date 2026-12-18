@@ -10,6 +10,7 @@ import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, LiteralString
@@ -373,6 +374,22 @@ def check_job_signature(func: Callable[..., object]) -> tuple[str, ...]:
     return tuple(names)
 
 
+# 這次執行是不是工作層的最後一次（之後不會再重試）。`register_job` 包的函式在執行期間設定；不在工作
+# 裡（測試直接呼叫工作函式）是預設值真。
+_FINAL_ATTEMPT: ContextVar[bool] = ContextVar("radar_job_final_attempt", default=True)
+
+
+def is_final_attempt() -> bool:
+    """正在跑的這個工作，這一次是不是最後一次：丟例外之後工作層不會再重試（重試次數用完，或這個工作
+    不重試）。給「最後放棄時才收尾」的工作用（`match_upload`，PR 1 審查 F5）；不在工作裡回真。
+
+    算法和 Procrastinate 的重試判斷（`RetryStrategy.get_retry_decision`）一樣：之前已經試過的次數
+    （`job.attempts`，第一次是 0）到了 `max_retries` 就不再重試。例外：重試時撞到同一件事的排隊鎖
+    （同一項又被排了一筆），Procrastinate 會直接把這一次記成失敗，那時這裡回的是假。
+    """
+    return _FINAL_ATTEMPT.get()
+
+
 def register_job(
     app: procrastinate.App,
     job: JobSpec,
@@ -385,6 +402,8 @@ def register_job(
 
     執行前把佇列裡的字串轉回 UUID；轉不了（格式不對）就讓這次執行失敗。
     工作層的重試：最多 `max_retries` 次，第 n 次前等 n × `retry_wait` 秒（ADR-0004 決定第 7 點）。
+    執行期間 `is_final_attempt()` 回這一次是不是最後一次（Procrastinate 傳進來的工作資訊，
+    `pass_context`；直接呼叫工作函式時沒有工作資訊，回預設值真）。
 
     Raises:
         InvalidJobSignatureError: 參數不是只有 `*_id: uuid.UUID`。
@@ -392,10 +411,17 @@ def register_job(
     parameters = check_job_signature(func)
 
     @functools.wraps(func)
-    def run(**kwargs: object) -> None:
+    def run(*context: JobContext, **kwargs: object) -> None:
         if set(kwargs) != set(parameters):
             raise TypeError(f"工作 {job.name} 的參數不對：{sorted(kwargs)}")
-        func(**{name: uuid.UUID(str(kwargs[name])) for name in parameters})
+        final = True
+        if context:
+            final = max_retries <= 0 or context[0].job.attempts >= max_retries
+        token = _FINAL_ATTEMPT.set(final)
+        try:
+            func(**{name: uuid.UUID(str(kwargs[name])) for name in parameters})
+        finally:
+            _FINAL_ATTEMPT.reset(token)
 
     retry: procrastinate.RetryStrategy | bool = (
         procrastinate.RetryStrategy(
@@ -404,7 +430,7 @@ def register_job(
         if max_retries > 0
         else False
     )
-    app.task(name=job.name, queue=job.queue.value, retry=retry)(run)
+    app.task(name=job.name, queue=job.queue.value, retry=retry, pass_context=True)(run)
 
 
 async def job_id_middleware(

@@ -78,6 +78,7 @@ export * from './supportLevel.ts';
 export * from './trendParams.ts';
 export * from './uploadBatchBody.ts';
 export * from './uploadBatchResponse.ts';
+export * from './uploadBatchSeenResponse.ts';
 export * from './uploadItemResponse.ts';
 export * from './uploadStatus.ts';
 export * from './zhSummaryBlock.ts';

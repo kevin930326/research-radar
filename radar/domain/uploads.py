@@ -115,6 +115,24 @@ PENDING_STATUSES: Final = frozenset(
 )
 
 
+class ManualReason(StrEnum):
+    """`upload_item.manual_reason`：為什麼要手動處理（Story 6.4、遷移 0032；畫面靠它分得出「這是
+    非研究文章」與「認不出來」）。"""
+
+    NOT_FOUND = "not_found"  # DOI 兩邊都查不到、標題也對不到（或外部一直查不了而放棄）
+    NON_RESEARCH = "non_research"  # 對到的是非研究文章（勘誤、作者介紹這類；Kevin 決定 7）
+    IDENTIFIER_CONFLICT = "identifier_conflict"  # 寫入時識別碼分屬兩篇或同一種識別碼對不上
+
+
+# 等使用者確認的狀態（`GET /api/v1/me/status` 的等確認篇數；架構文件「背景進度」：含
+# `replace_confirm`、不含 `declined`）。
+AWAITING_MEMBER_STATUSES: Final = frozenset(
+    {_S.NEEDS_CONFIRM, _S.NEEDS_MANUAL, _S.REPLACE_CONFIRM, _S.MISMATCH_CONFIRM}
+)
+# 還在處理中的狀態（處理中的上傳數；`lookup_deferred` 算這一批處理完）。
+PROCESSING_STATUSES: Final = frozenset({_S.RECEIVED, _S.IDENTIFYING})
+
+
 class InvalidUploadTransitionError(Exception):
     """這一步不在允許的轉換裡，或違反聲明與保存的條件。訊息只有狀態值與原因，不含檔名。"""
 
@@ -278,6 +296,9 @@ class UploadItem:
     retention_started_at: datetime | None
     status_changed_at: datetime
     created_at: datetime
+    # 對到的論文與要手動處理的原因（Story 6.4、遷移 0032）。
+    paper_id: uuid.UUID | None = None
+    manual_reason: ManualReason | None = None
 
 
 @dataclass(frozen=True)
@@ -325,6 +346,15 @@ class UploadsConfig(BaseModel):
     max_concurrent_uploads: int = Field(ge=1, le=4, strict=True)
     receive_idle_seconds: int = Field(ge=1, le=600, strict=True)
     receive_total_seconds: int = Field(ge=1, le=3600, strict=True)
+    # 對論文（Story 6.4、ADR-0013「2026-12-17 補」）。數字以 `config/uploads.yaml` 為準；這裡的預設
+    # 值和它一樣，只是讓只給收檔、讀檔上限的地方（測試）不用每次都寫。標題比對：分數（`similarity`
+    # 與 `word_similarity` 取大的）要大於這個才算候選。
+    title_match_min_similarity: float = Field(default=0.5, gt=0, lt=1)
+    # 標題太短不比對：正規化後少於幾個字元、少於幾個字。
+    title_match_min_chars: int = Field(default=12, ge=1, le=200, strict=True)
+    title_match_min_words: int = Field(default=2, ge=1, le=20, strict=True)
+    # 外部暫時查不了（`lookup_deferred`）的項目，從收下算起超過幾小時就不再查外部、改用標題比對。
+    lookup_give_up_hours: int = Field(default=48, ge=1, le=24 * 30, strict=True)
 
     @property
     def max_file_bytes(self) -> int:
@@ -341,6 +371,101 @@ class UploadsConfig(BaseModel):
     @property
     def reader_memory_bytes(self) -> int:
         return self.reader_memory_mib * MIB
+
+
+@dataclass(frozen=True)
+class TitleCandidate:
+    """標題比對最像的那一篇（不存進 `upload_item`，顯示時即時查）：論文 ID 與分數（0～1）。"""
+
+    paper_id: uuid.UUID
+    score: float
+
+
+@dataclass(frozen=True)
+class MemberUploadCounts:
+    """`GET /api/v1/me/status` 的三個上傳數字（只算這位成員自己的）：處理中的、做完還沒看過的批次
+    裡的、等確認的。"""
+
+    processing: int
+    unseen: int
+    awaiting: int
+
+
+# 標題比對不用的通用標題（正規化後完全相同就不比對；ADR-0013「2026-12-17 補」）。期刊名另外由呼叫端
+# 給（`config/journals.yaml` 的名稱）。
+GENERIC_TITLES: Final = frozenset(
+    {
+        "abstract",
+        "about our authors",
+        "acknowledgements",
+        "acknowledgments",
+        "article",
+        "book review",
+        "book reviews",
+        "call for papers",
+        "commentary",
+        "contents",
+        "corrigendum",
+        "editorial",
+        "editorial board",
+        "editor's comments",
+        "editors' comments",
+        "erratum",
+        "foreword",
+        "index",
+        "introduction",
+        "letter to the editor",
+        "original article",
+        "preface",
+        "references",
+        "research article",
+        "research note",
+        "research spotlights",
+        "review",
+        "table of contents",
+        "untitled",
+    }
+)
+_TITLE_SPACES = re.compile(r"\s+")
+_TITLE_QUOTES = str.maketrans(dict.fromkeys("‘’‚‛ʼ", "'"))
+
+
+def normalize_match_title(value: str) -> str:
+    """比對用的標題：NFKC、單引號類的彎引號換成 `'`、casefold、連續空白縮成一個、去頭尾空白與結尾的
+    句點。雙引號類（“ ”）照 ADR-0022 的同一套規則不換（排除規則也這樣比）；這裡只用來判斷「能不能
+    比」（長度、通用標題、期刊名），分數交給 `pg_trgm`，它本來就不看標點。"""
+    text = unicodedata.normalize("NFKC", value).translate(_TITLE_QUOTES).casefold()
+    return _TITLE_SPACES.sub(" ", text).strip().rstrip(".").strip()
+
+
+def usable_match_title(
+    title: str | None, config: UploadsConfig, *, journal_names: frozenset[str]
+) -> str | None:
+    """推測的標題拿來比對之前的檢查（Story 6.4）：沒有、太短（少於 `title_match_min_chars` 個字元或
+    `title_match_min_words` 個字）、通用的標題（`GENERIC_TITLES`）、等於某本追蹤期刊的名稱
+    （`journal_names`，呼叫端給、這裡再正規化一次）都不比對，回 None；否則回原本的標題（比對交給
+    資料庫的 `pg_trgm`，它自己不分大小寫、不看標點）。"""
+    if title is None:
+        return None
+    normalized = normalize_match_title(title)
+    if (
+        len(normalized) < config.title_match_min_chars
+        or len(normalized.split(" ")) < config.title_match_min_words
+        or normalized in GENERIC_TITLES
+        or normalized in {normalize_match_title(name) for name in journal_names}
+    ):
+        return None
+    return title
+
+
+def title_similarity_band(score: float | None) -> str:
+    """DOI 對到之後，PDF 讀出的標題和論文標題的相似度區間（只寫日誌：不寫標題、不寫 DOI）。"""
+    if score is None:
+        return "none"
+    for upper, label in ((0.2, "0-0.2"), (0.4, "0.2-0.4"), (0.6, "0.4-0.6"), (0.8, "0.6-0.8")):
+        if score < upper:
+            return label
+    return "0.8-1"
 
 
 def upload_owner_lock_key(owner_id: uuid.UUID) -> int:

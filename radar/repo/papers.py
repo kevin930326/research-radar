@@ -14,8 +14,8 @@
 - `in_scope` 由 `upsert_by_external_id` 依 `is_in_scope_for_dois`（這篇寫完之後保有的全部 DOI）寫；
   另外只有 `radar rescope --apply` 呼叫的 `update_papers_out_of_scope`、`update_papers_into_scope`
   依同一個判定重寫（ADR-0065）。
-- `lab_visible` 只由這個模組寫：追蹤範圍內的論文、引用擴展（之後加上傳批次勾了分享）設為真，
-  設為真之後不改回去。
+- `lab_visible` 只由這個模組寫：追蹤範圍內的論文、引用擴展、上傳批次勾了分享
+  （`update_paper_shared_by_upload`，Story 6.4）設為真，設為真之後不改回去。
 - 寫入一律用 `text()` SQL（架構測試掃字串裡的 `INSERT INTO` 等，確認一張表一個寫入者）。
 - 函式收呼叫端開好的交易連線（`Database.transaction()`），不 commit、不 rollback。
 """
@@ -70,13 +70,15 @@ from radar.domain.rescope import ScopeFacts
 from radar.domain.scope import ScopeSettings, is_in_scope_for_dois
 from radar.domain.snapshot import SnapshotStatus
 from radar.domain.trial_runs import TrialCandidate
-from radar.domain.viewer import PublicViewer, SystemViewer, Viewer
+from radar.domain.uploads import TitleCandidate
+from radar.domain.viewer import MemberViewer, PublicViewer, SystemViewer, Viewer
 from radar.repo.db import Database
 from radar.repo.models import Base
 from radar.repo.visibility import (
     visible_in_own_library,
     visible_library_items,
     visible_papers,
+    visible_papers_to_member_only,
     visible_to_system_only,
 )
 
@@ -145,6 +147,13 @@ paper_table = Table(
     ),
     CheckConstraint(
         "primary_license IS NULL OR primary_license <> ''", name="primary_license_not_empty"
+    ),
+    # 遷移 0032 加（Story 6.4）：上傳沒有 DOI 時用標題比對（`find_title_candidate`）的三連字元索引。
+    Index(
+        "ix_paper_title_trgm",
+        "title",
+        postgresql_using="gin",
+        postgresql_ops={"title": "gin_trgm_ops"},
     ),
 )
 
@@ -791,7 +800,142 @@ def find_known_external_ids(
     )
 
 
+def find_title_candidate(
+    viewer: MemberViewer, connection: Connection, title: str, *, min_similarity: float
+) -> TitleCandidate | None:
+    """用推測的標題找最像的一篇（上傳沒有 DOI 時，Story 6.4、ADR-0013「辨認」第 3 點）：`viewer`
+    看得到、沒有被排除的論文裡，分數＝`similarity(標題, 推測的)` 與 `word_similarity(推測的, 標題)`
+    取大的（`pg_trgm`：不分大小寫、不看標點；後者讓少了副標題的也找得到），**大於** `min_similarity`
+    的最高一篇；同分照論文 ID 排（順序固定）。沒有回 None。
+
+    `viewer` 一定是上傳者的 `MemberViewer`（別的成員私下匯入的論文因此不會出現）：型別與執行期都只
+    收這一種（`visible_papers_to_member_only` 把關），系統身分會看到所有人私下匯入的論文，傳錯就
+    丟錯、不查。先在這個交易裡把 `pg_trgm` 的兩個門檻設成 `min_similarity`
+    （`set_config(..., true)`，交易結束就失效），讓 `%`／`<%` 能用 `ix_paper_title_trgm` 先篩，
+    再用同一個分數精算。
+
+    Raises:
+        TypeError: `viewer` 不是 `MemberViewer`（不碰資料庫）。
+        ValueError: `min_similarity` 不在 0～1 之間（不含兩端）。
+    """
+    if not 0 < min_similarity < 1:
+        raise ValueError("min_similarity 要在 0 與 1 之間")
+    visible = visible_papers_to_member_only(viewer, alias="paper")
+    limit = repr(float(min_similarity))
+    connection.execute(
+        text(
+            "SELECT set_config('pg_trgm.similarity_threshold', :limit, true),"
+            " set_config('pg_trgm.word_similarity_threshold', :limit, true)"
+        ),
+        {"limit": limit},
+    )
+    row = connection.execute(
+        text(
+            "SELECT paper.id, GREATEST(similarity(paper.title, :title),"
+            " word_similarity(:title, paper.title)) AS score FROM paper"
+            f" WHERE {visible} AND paper.excluded_reason IS NULL"
+            " AND (paper.title % :title OR :title <% paper.title)"
+            " AND GREATEST(similarity(paper.title, :title),"
+            " word_similarity(:title, paper.title)) > :min_similarity"
+            " ORDER BY score DESC, paper.id LIMIT 1"
+        ),
+        {"title": title, "min_similarity": float(min_similarity)},
+    ).one_or_none()
+    if row is None:
+        return None
+    return TitleCandidate(paper_id=uuid.UUID(str(row[0])), score=float(row[1]))
+
+
+def find_paper_title_similarity(
+    viewer: SystemViewer, connection: Connection, paper_id: uuid.UUID, title: str
+) -> float | None:
+    """`paper_id` 的標題和 `title` 的分數（同 `find_title_candidate` 的算法）；論文不在回 None。只回
+    數字、不回標題（DOI 對到之後只在日誌記區間，Story 6.4）。
+
+    Raises:
+        TypeError: `viewer` 不是 `SystemViewer`。
+    """
+    visible = visible_to_system_only(viewer)
+    value = connection.execute(
+        text(
+            "SELECT GREATEST(similarity(paper.title, :title), word_similarity(:title, paper.title))"
+            f" FROM paper WHERE {visible} AND paper.id = :id"
+        ),
+        {"title": title, "id": paper_id},
+    ).scalar_one_or_none()
+    return None if value is None else float(value)
+
+
+def find_paper_excluded_reason(
+    viewer: SystemViewer, connection: Connection, paper_id: uuid.UUID, *, lock: bool
+) -> tuple[bool, str | None]:
+    """（這篇在不在、它的 `excluded_reason`）。`lock` 為真時鎖住這篇（上傳對到論文的交易照「上傳者的
+    配額鎖 → 上傳項目 → 論文」的順序拿）。只給系統工作用（看不到的論文也要查得到；結果不往外送）。
+
+    鎖用 `FOR NO KEY UPDATE`、不用 `FOR UPDATE`：一樣擋得住每週更新（`upsert_by_external_id` 的
+    `FOR UPDATE`）與 `radar rescope --apply`（`FOR NO KEY UPDATE`）改這篇的 `excluded_reason`、
+    `in_scope`，但不擋外鍵檢查的 `FOR KEY SHARE`。用 `FOR UPDATE` 時，同一位成員同時「加入文獻庫」
+    或「復原」同一篇會互等成死結：對方的 `INSERT library_item` 已經佔了（成員, 論文）的唯一值、在等
+    外鍵檢查鎖論文，這邊接著加入文獻庫又要等對方的那一列（PR 1 審查 F1）。之後在同一個交易裡
+    `UPDATE paper SET lab_visible`（勾了分享）也只要這一級的鎖。
+
+    Raises:
+        TypeError: `viewer` 不是 `SystemViewer`。
+    """
+    visible = visible_to_system_only(viewer)
+    suffix = " FOR NO KEY UPDATE" if lock else ""
+    row = connection.execute(
+        text(f"SELECT excluded_reason FROM paper WHERE {visible} AND id = :id{suffix}"),
+        {"id": paper_id},
+    ).one_or_none()
+    return (False, None) if row is None else (True, row[0])
+
+
+# 「成員私下加入、全實驗室看不到的論文」的 SQL 條件（Kevin 決定 10）：成員匯入（上傳、推薦清單）
+# 或手填的、`lab_visible` 為假。追蹤期刊抓到但不在追蹤範圍的論文不算（那不是成員的資料）。還原那一側
+# （`repo/backup.get_restore_request`）也用這一份；`lab_visible` 這個欄位名只准出現在這個模組與
+# `repo/visibility.py`（AD-4 架構測試），別的模組從這裡拿。
+PRIVATE_PAPER_COLUMNS: Final = ("origin", "lab_visible")
+PRIVATE_PAPER_CONDITION: Final = (
+    f"origin IN ('{PaperOrigin.IMPORT.value}', '{PaperOrigin.MANUAL.value}') AND NOT lab_visible"
+)
+
+
+def count_private_papers(viewer: SystemViewer, connection: Connection) -> int:
+    """成員私下加入、全實驗室看不到的論文有幾篇（`PRIVATE_PAPER_CONDITION`；Kevin 決定 10：
+    `radar backup --shared-only` 有這種論文就拒絕，訊息只寫篇數）。
+
+    不是統計用的篇數，所以不在 SQL 裡數（篇數只准由統計模組從 `counted_paper` 算，架構測試守著）：
+    讀出這些論文的 ID、在這裡數。一個實驗室成員私下加入的論文是幾百篇的量級，只有備份前讀一次。
+
+    Raises:
+        TypeError: `viewer` 不是 `SystemViewer`。
+    """
+    visible = visible_to_system_only(viewer)
+    rows = connection.execute(
+        text(f"SELECT id FROM paper WHERE {visible} AND {PRIVATE_PAPER_CONDITION}")
+    ).all()
+    return len(rows)
+
+
 # --- 寫入 ---------------------------------------------------------------------------------
+
+
+def update_paper_shared_by_upload(connection: Connection, paper_id: uuid.UUID) -> bool:
+    """上傳批次勾了「也加入實驗室文獻庫」（`share_out_of_scope`）而對到這篇時，把它設成全實驗室看得到
+    （AD-4 的第三種情況、Kevin 決定 6；新論文與既有論文都一樣）。設為真之後不改回去；被排除的非研究
+    文章不設。回有沒有真的從假改成真。誰分享的只由呼叫端寫稽核事件。
+
+    呼叫端在同一個交易裡已經鎖住這篇（`upsert_by_external_id` 或之前的讀取）；不 commit。
+    """
+    row = connection.execute(
+        text(
+            "UPDATE paper SET lab_visible = true"
+            " WHERE id = :id AND NOT lab_visible AND excluded_reason IS NULL RETURNING id"
+        ),
+        {"id": paper_id},
+    ).one_or_none()
+    return row is not None
 
 
 def upsert_by_external_id(
@@ -801,6 +945,7 @@ def upsert_by_external_id(
     origin: PaperOrigin,
     excluded_reason: str | None,
     scope: ScopeSettings,
+    log_identifiers: bool = True,
 ) -> UpsertResult:
     """依識別碼「有就更新、沒有才新增」一篇論文，在呼叫端開好的交易裡做，不 commit。
 
@@ -873,6 +1018,11 @@ def upsert_by_external_id(
     交易隔離層級要是 READ COMMITTED（PostgreSQL 預設）：第 3 步「退回再重查」靠每個語句重新拿
     快照才讀得到並行交易剛 commit 的論文；改成 REPEATABLE READ／SERIALIZABLE 會失效。
 
+    `log_identifiers`（預設真）：第 5、6 點的警告日誌要不要寫。上傳的對論文（`match_upload`，
+    Story 6.4）傳假：那兩行帶 DOI 與論文 ID，會讓日誌看得出「這篇已經有人私下匯入」；那條路由呼叫端
+    自己記一行只帶上傳項目 ID 與原因代碼的警告。結果（`split`、`mismatch`）照舊回傳，寫入規則不變。
+    每週更新、`reparse` 等其他呼叫端用預設值，日誌和原本一樣。
+
     Raises:
         TypeError: `paper` 不是 `ParsedPaper`（不碰資料庫）。
         ValueError: `origin` 不是 `tracked`／`expansion`／`import`，或 `excluded_reason`
@@ -941,7 +1091,7 @@ def upsert_by_external_id(
     if paper.source == "crossref":
         # Crossref 只新增、不更新：DOI 已經有主人就什麼都不寫（ADR-0082）。
         return UpsertResult(target, UpsertOutcome.STALE)
-    split = _split_result(owners)
+    split = _split_result(owners, log_identifiers=log_identifiers)
     if split is not None:
         return split
     result = _update_existing(
@@ -953,16 +1103,20 @@ def upsert_by_external_id(
         paper,
         scope=scope,
         expansion=origin is PaperOrigin.EXPANSION,
+        log_identifiers=log_identifiers,
     )
     if result.outcome is UpsertOutcome.UPDATED:
         _write_abstract(connection, result.paper_id, paper)
     return result
 
 
-def _split_result(owners: Mapping[ExternalId, uuid.UUID]) -> UpsertResult | None:
+def _split_result(
+    owners: Mapping[ExternalId, uuid.UUID], *, log_identifiers: bool
+) -> UpsertResult | None:
     """DOI 與 OpenAlex ID 都有主人、而且是兩篇不同的論文時，記警告並回「識別碼分屬兩篇」。
 
-    日誌只帶兩篇論文的 id 與兩個識別碼（不帶標題、摘要等內容）。
+    日誌只帶兩篇論文的 id 與兩個識別碼（不帶標題、摘要等內容）；`log_identifiers` 為假時不記
+    （見 `upsert_by_external_id`）。
     """
     doi = next((i for i in owners if i.scheme is IdentifierScheme.DOI), None)
     openalex = next((i for i in owners if i.scheme is IdentifierScheme.OPENALEX), None)
@@ -974,6 +1128,8 @@ def _split_result(owners: Mapping[ExternalId, uuid.UUID]) -> UpsertResult | None
         openalex_id=openalex,
         openalex_paper_id=owners[openalex],
     )
+    if not log_identifiers:
+        return UpsertResult(split.doi_paper_id, UpsertOutcome.IDENTIFIERS_SPLIT, split=split)
     log.warning(
         "DOI 與 OpenAlex ID 屬於兩篇不同的論文，這一筆略過不寫",
         doi=doi.value_norm,
@@ -1010,13 +1166,15 @@ def _same_scheme_mismatch(
     paper_id: uuid.UUID,
     ids: Sequence[ExternalId],
     stored_by_scheme: Mapping[IdentifierScheme, list[str]],
+    *,
+    log_identifiers: bool,
 ) -> UpsertResult | None:
     """這篇已經有和這筆資料同一種、正規化後不同值的識別碼時，記警告並回「同一種識別碼對不上」。
 
     `stored_by_scheme` 是鎖住論文之後讀的（`_stored_identifiers`）。依優先序看這筆資料的每個
     識別碼：這篇有同一種識別碼、但沒有一個等於帶來的值，就是對不上（找到這篇的那個識別碼一定屬於
     它，所以實際上只會是另一種）。這篇同一種有好幾個值時，日誌與結果帶排序後的第一個。日誌只帶
-    論文 id、識別碼的種類與兩個值。
+    論文 id、識別碼的種類與兩個值；`log_identifiers` 為假時不記（見 `upsert_by_external_id`）。
     """
     for external_id in ids:
         stored_values = stored_by_scheme.get(external_id.scheme, [])
@@ -1027,6 +1185,8 @@ def _same_scheme_mismatch(
             stored=ExternalId(external_id.scheme, stored_values[0]),
             incoming=external_id,
         )
+        if not log_identifiers:
+            return UpsertResult(paper_id, UpsertOutcome.SAME_SCHEME_MISMATCH, mismatch=mismatch)
         log.warning(
             "論文已經有同一種、不同值的識別碼，這一筆略過不寫",
             paper_id=str(paper_id),
@@ -1145,6 +1305,7 @@ def _update_existing(
     *,
     scope: ScopeSettings,
     expansion: bool,
+    log_identifiers: bool,
 ) -> UpsertResult:
     """先鎖住論文，看同一種識別碼對不對得上，再比抓取時間；對不上就不寫（`same_scheme_mismatch`），
     比較舊就不寫（`stale`，不掛識別碼），否則先掛上還沒有主人的識別碼、再更新論文。
@@ -1180,7 +1341,7 @@ def _update_existing(
     # 比新舊：比 P 舊先回 STALE；不比 P 舊，認領時查到主人是別篇，照舊回「分屬兩篇」（見
     # `upsert_by_external_id` 第 6 點）。
     stored_ids = _stored_identifiers(connection, paper_id)
-    mismatch = _same_scheme_mismatch(paper_id, ids, stored_ids)
+    mismatch = _same_scheme_mismatch(paper_id, ids, stored_ids, log_identifiers=log_identifiers)
     if mismatch is not None:
         return mismatch
     if stored is not None and fetched_at < stored:
@@ -1197,7 +1358,7 @@ def _update_existing(
             current[external_id] = paper_id
             continue
         current[external_id] = _owner_of(connection, external_id)
-        split = _split_result(current)
+        split = _split_result(current, log_identifiers=log_identifiers)
         if split is not None:
             return split
 

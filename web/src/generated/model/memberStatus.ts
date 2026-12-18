@@ -6,8 +6,13 @@
  */
 
 /**
- * `GET /api/v1/me/status`（架構文件「背景進度」）：這一輪只有問答的欄位——今天還能問幾題
- * （台北時間的日期）、每天的上限、問答是不是熔斷了（只檢索）。上傳的欄位是 Story 6.4 之後加。
+ * `GET /api/v1/me/status`（架構文件「背景進度」）：問答的欄位——今天還能問幾題（台北時間的
+ * 日期）、每天的上限、問答是不是熔斷了（只檢索）；上傳的三個數字（Story 6.4，只算自己的）：
+ *
+ * - `processing_uploads`：處理中（`received`、`identifying`）的上傳。
+ * - `unseen_uploads`：做完、還沒記「看過了」的批次裡的上傳（`lookup_deferred` 算這一批處理完）。
+ * - `awaiting_confirmation`：等確認的篇數（`needs_confirm`、`needs_manual`、`replace_confirm`、
+ *   `mismatch_confirm`；不含 `declined`。前端顯示前再扣掉還沒送出的「不加入」，ADR-0013）。
  */
 export interface MemberStatus {
   /** @minimum 0 */
@@ -15,4 +20,10 @@ export interface MemberStatus {
   /** @minimum 1 */
   daily_question_limit: number;
   qa_retrieval_only: boolean;
+  /** @minimum 0 */
+  processing_uploads: number;
+  /** @minimum 0 */
+  unseen_uploads: number;
+  /** @minimum 0 */
+  awaiting_confirmation: number;
 }

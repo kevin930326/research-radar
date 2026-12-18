@@ -360,10 +360,15 @@ def test_200_that_is_not_utf8_json_is_a_failure(content: bytes, reason: str) -> 
 def _nested(kind: str, depth: int) -> bytes:
     if kind == "list":
         return b"[" * depth + b"]" * depth
+    if kind == "mixed":
+        # 陣列與物件交替：第 1、3、5… 層是陣列，第 2、4、6… 層是物件。
+        opens = [b"[" if level % 2 == 0 else b'{"a": ' for level in range(depth)]
+        closes = [b"]" if level % 2 == 0 else b"}" for level in reversed(range(depth))]
+        return b"".join(opens) + b"1" + b"".join(closes)
     return b'{"a": ' * depth + b"1" + b"}" * depth
 
 
-@pytest.mark.parametrize("kind", ["list", "dict"])
+@pytest.mark.parametrize("kind", ["list", "dict", "mixed"])
 def test_nesting_limit_is_counted_not_left_to_the_recursion_limit(kind: str) -> None:
     """層數自己數：剛好上限放行、多一層就失敗；不管平台的遞迴上限多大，結果都一樣。"""
     seen: list[httpx2.Request] = []
@@ -376,6 +381,17 @@ def test_nesting_limit_is_counted_not_left_to_the_recursion_limit(kind: str) -> 
 
     assert "巢狀" in caught.value.reason
     assert [call.http_status for call in caught.value.calls] == [200]
+
+    # 上限直接寫數字（不從常數推）：100 層放行、101 層擋下。
+    hundred = _source(_sequence([_ok(_nested(kind, 100))], seen)).lookup_doi(DOI)
+
+    assert hundred.record is not None
+
+    with pytest.raises(PaperSourceError) as caught_101:
+        _source(_sequence([_ok(_nested(kind, 101)), _ok()], seen)).lookup_doi(DOI)
+
+    assert "巢狀" in caught_101.value.reason
+    assert [call.http_status for call in caught_101.value.calls] == [200]
 
 
 @pytest.mark.parametrize(

@@ -12,26 +12,40 @@
 - `store_declared_upload` 由別的成員呼叫 → `GONE`、物件儲存一個動作都沒有。
 - 讀檔期間項目被放掉：讀好、讀不了都安靜結束、不寫。
 - 重跑不重讀；沒勾聲明而暫存檔不見了 → `expired`；物件儲存的其他錯誤往上丟、狀態不動。
+- 真的 worker：寫入時資料庫出錯，日誌不帶上傳者 ID、檔名、DOI、標題；工作照樣重試、狀態不動。
 
 PDF 都是執行時組出來的。
 """
 
+import asyncio
+import contextlib
+import logging
 import threading
+import time
 import uuid
 from collections.abc import Callable, MutableMapping
 from pathlib import Path
 from typing import Any
 
+import procrastinate
+import psycopg
 import pytest
 from structlog.testing import capture_logs
 
 from radar.adapters import pdf as pdf_reader
 from radar.adapters.fake import FakeObjectStore
+from radar.adapters.jobs import create_job_app, defer_job, is_final_attempt, register_job
+from radar.domain.jobs import IDENTIFY_UPLOAD
+from radar.domain.settings import Settings
 from radar.domain.uploads import MIB, PdfHead, PdfReadError, PdfReadFailure, UploadStatus
 from radar.domain.viewer import MemberViewer, SystemViewer
+from radar.entrypoints.bootstrap import build_worker
+from radar.entrypoints.worker import tasks as worker_tasks
+from radar.entrypoints.worker.main import worker_options
 from radar.ports import ObjectStore
 from radar.repo.db import Database
 from radar.repo.uploads import create_upload_batch, create_upload_item, update_upload_item_stored
+from radar.services import uploads as upload_service
 from radar.services.uploads import (
     IdentifySetup,
     StoreOutcome,
@@ -57,6 +71,7 @@ from tests.integration.upload_support import (
 )
 from tests.pdf_samples import SLOW_PAGES, broken_pdf, make_pdf, memory_bomb_pdf, slow_pdf
 
+ROOT = Path(__file__).resolve().parents[2]
 TITLE = "Platform Governance And Complementor Behavior"
 GOOD = make_pdf([f"{TITLE}\nhttps://doi.org/10.1287/ISRE.2025.0042", "two"])
 EXPECTED = PdfHead(doi="10.1287/isre.2025.0042", title=TITLE, page_count=2)
@@ -615,3 +630,154 @@ def test_items_not_waiting_are_left_alone(
     _identify(database, _real(store, work_dir), uuid.uuid7())
     assert item_row(db, item)["status"] == "failed"
     assert (store.copies, store.deletes, store.discards) == ([], [], [])
+
+
+# --- 真的 worker：工作失敗的日誌不帶使用者的資料 ---------------------------------------------
+
+
+def _identify_job(db: TestDatabase) -> tuple[str, int] | None:
+    with psycopg.connect(db.admin_url, autocommit=True) as connection:
+        rows = connection.execute(
+            "SELECT status::text, attempts FROM procrastinate_jobs WHERE task_name = %s",
+            (IDENTIFY_UPLOAD.name,),
+        ).fetchall()
+    if not rows:
+        return None
+    ((status, attempts),) = rows
+    return str(status), int(attempts)
+
+
+def test_through_the_real_worker_a_database_error_is_retried_without_the_row_in_the_logs(
+    db: TestDatabase,
+    database: Database,
+    alice: MemberViewer,
+    work_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # worker 登記的那一個工作函式（`register_tasks` 組的；物件儲存換成假的、讀 PDF 的子行程照正式的
+    # 上限，只把本機暫存放到這個測試的資料夾）交給真的 Procrastinate worker 跑：讀好之後寫進資料庫
+    # 那一步每次都丟真的 PostgreSQL 例外——check 約束擋下，DETAIL 是 `Failing row contains (…)`，
+    # 帶上傳者 ID、原始檔名、讀出的 DOI 與標題。Procrastinate 記失敗時把例外（含 traceback 與串著
+    # 的原例外）和工作參數（上傳項目 ID）印在同一行：工作層換成只帶錯誤類別的例外，所以
+    # Procrastinate（標準 logging）與 structlog 的日誌裡都沒有這些；工作照樣重試，最後項目照舊留在
+    # `identifying`、沒寫入、暫存檔還在（由 sweep 補排）。
+    store = FakeObjectStore()
+    item = _upload(database, store, alice, GOOD, declared=False, name=FILENAME)
+    monkeypatch.setenv("RADAR_CONFIG_DIR", str(ROOT / "config"))
+    monkeypatch.setattr(worker_tasks, "LazyObjectStore", lambda _settings: lambda: store)
+    monkeypatch.setattr(
+        worker_tasks, "build_pdf_head_reader", lambda _config: _real(store, work_dir).read_head
+    )
+    settings = Settings.model_validate({"database_url": db.app_url, "object_store_prefix": PREFIX})
+    parts = build_worker(settings, queue_pool_size=1, app_pool_size=1, heartbeat_urls={})
+    worker_tasks.register_tasks(parts.job_app.app, parts, settings)
+    task = parts.job_app.app.tasks[IDENTIFY_UPLOAD.name]
+    # 換掉的只有重試的次數與等待（重試 2 次、等 1 秒，只為了測試快）；正式的登記照設定。
+    defaults = Settings.model_validate({"database_url": db.app_url})
+    strategy = task.retry_strategy
+    assert isinstance(strategy, procrastinate.RetryStrategy)
+    assert (strategy.max_attempts, strategy.linear_wait) == (
+        defaults.job_max_retries,
+        defaults.job_retry_wait,
+    )
+    inner: Callable[..., None] = task.func.__wrapped__  # type: ignore[attr-defined]
+    assert EXPECTED.doi is not None
+    secrets = (FILENAME, EXPECTED.doi, TITLE, str(alice.member_id))
+    raised: list[str] = []
+    seen: list[tuple[bool, str | None, str]] = []
+
+    def broken(*_args: Any, doi: str | None, title: str | None, **_kwargs: Any) -> bool:
+        # 真的 check 約束擋下一列（暫存表，只活在這條連線）：DETAIL 是 PostgreSQL 自己組的整列。
+        try:
+            with psycopg.connect(db.admin_url, autocommit=True) as connection:
+                connection.execute(
+                    "CREATE TEMP TABLE upload_item_probe (owner_id uuid, original_filename text,"
+                    " doi text, title text, CONSTRAINT probe_rejects CHECK (false))"
+                )
+                connection.execute(
+                    "INSERT INTO upload_item_probe VALUES (%s, %s, %s, %s)",
+                    (alice.member_id, FILENAME, doi, title),
+                )
+        except psycopg.Error as exc:
+            raised.append(str(exc))
+            raise
+        raise AssertionError("沒有丟出資料庫例外")
+
+    monkeypatch.setattr(upload_service, "update_upload_item_reading", broken)
+
+    def identify_upload_job(upload_item_id: uuid.UUID) -> None:
+        final = is_final_attempt()
+        error: str | None = None
+        try:
+            inner(upload_item_id=upload_item_id)
+        except BaseException as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            seen.append((final, error, item_row(db, upload_item_id)["status"]))
+
+    job_app = create_job_app(db.app_url, max_connections=2, connect_timeout=5)
+    register_job(job_app.app, IDENTIFY_UPLOAD, identify_upload_job, max_retries=2, retry_wait=1)
+    with job_app.opened() as app:
+        assert defer_job(app, IDENTIFY_UPLOAD, {"upload_item_id": item}) is True
+    worker_settings = Settings.model_validate({"database_url": db.app_url, "worker_concurrency": 1})
+    # 重試排在 1～2 秒之後；worker 預設每 5 秒才再找一次到期的工作，改成 0.1 秒只是讓測試快一點。
+    options: dict[str, Any] = {**worker_options(worker_settings), "fetch_job_polling_interval": 0.1}
+    caplog.set_level(logging.DEBUG)
+
+    async def run_worker_until_done() -> None:
+        async with job_app.opened_async() as app:
+            worker = asyncio.create_task(app.run_worker_async(**options))
+            deadline = time.monotonic() + 120
+            # 工作一結束（succeeded／failed）就停：每一次執行在工作函式裡就記下了，比狀態先寫。
+            while (_identify_job(db) or ("todo", 0))[0] not in ("succeeded", "failed"):
+                assert time.monotonic() < deadline, (seen, _identify_job(db))
+                assert not worker.done(), worker
+                await asyncio.sleep(0.1)
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+
+    with capture_logs() as logs:
+        asyncio.run(run_worker_until_done())
+
+    # 原本的例外訊息真的帶這幾樣（不然這條測試什麼都沒驗到）。
+    assert len(raised) == 3
+    for message in raised:
+        assert "Failing row contains" in message
+        for secret in secrets:
+            assert secret in message, (secret, message)
+    # 先看日誌：Procrastinate（標準 logging，含 traceback 與每一筆的附加欄位）、structlog 都沒有。
+    text = "\n".join(
+        [caplog.text, *(repr(record.__dict__) for record in caplog.records), repr(logs)]
+    )
+    assert "Failing row contains" not in text
+    for secret in secrets:
+        assert secret not in text, secret
+    # Procrastinate 真的記了每一次失敗（例外與 traceback 在同一行、帶上傳項目 ID），只有錯誤類別。
+    failed = [
+        record
+        for record in caplog.records
+        if record.exc_info is not None and str(item) in record.getMessage()
+    ]
+    assert len(failed) == 3, [record.getMessage() for record in caplog.records]
+    for record in failed:
+        assert record.exc_info is not None
+        error = record.exc_info[1]
+        assert str(error) == "辨認上傳的 PDF 失敗（CheckViolation）"
+        assert error is not None
+        assert (error.__cause__, error.__context__) == (None, None)
+    # 工作照樣重試（重試 2 次，共 3 次）；項目留在 `identifying`、沒寫入、暫存檔還在。
+    assert seen == [(False, "UploadIdentifyJobError", "identifying")] * 2 + [
+        (True, "UploadIdentifyJobError", "identifying")
+    ]
+    assert _identify_job(db) == ("failed", 3)
+    row = item_row(db, item)
+    assert (row["doi"], row["title"], row["page_count"], row["tmp_deleted_at"]) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    assert tmp_key(item) in store.objects

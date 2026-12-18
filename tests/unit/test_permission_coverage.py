@@ -147,6 +147,7 @@ def test_openapi_lists_the_current_endpoints() -> None:
         Endpoint("GET", "/api/v1/me/status"),
         Endpoint("POST", "/api/v1/uploads"),
         Endpoint("PUT", "/api/v1/uploads/{batch_id}/items"),
+        Endpoint("POST", "/api/v1/uploads/{batch_id}/seen"),
     }
 
 

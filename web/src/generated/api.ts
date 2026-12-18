@@ -32,6 +32,7 @@ import type {
   SummaryReportResponse,
   UploadBatchBody,
   UploadBatchResponse,
+  UploadBatchSeenResponse,
   UploadItemResponse
 } from './model';
 
@@ -1599,4 +1600,73 @@ const res = await fetch(getUploadItemUrl(batchId),
 
   const data: uploadItemResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as uploadItemResponse
+}
+
+
+
+export type markUploadBatchSeenResponse200 = {
+  data: UploadBatchSeenResponse
+  status: 200
+}
+
+export type markUploadBatchSeenResponse404 = {
+  data: ProblemDetails
+  status: 404
+}
+
+export type markUploadBatchSeenResponse409 = {
+  data: ProblemDetails
+  status: 409
+}
+
+export type markUploadBatchSeenResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type markUploadBatchSeenResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 404 | 409 | 503>
+}
+
+export type markUploadBatchSeenResponseSuccess = (markUploadBatchSeenResponse200) & {
+  headers: Headers;
+};
+export type markUploadBatchSeenResponseError = (markUploadBatchSeenResponse404 | markUploadBatchSeenResponse409 | markUploadBatchSeenResponse503 | markUploadBatchSeenResponseDefault) & {
+  headers: Headers;
+};
+
+export type markUploadBatchSeenResponse = (markUploadBatchSeenResponseSuccess | markUploadBatchSeenResponseError)
+
+export const getMarkUploadBatchSeenUrl = (batchId: string,) => {
+
+
+
+
+  return `/api/v1/uploads/${batchId}/seen`
+}
+
+/**
+ * 把自己的這一批記成「看過了」，回 200 與第一次記的時間（重複呼叫不改）。不存在、是別人的
+ * 404；還有項目在處理中 409 `upload_batch_processing`（不記）；沒登入 401；`Origin` 缺少或不是
+ * 本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409
+ * `member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。
+ * @summary Mark Upload Batch Seen
+ */
+export const markUploadBatchSeen = async (batchId: string, options?: RequestInit): Promise<markUploadBatchSeenResponse> => {
+
+  const res = await fetch(getMarkUploadBatchSeenUrl(batchId),
+  {
+    ...options,
+    method: 'POST'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: markUploadBatchSeenResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as markUploadBatchSeenResponse
 }

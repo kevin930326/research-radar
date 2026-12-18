@@ -16,6 +16,7 @@ ADR-0013、ADR-0075、AD-4、AD-24）。
 """
 
 import uuid
+from datetime import datetime
 from typing import Final
 
 from sqlalchemy import (
@@ -38,9 +39,13 @@ from sqlalchemy import (
 )
 
 from radar.domain.uploads import (
+    AWAITING_MEMBER_STATUSES,
     COUNTED_STATUSES,
     INITIAL_STATUS,
     PENDING_STATUSES,
+    PROCESSING_STATUSES,
+    ManualReason,
+    MemberUploadCounts,
     PdfAcquisition,
     PdfFile,
     PdfProcessing,
@@ -64,6 +69,7 @@ _STATUS_VALUES: Final = (
     " 'failed', 'expired'"
 )
 _TERMINAL_VALUES: Final = "'matched', 'duplicate', 'declined', 'expired', 'over_quota'"
+_MANUAL_REASON_VALUES: Final = "'not_found', 'non_research', 'identifier_conflict'"
 
 upload_batch_table = Table(
     "upload_batch",
@@ -107,6 +113,10 @@ upload_item_table = Table(
         "status_changed_at", DateTime(timezone=True), nullable=False, server_default=text("now()")
     ),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    # 對到的論文（遷移 0032，Story 6.4）：`matched`、`duplicate`、`replace_confirm` 一定有。
+    Column("paper_id", Uuid, ForeignKey("paper.id"), index=True),
+    # 要手動處理的原因（遷移 0032；`domain/uploads.ManualReason`）。
+    Column("manual_reason", Text),
     ForeignKeyConstraint(["batch_id", "owner_id"], ["upload_batch.id", "upload_batch.owner_id"]),
     # 複合外鍵的目標（`pdf_file` 的擁有者一定等於這個項目的擁有者）。
     UniqueConstraint("id", "owner_id"),
@@ -138,6 +148,14 @@ upload_item_table = Table(
     CheckConstraint("size_bytes > 0", name="size_positive"),
     CheckConstraint("length(original_filename) > 0", name="original_filename_not_empty"),
     CheckConstraint("page_count IS NULL OR page_count > 0", name="page_count_positive"),
+    CheckConstraint(
+        f"manual_reason IS NULL OR manual_reason IN ({_MANUAL_REASON_VALUES})",
+        name="manual_reason_values",
+    ),
+    CheckConstraint(
+        "status NOT IN ('matched', 'duplicate', 'replace_confirm') OR paper_id IS NOT NULL",
+        name="paper_when_matched",
+    ),
 )
 
 pdf_file_table = Table(
@@ -193,7 +211,7 @@ _BATCH_COLUMNS: Final = "id, owner_id, declared, share_out_of_scope, created_at,
 _ITEM_COLUMNS: Final = (
     "id, batch_id, owner_id, status, prior_status, sha256, size_bytes, original_filename, doi,"
     " title, page_count, stored_at, released_at, tmp_deleted_at, retention_started_at,"
-    " status_changed_at, created_at"
+    " status_changed_at, created_at, paper_id, manual_reason"
 )
 _PDF_COLUMNS: Final = (
     "id, owner_id, paper_id, object_id, sha256, size_bytes, original_filename, page_count,"
@@ -201,6 +219,8 @@ _PDF_COLUMNS: Final = (
 )
 _STATE_COLUMNS: Final = "id, owner_id, status, prior_status, stored_at, released_at"
 _COUNTED: Final = tuple(sorted(status.value for status in COUNTED_STATUSES))
+_PROCESSING: Final = tuple(sorted(status.value for status in PROCESSING_STATUSES))
+_AWAITING: Final = tuple(sorted(status.value for status in AWAITING_MEMBER_STATUSES))
 _PENDING: Final = tuple(sorted(status.value for status in PENDING_STATUSES))
 
 
@@ -238,6 +258,8 @@ def _item(row: RowMapping) -> UploadItem:
         retention_started_at=row["retention_started_at"],
         status_changed_at=row["status_changed_at"],
         created_at=row["created_at"],
+        paper_id=row["paper_id"],
+        manual_reason=None if row["manual_reason"] is None else ManualReason(row["manual_reason"]),
     )
 
 
@@ -429,6 +451,80 @@ def update_upload_item_reading(
     return row is not None
 
 
+def update_upload_item_outcome(
+    connection: Connection,
+    item_id: uuid.UUID,
+    *,
+    paper_id: uuid.UUID | None,
+    manual_reason: ManualReason | None,
+) -> bool:
+    """記下對到的論文與要手動處理的原因（Story 6.4、遷移 0032）。要在同一個交易裡**改狀態之前**
+    呼叫：`matched`、`duplicate`、`replace_confirm` 一定有對到的論文（CHECK 一句一句檢查）。
+    只寫還沒放掉的項目；對不上回 False。不 commit。"""
+    row = connection.execute(
+        text(
+            "UPDATE upload_item SET paper_id = :paper_id, manual_reason = :reason"
+            " WHERE id = :id AND released_at IS NULL RETURNING id"
+        ),
+        {
+            "id": item_id,
+            "paper_id": paper_id,
+            "reason": None if manual_reason is None else ManualReason(manual_reason).value,
+        },
+    ).one_or_none()
+    return row is not None
+
+
+def create_pdf_file(
+    connection: Connection,
+    item: UploadItem,
+    *,
+    paper_id: uuid.UUID,
+    declared_at: datetime,
+) -> PdfFile:
+    """項目交給 `pdf_file`（ADR-0013「保存的 PDF」第 1 點）：物件編號是這個項目的 ID（接手同一個
+    物件，不搬）；SHA-256、大小、原始檔名、頁數從項目帶過來，上傳時間是項目建立的時間，下載聲明的
+    時間是批次建立的時間（聲明在建批次時勾）。資料庫的觸發器只准交接還沒放掉、勾了聲明、已經保存好
+    的項目；一位成員對一篇只有一份還沒刪的（部分唯一索引）。不 commit。"""
+    row = (
+        connection.execute(
+            text(
+                "INSERT INTO pdf_file (owner_id, paper_id, object_id, sha256, size_bytes,"
+                " original_filename, page_count, uploaded_at, declared_at)"
+                " VALUES (:owner_id, :paper_id, :object_id, :sha256, :size_bytes, :filename,"
+                f" :page_count, :uploaded_at, :declared_at) RETURNING {_PDF_COLUMNS}"
+            ),
+            {
+                "owner_id": item.owner_id,
+                "paper_id": paper_id,
+                "object_id": item.id,
+                "sha256": item.sha256,
+                "size_bytes": item.size_bytes,
+                "filename": item.original_filename,
+                "page_count": item.page_count,
+                "uploaded_at": item.created_at,
+                "declared_at": declared_at,
+            },
+        )
+        .mappings()
+        .one()
+    )
+    return _pdf_file(row)
+
+
+def update_upload_batch_seen(connection: Connection, batch_id: uuid.UUID) -> datetime | None:
+    """記下這一批「看過了」的時間（只記第一次，重複呼叫不改）；回記下的時間（已經記過的回原本的）。
+    呼叫端先鎖住這一批並確認是自己的、沒有處理中的項目。不 commit。"""
+    value: datetime | None = connection.execute(
+        text(
+            "UPDATE upload_batch SET results_seen_at = COALESCE(results_seen_at, clock_timestamp())"
+            " WHERE id = :id RETURNING results_seen_at"
+        ),
+        {"id": batch_id},
+    ).scalar_one_or_none()
+    return value
+
+
 # --- 讀取 ---------------------------------------------------------------------------------
 
 
@@ -485,6 +581,100 @@ def find_upload_item_state(
         .one_or_none()
     )
     return None if row is None else _state(row, declared=row["declared"])
+
+
+def find_live_pdf_file(
+    viewer: Viewer,
+    connection: Connection,
+    *,
+    owner_id: uuid.UUID,
+    paper_id: uuid.UUID,
+    lock: bool,
+) -> PdfFile | None:
+    """`owner_id` 對 `paper_id` 還沒刪的那一份 `pdf_file`（最多一份）；沒有回 None。`lock` 為真時
+    鎖住那一列（同時有人要把它標成已刪除時等那個交易結束）。"""
+    visible = visible_own_uploads(viewer, alias="pdf_file")
+    suffix = " FOR UPDATE" if lock else ""
+    row = (
+        connection.execute(
+            text(
+                f"SELECT {_PDF_COLUMNS} FROM pdf_file WHERE {visible}"
+                " AND owner_id = :owner_id AND paper_id = :paper_id AND deleted_at IS NULL"
+                f"{suffix}"
+            ),
+            {"owner_id": owner_id, "paper_id": paper_id},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    return None if row is None else _pdf_file(row)
+
+
+def find_upload_batch_for_seen(
+    viewer: Viewer, connection: Connection, batch_id: uuid.UUID
+) -> tuple[UploadBatch, int] | None:
+    """「這一批看過了」要看的：鎖住 `viewer` 自己的這一批（`FOR UPDATE`），回這一批與它還在處理中
+    （`received`、`identifying`）的項目數；不存在或是別人的回 None。"""
+    visible = visible_own_uploads(viewer, alias="upload_batch")
+    row = (
+        connection.execute(
+            text(
+                f"SELECT {_BATCH_COLUMNS} FROM upload_batch WHERE {visible} AND id = :id FOR UPDATE"
+            ),
+            {"id": batch_id},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if row is None:
+        return None
+    processing: int = connection.execute(
+        text(
+            "SELECT count(*) FROM upload_item"
+            " WHERE batch_id = :id AND owner_id = :owner_id AND status = ANY (:processing)"
+        ),
+        {"id": batch_id, "owner_id": row["owner_id"], "processing": list(_PROCESSING)},
+    ).scalar_one()
+    return _batch(row), processing
+
+
+def count_member_upload_status(viewer: Viewer, connection: Connection) -> MemberUploadCounts:
+    """`GET /api/v1/me/status` 的三個上傳數字，一句查完（架構文件「背景進度」；`viewer` 只看得到自己
+    的，系統身分看全部、訪客 0）：
+
+    - 處理中：`received`、`identifying` 的項目。
+    - 做完還沒看過：還沒記「看過了」、而且沒有處理中項目的批次裡的項目（`lookup_deferred`
+      算處理完）。
+    - 等確認：`needs_confirm`、`needs_manual`、`replace_confirm`、`mismatch_confirm`（不含
+      `declined`）。
+
+    走 `ix_upload_item_owner_id_status`（照擁有者）與批次的主鍵。
+    """
+    item_visible = visible_own_uploads(viewer, alias="upload_item")
+    batch_visible = visible_own_uploads(viewer, alias="upload_batch")
+    row = (
+        connection.execute(
+            text(
+                "WITH per_batch AS ("
+                " SELECT upload_item.batch_id, count(*) AS items,"
+                " count(*) FILTER (WHERE upload_item.status = ANY (:processing)) AS processing,"
+                " count(*) FILTER (WHERE upload_item.status = ANY (:awaiting)) AS awaiting"
+                f" FROM upload_item WHERE {item_visible} GROUP BY upload_item.batch_id)"
+                " SELECT COALESCE(sum(per_batch.processing), 0) AS processing,"
+                " COALESCE(sum(per_batch.items) FILTER (WHERE per_batch.processing = 0"
+                " AND upload_batch.results_seen_at IS NULL), 0) AS unseen,"
+                " COALESCE(sum(per_batch.awaiting), 0) AS awaiting"
+                " FROM per_batch JOIN upload_batch ON upload_batch.id = per_batch.batch_id"
+                f" WHERE {batch_visible}"
+            ),
+            {"processing": list(_PROCESSING), "awaiting": list(_AWAITING)},
+        )
+        .mappings()
+        .one()
+    )
+    return MemberUploadCounts(
+        processing=int(row["processing"]), unseen=int(row["unseen"]), awaiting=int(row["awaiting"])
+    )
 
 
 def find_pdf_file(viewer: Viewer, connection: Connection, pdf_file_id: uuid.UUID) -> PdfFile | None:

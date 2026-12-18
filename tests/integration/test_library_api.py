@@ -315,7 +315,14 @@ def test_remove_copies_to_deleted_record_then_deletes(
         api.owner_id,
         api.owner_id,
     )
-    assert set(content) == {"id", "owner_id", "paper_id", "added_via", "added_at"}
+    assert set(content) == {
+        "id",
+        "owner_id",
+        "paper_id",
+        "added_via",
+        "added_at",
+        "source_upload_item_id",
+    }
     assert (content["id"], content["paper_id"], content["added_via"]) == (
         str(item_id),
         str(paper_id),

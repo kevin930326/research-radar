@@ -563,12 +563,17 @@ class SharedOnlyBackupHasMemberRowsError(BackupError):
 
 
 class SharedOnlyBackupRefusedError(BackupError):
-    """`--shared-only` 備份前的檢查沒過：共用表裡有成員來源的內容。沒有備份。"""
+    """`--shared-only` 備份前的檢查沒過：共用表裡有成員來源的內容（成員上傳的 PDF 摘要、成員私下
+    加入的論文；Kevin 決定 10）。訊息只有筆數、不帶標題。沒有備份。"""
 
-    def __init__(self, uploaded_abstracts: int) -> None:
+    def __init__(self, uploaded_abstracts: int, private_papers: int = 0) -> None:
+        found = []
+        if uploaded_abstracts:
+            found.append(f"{uploaded_abstracts} 筆成員上傳的 PDF 摘要（只有上傳者看得到）")
+        if private_papers:
+            found.append(f"{private_papers} 篇成員私下加入的論文（全實驗室看不到）")
         super().__init__(
-            f"有 {uploaded_abstracts} 筆成員上傳的 PDF 摘要（只有上傳者看得到）；只有共用資料的備份"
-            "不能帶它們，沒有備份"
+            f"有 {'、'.join(found)}；只有共用資料的備份不能帶它們，沒有備份（完整備份不受影響）"
         )
 
 

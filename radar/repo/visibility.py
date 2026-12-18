@@ -69,6 +69,20 @@ def visible_papers(viewer: Viewer, *, alias: str = "paper") -> str:
             raise TypeError(f"不認得的讀者身分：{type(viewer).__name__}")
 
 
+def visible_papers_to_member_only(viewer: Viewer, *, alias: str = "paper") -> str:
+    """同 `visible_papers`，但只收 `MemberViewer`（上傳對論文用標題找候選，Story 6.4）。
+
+    系統身分看得到所有人私下加入的論文，訪客沒有上傳，兩者都不組查詢、直接丟錯。
+
+    Raises:
+        ValueError: 同 `visible_papers`。
+        TypeError: `viewer` 不是 `MemberViewer`。
+    """
+    if not isinstance(viewer, MemberViewer):
+        raise TypeError(f"只給上傳者本人（MemberViewer），現在是 {type(viewer).__name__}")
+    return visible_papers(viewer, alias=alias)
+
+
 def visible_lab_papers(viewer: Viewer, *, alias: str) -> str:
     """`viewer` 看得到、而且全實驗室都看得到（`lab_visible`）的論文的 SQL 條件（找論文清單的 `lab`
     範圍，Story 3.13）。`alias` 是查詢裡 `paper` 表的名稱或別名。
@@ -242,6 +256,46 @@ def visible_member_judgments(viewer: Viewer) -> str:
     if not _reads_member_judgments(viewer):
         raise TypeError(f"修正歷史只給成員或 SystemViewer（現在是 {type(viewer).__name__}）")
     return "TRUE"
+
+
+# 成員私下加入的論文的來源（匯入、手填，AD-4）：這兩種論文上別人的修正紀錄不給看。
+_PRIVATE_ORIGINS = "('import', 'manual')"
+
+
+def visible_classification_fix_events(
+    viewer: Viewer, *, paper_alias: str = "paper", event_alias: str = "j"
+) -> str:
+    """分類修正紀錄（`judgment_event` 的一筆：誰、什麼時候、選了什麼、理由，Story 3.11）哪幾筆讀得到
+    的 SQL 條件（Kevin 2026-12-18 決定 4）。`paper_alias` 是查詢裡 `paper` 表的名稱或別名、
+    `event_alias` 是 `judgment_event` 的。論文本身看不看得到另外接 `visible_papers`（這裡不放寬）。
+
+    - `MemberViewer`：這篇的 `origin` 不是 `import`／`manual`（`tracked`、`expansion`），或這筆是
+      自己修正的。成員私下加入的論文上，別人的紀錄一筆都不回（之後這篇變成全實驗室看得到也一樣）：
+      看得到別人的紀錄＝知道誰也私下加過這一篇。成員 ID 以標準寫法的 UUID 常值組進去。
+    - `SystemViewer`：全部（管理指令、備份）。
+    - `PublicViewer`：不組查詢、直接丟錯（同 `visible_member_judgments`）。
+
+    有效的分類值、「已核對」、修正人數不經這裡（`effective_classification` view），所有看得到
+    這篇的人照樣看到改後的結果。
+
+    Raises:
+        ValueError: 別名不是小寫識別字，或和可見條件子查詢裡的別名相同。
+        TypeError: `viewer` 不是 `MemberViewer` 或 `SystemViewer`。
+    """
+    for alias in (paper_alias, event_alias):
+        _checked_alias(alias)
+        if alias in _SUBQUERY_ALIASES:
+            raise ValueError(f"別名不能是 {alias!r}（可見條件的子查詢用了這個名稱）")
+    match viewer:
+        case MemberViewer(member_id=member_id):
+            return (
+                f'("{paper_alias}".origin NOT IN {_PRIVATE_ORIGINS}'
+                f' OR "{event_alias}".member_id = {_member_literal(member_id)})'
+            )
+        case SystemViewer():
+            return "TRUE"
+        case _:
+            raise TypeError(f"修正紀錄只給成員或 SystemViewer（現在是 {type(viewer).__name__}）")
 
 
 def visible_summary_report_marks(viewer: Viewer) -> str:

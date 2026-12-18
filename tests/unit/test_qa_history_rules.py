@@ -187,6 +187,10 @@ def test_a_record_has_one_of_three_scopes(scope: str) -> None:
         )
 
 
+# 上傳的三個數字（Story 6.4 加的必填欄位）；這裡的檢查都不是看它們。
+_UPLOADS = {"processing_uploads": 0, "unseen_uploads": 0, "awaiting_confirmation": 0}
+
+
 def test_counts_are_never_negative() -> None:
     with pytest.raises(ValidationError):
         QaDoneEvent(
@@ -199,12 +203,21 @@ def test_counts_are_never_negative() -> None:
     with pytest.raises(ValidationError):
         QaHistoryDeleted(deleted_count=-1)
     with pytest.raises(ValidationError):
-        MemberStatus(remaining_questions=-1, daily_question_limit=100, qa_retrieval_only=False)
+        MemberStatus(
+            remaining_questions=-1, daily_question_limit=100, qa_retrieval_only=False, **_UPLOADS
+        )
     with pytest.raises(ValidationError):
-        MemberStatus(remaining_questions=0, daily_question_limit=0, qa_retrieval_only=False)
+        MemberStatus(
+            remaining_questions=0, daily_question_limit=0, qa_retrieval_only=False, **_UPLOADS
+        )
     with pytest.raises(ValidationError):
         MemberStatus.model_validate(
-            {"remaining_questions": "3", "daily_question_limit": 100, "qa_retrieval_only": False}
+            {
+                "remaining_questions": "3",
+                "daily_question_limit": 100,
+                "qa_retrieval_only": False,
+                **_UPLOADS,
+            }
         )
     done = QaDoneEvent(dropped_citations=0, grounded=False, provenance=None, no_abstract=())
     assert done.remaining_questions is None  # 沒有接題數的呼叫端（例如單元測試）不帶
@@ -230,8 +243,12 @@ def test_the_total_must_be_a_real_integer(total: object) -> None:
 def test_the_remaining_questions_never_exceed_the_limit() -> None:
     # 審查 A18。
     with pytest.raises(ValidationError, match="上限"):
-        MemberStatus(remaining_questions=101, daily_question_limit=100, qa_retrieval_only=False)
-    full = MemberStatus(remaining_questions=100, daily_question_limit=100, qa_retrieval_only=False)
+        MemberStatus(
+            remaining_questions=101, daily_question_limit=100, qa_retrieval_only=False, **_UPLOADS
+        )
+    full = MemberStatus(
+        remaining_questions=100, daily_question_limit=100, qa_retrieval_only=False, **_UPLOADS
+    )
     assert full.remaining_questions == 100
 
 

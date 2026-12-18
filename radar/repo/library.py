@@ -20,6 +20,7 @@ from sqlalchemy import (
     Connection,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     RowMapping,
     Table,
@@ -44,6 +45,15 @@ library_item_table = Table(
     Column("paper_id", Uuid, ForeignKey("paper.id"), nullable=False, index=True),
     Column("added_via", Text, nullable=False),
     Column("added_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    # 來源的上傳項目（遷移 0032，Story 6.4、AD-4）：上傳對到論文而加入的那一筆；其他加入方式是空的。
+    # 移出、復原時保留（移出整列複製到 `deleted_record`，復原照原值寫回）。外鍵連擁有者（下面的
+    # 複合外鍵）：資料庫保證來源項目和這一筆是同一位成員的（和 `pdf_file` 一樣）。
+    Column("source_upload_item_id", Uuid),
+    ForeignKeyConstraint(
+        ["source_upload_item_id", "owner_id"], ["upload_item.id", "upload_item.owner_id"]
+    ),
+    # 複合外鍵的完整索引。
+    Index("ix_library_item_source_upload_item_id_owner_id", "source_upload_item_id", "owner_id"),
     # 同一位成員同一篇只有一筆；也當 `owner_id` 外鍵的索引。
     UniqueConstraint("owner_id", "paper_id"),
     # 清單的 keyset 分頁（`added_at DESC, id DESC`）。
@@ -53,11 +63,11 @@ library_item_table = Table(
 
 # --- SQL ----------------------------------------------------------------------------------
 
-_COLUMNS: Final = "id, owner_id, paper_id, added_via, added_at"
+_COLUMNS: Final = "id, owner_id, paper_id, added_via, added_at, source_upload_item_id"
 _RETURNING: Final = f" RETURNING {_COLUMNS}"
 _RESTORE: Final = text(
-    "INSERT INTO library_item (id, owner_id, paper_id, added_via, added_at)"
-    " VALUES (:id, :owner_id, :paper_id, :added_via, :added_at)"
+    "INSERT INTO library_item (id, owner_id, paper_id, added_via, added_at, source_upload_item_id)"
+    " VALUES (:id, :owner_id, :paper_id, :added_via, :added_at, :source_upload_item_id)"
     f" ON CONFLICT DO NOTHING{_RETURNING}"
 )
 _DELETE: Final = text(f"DELETE FROM library_item WHERE id = :id{_RETURNING}")
@@ -70,6 +80,7 @@ def _item(row: RowMapping) -> LibraryItem:
         paper_id=row["paper_id"],
         added_via=AddedVia(row["added_via"]),
         added_at=row["added_at"],
+        source_upload_item_id=row["source_upload_item_id"],
     )
 
 
@@ -111,8 +122,45 @@ def create_library_item(
     return None if row is None else _item(row)
 
 
+def create_upload_library_item(
+    connection: Connection,
+    *,
+    owner_id: uuid.UUID,
+    paper_id: uuid.UUID,
+    added_via: AddedVia,
+    source_upload_item_id: uuid.UUID,
+) -> LibraryItem | None:
+    """**只給上傳對到論文那一刻用**（`services/uploads` 的狀態函式，Story 6.4；架構測試守著
+    呼叫端）：把 `paper_id` 加進 `owner_id` 的文獻庫，記來源的上傳項目，回新增的那一筆。
+
+    和 `create_library_item` 不同的地方只有一個：**不看可見條件**。上傳剛建立的私人論文（`origin`
+    `import`、全實驗室看不到）在同一個交易裡還不在任何人的文獻庫，用可見條件寫不進去；呼叫端已經
+    在同一個交易裡鎖住上傳項目、用上傳者的身分對到這篇（或剛建立它）。被排除的非研究文章照樣不寫；已
+    經在這位成員的文獻庫（任何 `added_via`）不寫、回 None，原本那一筆不改。不 commit。
+    """
+    row = (
+        connection.execute(
+            text(
+                "INSERT INTO library_item (owner_id, paper_id, added_via, source_upload_item_id)"
+                " SELECT :owner_id, paper.id, :added_via, :source FROM paper"
+                " WHERE paper.excluded_reason IS NULL AND paper.id = :paper_id"
+                f" ON CONFLICT DO NOTHING{_RETURNING}"
+            ),
+            {
+                "owner_id": owner_id,
+                "paper_id": paper_id,
+                "added_via": AddedVia(added_via).value,
+                "source": source_upload_item_id,
+            },
+        )
+        .mappings()
+        .one_or_none()
+    )
+    return None if row is None else _item(row)
+
+
 def create_restored_library_item(connection: Connection, item: LibraryItem) -> LibraryItem | None:
-    """用移出前的原值（`id`、`owner_id`、`paper_id`、`added_via`、`added_at`）把這一筆寫回去，回寫回
+    """用移出前的原值（`id`、`owner_id`、`paper_id`、`added_via`、`added_at`、來源的上傳項目）把這一筆寫回去，回寫回
     的那一筆；這位成員的文獻庫已經又有這一篇（或同一個 id）時不寫、回 None。不 commit。"""
     row = (
         connection.execute(
@@ -123,6 +171,7 @@ def create_restored_library_item(connection: Connection, item: LibraryItem) -> L
                 "paper_id": item.paper_id,
                 "added_via": item.added_via.value,
                 "added_at": item.added_at,
+                "source_upload_item_id": item.source_upload_item_id,
             },
         )
         .mappings()

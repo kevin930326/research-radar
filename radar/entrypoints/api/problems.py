@@ -55,6 +55,7 @@ PROBLEM_STATUS: Final[Mapping[ErrorCode, HTTPStatus]] = MappingProxyType(
         ErrorCode.QA_DAILY_LIMIT_REACHED: HTTPStatus.TOO_MANY_REQUESTS,
         # 上傳 PDF（Story 6.2、ADR-0078）：不接受的檔案不建紀錄、回固定的代碼。沒有組上傳路由
         # （`openapi.json`、沒組上傳的測試）和問答一樣是 503。
+        ErrorCode.UPLOAD_BATCH_PROCESSING: HTTPStatus.CONFLICT,
         ErrorCode.UPLOAD_NOT_CONFIGURED: HTTPStatus.SERVICE_UNAVAILABLE,
         ErrorCode.UPLOAD_NOT_PDF: HTTPStatus.UNPROCESSABLE_CONTENT,
         ErrorCode.UPLOAD_QUOTA_EXCEEDED: HTTPStatus.CONFLICT,
@@ -94,6 +95,7 @@ ProblemCode = Literal[
     "search_embedding_unavailable",
     "search_quota_exhausted",
     "summary_changed",
+    "upload_batch_processing",
     "upload_not_configured",
     "upload_not_pdf",
     "upload_quota_exceeded",

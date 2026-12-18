@@ -25,6 +25,7 @@ from radar.config import (
     ConfigError,
     WorkerConnections,
     heartbeat_urls,
+    load_crossref_config,
     load_domain_config,
     load_environment,
     load_settings,
@@ -170,6 +171,8 @@ def main() -> int:
         check_ai_config()
         # 上傳的上限（config/uploads.yaml，Story 6.2、6.3）錯了也不啟動。
         load_uploads_config()
+        # 對論文用的 Crossref 設定（config/crossref.yaml，Story 6.4）錯了也不啟動。
+        load_crossref_config()
         settings = load_settings()
         connections = worker_connection_split(settings)
         # 量測環境（RADAR_ENVIRONMENT=bench，Story 6.3、ADR-0079）的三道保護，和 api 同一套：

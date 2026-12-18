@@ -44,6 +44,7 @@ from radar.repo.uploads import (
     find_upload_batch,
     find_upload_item,
     find_upload_item_state,
+    update_upload_item_outcome,
     update_upload_item_status,
 )
 from radar.services.uploads import change_upload_item_status, release_stored_pdf
@@ -55,6 +56,8 @@ S = UploadStatus
 TERMINAL = {S.MATCHED, S.DUPLICATE, S.DECLINED, S.EXPIRED, S.OVER_QUOTA}
 SHA = "b" * 64
 SYSTEM = SystemViewer()
+# 遷移 0032 起這三種狀態一定要有對到的論文（`ck_upload_item_paper_when_matched`）。
+NEEDS_PAPER = {S.MATCHED, S.DUPLICATE, S.REPLACE_CONFIRM}
 
 
 @pytest.fixture
@@ -124,14 +127,26 @@ def _walk(owner: MemberViewer, database: Database, item: uuid.UUID, *targets: Up
         assert change_upload_item_status(owner, database, item, target) is not None
 
 
-def _pdf(db: TestDatabase, owner: MemberViewer, item: uuid.UUID, *, size: int = 100) -> uuid.UUID:
-    """照 6.4 會建的樣子新增一筆 pdf_file：`item` 要已經保存好、還沒放掉（交接的順序是先建
-    `pdf_file`、再把項目改成 matched；資料庫的觸發器只准這個順序）。"""
-    paper = create_paper(
+def _paper_for(db: TestDatabase, item: uuid.UUID) -> uuid.UUID:
+    """這個項目專用的一篇論文（同一個項目再叫一次拿到同一篇）。"""
+    return create_paper(
         Database(db.app_url, connect_timeout=5, pool_size=1),
         doi=f"10.1/u{item.hex[:12]}",
         openalex_id=f"W{item.int % 10**9}",
     )
+
+
+def _record_paper(db: TestDatabase, database: Database, item: uuid.UUID) -> None:
+    """改成 matched／duplicate／replace_confirm 之前先記下對到的論文（遷移 0032 的 CHECK 要）。"""
+    paper = _paper_for(db, item)
+    with database.transaction() as connection:
+        assert update_upload_item_outcome(connection, item, paper_id=paper, manual_reason=None)
+
+
+def _pdf(db: TestDatabase, owner: MemberViewer, item: uuid.UUID, *, size: int = 100) -> uuid.UUID:
+    """照 6.4 會建的樣子新增一筆 pdf_file：`item` 要已經保存好、還沒放掉（交接的順序是先建
+    `pdf_file`、再把項目改成 matched；資料庫的觸發器只准這個順序）。"""
+    paper = _paper_for(db, item)
     ((pdf_id,),) = _app(
         db,
         "INSERT INTO pdf_file (owner_id, paper_id, object_id, sha256, size_bytes,"
@@ -156,6 +171,7 @@ def _hand_over(
 ) -> uuid.UUID:
     """交接：已保存、還沒放掉的項目先建 `pdf_file`，再改成 matched（放掉）。"""
     pdf = _pdf(db, owner, item, size=size)
+    _record_paper(db, database, item)
     _walk(owner, database, item, S.MATCHED)
     return pdf
 
@@ -206,6 +222,7 @@ def test_replace_confirm_starts_the_retention_clock(
     _walk(alice, database, item, S.IDENTIFYING)
     assert _row(db, item)[3] is None
 
+    _record_paper(db, database, item)
     _walk(alice, database, item, S.REPLACE_CONFIRM)
 
     status, _prior, released_at, retention, changed_at = _row(db, item)
@@ -282,6 +299,7 @@ def test_undeclared_item_is_matched_without_stored_at_and_released(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
     item = _item(database, alice, declared=False)
+    _record_paper(db, database, item)
 
     _walk(alice, database, item, S.IDENTIFYING, S.MATCHED)
 
@@ -437,6 +455,8 @@ def test_random_sequences_through_the_database_match_the_rules(
             continue
         if target is S.MATCHED and declared:
             _pdf(db, alice, item)  # 交接：勾了聲明的先建 pdf_file 才能變成 matched
+        if target in NEEDS_PAPER:
+            _record_paper(db, database, item)
         assert change_upload_item_status(alice, database, item, target) is not None
         new_status, new_prior, new_released, new_retention, new_changed = _row(db, item)
         assert (new_status, new_prior) == (target.value, current.value)
@@ -555,6 +575,8 @@ def test_quota_groups_count_each_object_once_and_only_declared_ones(
 
     def item_at(*path: UploadStatus, declared: bool = True, stored: bool = True) -> uuid.UUID:
         item = _item(database, alice, declared=declared, size=next(sizes), stored=stored, db=db)
+        if NEEDS_PAPER & set(path):
+            _record_paper(db, database, item)
         _walk(alice, database, item, *path)
         return item
 
@@ -610,6 +632,7 @@ def test_quota_does_not_count_an_item_and_its_pdf_file_twice(
     _pdf(db, alice, item, size=30)
     assert _quota(database, alice) == QuotaUsage(counted=30, pending=0)
 
+    _record_paper(db, database, item)
     _walk(alice, database, item, S.MATCHED)  # 交接完成：項目放掉，只剩 pdf_file
     assert _quota(database, alice) == QuotaUsage(counted=30, pending=0)
 

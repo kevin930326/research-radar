@@ -10,8 +10,10 @@ ADR-0035、Story 2.7）。
 - 有效值不在這裡讀：讀 `effective_*` view（`repo/ai_blocks.py`）。權限檢查與同一個交易寫稽核在
   `services/judgments.py`（3.11、3.12、Epic 10）。
 - 讀取：分類修正的歷史（`list_classification_fix_events`，Story 3.11）接 `visible_papers`，看不到的
-  論文一筆都不回；成員只讀顯示名稱（`member.display_name`），不讀 email。只給成員與維運身分：公開
-  身分（示範站產生器）在執行時就被擋（示範站不帶修正歷史，ADR-0063）。
+  論文一筆都不回；成員私下加入的論文（`origin` 是 `import`／`manual`）上，成員只讀得到自己的那幾筆
+  （`visible_classification_fix_events`，Kevin 2026-12-18 決定 4）。成員只讀顯示名稱
+  （`member.display_name`），不讀 email。只給成員與維運身分：公開身分（示範站產生器）在執行時就被擋
+  （示範站不帶修正歷史，ADR-0063）。
 - 讀取：還沒處理的中文重點回報（`list_open_summary_reports`、`find_open_summary_report`，
   Story 3.12）只給管理指令（系統身分；回報指向 `zh_summary`，這裡不接論文的可見條件，所以只准系統
   身分）。帶回報的成員的顯示名稱與說明，不帶 email。論文頁的標記不從這裡讀
@@ -55,6 +57,7 @@ from radar.domain.taxonomy import TaxonomyField
 from radar.domain.viewer import MemberViewer, SystemViewer
 from radar.repo.models import Base
 from radar.repo.visibility import (
+    visible_classification_fix_events,
     visible_member_judgments,
     visible_papers,
     visible_to_system_only,
@@ -247,8 +250,9 @@ def list_classification_fix_events(
     viewer: MemberViewer | SystemViewer, connection: Connection, paper_ids: Iterable[uuid.UUID]
 ) -> list[ClassificationFixEvent]:
     """這些論文（`viewer` 看得到的）的分類修正事件，新的在前（`created_at DESC, id DESC`）。看不到、
-    不存在的論文沒有任何一筆。每筆帶修正的成員的顯示名稱（不帶 email）；`new_value` 照 view 的做法
-    去重、排序（"C" 定序）。
+    不存在的論文沒有任何一筆；成員私下加入的論文（`import`／`manual`）上，成員只有自己的那幾筆
+    （`visible_classification_fix_events`）。每筆帶修正的成員的顯示名稱（不帶 email）；`new_value`
+    照 view 的做法去重、排序（"C" 定序）。
 
     Raises:
         TypeError: `viewer` 不是成員或維運身分（公開身分讀不到修正歷史；
@@ -260,6 +264,7 @@ def list_classification_fix_events(
     if not wanted:
         return []
     visible = visible_papers(viewer, alias="paper")
+    events_visible = visible_classification_fix_events(viewer, paper_alias="paper", event_alias="j")
     rows = connection.execute(
         text(
             "SELECT j.id, j.target_id, j.member_id, m.display_name, j.created_at, j.field,"
@@ -269,7 +274,8 @@ def list_classification_fix_events(
             " FROM judgment_event AS j"
             " JOIN paper ON paper.id = j.target_id"
             " JOIN member AS m ON m.id = j.member_id"
-            f" WHERE {visible} AND {judgments_visible} AND j.kind = :kind"
+            f" WHERE {visible} AND {judgments_visible} AND {events_visible}"
+            " AND j.kind = :kind"
             " AND j.target_type = :target"
             " AND j.target_id = ANY(CAST(:ids AS uuid[]))"
             " ORDER BY j.created_at DESC, j.id DESC"

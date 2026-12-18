@@ -495,7 +495,7 @@ test.describe("the question did not finish", () => {
 // --- 9 今天用完、本月用完 ---------------------------------------------------------------------------
 test.describe("today's questions are used up", () => {
   test("from the start: the box is off, no link without a sentence; the number comes from the API", async ({ page, apiMock: state }) => {
-    state.qa.status = { remaining_questions: 0, daily_question_limit: 30, qa_retrieval_only: false };
+    state.qa.status = { remaining_questions: 0, daily_question_limit: 30, qa_retrieval_only: false, processing_uploads: 0, unseen_uploads: 0, awaiting_confirmation: 0 };
     await open(page);
     const notice = page.locator("[data-state='limited']");
     await expect(notice).toHaveText(text("qa:qa.limit.message", { count: 30 }));
@@ -607,7 +607,7 @@ test.describe("this month's quota is used up", () => {
       if (new URL(request.url()).pathname === "/api/v1/papers") lists.push(request.url());
     });
     // 今天的題數也用完時照本月的：找論文不用題數。
-    state.qa.status = { remaining_questions: 0, daily_question_limit: 100, qa_retrieval_only: true };
+    state.qa.status = { remaining_questions: 0, daily_question_limit: 100, qa_retrieval_only: true, processing_uploads: 0, unseen_uploads: 0, awaiting_confirmation: 0 };
     await open(page);
     await expect(page.locator("[data-state='month']")).toHaveText(text("qa:qa.month.message"));
     await expect(page.locator("[data-state='limited']")).toHaveCount(0);

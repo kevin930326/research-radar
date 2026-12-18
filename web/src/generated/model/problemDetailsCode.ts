@@ -25,6 +25,7 @@ export const ProblemDetailsCode = {
   search_embedding_unavailable: 'search_embedding_unavailable',
   search_quota_exhausted: 'search_quota_exhausted',
   summary_changed: 'summary_changed',
+  upload_batch_processing: 'upload_batch_processing',
   upload_not_configured: 'upload_not_configured',
   upload_not_pdf: 'upload_not_pdf',
   upload_quota_exceeded: 'upload_quota_exceeded',

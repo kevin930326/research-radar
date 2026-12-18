@@ -23,7 +23,7 @@ from radar.domain.ai_outputs import CallMode, GatewayConfig
 from radar.domain.auth import FakeLoginRequest, LoginIdentity
 from radar.domain.auth_settings import AuthSettings, FakeLoginMode, fake_login_mode
 from radar.domain.backup import DumpRequest, RestoreRequest, libpq_environment
-from radar.domain.domain_config import OpenAlexConfig
+from radar.domain.domain_config import CrossrefConfig, OpenAlexConfig
 from radar.domain.embeddings import EmbeddingConfig
 from radar.domain.jobs import Enqueue, JobSpec
 from radar.domain.pricing import ModelsConfig
@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     # 函式裡才 import，api 行程為了 build_readiness_probes import 這個模組時不會載入它們
     # （mem_limit 很緊）。
     from radar.adapters.anthropic import AnthropicLlmProvider
+    from radar.adapters.crossref import CrossrefSource
     from radar.adapters.object_store import S3ObjectStore
     from radar.adapters.openalex import OpenAlexSource
     from radar.adapters.workers_ai import WorkersAiEmbeddingProvider
@@ -191,6 +192,18 @@ def build_paper_source(settings: Settings, openalex_config: OpenAlexConfig) -> O
     from radar.adapters.openalex import OpenAlexSource
 
     return OpenAlexSource(settings.openalex_api_key.get_secret_value(), openalex_config)
+
+
+def build_crossref_source(crossref_config: CrossrefConfig) -> CrossrefSource:
+    """Crossref 的單篇查詢（Story 6.4、ADR-0082；設定來自 `config/crossref.yaml`，不用金鑰）。
+
+    用完要 `close()`（或用 `with`）。不連線。每個對論文的工作各建一個：adapter 會記住對方用
+    `Retry-After` 要求的「最早可以再送的時間」，做成 worker 常駐的單一物件時，一次很長的要求會一直
+    擋著之後的工作。
+    """
+    from radar.adapters.crossref import CrossrefSource
+
+    return CrossrefSource(crossref_config)
 
 
 def build_embedding_provider(

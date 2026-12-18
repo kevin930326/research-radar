@@ -13,12 +13,13 @@ from pathlib import Path
 
 import procrastinate
 
-from radar.adapters.jobs import register_job
+from radar.adapters.jobs import is_final_attempt, register_job
 from radar.config import (
     ConfigError,
     env_name,
     load_budget_config,
     load_context_values,
+    load_crossref_config,
     load_domain_config,
     load_embedding_config,
     load_llm_batch_config,
@@ -36,6 +37,7 @@ from radar.domain.jobs import (
     BACKUP_DATABASE,
     EMBED_PAPERS,
     IDENTIFY_UPLOAD,
+    MATCH_UPLOAD,
     PLAN_LLM_BATCHES,
     POLL_BATCHES,
     RUN_DEMO_EXPORT,
@@ -52,6 +54,7 @@ from radar.entrypoints.bootstrap import (
     LazyObjectStore,
     WorkerParts,
     build_backup_tools,
+    build_crossref_source,
     build_embedding_provider,
     build_gateway_config,
     build_llm_provider,
@@ -63,6 +66,7 @@ from radar.entrypoints.bootstrap import (
 from radar.ports import LlmProvider
 from radar.services.backup import run_backup
 from radar.services.demo_export import DemoExportSetup, fail_demo_export, run_demo_export
+from radar.services.doi_lookup import lookup_paper_by_doi
 from radar.services.embeddings import embed_papers
 from radar.services.llm_batches import (
     LlmBatchSetup,
@@ -73,7 +77,14 @@ from radar.services.llm_batches import (
 from radar.services.llm_gateway import expire_stale_runs
 from radar.services.scheduled import run_checked_scheduled_job, run_scheduled_job
 from radar.services.sweep import sweep
-from radar.services.uploads import IdentifySetup, identify_upload
+from radar.services.uploads import (
+    IdentifySetup,
+    LookupDoi,
+    MatchSetup,
+    UploadTmpNotDiscardedError,
+    identify_and_queue_match,
+    match_upload,
+)
 from radar.services.weekly_update import (
     WeeklyFetchSetup,
     advance_weekly_update,
@@ -106,6 +117,29 @@ class BackupJobError(Exception):
     def __init__(self, error_type: str) -> None:
         self.error_type = error_type
         super().__init__(f"每晚備份失敗（{error_type}）")
+
+
+class UploadIdentifyJobError(Exception):
+    """辨認上傳的 PDF 工作（`identify_upload`）遇到非預期的例外（`UploadTmpNotDiscardedError`、
+    `ConfigError` 以外）。訊息只有原本的錯誤類別：資料庫例外的 DETAIL 可能帶整列（例如 check 約束的
+    `Failing row contains (…)` 帶上傳者 ID、檔名、DOI、標題），而 Procrastinate 記失敗時把例外和工作
+    參數（上傳項目 ID）印在同一行；不串原例外，理由同 `AdapterSetupError`。照工作層的重試策略
+    重試。"""
+
+    def __init__(self, error_type: str) -> None:
+        self.error_type = error_type
+        super().__init__(f"辨認上傳的 PDF 失敗（{error_type}）")
+
+
+class UploadMatchJobError(Exception):
+    """對論文工作（`match_upload`）遇到非預期的例外（`ConfigError` 以外）。訊息只有原本的錯誤類別：
+    資料庫例外的 DETAIL 可能帶論文 ID（例如 `Key (paper_id)=(…)`），而 Procrastinate 記失敗時把例外
+    和工作參數（上傳項目 ID）印在同一行，就接得起「這次上傳對到哪篇論文」；不串原例外，理由同
+    `AdapterSetupError`。照工作層的重試策略重試（Procrastinate 對任何例外都重試）。"""
+
+    def __init__(self, error_type: str) -> None:
+        self.error_type = error_type
+        super().__init__(f"對論文失敗（{error_type}）")
 
 
 class AdapterSetupError(Exception):
@@ -427,17 +461,97 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
         if error_type is not None:
             # 在 except 外面丟，不串原例外（見 AdapterSetupError）。
             raise AdapterSetupError(error_type)
-        identify_upload(
-            SystemViewer(),
-            parts.database,
-            IdentifySetup(
-                config=config,
-                object_store=store,
-                read_head=read_head,
-                prefix=settings.object_store_prefix,
-            ),
-            upload_item_id,
-        )
+        # 非預期的例外換成只帶錯誤類別的 `UploadIdentifyJobError` 再丟（工作層照樣重試）：資料庫例外
+        # 的 DETAIL 可能帶整列（`Failing row contains (…)`：上傳者 ID、檔名、DOI、標題），
+        # Procrastinate 又把例外和工作參數（上傳項目 ID）記在同一行。
+        try:
+            # 讀完（或 sweep 補排時發現已經讀過）接著排 `match_upload`（Story 6.4）。
+            identify_and_queue_match(
+                SystemViewer(),
+                parts.database,
+                IdentifySetup(
+                    config=config,
+                    object_store=store,
+                    read_head=read_head,
+                    prefix=settings.object_store_prefix,
+                ),
+                parts.enqueue,
+                upload_item_id,
+            )
+        except UploadTmpNotDiscardedError, ConfigError:
+            # 前者是刻意交給工作層重試的（訊息只有上傳項目 ID，就是工作參數）；後者只列變數名稱與
+            # 檔名。
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if error_type is not None:
+            # 在 except 外面丟，不串原例外（見 AdapterSetupError）。
+            raise UploadIdentifyJobError(error_type)
+
+    def match_upload_job(upload_item_id: uuid.UUID) -> None:
+        # 對論文（Story 6.4）：讀完的項目由 `identify_upload` 排入、`lookup_deferred` 一小時由 sweep
+        # 補排。設定每次讀（改 config/journals.yaml、uploads.yaml 不用重開 worker）。
+        error_type: str | None = None
+        try:
+            config = load_uploads_config()
+            domain_config = load_domain_config()
+            crossref_config = load_crossref_config()
+            store = upload_store()
+        except ConfigError:
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if error_type is not None:
+            raise AdapterSetupError(error_type)
+
+        @contextmanager
+        def open_lookup() -> Iterator[LookupDoi]:
+            # 要查外部時才建兩個 adapter，這個工作用完就關（不做成 worker 常駐的物件：adapter 會記住
+            # 對方用 `Retry-After` 要求的等待時間，常駐時一次很長的要求會一直擋著之後的工作）。
+            with ExitStack() as stack:
+                openalex = stack.enter_context(build_paper_source(settings, domain_config.openalex))
+                crossref = stack.enter_context(build_crossref_source(crossref_config))
+                yield partial(
+                    lookup_paper_by_doi,
+                    SystemViewer(),
+                    parts.database,
+                    store,
+                    openalex=openalex.lookup_doi,
+                    crossref=crossref.lookup_doi,
+                    quota=domain_config.openalex.quota,
+                    journal_issn_ls=frozenset(j.issn_l for j in domain_config.journals.journals),
+                )
+
+        # 非預期的例外換成只帶錯誤類別的 `UploadMatchJobError` 再丟（工作層照樣重試；最後一次出錯
+        # 時服務自己先把項目移出 `identifying` 才丟，不受這裡影響）：資料庫例外的 DETAIL 可能帶論文
+        # ID，Procrastinate 又把例外和工作參數（上傳項目 ID）記在同一行。
+        error_type = None
+        try:
+            match_upload(
+                SystemViewer(),
+                parts.database,
+                MatchSetup(
+                    config=config,
+                    object_store=store,
+                    prefix=settings.object_store_prefix,
+                    open_lookup=open_lookup,
+                    scope=domain_config.scope_settings(),
+                    exclusion_rules=domain_config.exclusion_rules,
+                    journal_names=frozenset(j.name for j in domain_config.journals.journals),
+                    clock=partial(datetime.now, UTC),
+                ),
+                upload_item_id,
+                # 只有最後一次重試出錯才把項目移出 `identifying`（還在重試的批次照樣算處理中）。
+                final_attempt=is_final_attempt(),
+            )
+        except ConfigError:
+            # 要查外部時才建 OpenAlex adapter（缺金鑰）；訊息只列變數名稱與檔名。
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if error_type is not None:
+            # 在 except 外面丟，不串原例外（見 AdapterSetupError）。
+            raise UploadMatchJobError(error_type)
 
     register_job(app, SWEEP, sweep_job, **retry)
     register_job(app, WEEKLY_UPDATE, weekly_update_job, **retry)
@@ -483,3 +597,6 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
     # 辨認上傳的 PDF 照一般的工作層重試（物件儲存或資料庫暫時出錯）：讀不了的 PDF 不會丟例外（項目
     # 已改成 failed），重跑不會重讀；已經讀過的項目重跑只收尾（ADR-0078）。
     register_job(app, IDENTIFY_UPLOAD, identify_upload_job, **retry)
+    # 對論文照一般的工作層重試：還在重試的出錯留在 `identifying`（重試接著做）；最後一次也出錯時服務
+    # 把項目改成 `lookup_deferred`（一小時後 sweep 補排），滿了放棄外部的時間就收尾成手動處理。
+    register_job(app, MATCH_UPLOAD, match_upload_job, **retry)
