@@ -206,6 +206,11 @@ def test_downgrade_to_0027_drops_everything_and_upgrade_restores_it(
     _handed_over(db, owner, _paper(db), item)
     guards = GUARD_FUNCTIONS
     assert guards <= _functions(db)
+    # 0032 起 `upload_item.paper_id` 有值就拒絕降版（Kevin 2026-12-18 決定 2）。`matched` 是終點
+    # 狀態，觸發器不准改成不需要論文的狀態，所以關掉觸發器把這一項與指著它的 `pdf_file` 刪掉，
+    # 讓 0032 的三欄都沒有值（批次留著）。
+    _admin_without_triggers(db, "DELETE FROM pdf_file WHERE object_id = %s", item)
+    _admin_without_triggers(db, "DELETE FROM upload_item WHERE id = %s", item)
 
     down = _alembic(db, "downgrade", "0027")
 
