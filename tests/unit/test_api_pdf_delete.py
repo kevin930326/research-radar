@@ -1,9 +1,9 @@
 """api 的兩個新 DELETE（Story 6.7：刪自己的 PDF、刪自己的手填書目）的寫入守門，用假的
 `UploadRoutes`／`LibraryRoutes`／`AuthRoutes`，不連資料庫：
 
-- 和既有的寫入端點一樣：沒有 `Origin`、不是本站的 `Origin` → 403 `origin_rejected`；沒登入 →
-  401；`X-Radar-Expected-Member` 是別人 → 409 `member_changed`、格式不對 → 400
-  `expected_member_invalid`。每一種都不呼叫 services。帶對的預期成員照常刪。
+- 和既有的寫入端點一樣：沒有 `Origin`、不是本站的 `Origin`（含同樣 HTTPS、主機不同）→ 403
+  `origin_rejected`；沒登入 → 401；`X-Radar-Expected-Member` 是別人 → 409 `member_changed`、
+  格式不對 → 400 `expected_member_invalid`。每一種都不呼叫 services。帶對的預期成員照常刪。
 - 非預期的例外：500 `internal_error`；回應與日誌只有錯誤類別，不帶原例外的訊息（資料庫例外可能帶
   手填的標題、DOI 或原始檔名），也不串原例外。
 
@@ -121,7 +121,14 @@ def test_the_session_member_expected_deletes(path: str, name: str) -> None:
 
 @pytest.mark.parametrize("path", PATHS, ids=NAMES)
 @pytest.mark.parametrize(
-    "origin", [None, "null", ORIGIN.replace("https://", "http://")], ids=["none", "null", "http"]
+    "origin",
+    [
+        None,
+        "null",
+        ORIGIN.replace("https://", "http://"),
+        ORIGIN.replace("https://", "https://other."),
+    ],
+    ids=["none", "null", "http", "https-other-host"],
 )
 def test_a_missing_or_foreign_origin_is_403_and_deletes_nothing(
     path: str, origin: str | None

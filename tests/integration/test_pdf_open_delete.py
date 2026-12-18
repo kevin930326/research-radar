@@ -15,9 +15,9 @@
 - 移出：有自己還沒刪的 PDF、手填書目各回固定的錯、什麼都不改；兩種都符合先回「有 PDF」；等確認中的
   上傳項目、已刪的 PDF、別人的 PDF 都不算。
 - 刪手填書目：文獻庫那一筆與論文列都複製到 `deleted_record`、移出文獻庫、稽核；之後自己也看不到、
-  加不回、復原不回來，等確認取代的那一份也不能把它加回來；有 PDF 拒絕；別人的（含有 PDF 的）、不是
-  手填書目（含私人匯入、有自己 PDF 的）、已刪過、不存在同一個 404；每個寫入點之後當掉整個退回；兩個
-  同時刪只刪一次。
+  加不回、復原不回來，等確認取代的那一份也不能把它加回來（還在文獻庫的手填書目照常換）；有 PDF
+  拒絕；別人的（含有 PDF 的）、不是手填書目（含私人匯入、有自己 PDF 的）、已刪過、不存在同一個
+  404；每個寫入點之後當掉整個退回；兩個同時刪只刪一次。
 
 論文、檔名、標題都是測試自己編的；PDF 只用測試自己組的位元組。
 """
@@ -936,10 +936,6 @@ def test_pending_items_deleted_pdfs_and_others_pdfs_do_not_block_moving_out(
     pending_paper = _tracked(database, "10.1/candidate-for-confirm")
     assert add_library_item(alice, database, pending_paper) is not None
     pending = _to_confirm(database, store, alice, declared=True)
-    # 候選不存進 `upload_item`（顯示時即時算）：這時只有這一篇，等確認的那一項的候選就是它。
-    candidate = find_upload_candidate(alice, database, CONFIG, pending, journal_names=JOURNALS)
-    assert candidate is not None
-    assert candidate.paper_id == pending_paper
     # 已經刪掉的 PDF 不算。
     deleted_paper, _item_id, deleted = _own_pdf(db, database, store, alice, doi="10.1/was-mine")
     delete_pdf_file(alice, database, _decide(store), deleted)
@@ -947,7 +943,11 @@ def test_pending_items_deleted_pdfs_and_others_pdfs_do_not_block_moving_out(
     others_paper, _bobs_item, _bobs = _own_pdf(db, database, store, bob, doi="10.1/bobs")
     assert add_library_item(alice, database, others_paper) is not None
 
-    # 移出的時候，那一項還在等確認、沒放掉，勾了聲明（物件還在）。
+    # 移出的時候，那一項還在等確認、沒放掉，勾了聲明（物件還在）。候選不存進 `upload_item`（顯示時
+    # 即時算），所以在另外兩篇都準備好之後、移出之前才看：候選還是這一篇（審查 W3）。
+    candidate = find_upload_candidate(alice, database, CONFIG, pending, journal_names=JOURNALS)
+    assert candidate is not None
+    assert candidate.paper_id == pending_paper
     pending_row = _row(db, pending)
     assert (pending_row["status"], pending_row["released"]) == ("needs_confirm", None)
     assert stored_key(alice, pending) in store.objects
@@ -1022,6 +1022,30 @@ def test_confirming_a_replace_after_deleting_the_manual_entry_does_not_bring_it_
     assert _pdf_files(db, alice) == []
     with database.transaction() as connection:
         assert get_paper(alice, connection, paper) is None
+    assert stored_key(alice, new) in store.objects
+
+
+def test_confirming_a_replace_of_a_manual_entry_still_in_the_library_replaces_it(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 審查 W4：上一條的反方向。手填書目沒刪、還在文獻庫，有 PDF、論文頁又傳一份新版：確認取代照常換
+    # （舊的標成已刪除、新的那份在、文獻庫不變）。
+    store = FakeObjectStore()
+    paper, item = _manual_entry(db, database, store, alice, declared=True)
+    new = target_item(database, store, alice, paper, doi=MANUAL.doi, sha="b" * 64)
+    assert _match(database, _setup(store, FakeLookup()), new).value == "replace_confirm"
+    old_pdf = _pdf_id(db, item)
+    library = _library(db, alice)
+    assert [row[0] for row in library] == [paper]
+
+    decision = confirm_upload_replace(alice, database, _decide(store), new)
+
+    assert decision.status is UploadStatus.MATCHED
+    assert _row(db, new)["status"] == "matched"
+    assert _pdf_files(db, alice) == [(paper, new)]
+    assert _deleted_at(db, old_pdf) is not None
+    assert _library(db, alice) == library
+    assert stored_key(alice, item) not in store.objects
     assert stored_key(alice, new) in store.objects
 
 
@@ -1173,17 +1197,22 @@ def test_deleting_a_manual_entry_waits_for_the_paper_lock(
     errors: list[BaseException] = []
     worker = threading.Thread(target=lambda: _record(results, errors, alice, database, paper))
 
-    with db.connect(APP_ROLE, autocommit=False) as holder:
-        holder.execute("SELECT 1 FROM paper WHERE id = %s FOR NO KEY UPDATE", (paper,))
-        worker.start()
-        deadline = time.monotonic() + 30
-        while not _blocked_by(db, holder.info.backend_pid):
-            assert worker.is_alive(), "刪書目沒有等論文的鎖就做完了"
-            assert time.monotonic() < deadline, "刪書目沒有在等論文的鎖"
-            time.sleep(0.01)
-        assert results == []
-        holder.rollback()
-    worker.join(timeout=60)
+    try:
+        with db.connect(APP_ROLE, autocommit=False) as holder:
+            holder.execute("SELECT 1 FROM paper WHERE id = %s FOR NO KEY UPDATE", (paper,))
+            worker.start()
+            deadline = time.monotonic() + 30
+            while not _blocked_by(db, holder.info.backend_pid):
+                assert worker.is_alive(), "刪書目沒有等論文的鎖就做完了"
+                assert time.monotonic() < deadline, "刪書目沒有在等論文的鎖"
+                time.sleep(0.01)
+            assert results == []
+            holder.rollback()
+    finally:
+        # 上面的斷言先失敗時，持鎖的連線已經在離開 `with` 時關掉：也等背景的刪除做完才收尾
+        # （審查 W7）。
+        if worker.ident is not None:
+            worker.join(timeout=60)
 
     assert not worker.is_alive()
     assert errors == []

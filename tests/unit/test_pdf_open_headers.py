@@ -3,9 +3,10 @@
 - 物件儲存的 `open_stream`（S3 adapter 對 moto、替身各一組）：大小對、內容一段一段（S3 每段最多
   `GET_CHUNK_BYTES`）、不在丟 `ObjectNotFoundError`；S3 讀到一半斷掉不重試、換成
   `ObjectStoreUnavailableError`、關掉回應；關掉沒讀完的也放掉連線；還沒讀就 `close` 也關得到底層
-  本文；404 以外的錯不當成「不在」。
+  本文；大小欄位不能用時先關本文再丟；404 以外的錯不當成「不在」。
 - 開啟 PDF 的回應（`PdfStreamResponse`，ASGI 直接驅動）：送完、讀一段後斷線、還沒送第一段就斷線、
-  送第一段之前就送不出去，四種都關掉物件儲存的回應本文；組回應時出錯由路由關掉、回 500。
+  送第一段之前就送不出去，四種都關掉物件儲存的回應本文；組回應時出錯由路由關掉、回 500；因為出錯
+  結束時關連線自己又出錯，往外丟、日誌記的還是原本的錯，關連線的錯只記類別。
 - 整組固定的回應標頭（`pdf_content_headers`）：`inline` 加兩種檔名（中文檔名的 `filename*` 解得回
   原名、備用檔名只有 ASCII）、`nosniff`、`private, no-store`、大小；不送 `Accept-Ranges`。
 - 轉址（`pdf_redirect`、`login_redirect`）：303、沒有本文、`no-store`；登入後回來的 `next` 過得了
@@ -14,6 +15,7 @@
 - 全站安全標頭只對開啟 PDF 的路徑不覆寫路由自己的標頭；其他路徑照舊覆寫。
 """
 
+import json
 import uuid
 from collections.abc import Iterator, MutableMapping
 from dataclasses import replace
@@ -49,6 +51,7 @@ from radar.entrypoints.api.uploads import (
     upload_routes_unavailable,
 )
 from radar.entrypoints.api.web import apply_security_headers, security_headers
+from radar.entrypoints.logging_config import configure_logging
 from radar.ports import ObjectStore
 from radar.services.uploads import OpenedPdf
 from tests.unit.test_api_auth import GOOD_TOKEN, ORIGIN, FakeAuth
@@ -58,6 +61,7 @@ ITEM = uuid.UUID("01890000-0000-7000-8000-0000000000bb")
 OWNER = uuid.UUID("01890000-0000-7000-8000-000000000002")
 STORED = stored_pdf_key(OWNER, ITEM, prefix="")
 CHINESE = "論文 草稿（最終版）.pdf"
+CLOSE_CANARY = "closecanary7b1d"
 
 
 @pytest.fixture
@@ -144,16 +148,23 @@ class _Body:
 class _ScriptedClient:
     """只做 `get_object`：回 `_Body` 或丟給的錯誤；記下呼叫次數。"""
 
-    def __init__(self, *, broken: bool = False, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        broken: bool = False,
+        error: Exception | None = None,
+        sizes: dict[str, Any] | None = None,
+    ) -> None:
         self.error = error
         self.calls: list[str] = []
         self.body = _Body(broken=broken)
+        self.sizes = {"ContentLength": 18} if sizes is None else sizes
 
     def get_object(self, **_kwargs: Any) -> dict[str, Any]:
         self.calls.append("get_object")
         if self.error is not None:
             raise self.error
-        return {"Body": self.body, "ContentLength": 18}
+        return {"Body": self.body, **self.sizes}
 
 
 def _scripted(client: _ScriptedClient) -> S3ObjectStore:
@@ -198,6 +209,22 @@ def test_s3_open_stream_closes_the_body_after_reading_it_all() -> None:
     client = _ScriptedClient()
     opened = _scripted(client).open_stream(STORED)
     assert (opened.size, b"".join(opened.chunks)) == (18, b"%PDF-1.7 part rest")
+    assert client.body.closed
+
+
+@pytest.mark.parametrize(
+    ("sizes", "error"),
+    [({}, KeyError), ({"ContentLength": None}, TypeError), ({"ContentLength": "x"}, ValueError)],
+    ids=["missing", "none", "text"],
+)
+def test_s3_open_stream_closes_the_body_when_the_size_is_unusable(
+    sizes: dict[str, Any], error: type[Exception]
+) -> None:
+    # 審查 W1：拿到本文之後、交出 `OpenedObject` 之前出錯，路由拿不到 `close`，要 adapter 自己關。
+    client = _ScriptedClient(sizes=sizes)
+    with pytest.raises(error):
+        _scripted(client).open_stream(STORED)
+    assert not client.body.started
     assert client.body.closed
 
 
@@ -256,14 +283,23 @@ def test_the_pdf_response_closes_the_body_after_sending_it_all() -> None:
 
 
 def test_the_pdf_response_closes_the_body_when_the_browser_leaves_after_one_piece() -> None:
+    # 審查 W5：在事件迴圈還沒結束時就看。`anyio.run` 結束時會收掉沒跑完的非同步產生器，那時
+    # `_chunks` 的 finally 也會關本文，在外面看就分不出是不是回應自己關的。
     client = _ScriptedClient()
     response = PdfStreamResponse.for_opened(_opened(client))
+    closed_when_the_response_ended: list[bool] = []
+
+    async def drive() -> None:
+        try:
+            await _drive(response, spec_version="2.4", fail_on=2)
+        finally:
+            closed_when_the_response_ended.append(client.body.closed)
 
     with pytest.raises(ClientDisconnect):
-        anyio.run(lambda: _drive(response, spec_version="2.4", fail_on=2))
+        anyio.run(drive)
 
     assert client.body.started
-    assert client.body.closed
+    assert closed_when_the_response_ended == [True]
 
 
 def test_the_pdf_response_closes_the_body_when_the_start_cannot_be_sent() -> None:
@@ -289,6 +325,81 @@ def test_the_pdf_response_closes_the_body_when_the_browser_leaves_before_the_fir
     assert sent == []
     assert not client.body.started
     assert client.body.closed
+
+
+class _CloseFailedError(Exception):
+    """關連線時自己出的錯（訊息是測試字串，回應與日誌都不能有）。"""
+
+
+def _failing_close(client: _ScriptedClient) -> OpenedPdf:
+    """關得掉底層本文、但關完自己丟錯的那一份。"""
+    opened = _opened(client)
+
+    def close() -> None:
+        opened.close()
+        raise _CloseFailedError(CLOSE_CANARY)
+
+    return replace(opened, close=close)
+
+
+def test_a_failing_close_does_not_hide_why_the_response_ended(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 審查 W6：瀏覽器斷線（送不出開頭）之後關連線又出錯：往外丟的還是斷線，關連線的錯只記類別。
+    configure_logging()
+    capsys.readouterr()
+    client = _ScriptedClient()
+    response = PdfStreamResponse.for_opened(_failing_close(client))
+
+    with pytest.raises(ClientDisconnect):
+        anyio.run(lambda: _drive(response, spec_version="2.4", fail_on=0))
+
+    assert client.body.closed
+    out = capsys.readouterr().out
+    assert CLOSE_CANARY not in out
+    records = [json.loads(line) for line in out.splitlines()]
+    assert [(r["event"], r["error_type"]) for r in records] == [
+        ("關掉 PDF 的連線時出錯", "_CloseFailedError")
+    ]
+
+
+def test_a_failing_close_does_not_hide_why_building_the_response_failed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 審查 W6：組回應出錯、路由關連線又出錯：記下的失敗原因還是組回應那個錯，不是關連線的錯。
+    configure_logging()
+    capsys.readouterr()
+    client = _ScriptedClient()
+
+    def open_pdf(_viewer: MemberViewer, _pdf_file_id: uuid.UUID) -> OpenedPdf:
+        return _failing_close(client)
+
+    def broken_headers(_filename: str, _size: int) -> dict[str, str]:
+        raise RuntimeError("組標頭時出錯")
+
+    monkeypatch.setattr(uploads_api, "pdf_content_headers", broken_headers)
+    app = create_app(readiness_check=lambda: True)
+    routes = replace(upload_routes_unavailable(), unavailable=None, open_pdf=open_pdf)
+    install_upload_routes(app, routes, FakeAuth().routes())
+    http = TestClient(app, base_url=ORIGIN, raise_server_exceptions=False)
+
+    response = http.get(
+        f"/api/v1/pdf-files/{ITEM}/content",
+        headers={"Cookie": f"{SESSION_COOKIE}={GOOD_TOKEN}"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 500
+    assert CLOSE_CANARY not in response.text
+    assert client.body.closed
+    out = capsys.readouterr().out
+    assert CLOSE_CANARY not in out
+    records = [json.loads(line) for line in out.splitlines()]
+    (closing,) = [r for r in records if r["event"] == "關掉 PDF 的連線時出錯"]
+    assert closing["error_type"] == "_CloseFailedError"
+    (failed,) = [r for r in records if r["event"] == "請求失敗"]
+    assert "RuntimeError" in failed["exception"]
+    assert "_CloseFailedError" not in failed["exception"]
 
 
 def test_the_route_closes_the_body_when_building_the_response_fails(

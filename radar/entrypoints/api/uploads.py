@@ -51,8 +51,8 @@
     本文驗證回 422 `request_invalid`；大於 1、收第二份 → 422 `upload_too_many_files`）；那一篇
     不存在、成員看不到、被排除 → 和不存在一樣的 404。
   - `/upload-items/{item_id}/confirm-replace`（`confirm_upload_replace`）：確認取代；超過配額 → 409
-    `upload_quota_exceeded`（兩份都不動、狀態留著）；那一篇被排除了 → 409
-    `upload_paper_unavailable`。
+    `upload_quota_exceeded`（兩份都不動、狀態留著）；那一篇被排除了，或是上傳者已經刪掉的手填書目
+    （Story 6.7；還在文獻庫的手填書目照常換）→ 409 `upload_paper_unavailable`。
   - `/upload-items/{item_id}/place-on-paper`（`place_upload_on_paper`）：「放在這一篇」，論文取自
     批次、本文不收論文 ID；那一篇被排除或看不到了 → 409 `upload_paper_unavailable`。
   - 兩個決定的共同規則同上一段；帶目標建批次遇到非預期的例外也換成只帶錯誤類別的
@@ -62,9 +62,9 @@
     JSON**。沒登入（session 無效或過期）→ 303 到 `/login?next=<這個網址>`（ID 不是 UUID 時只到
     `/login`）；不是擁有者、已刪除、不存在、ID 不是 UUID、紀錄還在但物件不見了 → 同一個 303 到
     `PDF_NOT_FOUND_PATH`（狀態碼、標頭、本文都一樣，不分原因）。擁有者 → 200，一邊從物件儲存讀
-    一邊送（`PdfStreamResponse`，不管怎麼結束都關掉物件儲存的連線），標頭照 ADR-0013「開啟 PDF」
-    第 4 點整組固定（`pdf_content_headers`；不送 `Accept-Ranges`）。物件儲存連不上 → 500（不是
-    「找不到」）。
+    一邊送（`PdfStreamResponse`，不管怎麼結束都關掉物件儲存的連線；因出錯結束時關連線的錯只記類別、
+    不蓋掉原本的錯），標頭照 ADR-0013「開啟 PDF」第 4 點整組固定（`pdf_content_headers`；不送
+    `Accept-Ranges`）。物件儲存連不上 → 500（不是「找不到」）。
     GET 不檢查 `Origin` 也不比對預期成員（新分頁的導覽帶不了那個標頭）。檔名只進回應標頭，不寫日誌。
   - `DELETE /api/v1/pdf-files/{pdf_file_id}`（`delete_pdf_file`）：刪掉自己的 PDF，回 200 與
     `{id, paper_id, deleted_at}`；已經刪過的回同一個（重送一樣）。別人的、不存在、ID 不是 UUID →
@@ -85,6 +85,7 @@ from urllib.parse import quote
 import anyio
 import anyio.from_thread
 import anyio.to_thread
+import structlog
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
@@ -141,6 +142,8 @@ from radar.services.uploads import (
     UploadRejectedError,
     UploadTargetNotFoundError,
 )
+
+log = structlog.get_logger(__name__)
 
 FILENAME_HEADER: Final = "X-Radar-Filename"
 PDF_MEDIA_TYPE: Final = "application/pdf"
@@ -475,6 +478,7 @@ class PdfStreamResponse(StreamingResponse):
 
     `for_opened` 組的回應自己拿著物件儲存的連線：送完、送到一半斷線、還沒送第一段就斷線或被取消，
     `__call__` 結束時都呼叫 `OpenedPdf.close`（還沒開始的產生器關不到底層連線，見 `OpenedObject`）。
+    因為出錯而結束時，關連線自己出的錯只記類別、不蓋掉原本的例外（`_close_after_error`）。
     組回應時出錯由路由關掉。不改 `__init__`：FastAPI 產生 OpenAPI 時看它的參數。"""
 
     media_type = PDF_MEDIA_TYPE
@@ -491,9 +495,21 @@ class PdfStreamResponse(StreamingResponse):
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
             await super().__call__(scope, receive, send)
-        finally:
+        except BaseException:
             if self._close is not None:
-                self._close()
+                _close_after_error(self._close)
+            raise
+        if self._close is not None:
+            self._close()
+
+
+def _close_after_error(close: Callable[[], None]) -> None:
+    """已經有例外在路上時關掉物件儲存的連線：關的時候自己出錯只記錯誤類別（不帶訊息），不蓋掉原本的
+    例外（斷線、取消、組回應失敗），日誌照樣看得到真正的原因。"""
+    try:
+        close()
+    except Exception as exc:
+        log.warning("關掉 PDF 的連線時出錯", error_type=type(exc).__name__)
 
 
 def ascii_filename(filename: str) -> str:
@@ -1179,7 +1195,7 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         try:
             return PdfStreamResponse.for_opened(opened)
         except BaseException:
-            opened.close()  # 組回應時出錯：回應還沒拿到連線，這裡關
+            _close_after_error(opened.close)  # 組回應時出錯：回應還沒拿到連線，這裡關
             raise
 
     @router.delete("/pdf-files/{pdf_file_id}", responses=_DELETE_PDF_RESPONSES)
