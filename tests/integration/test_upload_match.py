@@ -16,6 +16,7 @@ PostgreSQL、假的物件儲存與假的外部查詢：
 
 import asyncio
 import contextlib
+import logging
 import threading
 import time
 import uuid
@@ -24,6 +25,7 @@ from collections.abc import Callable, Iterator, MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -53,6 +55,8 @@ from radar.domain.uploads import (
     upload_owner_lock_key,
 )
 from radar.domain.viewer import MemberViewer, SystemViewer
+from radar.entrypoints.bootstrap import build_worker
+from radar.entrypoints.worker import tasks as worker_tasks
 from radar.entrypoints.worker.main import worker_options
 from radar.repo.db import Database
 from radar.repo.library import create_upload_library_item
@@ -111,6 +115,7 @@ from tests.integration.upload_support import (
     stored_key,
 )
 
+ROOT = Path(__file__).resolve().parents[2]
 TRACKED_ISSN = "0276-7783"
 SCOPE = ScopeSettings(frozenset({TRACKED_ISSN}))
 EXCLUSION = load_domain_config().exclusion_rules
@@ -2041,6 +2046,132 @@ def test_through_the_real_worker_only_the_last_retry_moves_the_item_out(
 
     assert after == [(False, "identifying")] * 3 + [(True, "lookup_deferred")]
     assert lookup.sent == ["10.1/w"] * 4
+
+
+def _registered_match_job(
+    db: TestDatabase, monkeypatch: pytest.MonkeyPatch, store: FakeObjectStore
+) -> tuple[Callable[..., None], Any]:
+    """worker 登記的那一個 `match_upload` 工作函式（`register_tasks` 組的；物件儲存換成假的）與它的
+    重試策略。設定讀 repo 的 `config/`。"""
+    monkeypatch.setenv("RADAR_CONFIG_DIR", str(ROOT / "config"))
+    monkeypatch.setattr(worker_tasks, "LazyObjectStore", lambda _settings: lambda: store)
+    settings = Settings.model_validate({"database_url": db.app_url, "object_store_prefix": PREFIX})
+    parts = build_worker(settings, queue_pool_size=1, app_pool_size=1, heartbeat_urls={})
+    worker_tasks.register_tasks(parts.job_app.app, parts, settings)
+    task = parts.job_app.app.tasks[MATCH_UPLOAD.name]
+    func: Callable[..., None] = task.func
+    return func, task.retry_strategy
+
+
+def test_through_the_real_worker_a_database_error_is_retried_without_the_paper_id_in_the_logs(
+    db: TestDatabase,
+    database: Database,
+    alice: MemberViewer,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # worker 登記的那一個工作函式（`register_tasks` 組的）交給真的 Procrastinate worker 跑：標題比對
+    # 那一步每次都丟真的資料庫例外（PostgreSQL 丟的 `UniqueViolation`，DETAIL 帶一篇論文的 ID，和
+    # 唯一鍵衝突時的寫法一樣）。Procrastinate 記失敗時把例外（含 traceback 與串著的原例外）和工作
+    # 參數（上傳項目 ID）印在同一行：工作層換成只帶錯誤類別的例外，所以 Procrastinate（標準
+    # logging）與 structlog 的日誌裡都沒有論文 ID；工作照樣重試，最後一次之後項目照舊改成
+    # `lookup_deferred`、工作記成 failed。
+    paper = _tracked(database, "10.1/db-error-paper")
+    store = FakeObjectStore()
+    item = _item(database, store, alice, declared=False, doi=None)
+    func, strategy = _registered_match_job(db, monkeypatch, store)
+    # 換掉的只有重試的次數與等待（重試 2 次、等 1 秒，只為了測試快）；正式的登記照設定。
+    defaults = Settings.model_validate({"database_url": db.app_url})
+    assert (strategy.max_attempts, strategy.linear_wait) == (
+        defaults.job_max_retries,
+        defaults.job_retry_wait,
+    )
+    inner: Callable[..., None] = func.__wrapped__  # type: ignore[attr-defined]
+    raised: list[str] = []
+    seen: list[tuple[bool, str | None, str]] = []
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        try:
+            with psycopg.connect(db.admin_url, autocommit=True) as connection:
+                connection.execute(
+                    "DO $$ BEGIN RAISE unique_violation USING"
+                    " MESSAGE = 'duplicate key value violates unique constraint',"
+                    f" DETAIL = 'Key (paper_id)=({paper}) already exists.'; END $$"
+                )
+        except psycopg.Error as exc:
+            raised.append(str(exc))
+            raise
+        raise AssertionError("沒有丟出資料庫例外")
+
+    monkeypatch.setattr(upload_service, "find_title_candidate", broken)
+
+    def match_upload_job(upload_item_id: uuid.UUID) -> None:
+        final = is_final_attempt()
+        error: str | None = None
+        try:
+            inner(upload_item_id=upload_item_id)
+        except BaseException as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            seen.append((final, error, _row(db, upload_item_id)["status"]))
+
+    job_app = create_job_app(db.app_url, max_connections=2, connect_timeout=5)
+    register_job(job_app.app, MATCH_UPLOAD, match_upload_job, max_retries=2, retry_wait=1)
+    with job_app.opened() as app:
+        assert defer_job(app, MATCH_UPLOAD, {"upload_item_id": item}) is True
+    settings = Settings.model_validate({"database_url": db.app_url, "worker_concurrency": 1})
+    # 重試排在 1～2 秒之後；worker 預設每 5 秒才再找一次到期的工作，改成 0.1 秒只是讓測試快一點。
+    options: dict[str, Any] = {**worker_options(settings), "fetch_job_polling_interval": 0.1}
+    caplog.set_level(logging.DEBUG)
+
+    async def run_worker_until_done() -> None:
+        async with job_app.opened_async() as app:
+            worker = asyncio.create_task(app.run_worker_async(**options))
+            deadline = time.monotonic() + 60
+            # 工作一結束（succeeded／failed）就停：每一次執行在工作函式裡就記下了，比狀態先寫。
+            while (_match_job(db) or ("todo", 0))[0] not in ("succeeded", "failed"):
+                assert time.monotonic() < deadline, (seen, _match_job(db))
+                assert not worker.done(), worker
+                await asyncio.sleep(0.1)
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+
+    with capture_logs() as logs:
+        asyncio.run(run_worker_until_done())
+
+    # 原本的例外訊息真的帶論文 ID（不然這條測試什麼都沒驗到）。
+    assert len(raised) == 3
+    assert all(str(paper) in message for message in raised)
+    # 先看日誌：Procrastinate（標準 logging，含 traceback 與每一筆的附加欄位）、structlog 都沒有
+    # 論文 ID 與原本的 DETAIL。
+    text = "\n".join(
+        [caplog.text, *(repr(record.__dict__) for record in caplog.records), repr(logs)]
+    )
+    assert str(paper) not in text
+    assert "already exists" not in text
+    # Procrastinate 真的記了每一次失敗（例外與 traceback 在同一行、帶上傳項目 ID），只有錯誤類別。
+    failed = [
+        record
+        for record in caplog.records
+        if record.exc_info is not None and str(item) in record.getMessage()
+    ]
+    assert len(failed) == 3, [record.getMessage() for record in caplog.records]
+    for record in failed:
+        assert record.exc_info is not None
+        error = record.exc_info[1]
+        assert str(error) == "對論文失敗（UniqueViolation）"
+        assert error is not None
+        assert (error.__cause__, error.__context__) == (None, None)
+    # 工作照樣重試（重試 2 次，共 3 次）；還在重試時項目留在 `identifying`，最後一次之後才移出。
+    assert seen == [
+        (False, "UploadMatchJobError", "identifying"),
+        (False, "UploadMatchJobError", "identifying"),
+        (True, "UploadMatchJobError", "lookup_deferred"),
+    ]
+    assert _match_job(db) == ("failed", 3)
+    assert (_row(db, item)["paper"], _row(db, item)["reason"]) == (None, None)
 
 
 @pytest.mark.parametrize("over_quota", [False, True])
