@@ -151,7 +151,8 @@ def test_downgrade_with_crossref_rows_fails_and_keeps_every_row(
     fresh_database: TestDatabase, table: str
 ) -> None:
     db = fresh_database
-    migrate(db)
+    up = _alembic(db, "upgrade", "0031")
+    assert up.returncode == 0, up.stdout + up.stderr
     _insert_raw(db, "openalex", "W1")
     _insert_call(db, "openalex")
     if table == "raw_fetch":
