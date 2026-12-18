@@ -1,29 +1,35 @@
 """`purge-tmp`：定時清理上傳的 PDF（Story 6.6、ADR-0013「保存的 PDF」第 6 點、「三道防線」、
 「保留 7 天」、「2026-12-19 補」）。
 
-由 cron 每 15 分鐘 `radar enqueue purge-tmp` 觸發，在 worker 裡執行。一輪照順序做四件事：
+由 cron 每 15 分鐘 `radar enqueue purge-tmp` 觸發，在 worker 裡執行。一輪照順序做這幾件事：
 
-1. **暫存區**：列出 `<前綴>tmp/` 底下放滿 `purge_tmp_after_minutes` 的物件。有紀錄的照鎖的順序
-   （上傳者的配額鎖 → 項目那一列）鎖住重讀：`received`／`identifying`／`failed` 而且 `stored_at`
-   是空的標成 `expired`；沒勾聲明的在同一個交易記下暫存檔刪掉的時間。交易完成後才刪暫存檔（只經
-   `discard_upload_tmp`）。勾了聲明而標成 `expired` 的，另外放掉保存的位置可能有的那一份（複製好、
-   還沒記 `stored_at` 就停下的；只經 `release_stored_pdf`）。找不到紀錄的照刪。
-2. **沒完成的分段上傳**：`<前綴>tmp/` 底下開始滿 `purge_tmp_after_minutes` 的一律中止。
+0. **先數 `pdf/` 沒人要的**：列出 `<前綴>pdf/` 底下放滿 `purge_pdf_after_minutes` 的物件；檔名不是
+   `pdf/<上傳者 ID>/<upload_item ID>.pdf` 的不清、只記警告。在**一個**讀的交易裡用
+   `repo/uploads.find_object_wanted`（唯一的定義）逐個問「還有沒有人要」。沒人要的超過
+   `purge_max_unwanted_pdfs` 個（像是資料庫被還原或接錯）：這一輪**任何保存的 PDF 都不放掉**
+   （第 1 步的副本、第 3 步整步、第 4 步），寫錯誤日誌、不送心跳；暫存區照清（沒勾聲明的一定要在
+   時間內消失）。
+1. **暫存區**：列出 `<前綴>tmp/` 底下放滿 `UPLOAD_TMP_PURGE_MINUTES`（固定 60 分鐘）的物件。有紀錄
+   的照鎖的順序（上傳者的配額鎖 → 項目那一列）鎖住重讀：`received`／`identifying`／`failed` 而且
+   `stored_at` 是空的標成 `expired`；沒勾聲明的在同一個交易記下暫存檔刪掉的時間。交易完成後先刪
+   暫存檔（只經 `discard_upload_tmp`；先斷來源，補搬就複製不出新的一份），再放掉勾了聲明、已經放掉
+   的那一項在保存的位置可能留著的那一份（複製好、還沒記 `stored_at` 就停下的；這一輪標的或之前就
+   標好、當掉沒放成的都算；只經 `release_stored_pdf`，它會再查一次）。找不到紀錄的、檔名不合格式的
+   照刪。
+2. **沒完成的分段上傳**：`<前綴>tmp/` 底下開始**超過** 60 分鐘的一律中止（檔名不合格式的也中止）。
 3. **保留期**：勾了聲明、已保存的 `failed`（從最後一次失敗起算）與 `replace_confirm`（從開始等確認
    起算）滿 `retention_days` 天的，一樣照鎖的順序鎖住重讀、條件還成立才標成 `expired`，交易完成後
    放掉新的那一份。等確認取代的舊的那一份是另一個物件，不動。
-4. **`pdf/` 補刪**：列出 `<前綴>pdf/` 底下放滿 `purge_pdf_after_minutes` 的物件；檔名不是
-   `pdf/<上傳者 ID>/<upload_item ID>.pdf` 的不清、只記警告。在**一個**讀的交易裡用
-   `repo/uploads.find_object_wanted`（唯一的定義）逐個問「還有沒有人要」，查資料庫失敗就整輪
-   不清。沒人要的超過 `purge_max_unwanted_pdfs` 個就一個都不清、寫錯誤日誌、不送心跳；沒超過才
-   逐個交給 `release_stored_pdf`（它會再查一次）。
+4. **`pdf/` 補刪**：第 0 步數到的沒人要的，逐個交給 `release_stored_pdf`（它會再查一次）。
 
 - 只列設定的前綴底下的兩區（`storage_keys.upload_tmp_area`、`stored_pdf_area`）：試用環境（空的
   前綴）列不到 `bench/`，量測環境（`bench/`）列不到試用環境的物件。
 - 每一步都可以重做：當掉之後下一輪重跑，結果一樣（標過的不再標、刪過的不在、放掉不在的不算錯）。
-- 單一物件刪不掉（物件儲存暫時出錯）只記錯誤類別、接著做下一個，這一輪不送心跳。其他資料庫的
-  錯誤原樣往上丟（工作失敗、不送心跳）。每一次刪除之前都先查過資料庫，所以資料庫出錯時，沒查成
-  的一個都不刪。
+- **資料庫出錯（任何一步）**：這一輪立刻停、後面的都不做、寫錯誤日誌（只有錯誤類別）、例外往上丟
+  （工作失敗、不送心跳）。每一次刪保存的 PDF 之前都先查過資料庫（`release_stored_pdf`），所以沒查成
+  的一個都不刪。列物件失敗也一樣停。
+- **一項的狀態改不了**（`InvalidUploadTransitionError`、`UploadItemChangedError`）、單一物件刪不掉或
+  中止不了（物件儲存暫時出錯）：只記項目 ID 與錯誤類別、算一個錯誤、接著做下一項；這一輪不送心跳。
 - 日誌只有項目 ID、個數與錯誤類別：不帶原始檔名、標題、DOI，也不帶不合格式的鍵。
 """
 
@@ -42,13 +48,18 @@ from radar.domain.storage_keys import (
     stored_pdf_area,
     upload_tmp_area,
 )
-from radar.domain.uploads import UploadsConfig
+from radar.domain.uploads import (
+    UPLOAD_TMP_PURGE_MINUTES,
+    InvalidUploadTransitionError,
+    UploadsConfig,
+)
 from radar.domain.viewer import SystemViewer
 from radar.ports import ObjectStore
 from radar.repo.db import Database
 from radar.repo.uploads import find_object_wanted, list_upload_items_past_retention
 from radar.services.scheduled import run_checked_scheduled_job
 from radar.services.uploads import (
+    UploadItemChangedError,
     discard_upload_tmp,
     expire_retained_upload_item,
     mark_upload_tmp_for_purge,
@@ -59,6 +70,8 @@ log = structlog.get_logger(__name__)
 
 # 一輪最多處理幾個保留期到了的項目（剩下的下一輪接著做）。
 RETENTION_BATCH_LIMIT: Final = 200
+# 一項的狀態改不了（不該發生）：這一項略過、算一個錯誤，接著做下一項（不讓一筆壞資料擋住後面的）。
+_ITEM_ERRORS: Final = (InvalidUploadTransitionError, UploadItemChangedError)
 
 
 @dataclass(frozen=True)
@@ -73,8 +86,9 @@ class PurgeSetup:
 
 @dataclass(frozen=True)
 class PurgeResult:
-    """一輪做了什麼。`refused` 為真：`pdf/` 沒人要的超過上限、一個都沒清。`errors`：刪不掉、
-    中止不了的物件個數（物件儲存出錯）。兩者都沒有才送心跳。"""
+    """一輪做了什麼。`refused` 為真：`pdf/` 沒人要的超過上限，這一輪沒有放掉任何保存的 PDF。
+    `malformed`：檔名不合格式的物件與分段上傳（`pdf/` 的不清；`tmp/` 的照刪、照中止）。`errors`：
+    狀態改不了的項目、刪不掉或中止不了的物件個數。兩者都沒有才送心跳。"""
 
     tmp_deleted: int = 0
     expired_unstored: int = 0
@@ -97,8 +111,8 @@ def purge_uploads(
     setup: PurgeSetup,
     send_heartbeat: Callable[[str], None],
 ) -> PurgeResult:
-    """清一輪（見模組說明）；`healthy` 才送 `purge-tmp` 的心跳。資料庫與列物件的錯誤原樣往上丟、
-    不送。"""
+    """清一輪（見模組說明）；`healthy` 才送 `purge-tmp` 的心跳。資料庫與列物件的錯誤寫錯誤日誌、
+    原樣往上丟、不送。"""
     return run_checked_scheduled_job(
         PURGE_TMP.check,
         lambda: _purge_once(actor, database, setup),
@@ -118,25 +132,35 @@ class _Tally:
 
 
 def _purge_once(actor: SystemViewer, database: Database, setup: PurgeSetup) -> PurgeResult:
+    """`_purge_steps` 丟出例外（資料庫出錯、列物件失敗）：寫錯誤日誌（只有錯誤類別，例外訊息可能
+    帶整列或網址）、原樣往上丟。"""
+    try:
+        return _purge_steps(actor, database, setup)
+    except Exception as exc:
+        log.error("purge-tmp：這一輪中途停下，後面的都不做", error_type=type(exc).__name__)
+        raise
+
+
+def _purge_steps(actor: SystemViewer, database: Database, setup: PurgeSetup) -> PurgeResult:
     now = setup.clock()
     config = setup.config
     tally = _Tally()
-    tmp_cutoff = now - timedelta(minutes=config.purge_tmp_after_minutes)
-    _purge_tmp(actor, database, setup, tmp_cutoff, tally)
-    _abort_pending(setup, tmp_cutoff, tally)
-    _expire_retained(actor, database, setup, now - timedelta(days=config.retention_days), tally)
+    tmp_cutoff = now - timedelta(minutes=UPLOAD_TMP_PURGE_MINUTES)
     unwanted = _unwanted_pdfs(
         actor, database, setup, now - timedelta(minutes=config.purge_pdf_after_minutes), tally
     )
     refused = len(unwanted) > config.purge_max_unwanted_pdfs
-    released = 0
     if refused:
         log.error(
-            "purge-tmp：pdf/ 沒人要的物件太多，這一輪一個都不清（資料庫可能被還原或接錯）",
+            "purge-tmp：pdf/ 沒人要的物件太多，這一輪不放掉保存的 PDF（資料庫可能被還原或接錯）",
             count=len(unwanted),
             limit=config.purge_max_unwanted_pdfs,
         )
-    else:
+    _purge_tmp(actor, database, setup, tmp_cutoff, tally, release_copies=not refused)
+    _abort_pending(setup, tmp_cutoff, tally)
+    released = 0
+    if not refused:
+        _expire_retained(actor, database, setup, now - timedelta(days=config.retention_days), tally)
         for owner_id, object_id in unwanted:
             if _release(database, setup, owner_id, object_id, tally):
                 released += 1
@@ -175,6 +199,8 @@ def _purge_tmp(
     setup: PurgeSetup,
     cutoff: datetime,
     tally: _Tally,
+    *,
+    release_copies: bool,
 ) -> None:
     prefix = setup.prefix
     for listed in setup.object_store.list_objects(upload_tmp_area(prefix)):
@@ -183,9 +209,13 @@ def _purge_tmp(
         item_id = parse_upload_tmp_key(listed.key, prefix=prefix)
         if item_id is None:
             tally.malformed += 1
-            log.warning("purge-tmp：暫存區有不認得的物件，不清")
+            log.warning("purge-tmp：暫存區有不認得的物件，照刪")
+            _count_discard(
+                tally,
+                discard_upload_tmp(setup.object_store, prefix=prefix, leftover_key=listed.key),
+            )
             continue
-        _purge_tmp_item(actor, database, setup, item_id, tally)
+        _purge_tmp_item(actor, database, setup, item_id, tally, release_copies=release_copies)
 
 
 def _purge_tmp_item(
@@ -194,16 +224,37 @@ def _purge_tmp_item(
     setup: PurgeSetup,
     item_id: uuid.UUID,
     tally: _Tally,
+    *,
+    release_copies: bool,
 ) -> None:
     """一個放滿時間的暫存檔：有紀錄的先鎖住重讀、該標的標成 `expired`
-    （`mark_upload_tmp_for_purge`），交易完成後才刪。"""
-    mark = mark_upload_tmp_for_purge(actor, database, item_id)
+    （`mark_upload_tmp_for_purge`），交易完成後先刪暫存檔、再放掉保存的位置可能留著的那一份。"""
+    error_type: str | None = None
+    try:
+        mark = mark_upload_tmp_for_purge(actor, database, item_id)
+    except _ITEM_ERRORS as exc:
+        error_type = type(exc).__name__
+    if error_type is not None:
+        tally.errors += 1
+        log.warning(
+            "purge-tmp：這一項的狀態改不了，這一輪略過",
+            upload_item_id=str(item_id),
+            error_type=error_type,
+        )
+        return
     if mark.expired:
         tally.expired_unstored += 1
-        if mark.declared and mark.owner_id is not None:
-            # 複製進保存的位置、還沒記 `stored_at` 就停下的那一份（沒有的話放掉不在的不算錯）。
-            _release(database, setup, mark.owner_id, item_id, tally)
-    if discard_upload_tmp(setup.object_store, prefix=setup.prefix, item_id=item_id):
+    _count_discard(
+        tally, discard_upload_tmp(setup.object_store, prefix=setup.prefix, item_id=item_id)
+    )
+    if release_copies and mark.declared and mark.released and mark.owner_id is not None:
+        # 複製進保存的位置、還沒記 `stored_at` 就停下的那一份（沒有的話放掉不在的不算錯；還有人要
+        # 的，例如對到論文的，`release_stored_pdf` 查到就不刪）。
+        _release(database, setup, mark.owner_id, item_id, tally)
+
+
+def _count_discard(tally: _Tally, discarded: bool) -> None:
+    if discarded:
         tally.tmp_deleted += 1
     else:
         tally.errors += 1
@@ -216,12 +267,11 @@ def _abort_pending(setup: PurgeSetup, cutoff: datetime, tally: _Tally) -> None:
     prefix = setup.prefix
     store = setup.object_store
     for pending in store.list_pending_uploads(upload_tmp_area(prefix)):
-        if pending.initiated > cutoff:
+        if pending.initiated >= cutoff:
             continue
         if parse_upload_tmp_key(pending.key, prefix=prefix) is None:
             tally.malformed += 1
-            log.warning("purge-tmp：暫存區有不認得的分段上傳，不中止")
-            continue
+            log.warning("purge-tmp：暫存區有不認得的分段上傳，照中止")
         error_type: str | None = None
         try:
             store.abort_pending_upload(pending.key, pending.upload_id)
@@ -249,16 +299,29 @@ def _expire_retained(
             actor, connection, cutoff=cutoff, limit=RETENTION_BATCH_LIMIT
         )
     for item in due:
-        changed = expire_retained_upload_item(
-            actor, database, item.id, owner_id=item.owner_id, cutoff=cutoff
-        )
+        error_type: str | None = None
+        try:
+            changed = expire_retained_upload_item(
+                actor, database, item.id, owner_id=item.owner_id, cutoff=cutoff
+            )
+        except _ITEM_ERRORS as exc:
+            error_type = type(exc).__name__
+            changed = None
+        if error_type is not None:
+            tally.errors += 1
+            log.warning(
+                "purge-tmp：這一項的狀態改不了，這一輪略過",
+                upload_item_id=str(item.id),
+                error_type=error_type,
+            )
+            continue
         if changed is None:
             continue
         tally.expired_retention += 1
         _release(database, setup, item.owner_id, item.id, tally)
 
 
-# --- 4. pdf/ 補刪 -------------------------------------------------------------------------------
+# --- 0／4. pdf/ 補刪 ----------------------------------------------------------------------------
 
 
 def _unwanted_pdfs(
@@ -298,8 +361,9 @@ def _release(
     object_id: uuid.UUID,
     tally: _Tally,
 ) -> bool:
-    """交給 `release_stored_pdf`（它先查還有沒有人要，有人要就不刪）；回有沒有送出刪除。出錯只記錯誤
-    類別、算一個錯誤、接著做下一個：資料庫出錯時那一次查詢沒成，物件一定沒被刪（刪在查詢之後）。"""
+    """交給 `release_stored_pdf`（它先查還有沒有人要，有人要就不刪）；回有沒有送出刪除。資料庫出錯
+    原樣往上丟（整輪停下；那一次查詢沒成，物件一定沒被刪）。物件儲存出錯只記錯誤類別、算一個錯誤、
+    接著做下一個。"""
     error_type: str | None = None
     try:
         return release_stored_pdf(
@@ -310,6 +374,8 @@ def _release(
             object_id=object_id,
         )
     except Exception as exc:
+        if Database.is_error(exc):
+            raise
         error_type = type(exc).__name__
     tally.errors += 1
     log.warning(

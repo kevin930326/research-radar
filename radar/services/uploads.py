@@ -50,7 +50,13 @@ from radar.domain.library import AddedVia, DeletedSource
 from radar.domain.papers import PaperOrigin, ParsedPaper, UpsertOutcome
 from radar.domain.permissions import Action, require
 from radar.domain.scope import ScopeSettings, is_in_scope_for_dois
-from radar.domain.storage_keys import ObjectNotFoundError, stored_pdf_key, upload_tmp_key
+from radar.domain.storage_keys import (
+    ObjectNotFoundError,
+    is_upload_tmp_area_key,
+    stored_pdf_key,
+    upload_tmp_area,
+    upload_tmp_key,
+)
 from radar.domain.uploads import (
     DECLINABLE_STATUSES,
     PENDING_STATUSES,
@@ -204,21 +210,51 @@ class UploadTmpNotDiscardedError(Exception):
         self.item_id = item_id
 
 
-def discard_upload_tmp(object_store: ObjectStore, *, prefix: str, item_id: uuid.UUID) -> bool:
+def discard_upload_tmp(
+    object_store: ObjectStore,
+    *,
+    prefix: str,
+    item_id: uuid.UUID | None = None,
+    leftover_key: str | None = None,
+) -> bool:
     """刪掉 `item_id` 的暫存檔（鍵是 `upload_tmp_key(item_id)`）：**刪暫存檔的唯一入口**（架構測試：
-    `radar/` 裡只有這裡呼叫 `discard_tmp`）。刪保存的 PDF 仍然只有 `release_stored_pdf`。
+    `radar/` 裡只有這裡呼叫 `discard_tmp` 與 `discard_tmp_leftover`）。刪保存的 PDF 仍然只有
+    `release_stored_pdf`。
+
+    `leftover_key`（只給定時清理，Story 6.6 審查後）：暫存區（`<前綴>tmp/`）底下檔名不合格式的物件，
+    原樣交給 `discard_tmp_leftover`；不在這個前綴的暫存區底下丟 `ValueError`、不送請求。
+    `item_id` 與 `leftover_key` 要剛好給一個。日誌不帶那個鍵（可能是別人亂放的東西）。
 
     刪不存在的不算錯。物件儲存出錯時只記一筆警告、回 False，不往上丟：呼叫它的地方多半是在收拾
     另一個錯誤。一定要刪掉的（沒勾聲明的讀完之後）由呼叫端看回傳值決定要不要讓工作失敗。
+
+    Raises:
+        ValueError: 兩個都給或都沒給；`leftover_key` 不在這個前綴的暫存區底下；前綴不合規。
     """
-    key = upload_tmp_key(item_id, prefix=prefix)
-    error_type: str | None = None
+    if item_id is not None and leftover_key is None:
+        key = upload_tmp_key(item_id, prefix=prefix)
+        error_type: str | None = None
+        try:
+            object_store.discard_tmp(key)
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if error_type is not None:
+            log.warning("暫存檔沒有刪掉", upload_item_id=str(item_id), error_type=error_type)
+            return False
+        return True
+    if item_id is not None or leftover_key is None:
+        raise ValueError("item_id 與 leftover_key 要剛好給一個")
+    if not (
+        leftover_key.startswith(upload_tmp_area(prefix)) and is_upload_tmp_area_key(leftover_key)
+    ):
+        raise ValueError("只能刪這個前綴的暫存區底下的物件")
+    leftover_error: str | None = None
     try:
-        object_store.discard_tmp(key)
+        object_store.discard_tmp_leftover(leftover_key)
     except Exception as exc:
-        error_type = type(exc).__name__
-    if error_type is not None:
-        log.warning("暫存檔沒有刪掉", upload_item_id=str(item_id), error_type=error_type)
+        leftover_error = type(exc).__name__
+    if leftover_error is not None:
+        log.warning("暫存區不認得的物件沒有刪掉", error_type=leftover_error)
         return False
     return True
 
@@ -232,12 +268,14 @@ def discard_upload_tmp(object_store: ObjectStore, *, prefix: str, item_id: uuid.
 
 @dataclass(frozen=True)
 class TmpPurgeMark:
-    """清一個暫存檔之前記好的事：`expired` 為真表示這一次把項目標成 `expired`；`declared`、
-    `owner_id` 是那一列的值（找不到紀錄時 `owner_id` 是 None）。"""
+    """清一個暫存檔之前記好的事：`expired` 為真表示這一次把項目標成 `expired`；`released` 為真表示
+    交易完成時那一列已經放掉（這一次標的，或之前就放掉的：呼叫端要放掉保存的位置可能留著的那一份）；
+    `declared`、`owner_id` 是那一列的值（找不到紀錄時 `owner_id` 是 None）。"""
 
     expired: bool
     declared: bool
     owner_id: uuid.UUID | None
+    released: bool = False
 
 
 def mark_upload_tmp_for_purge(
@@ -269,7 +307,12 @@ def mark_upload_tmp_for_purge(
             update_upload_item_tmp_deleted(connection, item_id)
     if expired:
         log.info("清理：暫存檔放太久、也還沒搬好，標成過期", upload_item_id=str(item_id))
-    return TmpPurgeMark(expired=expired, declared=state.declared, owner_id=state.owner_id)
+    return TmpPurgeMark(
+        expired=expired,
+        declared=state.declared,
+        owner_id=state.owner_id,
+        released=expired or state.released_at is not None,
+    )
 
 
 def expire_retained_upload_item(

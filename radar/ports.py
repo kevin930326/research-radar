@@ -285,10 +285,21 @@ class ObjectStore(Protocol):
         ...
 
     def abort_pending_upload(self, key: str, upload_id: str) -> None:
-        """中止一個還沒完成的分段上傳（Story 6.6）。只收 `is_upload_tmp_key` 認得的鍵，其他丟
-        `ValueError`、不送請求（備份的分段上傳在 `backup/`，碰不到）。已經不在不算錯。
+        """中止一個還沒完成的分段上傳（Story 6.6）。只收 `is_upload_tmp_area_key` 認得的鍵（暫存區
+        底下的，含檔名不合格式的），其他丟 `ValueError`、不送請求（備份的分段上傳在 `backup/`，
+        碰不到）。已經不在不算錯。
 
         Raises:
-            ValueError: `key` 不是暫存區的鍵。
+            ValueError: `key` 不在暫存區底下。
+        """
+        ...
+
+    def discard_tmp_leftover(self, key: str) -> None:
+        """刪掉暫存區底下一個檔名不合格式的物件（Story 6.6 定時清理；只有
+        `services/uploads.discard_upload_tmp` 用）。只收 `is_upload_tmp_area_key` 認得的鍵，其他丟
+        `ValueError`、不送請求（`pdf/` 底下保存的 PDF 刪不到）。刪不存在的不算錯。
+
+        Raises:
+            ValueError: `key` 不在暫存區底下。
         """
         ...

@@ -3,7 +3,8 @@ tmp_exists。
 
 定時清理（Story 6.6）：每個物件記最後修改時間（`modified`，寫入與複製時取 `clock()`；測試可以
 直接改）。沒完成的分段上傳放在 `pending_uploads`（測試用 `start_pending_upload` 做出「收到一半就
-中斷」）。`list_objects`、`list_pending_uploads` 記在 `listings`，中止記在 `aborts`。
+中斷」）。`list_objects`、`list_pending_uploads` 記在 `listings`，中止記在 `aborts`；
+`discard_tmp_leftover`（暫存區不合格式的物件）和 `discard_tmp` 一樣記在 `discards`。
 """
 
 import itertools
@@ -18,6 +19,7 @@ from radar.domain.storage_keys import (
     PendingUpload,
     is_upload_area,
     is_upload_tmp_area,
+    is_upload_tmp_area_key,
     is_upload_tmp_key,
 )
 
@@ -101,6 +103,15 @@ class FakeObjectStore:
         self.content_types.pop(key, None)
         self.modified.pop(key, None)
 
+    def discard_tmp_leftover(self, key: str) -> None:
+        """只收暫存區底下的鍵（和真的物件儲存一樣丟 `ValueError`、什麼都不記）；記在 `discards`。"""
+        if not is_upload_tmp_area_key(key):
+            raise ValueError("只能刪暫存區的物件")
+        self.discards.append(key)
+        self.objects.pop(key, None)
+        self.content_types.pop(key, None)
+        self.modified.pop(key, None)
+
     def tmp_exists(self, key: str) -> bool:
         """只收暫存區的鍵（和真的物件儲存一樣丟 `ValueError`）；回這個鍵在不在。"""
         if not is_upload_tmp_key(key):
@@ -133,8 +144,8 @@ class FakeObjectStore:
         ]
 
     def abort_pending_upload(self, key: str, upload_id: str) -> None:
-        """只收暫存區的鍵（和真的物件儲存一樣丟 `ValueError`）；已經不在不算錯。"""
-        if not is_upload_tmp_key(key):
+        """只收暫存區底下的鍵（和真的物件儲存一樣丟 `ValueError`）；已經不在不算錯。"""
+        if not is_upload_tmp_area_key(key):
             raise ValueError("只能中止暫存區的分段上傳")
         self.aborts.append((key, upload_id))
         self.pending_uploads.pop((key, upload_id), None)

@@ -341,6 +341,13 @@ class Database:
         )
 
     @staticmethod
+    def is_error(error: BaseException) -> bool:
+        """`error` 是不是資料庫這一層的錯誤（連不上、查詢失敗、交易被取消）。給要分辨「資料庫出錯
+        就整件事停下」和「別的錯誤只記一筆、接著做」的服務層用（Story 6.6 定時清理）：服務層不直接
+        import SQLAlchemy。"""
+        return isinstance(error, SQLAlchemyError)
+
+    @staticmethod
     def transaction_lock(connection: Connection, key: int) -> None:
         """在呼叫端開好的交易裡拿 `key` 的獨佔交易級 advisory lock（`pg_advisory_xact_lock`，
         **會等**到拿到為止）。

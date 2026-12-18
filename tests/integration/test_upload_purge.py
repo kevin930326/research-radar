@@ -8,6 +8,9 @@
 - 上一輪的已知限制：確認取代之後、放掉舊的之前當掉，舊的物件由補刪清掉。
 - 清理中途當掉再跑；和成員同時按重試、不加入、確認取代（`pg_locks` 證明另一邊真的在等）。
 - 日誌不帶檔名；心跳只在健康時送。
+- 審查後（P1～P17）：資料庫中途出錯整輪停下、一項的狀態改不了接著做下一項；剛標成 `expired` 就當掉
+  的那一份重跑時放掉；`tmp/` 底下不合格式的照刪、分段上傳照中止、邊界（剛好 60 分）；`pdf/` 沒人要的
+  太多時整輪不放掉任何保存的 PDF；反向的搶鎖；兩個方向各自乾淨的前綴隔離；絕對時間的保留期起算。
 
 論文、DOI、檔名都是測試自己編的；PDF 只是開頭像 PDF 的位元組。
 """
@@ -15,21 +18,24 @@
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
 import pytest
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 from structlog.testing import capture_logs
 
 from radar.adapters.fake import FakeObjectStore
 from radar.domain.jobs import IDENTIFY_UPLOAD
-from radar.domain.storage_keys import stored_pdf_key, upload_tmp_key
+from radar.domain.storage_keys import ObjectNotFoundError, stored_pdf_key, upload_tmp_key
 from radar.domain.uploads import (
     InvalidUploadTransitionError,
+    PdfHead,
     UploadsConfig,
     UploadStatus,
     retention_expired,
@@ -50,13 +56,16 @@ from radar.services import upload_purge
 from radar.services import uploads as upload_service
 from radar.services.upload_purge import PurgeResult, PurgeSetup, purge_uploads
 from radar.services.uploads import (
+    IdentifySetup,
     MatchOutcome,
     StoreOutcome,
     UploadDecision,
+    UploadItemChangedError,
     UploadItemStatusChangedError,
     change_upload_item_status,
     confirm_upload_replace,
     decline_upload_items,
+    identify_upload,
     release_stored_pdf,
     retry_upload_item,
     store_declared_upload,
@@ -132,11 +141,13 @@ def _purge(
     store: FakeObjectStore,
     *,
     later: timedelta = timedelta(0),
+    at: datetime | None = None,
     prefix: str = PREFIX,
     config: UploadsConfig = CONFIG,
     heartbeats: Heartbeats | None = None,
 ) -> PurgeResult:
-    """清一輪；「現在」是真的現在再過 `later`（物件的修改時間、保留期的起算時間都是真的現在）。"""
+    """清一輪；「現在」是真的現在再過 `later`（物件的修改時間、保留期的起算時間都是真的現在），或
+    給了 `at` 就固定是那一刻（邊界測試用，不受兩次讀時鐘之間的時間影響）。"""
     return purge_uploads(
         SystemViewer(),
         database,
@@ -144,7 +155,7 @@ def _purge(
             config=config,
             object_store=store,
             prefix=prefix,
-            clock=lambda: datetime.now(UTC) + later,
+            clock=(lambda: datetime.now(UTC) + later) if at is None else (lambda: at),
         ),
         Heartbeats() if heartbeats is None else heartbeats,
     )
@@ -291,6 +302,54 @@ def test_a_tmp_file_younger_than_60_minutes_is_kept(
     assert _status(db, item) == ("received", None, False)
 
 
+def test_a_tmp_file_goes_exactly_when_it_has_stayed_60_minutes(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # epics 6.6「放滿 60 分鐘」：剛好 60 分鐘的刪、差一微秒的不刪（固定的「現在」）。
+    store = FakeObjectStore()
+    item = _raw_item(database, alice, declared=False)
+    key = _put_tmp(store, item, minutes=0)
+    put_at = store.modified[key]
+
+    _purge(database, store, at=put_at + 60 * MINUTE - timedelta(microseconds=1))
+    assert key in store.objects
+    assert _status(db, item) == ("received", None, False)
+
+    _purge(database, store, at=put_at + 60 * MINUTE)
+    assert key not in store.objects
+    assert _status(db, item) == ("expired", "received", True)
+
+
+def test_a_tmp_object_with_a_name_out_of_shape_is_deleted_after_60_minutes(
+    database: Database, alice: MemberViewer
+) -> None:
+    # epics 6.6「tmp/ 底下放滿 60 分鐘的檔案全部刪除」：檔名不合格式的也刪（只經
+    # discard_upload_tmp），還沒滿 60 分鐘的不刪；pdf/ 底下保存的 PDF 不受影響。日誌不帶那個鍵。
+    store = FakeObjectStore()
+    odd = [f"{PREFIX}tmp/odd-name-canary.pdf", f"{PREFIX}tmp/{uuid.uuid7()}", f"{PREFIX}tmp/a/b"]
+    for key in odd:
+        store.put(key, PDF, content_type="application/pdf")
+        _age(store, key, 61)
+    young = f"{PREFIX}tmp/young-odd.pdf"
+    store.put(young, PDF, content_type="application/pdf")
+    _age(store, young, 10)
+    kept = _put_stored(store, alice, _to_manual(database, store, alice, declared=True), minutes=61)
+    heartbeats = Heartbeats()
+
+    with capture_logs() as logs:
+        result = _purge(database, store, heartbeats=heartbeats)
+
+    assert all(key not in store.objects for key in odd)
+    assert sorted(store.discards) == sorted(odd)
+    assert young in store.objects
+    assert kept in store.objects
+    assert store.deletes == []
+    assert result.malformed == len(odd)
+    assert result.tmp_deleted == len(odd)
+    assert "odd-name-canary" not in repr(logs)
+    assert heartbeats.sent == ["purge-tmp"]
+
+
 def test_a_pending_multipart_upload_started_over_60_minutes_ago_is_aborted(
     database: Database,
 ) -> None:
@@ -307,22 +366,65 @@ def test_a_pending_multipart_upload_started_over_60_minutes_ago_is_aborted(
     assert result.uploads_aborted == 1
 
 
+def test_a_multipart_upload_started_exactly_60_minutes_ago_waits(database: Database) -> None:
+    # epics 6.6「開始超過 60 分鐘」：剛好 60 分鐘的不中止、多一微秒的中止（固定的「現在」）。
+    store = FakeObjectStore()
+    started = datetime.now(UTC) - 2 * MINUTE
+    key = tmp_key(uuid.uuid7())
+    upload_id = store.start_pending_upload(key, initiated=started)
+
+    _purge(database, store, at=started + 60 * MINUTE)
+    assert store.aborts == []
+    assert list(store.pending_uploads) == [(key, upload_id)]
+
+    _purge(database, store, at=started + 60 * MINUTE + timedelta(microseconds=1))
+    assert store.aborts == [(key, upload_id)]
+    assert store.pending_uploads == {}
+
+
+def test_a_multipart_upload_with_a_name_out_of_shape_is_aborted_too(database: Database) -> None:
+    # epics 6.6「一律中止」：暫存區底下檔名不合格式的分段上傳也中止。
+    store = FakeObjectStore()
+    odd = f"{PREFIX}tmp/odd-name-canary.bin"
+    upload_id = store.start_pending_upload(odd, initiated=datetime.now(UTC) - 61 * MINUTE)
+
+    with capture_logs() as logs:
+        result = _purge(database, store)
+
+    assert store.aborts == [(odd, upload_id)]
+    assert store.pending_uploads == {}
+    assert (result.uploads_aborted, result.malformed) == (1, 1)
+    assert "odd-name-canary" not in repr(logs)
+
+
 def test_fr49_a_job_interrupted_midway_leaves_nothing_after_the_next_purge(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    # FR-49 的驗收測試（第 2 道）：沒勾聲明的收好了、辨認工作中途被中斷（沒讀、沒刪暫存檔），
-    # 60 分鐘後的下一次清理找不到檔案，項目標成 expired（不會永遠停在處理中）。
+    # FR-49 的驗收測試（第 2 道）：沒勾聲明的收好了、辨認工作真的開始了（改成 identifying、開始讀
+    # 暫存檔），讀到一半整個停掉（沒讀完、沒刪暫存檔）；60 分鐘後的下一次清理找不到檔案，項目標成
+    # expired（不會永遠停在處理中）。
     store = FakeObjectStore()
     enqueue = Enqueued()
     made = batch(database, alice, declared=False, files=1)
     item = receive(database, setup_for(store, enqueue), alice, made.id, Chunks(pdf_bytes(2000))).id
     assert enqueue.calls == [(IDENTIFY_UPLOAD.name, {"upload_item_id": item})]
+    reads: list[str] = []
+
+    def interrupted(_store: object, key: str) -> PdfHead:
+        reads.append(key)
+        raise _Crash
+
+    setup = IdentifySetup(config=CONFIG, object_store=store, read_head=interrupted, prefix=PREFIX)
+    with pytest.raises(_Crash):
+        identify_upload(SystemViewer(), database, setup, item)
+    assert reads == [tmp_key(item)]
+    assert _status(db, item) == ("identifying", "received", False)
     assert tmp_key(item) in store.objects
 
     _purge(database, store, later=61 * MINUTE)
 
     assert [key for key in store.objects if key.endswith(".pdf")] == []
-    assert _status(db, item) == ("expired", "received", True)
+    assert _status(db, item) == ("expired", "identifying", True)
 
 
 def test_fr49_a_multipart_upload_interrupted_halfway_is_not_listed_after_the_purge(
@@ -382,13 +484,15 @@ def test_a_failed_stored_pdf_expires_seven_days_after_its_last_failure(
     assert change_upload_item_status(SystemViewer(), database, item, UploadStatus.FAILED)
     ((second,),) = app_sql(db, "SELECT retention_started_at FROM upload_item WHERE id = %s", item)
     assert second > first
-    between = first + (second - first) / 2 + timedelta(days=7)
+    # 固定的「現在」：從第一次失敗算已經滿 7 天、從第二次算還差一微秒 → 不過期；剛好滿 7 天 → 過期。
+    almost = second + timedelta(days=7) - timedelta(microseconds=1)
+    assert almost >= first + timedelta(days=7)
 
-    _purge(database, store, later=between - datetime.now(UTC))
+    _purge(database, store, at=almost)
     assert _status(db, item)[0] == "failed"
     assert stored_key(alice, item) in store.objects
 
-    _purge(database, store, later=second + timedelta(days=7) - datetime.now(UTC))
+    _purge(database, store, at=second + timedelta(days=7))
     assert _status(db, item) == ("expired", "failed", True)
     assert stored_key(alice, item) not in store.objects
 
@@ -403,11 +507,14 @@ def test_replace_confirm_counts_from_when_it_started_waiting(
         db, "SELECT created_at, retention_started_at FROM upload_item WHERE id = %s", new
     )
     assert waiting > created
+    # 固定的「現在」：從收檔算已經滿 7 天、從開始等確認算還差一微秒 → 不過期；剛好滿 7 天 → 過期。
+    almost = waiting + timedelta(days=7) - timedelta(microseconds=1)
+    assert almost >= created + timedelta(days=7)
 
-    _purge(database, store, later=created + (waiting - created) / 2 + timedelta(days=7) - _now())
+    _purge(database, store, at=almost)
     assert _status(db, new)[0] == "replace_confirm"
 
-    _purge(database, store, later=waiting + timedelta(days=7) - _now())
+    _purge(database, store, at=waiting + timedelta(days=7))
     assert _status(db, new)[0] == "expired"
 
 
@@ -439,6 +546,10 @@ def _now() -> datetime:
         (True, True, (UploadStatus.IDENTIFYING, UploadStatus.MISMATCH_CONFIRM)),
         (True, True, (UploadStatus.IDENTIFYING, UploadStatus.LOOKUP_DEFERRED)),
         (True, True, ()),
+        (True, True, (UploadStatus.IDENTIFYING,)),
+        (True, True, (UploadStatus.IDENTIFYING, UploadStatus.NEEDS_CONFIRM)),
+        (True, True, (UploadStatus.IDENTIFYING, UploadStatus.REPLACE_CONFIRM)),
+        (True, True, (UploadStatus.IDENTIFYING, UploadStatus.FAILED, UploadStatus.DECLINED)),
     ],
     ids=[
         "declared-failed",
@@ -449,6 +560,10 @@ def _now() -> datetime:
         "mismatch_confirm",
         "lookup_deferred",
         "received",
+        "identifying",
+        "needs_confirm",
+        "replace_confirm",
+        "released-with-retention-start",
     ],
 )
 def test_the_retention_query_and_the_rule_agree(
@@ -461,8 +576,21 @@ def test_the_retention_query_and_the_rule_agree(
     cutoff_after_start: timedelta,
 ) -> None:
     # `list_upload_items_past_retention` 和 `domain/uploads.retention_expired` 是同一個條件：狀態、
-    # 聲明、已保存，以及起算時間和 cutoff 的比較（cutoff 在起算之前一小時的不算到）。
-    item = _raw_item(database, alice, declared=declared, stored=stored, statuses=statuses)
+    # 聲明、已保存、還沒放掉，以及起算時間和 cutoff 的比較（cutoff 在起算之前一小時的不算到）。
+    if statuses[-1:] == (UploadStatus.REPLACE_CONFIRM,):
+        # 等確認取代要有對到的論文（資料庫的檢查），照真的路做出來。
+        _paper, _old, item = _old_and_new(database, FakeObjectStore(), alice)
+    else:
+        item = _raw_item(database, alice, declared=declared, stored=stored, statuses=statuses)
+    if statuses[-1:] == (UploadStatus.DECLINED,):
+        ((started, released),) = app_sql(
+            db,
+            "SELECT retention_started_at IS NOT NULL, released_at IS NOT NULL FROM upload_item"
+            " WHERE id = %s",
+            item,
+        )
+        assert started
+        assert released
     cutoff = _now() + cutoff_after_start
     with database.transaction() as connection:
         listed = [
@@ -477,11 +605,13 @@ def test_the_retention_query_and_the_rule_agree(
     assert current is not None
     expected = retention_expired(current, declared=state.declared, cutoff=cutoff)
     assert (item in listed) is expected
+    final = statuses[-1] if statuses else UploadStatus.RECEIVED
     assert expected is (
-        declared
-        and stored
-        and statuses[-1:] == (UploadStatus.FAILED,)
-        and cutoff_after_start > timedelta(0)
+        cutoff_after_start > timedelta(0)
+        and (
+            final is UploadStatus.REPLACE_CONFIRM
+            or (final is UploadStatus.FAILED and declared and stored)
+        )
     )
 
 
@@ -590,7 +720,8 @@ def test_row6_too_many_unwanted_objects_cleans_none_and_sends_no_heartbeat(
 def test_row7_objects_with_a_name_out_of_shape_are_kept_with_a_warning(
     database: Database, alice: MemberViewer
 ) -> None:
-    # 「pdf/ 底下有檔名不合格式的物件」→ 不清，記警告（警告裡不帶那個鍵）。
+    # 「pdf/ 底下有檔名不合格式的物件」→ 不清，記警告（警告裡不帶那個鍵）。tmp/ 底下不合格式的照刪
+    # （epics「全部刪除」），另一條測試。
     store = FakeObjectStore()
     owner, item = str(alice.member_id), str(uuid.uuid7())
     odd = [
@@ -599,7 +730,6 @@ def test_row7_objects_with_a_name_out_of_shape_are_kept_with_a_warning(
         f"{PREFIX}pdf/{owner.upper()}/{item}.pdf",
         f"{PREFIX}pdf/{owner}/{item}/extra.pdf",
         f"{PREFIX}pdf/{owner}/odd-name-canary.pdf",
-        f"{PREFIX}tmp/odd-name-canary.pdf",
     ]
     for key in odd:
         store.put(key, PDF, content_type="application/pdf")
@@ -670,15 +800,23 @@ def test_row9_a_purge_while_re_storing_expires_the_item_and_drops_the_copy(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
     # 「補搬的同時，清暫存檔的工作把項目標成 expired」→ stored_at 不會被填上；補搬複製進去的那個物件
-    # 被刪掉。補搬複製好、還沒記 stored_at 的那一刻跑一輪清理。
+    # 被刪掉。補搬讀好來源、還沒寫出目標的那一刻跑完一輪清理（清理放掉 pdf/ 那一份時它還不在），
+    # 之後才寫出目標：證明是 store_declared_upload 自己發現已經放掉、刪掉剛複製的那一份。
     item = _raw_item(database, alice, declared=True)
     results: list[PurgeResult] = []
 
     class PurgeDuringCopy(FakeObjectStore):
         def copy(self, source: str, target: str) -> None:
-            super().copy(source, target)
+            if source not in self.objects:
+                raise ObjectNotFoundError(source)
+            data = self.objects[source]
             if not results:
                 results.append(_purge(database, self))
+                assert target not in self.objects
+            self.copies.append((source, target))
+            self.objects[target] = data
+            self.content_types[target] = "application/pdf"
+            self.modified[target] = self.clock()
 
     store = PurgeDuringCopy()
     _put_tmp(store, item, minutes=61)
@@ -687,6 +825,8 @@ def test_row9_a_purge_while_re_storing_expires_the_item_and_drops_the_copy(
 
     assert outcome is StoreOutcome.RELEASED
     assert results[0].expired_unstored == 1
+    assert store.copies == [(tmp_key(item), stored_key(alice, item))]
+    assert store.deletes.count(stored_key(alice, item)) == 2  # 清理放掉不在的一次、補搬自己刪一次
     ((stored_at,),) = app_sql(db, "SELECT stored_at FROM upload_item WHERE id = %s", item)
     assert stored_at is None
     assert _status(db, item) == ("expired", "received", True)
@@ -781,33 +921,36 @@ def test_an_old_pdf_left_by_a_crash_after_replacing_is_cleaned_by_the_purge(
 # --- 試用環境與量測環境的前綴互相看不到 -------------------------------------------------------
 
 
+@pytest.mark.parametrize(("cleaned", "other"), [("", "bench/"), ("bench/", "")])
 def test_the_trial_purge_never_sees_bench_objects_and_the_bench_purge_never_sees_trial_ones(
-    database: Database, alice: MemberViewer
+    database: Database, alice: MemberViewer, cleaned: str, other: str
 ) -> None:
-    # epics 6.6：只列設定的前綴底下的 tmp/ 與 pdf/。兩邊各放一個放了很久、沒有紀錄的暫存檔、保存的
-    # PDF 與沒完成的分段上傳。
+    # epics 6.6：只列設定的前綴底下的 tmp/ 與 pdf/。每個方向各用一個乾淨的物件儲存：兩邊各放一個放了
+    # 很久、沒有紀錄的暫存檔、保存的 PDF、檔名不合格式的暫存物件與沒完成的分段上傳；清其中一邊，
+    # 另一邊的全部還在。
     store = FakeObjectStore()
     old = datetime.now(UTC) - timedelta(days=2)
     planted: dict[str, list[str]] = {}
+    uploads: dict[str, tuple[str, str]] = {}
     for prefix in ("", "bench/"):
         tmp = upload_tmp_key(uuid.uuid7(), prefix=prefix)
         pdf = stored_pdf_key(alice.member_id, uuid.uuid7(), prefix=prefix)
-        for key in (tmp, pdf):
+        odd = f"{upload_tmp_key(uuid.uuid7(), prefix=prefix)}.odd"
+        for key in (tmp, pdf, odd):
             store.put(key, PDF, content_type="application/pdf")
             store.modified[key] = old
-        store.start_pending_upload(upload_tmp_key(uuid.uuid7(), prefix=prefix), initiated=old)
-        planted[prefix] = [tmp, pdf]
+        pending = upload_tmp_key(uuid.uuid7(), prefix=prefix)
+        uploads[prefix] = (pending, store.start_pending_upload(pending, initiated=old))
+        planted[prefix] = [tmp, pdf, odd]
 
-    _purge(database, store, prefix="")
-    assert all(key not in store.objects for key in planted[""])
-    assert all(key in store.objects for key in planted["bench/"])
-    assert [key[: len("bench/")] for key, _ in store.pending_uploads] == ["bench/"]
-    assert store.listings == ["tmp/", "tmp/", "pdf/"]
+    _purge(database, store, prefix=cleaned)
 
-    _purge(database, store, prefix="bench/")
-    assert all(key not in store.objects for key in planted["bench/"])
-    assert store.pending_uploads == {}
-    assert store.listings[-3:] == ["bench/tmp/", "bench/tmp/", "bench/pdf/"]
+    assert all(key not in store.objects for key in planted[cleaned])
+    assert all(key in store.objects for key in planted[other])
+    assert list(store.pending_uploads) == [uploads[other]]
+    assert store.aborts == [uploads[cleaned]]
+    assert store.listings == [f"{cleaned}pdf/", f"{cleaned}tmp/", f"{cleaned}tmp/"]
+    assert set(store.discards) | set(store.deletes) == set(planted[cleaned])
 
 
 # --- 心跳、刪不掉、日誌 -----------------------------------------------------------------------
@@ -855,19 +998,32 @@ def _orphan_key(owner: MemberViewer) -> str:
 
 
 def test_the_logs_never_carry_a_filename(
-    database: Database, alice: MemberViewer, bob: MemberViewer
+    db: TestDatabase, database: Database, alice: MemberViewer, bob: MemberViewer
 ) -> None:
+    # 暫存區、保留期、補刪三步的項目都帶金絲雀檔名；三步的清理日誌真的有攔到，裡面都沒有檔名。
     store = FakeObjectStore()
     undeclared = _raw_item(database, alice, declared=False)
     _put_tmp(store, undeclared, minutes=61)
     _paper, _old, new = _old_and_new(database, store, bob)
-    _released_with_object(database, store, alice, minutes=61)
+    released, _ = _released_with_object(database, store, alice, minutes=61)
+    names = app_sql(
+        db,
+        "SELECT original_filename FROM upload_item WHERE id = ANY(%s)",
+        [undeclared, new, released],
+    )
+    assert len(names) == 3
+    assert all(FILENAME_CANARY in name for (name,) in names)
 
     with capture_logs() as logs:
         result = _purge(database, store, later=timedelta(days=8))
 
     assert result.expired_unstored == 1
     assert result.expired_retention == 1
+    assert result.pdfs_released == 1
+    events = {(log["event"], log.get("upload_item_id") or log.get("object_id")) for log in logs}
+    assert ("清理：暫存檔放太久、也還沒搬好，標成過期", str(undeclared)) in events
+    assert ("清理：保留期到了，標成過期", str(new)) in events
+    assert ("保存的 PDF 已刪除", str(released)) in events
     assert FILENAME_CANARY not in repr(logs)
     assert _status_of(database, new) is UploadStatus.EXPIRED
 
@@ -1136,20 +1292,516 @@ def test_the_purge_waits_for_the_same_owner_lock_the_member_holds(
 
     holder = threading.Thread(target=hold)
     holder.start()
-    assert holding.wait(timeout=30)
     worker = threading.Thread(target=lambda: done.append(_purge(database, store)))
-    worker.start()
-    deadline = time.monotonic() + 30
-    while not _waiting_for_advisory(db, key):
-        assert time.monotonic() < deadline, "清理沒有在等配額鎖"
-        time.sleep(0.01)
-    assert _status(db, item) == ("received", None, False)
-    assert tmp_key(item) in store.objects
-
-    release.set()
-    holder.join(timeout=60)
-    worker.join(timeout=60)
+    try:
+        assert holding.wait(timeout=30)
+        worker.start()
+        deadline = time.monotonic() + 30
+        while not _waiting_for_advisory(db, key):
+            assert time.monotonic() < deadline, "清理沒有在等配額鎖"
+            time.sleep(0.01)
+        assert _status(db, item) == ("received", None, False)
+        assert tmp_key(item) in store.objects
+    finally:
+        release.set()
+        holder.join(timeout=60)
+        if worker.ident is not None:
+            worker.join(timeout=60)
 
     assert done
     assert done[0].expired_unstored == 1
     assert _status(db, item) == ("expired", "received", True)
+
+
+# --- 審查後：資料庫中途出錯、一項的狀態改不了（P1） ---------------------------------------------
+
+
+@dataclass
+class _Events:
+    """資料庫交易與物件儲存的改動，照發生的順序。"""
+
+    seen: list[str] = field(default_factory=list)
+
+
+class _RecordingStore(FakeObjectStore):
+    """刪、中止都記進 `events`（和資料庫的交易排在同一條時間線上）。"""
+
+    def __init__(self, events: _Events) -> None:
+        super().__init__()
+        self.events = events
+
+    def delete(self, key: str) -> None:
+        self.events.seen.append("delete")
+        super().delete(key)
+
+    def discard_tmp(self, key: str) -> None:
+        self.events.seen.append("discard")
+        super().discard_tmp(key)
+
+    def discard_tmp_leftover(self, key: str) -> None:
+        self.events.seen.append("discard")
+        super().discard_tmp_leftover(key)
+
+    def abort_pending_upload(self, key: str, upload_id: str) -> None:
+        self.events.seen.append("abort")
+        super().abort_pending_upload(key, upload_id)
+
+
+class _FailingDatabase(Database):
+    """第 `fail_on` 個交易（含之後的）開不起來：像是資料庫在這一輪中途斷線。"""
+
+    def __init__(self, url: str, events: _Events, fail_on: int) -> None:
+        super().__init__(url, connect_timeout=5, pool_size=6)
+        self.events = events
+        self.fail_on = fail_on
+        self.calls = 0
+
+    @contextmanager
+    def transaction(self) -> Iterator[Connection]:
+        self.calls += 1
+        self.events.seen.append("db")
+        if self.calls >= self.fail_on:
+            raise OperationalError("SELECT 1", {}, Exception("測試：資料庫斷線"))
+        with super().transaction() as connection:
+            yield connection
+
+
+@dataclass
+class _MixedRound:
+    undeclared: uuid.UUID
+    declared: uuid.UUID
+    retained: uuid.UUID
+    kept: uuid.UUID
+    orphan: str
+    pending: tuple[str, str]
+
+
+def _mixed_round(database: Database, store: FakeObjectStore, owner: MemberViewer) -> _MixedRound:
+    """同一輪有：沒勾聲明的暫存檔、勾了聲明的暫存檔與複製好的那一份、沒完成的分段上傳、保留期到了的
+    處理失敗、還有人要的、沒有紀錄的（清理用 8 天後的時間跑）。"""
+    undeclared = _raw_item(database, owner, declared=False)
+    _put_tmp(store, undeclared, minutes=24 * 60 * 8)
+    declared = _raw_item(database, owner, declared=True)
+    _put_tmp(store, declared, minutes=24 * 60 * 8)
+    _put_stored(store, owner, declared, minutes=24 * 60 * 8)
+    pending_key = tmp_key(uuid.uuid7())
+    pending = (pending_key, store.start_pending_upload(pending_key))
+    retained = _to_status(database, store, owner, UploadStatus.FAILED, declared=True, read=False)
+    kept = _to_manual(database, store, owner, declared=True)
+    orphan = _orphan(store, owner)
+    return _MixedRound(undeclared, declared, retained, kept, orphan, pending)
+
+
+@pytest.mark.parametrize("fail_on", range(1, 11))
+def test_a_database_failure_midway_stops_the_round_at_once(
+    db: TestDatabase, alice: MemberViewer, fail_on: int
+) -> None:
+    # Codex 1：資料庫在這一輪的第 N 個交易斷線（第二次查詢、刪過一些之後……）→ 立刻停：斷線之後沒有
+    # 任何刪除或中止、不送心跳、寫錯誤日誌（只有錯誤類別）；還有人要的都在。連好之後重跑，結果和
+    # 沒斷過的一輪一樣。
+    events = _Events()
+    store = _RecordingStore(events)
+    healthy = Database(db.app_url, connect_timeout=5, pool_size=6)
+    scene = _mixed_round(healthy, store, alice)
+    broken = _FailingDatabase(db.app_url, events, fail_on)
+    heartbeats = Heartbeats()
+
+    with capture_logs() as logs, pytest.raises(OperationalError):
+        _purge(broken, store, later=timedelta(days=8), heartbeats=heartbeats)
+
+    assert events.seen[-1] == "db"
+    assert events.seen.count("db") == fail_on
+    assert heartbeats.sent == []
+    errors = [log for log in logs if log["log_level"] == "error"]
+    assert [log.get("error_type") for log in errors] == ["OperationalError"]
+    assert FILENAME_CANARY not in repr(logs)
+    assert stored_key(alice, scene.kept) in store.objects
+    if fail_on <= 2:
+        # 第 0 步（數 pdf/ 沒人要的）與第一個暫存檔的讀都還沒成：什麼都沒刪。
+        assert "delete" not in events.seen
+        assert "discard" not in events.seen
+    # 分段上傳在第 2 步（不查資料庫）：斷線在它之前就沒中止，之後才斷的已經中止過。
+    assert (scene.pending in store.pending_uploads) is ("abort" not in events.seen)
+
+    rerun = _purge(healthy, store, later=timedelta(days=8), heartbeats=heartbeats)
+
+    assert rerun.healthy
+    assert heartbeats.sent == ["purge-tmp"]
+    assert sorted(store.objects) == [stored_key(alice, scene.kept)]
+    assert store.pending_uploads == {}
+    assert _status(db, scene.undeclared) == ("expired", "received", True)
+    assert _status(db, scene.declared) == ("expired", "received", True)
+    assert _status(db, scene.retained) == ("expired", "failed", True)
+    assert _status(db, scene.kept) == ("needs_manual", "identifying", False)
+
+
+def test_the_mixed_round_uses_ten_transactions(db: TestDatabase, alice: MemberViewer) -> None:
+    # 上一條的 1～10 涵蓋這一輪的每一個交易（第 11 個不存在）：沒斷線的一輪剛好 10 個。
+    events = _Events()
+    store = _RecordingStore(events)
+    healthy = Database(db.app_url, connect_timeout=5, pool_size=6)
+    _mixed_round(healthy, store, alice)
+    counting = _FailingDatabase(db.app_url, events, fail_on=10**6)
+
+    assert _purge(counting, store, later=timedelta(days=8)).healthy
+    assert counting.calls == 10
+
+
+@pytest.mark.parametrize(
+    ("name", "error"),
+    [
+        ("mark_upload_tmp_for_purge", UploadItemChangedError()),
+        (
+            "mark_upload_tmp_for_purge",
+            InvalidUploadTransitionError(UploadStatus.RECEIVED, UploadStatus.EXPIRED, "測試"),
+        ),
+        ("expire_retained_upload_item", UploadItemChangedError()),
+    ],
+)
+def test_an_item_whose_status_cannot_change_is_skipped_and_the_rest_go_on(
+    db: TestDatabase,
+    database: Database,
+    alice: MemberViewer,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    error: Exception,
+) -> None:
+    # 一項丟「狀態不能轉」「被別人改了」這類項目層級的例外：那一項略過、算一個錯誤、不送心跳；
+    # 同一步後面的項目與後面的步驟照做（一筆壞資料不會讓後面的每輪都輪不到）。
+    store = FakeObjectStore()
+    if name == "mark_upload_tmp_for_purge":
+        items = sorted(_raw_item(database, alice, declared=False) for _ in range(3))
+        for item in items:
+            _put_tmp(store, item, minutes=24 * 60 * 8)
+    else:
+        items = [
+            _to_status(database, store, alice, UploadStatus.FAILED, declared=True, read=False)
+            for _ in range(3)
+        ]
+    bad = items[0]
+    orphan = _orphan(store, alice)
+    real = getattr(upload_purge, name)
+
+    def flaky(actor: Any, database: Database, item_id: uuid.UUID, **kwargs: Any) -> Any:
+        if item_id == bad:
+            raise error
+        return real(actor, database, item_id, **kwargs)
+
+    monkeypatch.setattr(upload_purge, name, flaky)
+    heartbeats = Heartbeats()
+
+    with capture_logs() as logs:
+        result = _purge(database, store, later=timedelta(days=8), heartbeats=heartbeats)
+
+    assert result.errors == 1
+    assert heartbeats.sent == []
+    assert _status(db, bad)[2] is False
+    assert all(_status(db, item)[0] == "expired" for item in items[1:])
+    assert orphan not in store.objects
+    warnings = [log for log in logs if log.get("upload_item_id") == str(bad)]
+    assert [log.get("error_type") for log in warnings] == [type(error).__name__]
+
+
+# --- 審查後：剛標成 expired 就當掉（P3） -------------------------------------------------------
+
+
+def test_a_crash_right_after_expiring_still_drops_the_copy_on_the_next_round(
+    db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex 3：勾了聲明、暫存檔 61 分鐘、複製好的那一份才 10 分鐘。狀態交易完成（expired）之後、
+    # 刪暫存檔與放掉那一份之前整個停掉；15 分鐘後重跑：那一份才 25 分鐘（補刪那一道還不會清），
+    # 一樣在暫存區那一步放掉，而且這一輪健康。
+    store = FakeObjectStore()
+    item = _raw_item(database, alice, declared=True)
+    tmp = _put_tmp(store, item, minutes=61)
+    copy = _put_stored(store, alice, item, minutes=10)
+    real = vars(upload_purge)["mark_upload_tmp_for_purge"]
+
+    def crashed(*args: Any, **kwargs: Any) -> Any:
+        real(*args, **kwargs)
+        raise _Crash
+
+    with monkeypatch.context() as patched:
+        patched.setattr(upload_purge, "mark_upload_tmp_for_purge", crashed)
+        with pytest.raises(_Crash):
+            _purge(database, store)
+    assert _status(db, item) == ("expired", "received", True)
+    assert tmp in store.objects
+    assert copy in store.objects
+
+    rerun = _purge(database, store, later=15 * MINUTE)
+
+    assert rerun.healthy
+    assert rerun.expired_unstored == 0
+    assert rerun.unwanted_pdfs == 0
+    assert tmp not in store.objects
+    assert copy not in store.objects
+
+
+def test_the_tmp_goes_before_the_copy_is_released(database: Database, alice: MemberViewer) -> None:
+    # 先斷來源：刪暫存檔在放掉 pdf/ 那一份之前（補搬在兩步之間就複製不出新的一份）。
+    events = _Events()
+    store = _RecordingStore(events)
+    item = _raw_item(database, alice, declared=True)
+    _put_tmp(store, item, minutes=61)
+    _put_stored(store, alice, item, minutes=10)
+
+    _purge(database, store)
+
+    assert [event for event in events.seen if event != "db"] == ["discard", "delete"]
+
+
+# --- 審查後：pdf/ 沒人要的太多時，整輪不放掉任何保存的 PDF（P5） -------------------------------
+
+
+def test_too_many_unwanted_objects_also_stop_the_retention_and_copy_releases(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # Opus A 1：沒人要的超過上限（像是資料庫被還原）時，保留期那一步不改狀態、不放掉，暫存區那一步
+    # 標成 expired 的勾了聲明項目，複製好的那一份也不放掉；沒勾聲明的暫存檔照樣刪（一定要在時間內
+    # 消失）。寫錯誤日誌、不送心跳。上限調高之後的下一輪全部補上。
+    store = FakeObjectStore()
+    orphans = [_orphan(store, alice) for _ in range(21)]
+    undeclared = _raw_item(database, alice, declared=False)
+    undeclared_tmp = _put_tmp(store, undeclared, minutes=24 * 60 * 8)
+    declared = _raw_item(database, alice, declared=True)
+    declared_tmp = _put_tmp(store, declared, minutes=24 * 60 * 8)
+    copy = _put_stored(store, alice, declared, minutes=-24 * 60 * 8 + 10)
+    retained = _to_status(database, store, alice, UploadStatus.FAILED, declared=True, read=False)
+    heartbeats = Heartbeats()
+
+    with capture_logs() as logs:
+        result = _purge(database, store, later=timedelta(days=8), heartbeats=heartbeats)
+
+    assert result.refused
+    assert heartbeats.sent == []
+    assert [log.get("count") for log in logs if log["log_level"] == "error"] == [21]
+    assert store.deletes == []
+    assert all(key in store.objects for key in orphans)
+    assert undeclared_tmp not in store.objects
+    assert declared_tmp not in store.objects
+    assert _status(db, undeclared) == ("expired", "received", True)
+    assert _status(db, declared) == ("expired", "received", True)
+    assert copy in store.objects
+    assert _status(db, retained) == ("failed", "identifying", False)
+    assert result.expired_retention == 0
+    assert stored_key(alice, retained) in store.objects
+
+    again = _purge(
+        database,
+        store,
+        later=timedelta(days=8),
+        config=CONFIG.model_copy(update={"purge_max_unwanted_pdfs": 100}),
+        heartbeats=heartbeats,
+    )
+
+    assert again.healthy
+    assert heartbeats.sent == ["purge-tmp"]
+    assert all(key not in store.objects for key in orphans)
+    assert _status(db, retained) == ("expired", "failed", True)
+    assert stored_key(alice, retained) not in store.objects
+
+
+# --- 審查後：反向的搶鎖（P6） -----------------------------------------------------------------
+
+
+def test_a_store_recorded_while_the_purge_waits_keeps_the_item_and_its_pdf(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # Opus C 3：清理先讀到「received、stored_at 空的」（會過期），等配額鎖的時候另一個交易記好
+    # stored_at 並 commit；清理鎖住重讀之後看到已經搬好，不標 expired、保存的那一份留著（暫存檔
+    # 照刪：已經搬好了）。判斷用的是鎖住之後重讀的值，不是一開始沒上鎖讀到的。
+    store = FakeObjectStore()
+    item = _raw_item(database, alice, declared=True)
+    tmp = _put_tmp(store, item, minutes=61)
+    copy = _put_stored(store, alice, item, minutes=61)
+    key = upload_owner_lock_key(alice.member_id)
+    done: list[PurgeResult] = []
+    holding = threading.Event()
+    go = threading.Event()
+
+    def hold_then_store() -> None:
+        with database.transaction() as connection:
+            Database.transaction_lock(connection, key)
+            holding.set()
+            assert go.wait(timeout=60)
+            assert update_upload_item_stored(connection, item)
+
+    holder = threading.Thread(target=hold_then_store)
+    holder.start()
+    worker = threading.Thread(target=lambda: done.append(_purge(database, store)))
+    try:
+        assert holding.wait(timeout=30)
+        worker.start()
+        deadline = time.monotonic() + 30
+        while not _waiting_for_advisory(db, key):
+            assert time.monotonic() < deadline, "清理沒有在等配額鎖"
+            time.sleep(0.01)
+    finally:
+        go.set()
+        holder.join(timeout=60)
+        if worker.ident is not None:
+            worker.join(timeout=60)
+
+    assert done
+    assert (done[0].expired_unstored, done[0].errors) == (0, 0)
+    assert _status(db, item) == ("received", None, False)
+    ((stored_at,),) = app_sql(
+        db, "SELECT stored_at IS NOT NULL FROM upload_item WHERE id = %s", item
+    )
+    assert stored_at
+    assert copy in store.objects
+    assert tmp not in store.objects
+
+
+# --- 審查後：同時按的另外兩種組合（P16） -------------------------------------------------------
+
+
+@pytest.mark.parametrize("first", ["purge", "retry"])
+def test_a_retry_and_the_retention_purge_on_the_same_item_do_only_one(
+    db: TestDatabase,
+    database: Database,
+    alice: MemberViewer,
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+) -> None:
+    # 勾了聲明、已保存的 failed 滿 7 天：成員按「重試」的同時保留期那一步在跑。先清理：重試回狀態
+    # 變了、沒排工作；先重試：變 identifying，清理鎖住重讀之後不改、PDF 留著。
+    store = FakeObjectStore()
+    item = _to_status(database, store, alice, UploadStatus.FAILED, declared=True, read=False)
+    enqueue = Enqueued()
+    retry = lambda: retry_upload_item(alice, database, _decide(store, enqueue), item)  # noqa: E731
+    purge = _purge_in_thread(database, store, timedelta(days=7, minutes=1))
+    first_call, second_call, hook = (
+        (purge, retry, "update_upload_item_status")
+        if first == "purge"
+        else (retry, purge, "_change_locked")
+    )
+    results, errors, worker = _while_holding_the_quota_lock(
+        monkeypatch, db, alice, hook, second_call
+    )
+
+    try:
+        first_call()
+    finally:
+        worker.join(timeout=60)
+
+    assert not worker.is_alive()
+    if first == "purge":
+        assert [type(error) for error in errors] == [UploadItemStatusChangedError]
+        assert enqueue.calls == []
+        assert _status(db, item) == ("expired", "failed", True)
+        assert stored_key(alice, item) not in store.objects
+    else:
+        assert errors == []
+        assert [getattr(result, "expired_retention", None) for result in results] == [0]
+        assert _status(db, item) == ("identifying", "failed", False)
+        assert stored_key(alice, item) in store.objects
+        assert enqueue.calls == [(IDENTIFY_UPLOAD.name, {"upload_item_id": item})]
+
+
+@pytest.mark.parametrize("first", ["purge", "decline"])
+def test_declining_and_the_tmp_purge_on_the_same_item_do_only_one(
+    db: TestDatabase,
+    database: Database,
+    alice: MemberViewer,
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+) -> None:
+    # 沒勾聲明的 failed、暫存檔 61 分鐘：成員按「刪除」的同時暫存區那一步在跑。只有先拿到鎖的那一邊
+    # 改狀態；兩種最後暫存檔都不在、刪除時間記好了。
+    store = FakeObjectStore()
+    item = _to_status(database, store, alice, UploadStatus.FAILED, declared=False, read=False)
+    tmp = _put_tmp(store, item, minutes=61)
+    decline = lambda: decline_upload_items(alice, database, _decide(store), [item])  # noqa: E731
+    purge = _purge_in_thread(database, store, timedelta(0))
+    first_call, second_call, hook = (
+        (purge, decline, "update_upload_item_status")
+        if first == "purge"
+        else (decline, purge, "_change_locked")
+    )
+    results, errors, worker = _while_holding_the_quota_lock(
+        monkeypatch, db, alice, hook, second_call
+    )
+
+    try:
+        first_call()
+    finally:
+        worker.join(timeout=60)
+
+    assert not worker.is_alive()
+    assert errors == []
+    assert tmp not in store.objects
+    ((tmp_deleted,),) = app_sql(
+        db, "SELECT tmp_deleted_at IS NOT NULL FROM upload_item WHERE id = %s", item
+    )
+    assert tmp_deleted
+    if first == "purge":
+        assert _status(db, item) == ("expired", "failed", True)
+        assert results == [[]]
+    else:
+        assert _status(db, item) == ("declined", "failed", True)
+        assert [getattr(result, "expired_unstored", None) for result in results] == [0]
+
+
+# --- 審查後：刪不掉暫存檔、中止不了分段上傳也不送心跳（P16、P21） -------------------------------
+
+
+def test_a_tmp_file_that_cannot_be_deleted_is_retried_and_keeps_its_first_record(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # agy sec 4：沒勾聲明的 tmp_deleted_at 在刪之前就寫好。刪不掉的那一輪：記錄寫了、物件還在、
+    # 算一個錯誤、不送心跳；下一輪照樣列到、照樣刪，記錄停在第一次的時間（不改）、送心跳。
+    class FlakyStore(FakeObjectStore):
+        failing: bool = True
+
+        def discard_tmp(self, key: str) -> None:
+            if self.failing:
+                raise TimeoutError("暫時連不上")
+            super().discard_tmp(key)
+
+    store = FlakyStore()
+    item = _raw_item(database, alice, declared=False)
+    tmp = _put_tmp(store, item, minutes=61)
+    heartbeats = Heartbeats()
+
+    first = _purge(database, store, heartbeats=heartbeats)
+
+    assert first.errors == 1
+    assert heartbeats.sent == []
+    assert tmp in store.objects
+    ((recorded,),) = app_sql(db, "SELECT tmp_deleted_at FROM upload_item WHERE id = %s", item)
+    assert recorded is not None
+    assert _status(db, item) == ("expired", "received", True)
+
+    store.failing = False
+    second = _purge(database, store, later=15 * MINUTE, heartbeats=heartbeats)
+
+    assert second.healthy
+    assert heartbeats.sent == ["purge-tmp"]
+    assert tmp not in store.objects
+    assert app_sql(db, "SELECT tmp_deleted_at FROM upload_item WHERE id = %s", item) == [
+        (recorded,)
+    ]
+
+
+def test_a_multipart_upload_that_cannot_be_aborted_skips_the_heartbeat(
+    database: Database,
+) -> None:
+    class FlakyStore(FakeObjectStore):
+        def abort_pending_upload(self, key: str, upload_id: str) -> None:
+            raise TimeoutError("暫時連不上")
+
+    store = FlakyStore()
+    key = tmp_key(uuid.uuid7())
+    store.start_pending_upload(key, initiated=datetime.now(UTC) - 61 * MINUTE)
+    heartbeats = Heartbeats()
+
+    with capture_logs() as logs:
+        result = _purge(database, store, heartbeats=heartbeats)
+
+    assert (result.errors, result.uploads_aborted) == (1, 0)
+    assert heartbeats.sent == []
+    assert [log.get("error_type") for log in logs if log["log_level"] == "warning"] == [
+        "TimeoutError"
+    ]

@@ -6,8 +6,9 @@
 
 定時清理（Story 6.6、ADR-0013「2026-12-19 補」）：`upload_tmp_area`、`stored_pdf_area` 是要列的兩區
 （`<前綴>tmp/`、`<前綴>pdf/`），`is_upload_area` 認這兩種；`parse_upload_tmp_key`、
-`parse_stored_pdf_key` 把列出來的鍵拆回 ID，形狀不對（不認得的東西）回 None、不刪。列出來的物件與
-沒完成的分段上傳是 `ListedObject`、`PendingUpload`。
+`parse_stored_pdf_key` 把列出來的鍵拆回 ID，形狀不對（不認得的東西）回 None（`pdf/` 的不刪；
+`tmp/` 的照刪，守門是 `is_upload_tmp_area_key`）。列出來的物件與沒完成的分段上傳是 `ListedObject`、
+`PendingUpload`。
 """
 
 import re
@@ -181,6 +182,24 @@ def is_upload_tmp_area(area: str) -> bool:
     """`area` 是不是 `upload_tmp_area` 產生的暫存區（前綴合規、結尾是 `tmp/`）。沒完成的分段上傳只在
     這一區列與中止。"""
     return is_upload_area(area) and area.endswith("tmp/")
+
+
+def is_upload_tmp_area_key(key: str) -> bool:
+    """`key` 在某個合規前綴的暫存區底下（`<前綴>tmp/` 後面接什麼都可以，含不合格式的）。定時清理
+    刪暫存區不認得的物件、中止不認得的分段上傳時的守門（Story 6.6 審查後：epics「`tmp/` 底下的
+    全部刪除」「一律中止」）；`pdf/`、`raw/`、`backup/` 底下與保留的區域當前綴的一律不認。"""
+    if not isinstance(key, str):
+        return False
+    if key.startswith(upload_tmp_area("")):
+        return True
+    head, slash, rest = key.partition("/")
+    if not slash or not rest.startswith(upload_tmp_area("")):
+        return False
+    try:
+        check_object_prefix(f"{head}/")
+    except ValueError:
+        return False
+    return True
 
 
 def _canonical_uuid(text: str) -> uuid.UUID | None:

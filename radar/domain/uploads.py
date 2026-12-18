@@ -317,6 +317,11 @@ class UploadItem:
     manual_reason: ManualReason | None = None
 
 
+# 定時清理（Story 6.6）：暫存區（`tmp/`）的物件放滿、沒完成的分段上傳開始超過幾分鐘就清。固定值、
+# 不放設定檔（審查後：設定放寬會讓沒勾聲明的 PDF 超過 75 分鐘才消失）；加上 15 分鐘一輪，最慢
+# 75 分鐘。
+UPLOAD_TMP_PURGE_MINUTES: Final = 60
+
 # 定時清理刪暫存檔時一起標成 `expired` 的狀態（ADR-0013「三道防線」：還沒讀完、也還沒搬好的，
 # `stored_at` 要是空的；轉換表這三條 → `expired` 的邊本來就在）。
 TMP_EXPIRING_STATUSES: Final = frozenset({_S.RECEIVED, _S.IDENTIFYING, _S.FAILED})
@@ -389,7 +394,9 @@ class UploadsConfig(BaseModel):
     # 約 117 MiB ÷ 25 MiB ≈ 4。
     max_concurrent_uploads: int = Field(ge=1, le=4, strict=True)
     receive_idle_seconds: int = Field(ge=1, le=600, strict=True)
-    receive_total_seconds: int = Field(ge=1, le=3600, strict=True)
+    # 上限 1800 秒（Story 6.6 審查後）：分段上傳完成的物件，最後修改時間可能記成開始的時間；暫存區
+    # 放滿 `UPLOAD_TMP_PURGE_MINUTES`（60）分鐘就清，收完之後至少留 30 分鐘給辨認工作讀。
+    receive_total_seconds: int = Field(ge=1, le=1800, strict=True)
     # 對論文（Story 6.4、ADR-0013「2026-12-17 補」）。數字以 `config/uploads.yaml` 為準；這裡的預設
     # 值和它一樣，只是讓只給收檔、讀檔上限的地方（測試）不用每次都寫。標題比對：分數（`similarity`
     # 與 `word_similarity` 取大的）要大於這個才算候選。
@@ -399,11 +406,8 @@ class UploadsConfig(BaseModel):
     title_match_min_words: int = Field(default=2, ge=1, le=20, strict=True)
     # 外部暫時查不了（`lookup_deferred`）的項目，從收下算起超過幾小時就不再查外部、改用標題比對。
     lookup_give_up_hours: int = Field(default=48, ge=1, le=24 * 30, strict=True)
-    # 定時清理（Story 6.6、ADR-0013「保存的 PDF」第 6 點、「三道防線」、「保留 7 天」）。
-    # 暫存區的物件、沒完成的分段上傳放（開始）滿幾分鐘就清。下限 60：不短於收一份的時間上限
-    # （`receive_total_seconds` 最多 3600 秒），收到一半的不會被中止；上限一天（R2 的規則是
-    # 第 3 道）。
-    purge_tmp_after_minutes: int = Field(default=60, ge=60, le=24 * 60, strict=True)
+    # 定時清理（Story 6.6、ADR-0013「保存的 PDF」第 6 點、「三道防線」、「保留 7 天」）。暫存區的
+    # 時限不在這裡：固定 `UPLOAD_TMP_PURGE_MINUTES`，不能經設定放寬（沒勾聲明的一定在時間內消失）。
     # `pdf/` 補刪：物件在儲存空間放滿幾分鐘才清（第二道保護：就算紀錄比物件晚出現，剛進來的
     # 也不清）。
     purge_pdf_after_minutes: int = Field(default=60, ge=60, le=24 * 60, strict=True)
