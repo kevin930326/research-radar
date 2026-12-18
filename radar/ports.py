@@ -18,6 +18,7 @@ from radar.domain.llm import (
 )
 from radar.domain.policy import CloudSafeText
 from radar.domain.raw_records import JournalQuery, RawSource, SourcePage
+from radar.domain.storage_keys import ListedObject, PendingUpload
 
 
 class PaperSource(Protocol):
@@ -258,6 +259,34 @@ class ObjectStore(Protocol):
         """暫存區的這個物件在不在（Story 6.5a：沒勾聲明、處理失敗的項目按「重試」時，看暫存檔實際在
         不在）。只收 `domain/storage_keys.is_upload_tmp_key` 認得的鍵，其他鍵丟 `ValueError`、不送
         請求。只看有沒有，不讀內容。
+
+        Raises:
+            ValueError: `key` 不是暫存區的鍵。
+        """
+        ...
+
+    def list_objects(self, area: str) -> list[ListedObject]:
+        """列出 `area` 底下的每一個物件（鍵與最後修改時間，照鍵排序；Story 6.6 定時清理）。只收
+        `domain/storage_keys.is_upload_area` 認得的兩區（`<前綴>tmp/`、`<前綴>pdf/`），其他丟
+        `ValueError`、不送請求：別的前綴（量測環境的 `bench/`、試用環境的空前綴）互相列不到。
+
+        Raises:
+            ValueError: `area` 不是上傳的兩區之一。
+        """
+        ...
+
+    def list_pending_uploads(self, area: str) -> list[PendingUpload]:
+        """列出 `area` 底下還沒完成的分段上傳（Story 6.6）。只收暫存區（`<前綴>tmp/`），其他丟
+        `ValueError`、不送請求。
+
+        Raises:
+            ValueError: `area` 不是暫存區。
+        """
+        ...
+
+    def abort_pending_upload(self, key: str, upload_id: str) -> None:
+        """中止一個還沒完成的分段上傳（Story 6.6）。只收 `is_upload_tmp_key` 認得的鍵，其他丟
+        `ValueError`、不送請求（備份的分段上傳在 `backup/`，碰不到）。已經不在不算錯。
 
         Raises:
             ValueError: `key` 不是暫存區的鍵。

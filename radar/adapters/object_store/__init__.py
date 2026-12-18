@@ -22,6 +22,9 @@
   `ObjectNotFoundError`。`get_into`（Story 6.3）：一段一段寫進呼叫端給的檔案，讀到一半不重試。
   `discard_tmp`（Story 6.2）：只刪暫存區的鍵（`storage_keys.is_upload_tmp_key`），其他鍵丟
   `ValueError`、不送請求。
+- 定時清理（Story 6.6）：`list_objects` 列上傳的兩區之一（`ListObjectsV2`，一頁一頁接著列）；
+  `list_pending_uploads` 列暫存區沒完成的分段上傳（`ListMultipartUploads`）；`abort_pending_upload`
+  中止一個（只收暫存區的鍵；已經不在不算錯）。每一頁、每一次中止各照 `_with_retry` 重試。
 """
 
 from collections.abc import Callable
@@ -45,7 +48,14 @@ from botocore.exceptions import (
 )
 
 from radar.adapters.heartbeat import parse_retry_after
-from radar.domain.storage_keys import ObjectNotFoundError, is_upload_tmp_key
+from radar.domain.storage_keys import (
+    ListedObject,
+    ObjectNotFoundError,
+    PendingUpload,
+    is_upload_area,
+    is_upload_tmp_area,
+    is_upload_tmp_key,
+)
 
 # `put_stream` 的分段大小與並行數：一次只在記憶體放一段（容器有 mem_limit，AD-17）。
 STREAM_PART_BYTES = 8 * 1024 * 1024
@@ -72,6 +82,8 @@ RETRYABLE_ERROR_CODES = frozenset(
     }
 )
 NOT_FOUND_ERROR_CODES = frozenset({"NoSuchKey", "404", "NotFound"})
+# 中止一個已經不在的分段上傳（另一邊已經完成或中止）時的錯誤碼：不算錯。
+NO_SUCH_UPLOAD_ERROR_CODES = frozenset({"NoSuchUpload", "404", "NotFound"})
 _TRANSIENT_ERRORS = (
     ConnectionClosedError,
     ConnectTimeoutError,
@@ -155,8 +167,8 @@ def is_retryable(error: Exception) -> bool:
 
 
 class S3ObjectStore:
-    """`put`／`get`／`delete`／`copy`／`get_into`／`discard_tmp`／`tmp_exists` 一個 bucket 裡的
-    物件。"""
+    """`put`／`get`／`delete`／`copy`／`get_into`／`discard_tmp`／`tmp_exists`／`list_objects`／
+    `list_pending_uploads`／`abort_pending_upload` 一個 bucket 裡的物件。"""
 
     def __init__(
         self,
@@ -337,6 +349,92 @@ class S3ObjectStore:
                 raise
             return False
         return True
+
+    def list_objects(self, area: str) -> list[ListedObject]:
+        """列出 `area` 底下的每一個物件（`ListObjectsV2`，沒列完就帶續傳記號接著列；每一頁照
+        `_with_retry` 重試），照鍵排序。
+
+        Raises:
+            ValueError: `area` 不是上傳的兩區之一（不送任何請求）。
+            ClientError: 不重試的錯誤回應，或可重試的錯誤回應次數用完。
+            ObjectStoreUnavailableError: 連線類的錯誤次數用完，或其他不重試的 botocore 錯誤。
+        """
+        if not is_upload_area(area):
+            raise ValueError("只能列上傳的兩區")
+        found: list[ListedObject] = []
+        token: str | None = None
+        while True:
+            extra: dict[str, str] = {} if token is None else {"ContinuationToken": token}
+
+            def list_page(extra: dict[str, str] = extra) -> Any:
+                return self._client.list_objects_v2(Bucket=self._bucket, Prefix=area, **extra)
+
+            page: Any = self._with_retry(list_page)
+            found.extend(
+                ListedObject(key=str(entry["Key"]), last_modified=entry["LastModified"])
+                for entry in page.get("Contents", [])
+            )
+            token = page.get("NextContinuationToken") if page.get("IsTruncated") else None
+            if token is None:
+                break
+        return sorted(found, key=lambda listed: listed.key)
+
+    def list_pending_uploads(self, area: str) -> list[PendingUpload]:
+        """列出暫存區 `area` 底下沒完成的分段上傳（`ListMultipartUploads`，沒列完就接著列；每一頁照
+        `_with_retry` 重試）。
+
+        Raises:
+            ValueError: `area` 不是暫存區（不送任何請求）。
+            ClientError、ObjectStoreUnavailableError：同 `list_objects`。
+        """
+        if not is_upload_tmp_area(area):
+            raise ValueError("只能列暫存區沒完成的分段上傳")
+        found: list[PendingUpload] = []
+        markers: dict[str, str] = {}
+        while True:
+
+            def list_page(markers: dict[str, str] = markers) -> Any:
+                return self._client.list_multipart_uploads(
+                    Bucket=self._bucket, Prefix=area, **markers
+                )
+
+            page: Any = self._with_retry(list_page)
+            found.extend(
+                PendingUpload(
+                    key=str(entry["Key"]),
+                    upload_id=str(entry["UploadId"]),
+                    initiated=entry["Initiated"],
+                )
+                for entry in page.get("Uploads", [])
+            )
+            if not page.get("IsTruncated"):
+                break
+            markers = {
+                "KeyMarker": str(page.get("NextKeyMarker", "")),
+                "UploadIdMarker": str(page.get("NextUploadIdMarker", "")),
+            }
+        return found
+
+    def abort_pending_upload(self, key: str, upload_id: str) -> None:
+        """中止暫存區的一個分段上傳（`AbortMultipartUpload`；已經不在不算錯，可重試的錯誤照
+        `_with_retry` 重試）。
+
+        Raises:
+            ValueError: `key` 不是暫存區的鍵（不送任何請求）。
+            ClientError: 不重試的錯誤回應，或可重試的錯誤回應次數用完。
+            ObjectStoreUnavailableError: 連線類的錯誤次數用完，或其他不重試的 botocore 錯誤。
+        """
+        if not is_upload_tmp_key(key):
+            raise ValueError("只能中止暫存區的分段上傳")
+        try:
+            self._with_retry(
+                lambda: self._client.abort_multipart_upload(
+                    Bucket=self._bucket, Key=key, UploadId=upload_id
+                )
+            )
+        except ClientError as exc:
+            if str(exc.response.get("Error", {}).get("Code", "")) not in NO_SUCH_UPLOAD_ERROR_CODES:
+                raise
 
     def _backoff(self, error: Exception) -> bool | float:
         """stamina 的退避判斷：不重試回 False；照一般退避回 True；照 `Retry-After` 回秒數。

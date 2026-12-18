@@ -3,10 +3,17 @@
 上傳的 PDF（Story 6.1、ADR-0075）：`<前綴>tmp/<項目 ID>.pdf` 與
 `<前綴>pdf/<上傳者 ID>/<項目 ID>.pdf` 只由這裡產生（架構測試守著）。`is_upload_tmp_key` 認暫存區的鍵
 （Story 6.2：物件儲存刪暫存檔前的守門）。
+
+定時清理（Story 6.6、ADR-0013「2026-12-19 補」）：`upload_tmp_area`、`stored_pdf_area` 是要列的兩區
+（`<前綴>tmp/`、`<前綴>pdf/`），`is_upload_area` 認這兩種；`parse_upload_tmp_key`、
+`parse_stored_pdf_key` 把列出來的鍵拆回 ID，形狀不對（不認得的東西）回 None、不刪。列出來的物件與
+沒完成的分段上傳是 `ListedObject`、`PendingUpload`。
 """
 
 import re
 import uuid
+from dataclasses import dataclass
+from datetime import datetime
 
 from radar.domain.raw_records import RawSource
 
@@ -111,3 +118,106 @@ def is_upload_tmp_key(key: str) -> bool:
     except ValueError:
         return False
     return str(uuid.UUID(match["item"])) == match["item"]
+
+
+# --- 定時清理要列的兩區（Story 6.6、ADR-0013「保存的 PDF」第 6 點、「三道防線」第 2 道）
+# ---------------
+
+_UPLOAD_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_UPLOAD_AREA = re.compile(r"(?P<prefix>(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/)?)(?:tmp|pdf)/")
+
+
+@dataclass(frozen=True)
+class ListedObject:
+    """物件儲存列出來的一個物件：鍵與最後修改時間（物件儲存回報的，有時區）。"""
+
+    key: str
+    last_modified: datetime
+
+
+@dataclass(frozen=True)
+class PendingUpload:
+    """還沒完成的分段上傳：鍵、物件儲存給的上傳 ID、開始的時間（有時區）。"""
+
+    key: str
+    upload_id: str
+    initiated: datetime
+
+
+def upload_tmp_area(prefix: str) -> str:
+    """暫存區：`<前綴>tmp/`（清理列這一區的物件與沒完成的分段上傳）。
+
+    Raises:
+        ValueError: 前綴不合規。
+    """
+    return f"{check_object_prefix(prefix)}tmp/"
+
+
+def stored_pdf_area(prefix: str) -> str:
+    """保存的 PDF 那一區：`<前綴>pdf/`（清理列這一區補刪沒人要的）。
+
+    Raises:
+        ValueError: 前綴不合規。
+    """
+    return f"{check_object_prefix(prefix)}pdf/"
+
+
+def is_upload_area(area: str) -> bool:
+    """`area` 是不是 `upload_tmp_area` 或 `stored_pdf_area` 產生的那種（前綴合規、結尾是 `tmp/` 或
+    `pdf/`）。物件儲存的列物件只收這兩種，列不到 `raw/`、`backup/` 與別的前綴。"""
+    if not isinstance(area, str):
+        return False
+    match = _UPLOAD_AREA.fullmatch(area)
+    if match is None:
+        return False
+    try:
+        check_object_prefix(match["prefix"])
+    except ValueError:
+        return False
+    return True
+
+
+def is_upload_tmp_area(area: str) -> bool:
+    """`area` 是不是 `upload_tmp_area` 產生的暫存區（前綴合規、結尾是 `tmp/`）。沒完成的分段上傳只在
+    這一區列與中止。"""
+    return is_upload_area(area) and area.endswith("tmp/")
+
+
+def _canonical_uuid(text: str) -> uuid.UUID | None:
+    value = uuid.UUID(text)
+    return value if str(value) == text else None
+
+
+def parse_upload_tmp_key(key: str, *, prefix: str) -> uuid.UUID | None:
+    """`<前綴>tmp/<upload_item ID>.pdf` 拆回項目 ID；前綴不是這一個、形狀不對、ID 不是小寫標準寫法
+    的 UUID 回 None。
+
+    Raises:
+        ValueError: 前綴不合規。
+    """
+    area = upload_tmp_area(prefix)
+    if not isinstance(key, str) or not key.startswith(area):
+        return None
+    match = re.fullmatch(f"(?P<item>{_UPLOAD_UUID}){re.escape(_UPLOAD_SUFFIX)}", key[len(area) :])
+    return None if match is None else _canonical_uuid(match["item"])
+
+
+def parse_stored_pdf_key(key: str, *, prefix: str) -> tuple[uuid.UUID, uuid.UUID] | None:
+    """`<前綴>pdf/<上傳者 ID>/<upload_item ID>.pdf` 拆回（上傳者 ID, 項目 ID）；前綴不是這一個、形狀
+    不對、任一個 ID 不是小寫標準寫法的 UUID 回 None。
+
+    Raises:
+        ValueError: 前綴不合規。
+    """
+    area = stored_pdf_area(prefix)
+    if not isinstance(key, str) or not key.startswith(area):
+        return None
+    match = re.fullmatch(
+        f"(?P<owner>{_UPLOAD_UUID})/(?P<item>{_UPLOAD_UUID}){re.escape(_UPLOAD_SUFFIX)}",
+        key[len(area) :],
+    )
+    if match is None:
+        return None
+    owner = _canonical_uuid(match["owner"])
+    item = _canonical_uuid(match["item"])
+    return None if owner is None or item is None else (owner, item)
