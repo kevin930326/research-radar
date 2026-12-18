@@ -1384,13 +1384,15 @@ def test_library_changes_on_the_same_paper_during_replace_do_not_wait(
     paper, old, new = _old_and_new(database, store, alice)
     if library == "restore":
         # 復原要有移出留下的封存：照移出寫的那一筆（整列 `to_jsonb`）先複製一份。
-        app_sql(
+        archived = app_sql(
             db,
             "INSERT INTO deleted_record (source_table, source_id, content, owner_id,"
             " deleted_by_member_id) SELECT 'library_item', id, to_jsonb(library_item), owner_id,"
-            " owner_id FROM library_item WHERE owner_id = %s",
+            " owner_id FROM library_item WHERE owner_id = %s AND paper_id = %s RETURNING id",
             alice.member_id,
+            paper,
         )
+        assert len(archived) == 1
     if library in ("add", "restore"):
         removed = app_sql(
             db,
