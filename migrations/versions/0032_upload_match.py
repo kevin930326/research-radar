@@ -19,9 +19,12 @@
 和 `radar/repo/uploads.py`、`radar/repo/library.py` 的表定義一致（CHECK 約束 autogenerate 不比，
 這裡照抄同一份條件）。0028 的檔案不改。
 
-降版：拿掉標題索引與兩張表的新欄位、索引、外鍵與 CHECK（欄位裡的值跟著不見；之後再升版是空的）。
-已經有 `matched`／`duplicate`／`replace_confirm` 的項目時，之後再升版會被 `paper_when_matched` 擋下
-（審查 F2；改成「有值就拒絕降版」會讓既有的降到 0027 那條測試變紅，留給 Kevin 決定）。
+降版（Kevin 2026-12-18 決定 2、審查 F2）：`upload_item.paper_id`、`upload_item.manual_reason`、
+`library_item.source_upload_item_id` 任何一欄有值就拒絕降版：丟錯，整批降版退回（遷移在同一個交易），
+資料一列不少、版本不變（和 0031 同一個意思：不默默丟掉成員的上傳紀錄；否則之後再升版，已對到的
+項目會被 `paper_when_matched` 擋下）。要降版得先由管理者決定怎麼處理那些列。先把兩張表鎖成
+ACCESS EXCLUSIVE 再查：查完到刪欄位之間沒有人寫得進新值。三欄都沒有值時拿掉標題索引與兩張表的
+新欄位、索引、外鍵與 CHECK；之後再升版是空的。
 
 版本：0032
 上一版：0031
@@ -81,7 +84,36 @@ def upgrade() -> None:
     )
 
 
+# 降版前要是空的三欄（表、欄位）；照這個順序查、照這個順序寫進錯誤訊息。
+_FILLED_COLUMNS = (
+    ("upload_item", "paper_id"),
+    ("upload_item", "manual_reason"),
+    ("library_item", "source_upload_item_id"),
+)
+
+
+def _refuse_if_filled() -> None:
+    """三欄任何一欄有值就丟錯（錯誤訊息只有表與欄位名稱，不帶任何值）。"""
+    bind = op.get_bind()
+    # 先鎖再查（鎖的順序和下面刪欄位的順序一樣：先文獻庫、再上傳項目）。等鎖受 env.py 的
+    # lock_timeout 限制。
+    bind.execute(sa.text("LOCK TABLE library_item, upload_item IN ACCESS EXCLUSIVE MODE"))
+    filled = [
+        f"{table}.{column}"
+        for table, column in _FILLED_COLUMNS
+        if bind.execute(
+            sa.text(f"SELECT EXISTS (SELECT 1 FROM {table} WHERE {column} IS NOT NULL)")
+        ).scalar_one()
+    ]
+    if filled:
+        raise RuntimeError(
+            "0032 降版被拒：" + "、".join(filled) + " 有值（降版會丟掉這些上傳紀錄）；"
+            "整批降版退回、資料不動。要降版先由管理者決定怎麼處理那些列"
+        )
+
+
 def downgrade() -> None:
+    _refuse_if_filled()
     op.drop_index("ix_library_item_source_upload_item_id_owner_id", table_name="library_item")
     op.drop_constraint(
         "fk_library_item_source_upload_item_id_upload_item", "library_item", type_="foreignkey"

@@ -5,7 +5,10 @@ Story 6.4）對真的 PostgreSQL：
   三個代碼；`matched`／`duplicate`／`replace_confirm` 沒有論文由 `paper_when_matched` 擋下（比對
   約束名稱），有論文就過；其他狀態（`needs_confirm`、`needs_manual`、`mismatch_confirm`、`failed`、
   `lookup_deferred`）沒有論文照樣可以。文獻庫的來源項目要是同一位成員的（複合外鍵）。
-- 降版：新欄位、索引、外鍵、CHECK 都拿掉，既有的列照樣在；再升版回到 head。
+- 降版：三個新欄位（`upload_item.paper_id`、`upload_item.manual_reason`、
+  `library_item.source_upload_item_id`）任何一欄有值就拒絕（Kevin 2026-12-18 決定 2）：降版失敗、
+  版本還是最新、新欄位與約束都在、資料（含新欄位的值）一列不少。都沒有值時新欄位、索引、外鍵、
+  CHECK 都拿掉，既有的列照樣在；再升版回到最新。
 
 資料全是測試自己編的。
 """
@@ -240,3 +243,75 @@ def test_downgrade_removes_everything_and_upgrade_again_reaches_head(
     assert again.returncode == 0, again.stdout + again.stderr
     assert db.revisions() == {head_revision()}
     assert _names(db) == CHECKS | INDEXES | FOREIGN_KEYS
+
+
+def _all_rows(db: TestDatabase) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+    """含 0032 新欄位的值（降版被拒時要一列、一個值都不少）。"""
+    return (
+        _admin(
+            db,
+            "SELECT id, status, prior_status, sha256, paper_id, manual_reason, released_at"
+            " FROM upload_item ORDER BY id",
+        ),
+        _admin(
+            db,
+            "SELECT id, owner_id, paper_id, added_via, source_upload_item_id FROM library_item"
+            " ORDER BY id",
+        ),
+    )
+
+
+def _fill_paper_id(db: TestDatabase, item: uuid.UUID, paper: uuid.UUID) -> None:
+    _move(db, item, "matched", paper)
+
+
+def _fill_manual_reason(db: TestDatabase, item: uuid.UUID, paper: uuid.UUID) -> None:
+    _move(db, item, "needs_manual", None)
+    _admin(db, "UPDATE upload_item SET manual_reason = 'not_found' WHERE id = %s", item)
+
+
+def _fill_source_upload_item(db: TestDatabase, item: uuid.UUID, paper: uuid.UUID) -> None:
+    _admin(db, "UPDATE library_item SET source_upload_item_id = %s", item)
+
+
+@pytest.mark.parametrize(
+    ("column", "fill"),
+    [
+        ("upload_item.paper_id", _fill_paper_id),
+        ("upload_item.manual_reason", _fill_manual_reason),
+        ("library_item.source_upload_item_id", _fill_source_upload_item),
+    ],
+)
+def test_downgrade_with_a_filled_column_is_refused_and_keeps_everything(
+    at_0031: TestDatabase, column: str, fill: Any
+) -> None:
+    db = at_0031
+    item, paper = _seed(db)
+    up = _alembic(db, "upgrade", "head")
+    assert up.returncode == 0, up.stdout + up.stderr
+    fill(db, item, paper)
+    before = _all_rows(db)
+    # 只有這一欄有值（其他兩欄是空的），證明三欄各自擋得住。
+    filled = {
+        "upload_item.paper_id": _admin(
+            db, "SELECT count(*) FROM upload_item WHERE paper_id IS NOT NULL"
+        ),
+        "upload_item.manual_reason": _admin(
+            db, "SELECT count(*) FROM upload_item WHERE manual_reason IS NOT NULL"
+        ),
+        "library_item.source_upload_item_id": _admin(
+            db, "SELECT count(*) FROM library_item WHERE source_upload_item_id IS NOT NULL"
+        ),
+    }
+    assert {name: rows[0][0] for name, rows in filled.items()} == {
+        name: int(name == column) for name in filled
+    }
+
+    down = _alembic(db, "downgrade", "0031")
+
+    assert down.returncode != 0
+    assert f"0032 降版被拒：{column} 有值" in down.stdout + down.stderr
+    assert db.revisions() == {head_revision()}
+    assert _names(db) == CHECKS | INDEXES | FOREIGN_KEYS
+    assert len(_columns(db)) == 3
+    assert _all_rows(db) == before
