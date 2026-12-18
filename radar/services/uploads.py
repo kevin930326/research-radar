@@ -79,7 +79,7 @@ from radar.domain.viewer import MemberViewer, SystemViewer, Viewer
 from radar.ports import ObjectStore
 from radar.repo.audit import create_audit_event
 from radar.repo.db import Database, DbConnection
-from radar.repo.deleted_records import create_deleted_record
+from radar.repo.deleted_records import create_deleted_record_copy
 from radar.repo.library import create_upload_library_item
 from radar.repo.papers import (
     create_manual,
@@ -100,6 +100,7 @@ from radar.repo.uploads import (
     create_upload_item,
     find_live_pdf_file,
     find_object_wanted,
+    find_pdf_file_record,
     find_upload_batch,
     find_upload_batch_for_seen,
     find_upload_item,
@@ -2268,10 +2269,15 @@ def confirm_upload_replace(
             ):
                 refused = UploadQuotaExceededError()
             elif existing is not None:
-                create_deleted_record(
+                content = find_pdf_file_record(actor, connection, existing.id)
+                if content is None:
+                    raise UploadItemChangedError
+                create_deleted_record_copy(
                     connection,
                     source=DeletedSource.PDF_FILE,
                     source_id=existing.id,
+                    content=content,
+                    owner_id=existing.owner_id,
                     deleted_by_member_id=actor.member_id,
                 )
                 if not update_pdf_file_deleted(connection, existing.id):

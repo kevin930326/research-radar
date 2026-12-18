@@ -42,7 +42,8 @@ class DeletedSource(StrEnum):
 
     LIBRARY_ITEM = "library_item"
     # 確認取代時被換掉的那一份 `pdf_file`（Story 6.5b、AD-26）：列本身留著（標成已刪除），
-    # 這裡是它的紀錄副本。
+    # 這裡是它的紀錄副本。複製它的那一句在 `repo/uploads.create_deleted_pdf_file_record`（上傳的表
+    # 只在那裡讀），不經 `repo/deleted_records.create_deleted_record`。
     PDF_FILE = "pdf_file"
 
 

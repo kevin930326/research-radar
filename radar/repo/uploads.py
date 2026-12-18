@@ -645,6 +645,21 @@ def find_live_pdf_file(
     return None if row is None else _pdf_file(row)
 
 
+def find_pdf_file_record(
+    viewer: Viewer, connection: Connection, pdf_file_id: uuid.UUID
+) -> dict[str, object] | None:
+    """`viewer` 看得到的這一份 `pdf_file` 整列（`to_jsonb`，欄位名 → 值）；不在回 None。確認取代時
+    交給 `repo/deleted_records.create_deleted_record_copy` 寫 AD-26 的紀錄副本（Story 6.5b）：上傳的
+    表只在這個模組讀、`deleted_record` 只在那個模組寫（兩條架構測試），所以分成讀與寫兩步，呼叫端
+    在同一個交易裡、已經鎖住這一列（`find_live_pdf_file(..., lock=True)`）。"""
+    visible = visible_own_uploads(viewer, alias="pdf_file")
+    content = connection.execute(
+        text(f"SELECT to_jsonb(pdf_file) FROM pdf_file WHERE {visible} AND id = :id"),
+        {"id": pdf_file_id},
+    ).scalar_one_or_none()
+    return None if content is None else dict(content)
+
+
 def list_deleted_pdf_file_objects(
     viewer: Viewer, connection: Connection, *, owner_id: uuid.UUID, paper_id: uuid.UUID
 ) -> list[uuid.UUID]:
