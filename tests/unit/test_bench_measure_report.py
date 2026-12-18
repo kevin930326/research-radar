@@ -1338,6 +1338,11 @@ def _library_line(**change: Any) -> str:
     return json.dumps(record, ensure_ascii=False)
 
 
+# worker 這次啟動開始接工作之前記的那一行（radar/entrypoints/worker/main.py）：
+# 判「沒載入」的正面證據。
+STARTED = json.dumps({"event": bench.WORKER_START_EVENT, "service": "worker"}, ensure_ascii=False)
+
+
 def test_library_record_is_accepted_when_exactly_one_line_is_there() -> None:
     log = "\n".join(["啟動中", '{"event": "別的事"}', _library_line(), "{不是 JSON"])
 
@@ -1377,7 +1382,18 @@ def test_other_items_must_not_have_the_library_loaded() -> None:
     assert evidence is None
     assert len(problems) == 1
     assert "不該載入" in problems[0]
-    assert bench.judge_llm_library("worker 起來了\n", expected=False) == ([], None)
+    assert bench.judge_llm_library(f"起來了\n{STARTED}\n", expected=False) == ([], None)
+
+
+@pytest.mark.parametrize("log", ["", "worker 起來了", '{"event": "別的事"}'])
+def test_not_loaded_needs_this_start_on_record(log: str) -> None:
+    # 「這次啟動沒載入」要有正面證據（WORKER_START_EVENT 那一行）；日誌空的、只有別的行都不算。
+    problems, evidence = bench.judge_llm_library(log, expected=False)
+
+    assert evidence is None
+    assert problems == [
+        "無法確認這次啟動沒有載入 Anthropic 程式庫（日誌裡沒有這次啟動的「worker 啟動」那一行）"
+    ]
 
 
 @pytest.fixture
@@ -1435,6 +1451,8 @@ def worker_restart_stub(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
 
 def test_worker_restart_takes_the_marker_away_first(worker_restart_stub: dict[str, Any]) -> None:
+    worker_restart_stub["logs"] = STARTED
+
     instance = bench.restart("worker")
 
     assert instance == bench.Instance("worker", CID, S1, 0)
@@ -1451,7 +1469,7 @@ def test_rerun_after_a_broken_run_only_reads_the_new_start(
 ) -> None:
     # 上一次量到一半：標記還在、上一次啟動（S0）的日誌有那一行。這次重啟只看 S1 之後的日誌。
     worker_restart_stub["marker"] = "on"
-    worker_restart_stub["logs"] = {S0: _library_line(), S1: "worker 起來了"}
+    worker_restart_stub["logs"] = {S0: _library_line() + "\n" + STARTED, S1: STARTED}
 
     instance = bench.restart("worker")
 
@@ -1490,21 +1508,189 @@ def test_restart_with_the_library_judges_the_record_after_ready(
     assert "超過" not in str(caught.value)
 
 
+def _marker_stopped_message(word: str) -> str:
+    return (
+        f"worker 沒在跑，沒辦法把載入標記設成 {word}（上一次量到一半可能還留著）；"
+        "先執行 deploy/bench.sh up 再重跑：重跑時會先拿掉標記，worker 行程載入過就重啟"
+    )
+
+
 def test_marker_needs_a_running_worker(
     worker_restart_stub: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # worker 容器停著（例如上一次量到一半被砍）：不硬跑 compose exec，停下並說要先 bench.sh up。
+    # 替身的訊息和新那句不同，比對整句才分得出來是不是新那句。
     def stopped(_service: str) -> str:
-        raise bench.BenchError("radar-bench 的 worker 沒在跑；先執行 deploy/bench.sh up")
+        raise bench.NotRunningError("替身：compose ps 找不到 worker")
 
     monkeypatch.setattr(bench, "container_id", stopped)
 
-    with pytest.raises(bench.BenchError, match=r"worker 沒在跑.*bench\.sh up"):
+    with pytest.raises(bench.BenchError) as caught:
         bench.restart("worker")
+    assert str(caught.value) == _marker_stopped_message("off")
     assert worker_restart_stub["calls"] == []
-    with pytest.raises(bench.BenchError, match="worker 沒在跑"):
+    with pytest.raises(bench.BenchError) as caught:
         bench.worker_back_to_normal()
+    assert str(caught.value) == _marker_stopped_message("off")
     assert worker_restart_stub["calls"] == []
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "radar-bench 的 worker 的容器 ID 不是一個 64 碼十六進位",
+        "docker compose ps 失敗：替身",
+    ],
+)
+def test_marker_keeps_other_reasons_it_cannot_find_the_worker(
+    worker_restart_stub: dict[str, Any], monkeypatch: pytest.MonkeyPatch, message: str
+) -> None:
+    # 不是確定停著（compose 失敗、ID 不對）：照原訊息往上丟，不改成「沒在跑」、不給 bench.sh up。
+    def broken(_service: str) -> str:
+        raise bench.BenchError(message)
+
+    monkeypatch.setattr(bench, "container_id", broken)
+
+    with pytest.raises(bench.BenchError) as caught:
+        bench.restart("worker")
+    assert str(caught.value) == message
+    assert type(caught.value) is bench.BenchError
+    assert worker_restart_stub["calls"] == []
+
+
+@pytest.mark.parametrize(
+    ("out", "stopped"),
+    [("", True), ("  \n", True), ("abc\n", False), (CID + "\n" + CID + "\n", False)],
+)
+def test_container_id_tells_stopped_from_other_problems(
+    monkeypatch: pytest.MonkeyPatch, out: str, stopped: bool
+) -> None:
+    monkeypatch.setattr(bench, "compose", lambda *_args, **_kw: out)
+
+    with pytest.raises(bench.BenchError) as caught:
+        bench.container_id("worker")
+    assert isinstance(caught.value, bench.NotRunningError) is stopped
+
+
+@pytest.fixture
+def preflight_stub(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """`preflight()` 跑得起來的替身：沒有設 Docker 目標的變數、三個服務的狀態與容器 ID 從 `state`
+    來、三道保護（`radar bench check`）都過；`calls` 記下順序。"""
+    state: dict[str, Any] = {
+        "states": {"db": "running", "api": "running", "worker": "running"},
+        "ids": [],
+        "calls": [],
+    }
+    for variable in bench.DOCKER_TARGET_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
+
+    def container_id(service: str) -> str:
+        state["calls"].append(f"id {service}")
+        answer = state["ids"].pop(0) if state["ids"] else CID
+        if answer is None:
+            raise bench.NotRunningError(
+                f"radar-bench 的 {service} 沒在跑；先執行 deploy/bench.sh up"
+            )
+        return str(answer)
+
+    def compose(*args: str, **_kw: Any) -> str:
+        state["calls"].append(args[0])
+        return ""
+
+    def run(command: list[str], **_kw: Any) -> Any:
+        state["calls"].append("check " + command[-4])
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(
+        bench, "services", lambda: {name: {"State": s} for name, s in state["states"].items()}
+    )
+    monkeypatch.setattr(bench, "container_id", container_id)
+    monkeypatch.setattr(
+        bench,
+        "container_info",
+        lambda _cid: bench.ContainerInfo(bench.PROJECT, str(bench.ROOT), "running", S0, 0),
+    )
+    monkeypatch.setattr(bench, "compose", compose)
+    # 只換掉腳本看到的 subprocess（三道保護那一步），不動別處的 subprocess。
+    monkeypatch.setattr(bench, "subprocess", type("FakeSubprocess", (), {"run": staticmethod(run)}))
+    return state
+
+
+def test_preflight_stops_with_the_up_hint_when_the_worker_is_stopped(
+    preflight_stub: dict[str, Any],
+) -> None:
+    # 從 preflight() 走：worker 停著，第一步看服務狀態就停、給 bench.sh up 的提示；
+    # 不跑三道保護、不碰標記。
+    preflight_stub["states"]["worker"] = "exited"
+
+    with pytest.raises(bench.BenchError) as caught:
+        bench.preflight()
+    assert str(caught.value) == "radar-bench 的 worker 沒在跑；先執行 deploy/bench.sh up"
+    assert preflight_stub["calls"] == []
+
+
+def test_preflight_stops_with_the_up_hint_when_the_worker_stops_before_the_marker(
+    preflight_stub: dict[str, Any],
+) -> None:
+    # 從 preflight() 走：三道保護都過了，拿掉標記之前 worker 停了（compose ps 找不到）：
+    # 停下、給 bench.sh up 的提示，不硬跑 compose exec。
+    preflight_stub["ids"] = [CID, CID, None]
+
+    with pytest.raises(bench.BenchError) as caught:
+        bench.preflight()
+    assert str(caught.value) == _marker_stopped_message("off")
+    assert preflight_stub["calls"] == [
+        "id api",
+        "id worker",
+        "check api",
+        "check worker",
+        "id worker",
+    ]
+
+
+def test_preflight_cannot_confirm_without_this_start_on_record(
+    preflight_stub: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 從 preflight() 走：拿掉標記之後，這次啟動的日誌查不到（空的）：停下、寫「無法確認」，
+    # 不當成沒載入、不重啟。
+    def compose(*args: str, **_kw: Any) -> str:
+        preflight_stub["calls"].append(args[0])
+        return "marker off\n" if args[0] == "exec" else ""
+
+    monkeypatch.setattr(bench, "compose", compose)
+    monkeypatch.setattr(bench, "POLL_SECONDS", 0)
+    monkeypatch.setattr(bench, "LOG_TIMEOUT_SECONDS", 0)
+
+    with pytest.raises(
+        bench.BenchError, match=r"^無法確認 worker 這次啟動有沒有載入 Anthropic 程式庫"
+    ):
+        bench.preflight()
+    assert "exec" in preflight_stub["calls"]
+    assert "logs" in preflight_stub["calls"]
+    assert "restart" not in preflight_stub["calls"]
+
+
+@pytest.mark.parametrize("log", ["", "worker 起來了"])
+def test_back_to_normal_cannot_confirm_without_this_start_on_record(
+    worker_restart_stub: dict[str, Any], log: str
+) -> None:
+    # 這次啟動的日誌查不到正面證據：停下寫「無法確認」，不回 False（不當成沒載入）、不重啟。
+    worker_restart_stub["infos"] = [_info(S0)]
+    worker_restart_stub["logs"] = log
+
+    with pytest.raises(bench.BenchError) as caught:
+        bench.worker_back_to_normal()
+    assert str(caught.value).startswith("無法確認 worker 這次啟動有沒有載入 Anthropic 程式庫：")
+    assert "restart" not in worker_restart_stub["calls"]
+    assert worker_restart_stub["marker"] == "off"
+
+
+def test_worker_restart_cannot_confirm_without_this_start_on_record(
+    worker_restart_stub: dict[str, Any],
+) -> None:
+    # 其他項目的重啟：就緒後這次啟動的日誌空的，不能當成「沒有載入」。
+    with pytest.raises(bench.BenchError, match=r"^無法確認 worker 這次啟動有沒有載入"):
+        bench.restart("worker")
 
 
 def test_back_to_normal_restarts_a_worker_that_still_has_the_library(
@@ -1514,7 +1700,7 @@ def test_back_to_normal_restarts_a_worker_that_still_has_the_library(
     # 拿掉標記 → 等佇列空 → 重啟 → 新的一次啟動（S1）確認沒有載入。
     worker_restart_stub["marker"] = "on"
     worker_restart_stub["infos"] = [_info(S0), _info(S0), _info(S1)]
-    worker_restart_stub["logs"] = {S0: _library_line(), S1: "worker 起來了"}
+    worker_restart_stub["logs"] = {S0: _library_line() + "\n" + STARTED, S1: STARTED}
 
     assert bench.worker_back_to_normal() is True
 
@@ -1532,7 +1718,7 @@ def test_back_to_normal_leaves_a_plain_worker_alone(
     # 這次啟動沒有載入（標記放了但還沒重啟過，或本來就沒有）：拿掉標記就好，不重啟。
     worker_restart_stub["marker"] = marker
     worker_restart_stub["infos"] = [_info(S0)]
-    worker_restart_stub["logs"] = {S0: "worker 起來了"}
+    worker_restart_stub["logs"] = {S0: STARTED}
 
     assert bench.worker_back_to_normal() is False
 
@@ -1702,6 +1888,29 @@ def test_library_measurement_fails_when_the_worker_cannot_go_back(
     assert run["peak_since_restart_mib"] is not None
 
 
+def test_library_measurement_keeps_the_numbers_when_going_back_raises_something_else(
+    worker_measure: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 收拾時丟出不是 BenchError 的錯：這一次照樣記失敗，量到的數字與證據照留（不往上丟、不被
+    # measure_plan 記成「量測中途停下」）。
+    def broken() -> bool:
+        raise RuntimeError("替身：收拾時出錯")
+
+    monkeypatch.setattr(
+        bench, "restart_with_llm_library", lambda: bench.Instance("worker", CID, S1, 0)
+    )
+    monkeypatch.setattr(bench, "worker_logs", lambda _since: _library_line())
+    monkeypatch.setattr(bench, "worker_back_to_normal", broken)
+
+    run = bench.measure_read_with_two_enqueues_llm_library("test-token", Path("x.pdf"), KIND)
+
+    assert run["status"] == "failed"
+    assert run["problem"] == "量完之後 worker 沒回到一般狀態：RuntimeError：替身：收拾時出錯"
+    assert run["llm_library"] == {"pid": 1, "anthropic_modules": 2759, "anthropic_version": "2.7.0"}
+    assert run["peak_since_restart_mib"] is not None
+    assert run["overlap"]["common_ns"] == 3_900
+
+
 def test_plain_read_with_enqueues_never_loads_the_library(
     worker_measure: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1758,7 +1967,7 @@ def test_report_lists_the_library_evidence_and_the_difference() -> None:
         LIBRARY_ITEM: [
             _loaded(max_current=350.0, peak=360.0),
             _loaded(max_current=380.0, peak=390.0),
-            _run("failed", max_current=400.0, peak=400.0, problem="OOM", oom=1),
+            {**_run("failed", max_current=400.0, peak=400.0, problem="OOM", oom=1), "oom_kill": 3},
         ],
     }
 
@@ -1775,7 +1984,7 @@ def test_report_lists_the_library_evidence_and_the_difference() -> None:
     # OOM 的那一次：列出已經量到的峰值與 OOM。
     assert (
         f"- {LIBRARY_ITEM} 第 3 次失敗：memory.peak 400.0 MiB、取樣最大值 400.0 MiB、"
-        "剩餘 0.0 MiB、OOM 1／1"
+        "剩餘 0.0 MiB、OOM 1／3"
     ) in lines
     assert (
         "- 和沒載入的 worker-read-50mib-with-two-enqueues 比（只比較成功的輪次）："
@@ -1790,7 +1999,7 @@ def test_report_lists_the_numbers_when_every_run_failed() -> None:
     results = {
         "worker-read-50mib-with-two-enqueues": [_run("ok", max_current=360.0, peak=373.5)],
         LIBRARY_ITEM: [
-            _run("failed", max_current=399.0, peak=400.0, problem="OOM", oom=2),
+            {**_run("failed", max_current=399.0, peak=400.0, problem="OOM", oom=2), "oom_kill": 5},
             {"status": "failed", "problem": "量測中途停下：worker 沒在跑"},
         ],
     }
@@ -1799,10 +2008,43 @@ def test_report_lists_the_numbers_when_every_run_failed() -> None:
 
     assert library == [
         f"- {LIBRARY_ITEM} 第 1 次失敗：memory.peak 400.0 MiB、取樣最大值 399.0 MiB、"
-        "剩餘 0.0 MiB、OOM 2／2",
+        "剩餘 0.0 MiB、OOM 2／5",
         f"- {LIBRARY_ITEM} 第 2 次失敗：沒有量到記憶體數字（中途停下，見「失敗」）",
         f"- {LIBRARY_ITEM}：沒有成功的一次，不比較（失敗那幾次的數字見上）",
     ]
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (
+            {"max_current_mib": None, "remaining_mib": None},
+            "memory.peak 400.0 MiB、取樣最大值 —、剩餘 —、OOM 1／0",
+        ),
+        (
+            {"peak_since_restart_mib": None, "oom_kill": None},
+            "memory.peak —、取樣最大值 399.0 MiB、剩餘 0.0 MiB、OOM 1／—",
+        ),
+        (
+            {"peak_since_restart_mib": None, "max_current_mib": None, "remaining_mib": None},
+            "memory.peak —、取樣最大值 —、剩餘 —、OOM 1／0",
+        ),
+    ],
+)
+def test_report_lists_partial_numbers_of_a_failed_run(
+    change: dict[str, Any], expected: str
+) -> None:
+    # 只量到一部分記憶體數字（某幾欄是空的）：失敗那一行照列已知的數字與 OOM，空的寫「—」，不丟錯。
+    failed = {
+        **_run("failed", max_current=399.0, peak=400.0, problem="OOM", oom=1),
+        "oom_kill": 0,
+        **change,
+    }
+
+    library = bench.llm_library_summary({LIBRARY_ITEM: [failed]})
+
+    assert library[0] == f"- {LIBRARY_ITEM} 第 1 次失敗：{expected}"
+    assert bench.summarize(_report({LIBRARY_ITEM: [failed]}))
 
 
 @pytest.mark.parametrize(
