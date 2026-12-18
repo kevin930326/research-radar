@@ -246,17 +246,15 @@ def test_downgrade_removes_everything_and_upgrade_again_reaches_head(
 
 
 def _all_rows(db: TestDatabase) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
-    """含 0032 新欄位的值（降版被拒時要一列、一個值都不少）。"""
+    """兩張表的整列，含 0032 新欄位的值（降版被拒時要一列、一個值都不少）。"""
     return (
         _admin(
             db,
-            "SELECT id, status, prior_status, sha256, paper_id, manual_reason, released_at"
-            " FROM upload_item ORDER BY id",
+            "SELECT * FROM upload_item ORDER BY id",
         ),
         _admin(
             db,
-            "SELECT id, owner_id, paper_id, added_via, source_upload_item_id FROM library_item"
-            " ORDER BY id",
+            "SELECT * FROM library_item ORDER BY id",
         ),
     )
 
