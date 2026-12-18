@@ -36,6 +36,7 @@ export const ProblemDetailsCode = {
   upload_manual_year_invalid: 'upload_manual_year_invalid',
   upload_not_configured: 'upload_not_configured',
   upload_not_pdf: 'upload_not_pdf',
+  upload_paper_unavailable: 'upload_paper_unavailable',
   upload_quota_exceeded: 'upload_quota_exceeded',
   upload_too_large: 'upload_too_large',
   upload_too_many_files: 'upload_too_many_files',

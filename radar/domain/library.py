@@ -41,6 +41,11 @@ class DeletedSource(StrEnum):
     """`deleted_record.source_table` 可以是哪些表（`repo/deleted_records.py` 的白名單）。"""
 
     LIBRARY_ITEM = "library_item"
+    # 確認取代時被換掉的那一份 `pdf_file`（Story 6.5b、AD-26）：列本身留著（標成已刪除），
+    # 這裡是它的紀錄副本。分兩步：`repo/uploads.find_pdf_file_record` 讀出整列（上傳的表只在那裡
+    # 讀）、`repo/deleted_records.create_deleted_record_copy` 寫入；不經
+    # `repo/deleted_records.create_deleted_record`。
+    PDF_FILE = "pdf_file"
 
 
 def library_item_lock_key(owner_id: uuid.UUID, paper_id: uuid.UUID) -> int:

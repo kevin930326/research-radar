@@ -14,6 +14,9 @@
   解碼、子行程的結束代碼與輸出驗證（`parse_pdf_head`）。
 - 成員的決定（Story 6.5a）：可以「不加入」的狀態（`DECLINABLE_STATUSES`）；手填書目的驗證
   （`parse_manual_entry`，當使用者輸入：長度、控制字元、年份範圍、DOI 格式，不收的回那一欄）。
+- 論文頁上傳（Story 6.5b）：帶目標論文的批次只和那一篇比（`fits_target`，Kevin 決定 6）；
+  `mismatch_confirm` 按「放在這一篇」而那一篇已經有 PDF 的兩條邊（→ `replace_confirm`、
+  `duplicate`）。
 """
 
 import json
@@ -84,7 +87,9 @@ TRANSITIONS: Final[Mapping[UploadStatus, frozenset[UploadStatus]]] = {
         {_S.MATCHED, _S.DUPLICATE, _S.REPLACE_CONFIRM, _S.NEEDS_MANUAL, _S.OVER_QUOTA}
     ),
     _S.NEEDS_MANUAL: frozenset({_S.MATCHED, _S.DECLINED}),
-    _S.MISMATCH_CONFIRM: frozenset({_S.MATCHED, _S.DECLINED}),
+    # `duplicate`、`replace_confirm`：按「放在這一篇」而那一篇已經有他的 PDF（2026-12-18 補，
+    # Story 6.5b）。
+    _S.MISMATCH_CONFIRM: frozenset({_S.MATCHED, _S.DUPLICATE, _S.REPLACE_CONFIRM, _S.DECLINED}),
     _S.REPLACE_CONFIRM: frozenset({_S.MATCHED, _S.DUPLICATE, _S.DECLINED, _S.EXPIRED}),
     _S.FAILED: frozenset({_S.IDENTIFYING, _S.DECLINED, _S.EXPIRED}),
     _S.MATCHED: frozenset(),
@@ -282,6 +287,8 @@ class UploadBatch:
     share_out_of_scope: bool
     created_at: datetime
     results_seen_at: datetime | None
+    # 論文頁上傳的目標論文（Story 6.5b、遷移 0034）：有值的批次只收一份、只和這一篇比。
+    target_paper_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -391,6 +398,38 @@ class TitleCandidate:
 
 
 @dataclass(frozen=True)
+class UploadTarget:
+    """論文頁上傳的目標論文（上傳者看得到的那一篇；Story 6.5b）：DOI（正規化後；手填書目是成員
+    自己填的那一個）與有沒有被排除。標題不帶出來：比對的分數在資料庫算。"""
+
+    paper_id: uuid.UUID
+    dois: frozenset[str]
+    excluded: bool
+
+
+def fits_target(
+    *,
+    item_doi: str | None,
+    target_dois: frozenset[str],
+    usable_title: str | None,
+    title_score: float | None,
+    min_similarity: float,
+) -> bool:
+    """論文頁上傳的這一份是不是那一篇（Story 6.5b、Kevin 2026-12-18 決定 6）：
+
+    - PDF 讀出 DOI、目標也有 DOI：DOI 一樣才是（不一樣 → 問，`mismatch_confirm`）。
+    - 任何一邊沒有 DOI：看標題。PDF 讀出的標題不能比（沒有、太短、太通用、等於期刊名；呼叫端先經
+      `usable_match_title`，給 None）→ 相信使用者、直接放；能比 → 分數（和標題候選同一個算法）
+      **大於** `min_similarity` 才是，否則問。
+    """
+    if item_doi is not None and target_dois:
+        return item_doi in target_dois
+    if usable_title is None:
+        return True
+    return title_score is not None and title_score > min_similarity
+
+
+@dataclass(frozen=True)
 class MemberUploadCounts:
     """`GET /api/v1/me/status` 的三個上傳數字（只算這位成員自己的）：處理中的、做完還沒看過的批次
     裡的、等確認的。"""
@@ -494,6 +533,17 @@ def counted_quota_allows(usage: QuotaUsage, size_bytes: int, config: UploadsConf
     """項目從「還沒算的」變成「算進配額的」時的檢查（「保存的 PDF」第 9 點）：已經算進配額的＋
     這一份，不超過配額（不含寬限）。"""
     return usage.counted + size_bytes <= config.quota_bytes
+
+
+def replace_quota_allows(
+    usage: QuotaUsage, *, old_size: int, new_size: int, config: UploadsConfig
+) -> bool:
+    """確認取代時的檢查（「同一篇的第二份 PDF」第 4 點、AD-24）：已經算進配額的 − 舊的 ＋ 新的，
+    不超過配額（不含寬限）。`usage` 要在舊的標成已刪除**之前**算：那時「已經算進配額的」含舊的、
+    不含新的（等確認取代的不算），舊的只在這裡扣一次。舊的已經不在時 `old_size` 是 0。先標刪
+    再算的寫法會把舊的扣兩次（1,480 − 25 − 25 ＋ 50 ＝ 1,480 而放行；ADR 那一節的測試情境
+    就是擋它）。"""
+    return usage.counted - old_size + new_size <= config.quota_bytes
 
 
 # 原始檔名（`X-Radar-Filename` 標頭，百分比編碼的 UTF-8）：解碼後最多幾個字元；標頭本身最多幾個

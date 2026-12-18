@@ -80,11 +80,15 @@ upload_batch_table = Table(
     Column("share_out_of_scope", Boolean, nullable=False, server_default=text("false")),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
     Column("results_seen_at", DateTime(timezone=True)),
+    # 論文頁上傳的目標論文（遷移 0034，Story 6.5b）：只有勾了聲明的批次能帶；
+    # 建好之後不能改（觸發器）。
+    Column("target_paper_id", Uuid, ForeignKey("paper.id"), index=True),
     # 複合外鍵的目標（`upload_item` 的擁有者一定等於這一批的擁有者）。
     UniqueConstraint("id", "owner_id"),
     # 自己的批次照時間列；也當 `owner_id` 外鍵的索引。
     Index("ix_upload_batch_owner_id_created_at", "owner_id", "created_at"),
     CheckConstraint("NOT (declared AND share_out_of_scope)", name="share_requires_undeclared"),
+    CheckConstraint("target_paper_id IS NULL OR declared", name="target_requires_declared"),
 )
 
 upload_item_table = Table(
@@ -207,7 +211,9 @@ pdf_file_table = Table(
 
 # --- SQL ----------------------------------------------------------------------------------
 
-_BATCH_COLUMNS: Final = "id, owner_id, declared, share_out_of_scope, created_at, results_seen_at"
+_BATCH_COLUMNS: Final = (
+    "id, owner_id, declared, share_out_of_scope, created_at, results_seen_at, target_paper_id"
+)
 _ITEM_COLUMNS: Final = (
     "id, batch_id, owner_id, status, prior_status, sha256, size_bytes, original_filename, doi,"
     " title, page_count, stored_at, released_at, tmp_deleted_at, retention_started_at,"
@@ -232,6 +238,7 @@ def _batch(row: RowMapping) -> UploadBatch:
         share_out_of_scope=row["share_out_of_scope"],
         created_at=row["created_at"],
         results_seen_at=row["results_seen_at"],
+        target_paper_id=row["target_paper_id"],
     )
 
 
@@ -301,17 +308,28 @@ def _pdf_file(row: RowMapping) -> PdfFile:
 
 
 def create_upload_batch(
-    connection: Connection, *, owner_id: uuid.UUID, declared: bool, share_out_of_scope: bool
+    connection: Connection,
+    *,
+    owner_id: uuid.UUID,
+    declared: bool,
+    share_out_of_scope: bool,
+    target_paper_id: uuid.UUID | None = None,
 ) -> UploadBatch:
-    """新增一批（`share_out_of_scope` 只有 `declared` 為假時可以為真，資料庫的 CHECK 擋）。
-    不 commit。"""
+    """新增一批（`share_out_of_scope` 只有 `declared` 為假時可以為真；`target_paper_id` 只有
+    `declared` 為真時可以有值；兩條都由資料庫的 CHECK 擋）。目標看不看得到由呼叫端先查
+    （`repo/papers.find_upload_target`）。不 commit。"""
     row = (
         connection.execute(
             text(
-                "INSERT INTO upload_batch (owner_id, declared, share_out_of_scope)"
-                f" VALUES (:owner_id, :declared, :share) RETURNING {_BATCH_COLUMNS}"
+                "INSERT INTO upload_batch (owner_id, declared, share_out_of_scope, target_paper_id)"
+                f" VALUES (:owner_id, :declared, :share, :target) RETURNING {_BATCH_COLUMNS}"
             ),
-            {"owner_id": owner_id, "declared": declared, "share": share_out_of_scope},
+            {
+                "owner_id": owner_id,
+                "declared": declared,
+                "share": share_out_of_scope,
+                "target": target_paper_id,
+            },
         )
         .mappings()
         .one()
@@ -512,6 +530,23 @@ def create_pdf_file(
     return _pdf_file(row)
 
 
+def update_pdf_file_deleted(connection: Connection, pdf_file_id: uuid.UUID) -> bool:
+    """把這一份 `pdf_file` 標成已刪除（`deleted_at`，AD-26 的例外：列留著）。確認取代時舊的那一份用
+    （Story 6.5b、ADR-0013「同一篇的第二份 PDF」第 4 點）：呼叫端在同一個交易裡先鎖住它
+    （`find_live_pdf_file(..., lock=True)`）、算過配額、把整列複製到 `deleted_record`；交易完成
+    之後才用它的物件編號呼叫 `release_stored_pdf`。已經刪過的回 False、不改（觸發器也不准改）。
+    不 commit。
+    """
+    row = connection.execute(
+        text(
+            "UPDATE pdf_file SET deleted_at = clock_timestamp()"
+            " WHERE id = :id AND deleted_at IS NULL RETURNING id"
+        ),
+        {"id": pdf_file_id},
+    ).one_or_none()
+    return row is not None
+
+
 def update_upload_batch_seen(connection: Connection, batch_id: uuid.UUID) -> datetime | None:
     """記下這一批「看過了」的時間（只記第一次，重複呼叫不改）；回記下的時間（已經記過的回原本的）。
     呼叫端先鎖住這一批並確認是自己的、沒有處理中的項目。不 commit。"""
@@ -608,6 +643,38 @@ def find_live_pdf_file(
         .one_or_none()
     )
     return None if row is None else _pdf_file(row)
+
+
+def find_pdf_file_record(
+    viewer: Viewer, connection: Connection, pdf_file_id: uuid.UUID
+) -> dict[str, object] | None:
+    """`viewer` 看得到的這一份 `pdf_file` 整列（`to_jsonb`，欄位名 → 值）；不在回 None。確認取代時
+    交給 `repo/deleted_records.create_deleted_record_copy` 寫 AD-26 的紀錄副本（Story 6.5b）：上傳的
+    表只在這個模組讀、`deleted_record` 只在那個模組寫（兩條架構測試），所以分成讀與寫兩步，呼叫端
+    在同一個交易裡、已經鎖住這一列（`find_live_pdf_file(..., lock=True)`）。"""
+    visible = visible_own_uploads(viewer, alias="pdf_file")
+    content = connection.execute(
+        text(f"SELECT to_jsonb(pdf_file) FROM pdf_file WHERE {visible} AND id = :id"),
+        {"id": pdf_file_id},
+    ).scalar_one_or_none()
+    return None if content is None else dict(content)
+
+
+def list_deleted_pdf_file_objects(
+    viewer: Viewer, connection: Connection, *, owner_id: uuid.UUID, paper_id: uuid.UUID
+) -> list[uuid.UUID]:
+    """`owner_id` 對 `paper_id` 已經標成已刪除的 `pdf_file` 的物件編號（照建立時間）。確認取代之後
+    重按一次時，用來再放一次被換掉的那一份（交易完成、放掉之前當掉；`release_stored_pdf` 還有人要就
+    不刪、已經不在不算錯，所以多放幾次都一樣）。"""
+    visible = visible_own_uploads(viewer, alias="pdf_file")
+    rows = connection.execute(
+        text(
+            f"SELECT object_id FROM pdf_file WHERE {visible} AND owner_id = :owner_id"
+            " AND paper_id = :paper_id AND deleted_at IS NOT NULL ORDER BY created_at, id"
+        ),
+        {"owner_id": owner_id, "paper_id": paper_id},
+    ).all()
+    return [uuid.UUID(str(object_id)) for (object_id,) in rows]
 
 
 def find_upload_batch_for_seen(

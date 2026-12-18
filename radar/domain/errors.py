@@ -257,6 +257,10 @@ class ErrorCode(StrEnum):
     UPLOAD_MANUAL_YEAR_INVALID = "upload_manual_year_invalid"
     UPLOAD_NOT_CONFIGURED = "upload_not_configured"  # 上傳路由沒有組進 api（503）
     UPLOAD_NOT_PDF = "upload_not_pdf"  # 內容開頭不是 `%PDF-`（含空的；422）
-    UPLOAD_QUOTA_EXCEEDED = "upload_quota_exceeded"  # 勾了聲明：超過「配額＋寬限」（409）
+    # 確認取代、放在這一篇時那一篇已經被排除（放在這一篇另外看上傳者還看不看得到它；Story 6.5b；
+    # 409）：什麼都不改，項目留在原本的狀態（成員可以按「不換」或「換一個 PDF」）
+    UPLOAD_PAPER_UNAVAILABLE = "upload_paper_unavailable"
+    # 勾了聲明：收檔時超過「配額＋寬限」；確認取代時「已用 − 舊的 ＋ 新的」超過配額（409）
+    UPLOAD_QUOTA_EXCEEDED = "upload_quota_exceeded"
     UPLOAD_TOO_LARGE = "upload_too_large"  # 超過單檔上限，收到一半就中斷（413）
     UPLOAD_TOO_MANY_FILES = "upload_too_many_files"  # 一批的份數超過上限（422）

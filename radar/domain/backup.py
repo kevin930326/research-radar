@@ -46,7 +46,10 @@ MEMBER_TABLES: Mapping[str, str] = {
     "audit_event": "稽核事件：記下哪位成員做了什麼",
     "judgment_event": "人工判斷事件（修正分類、回報中文重點）：記下是哪位成員",
     "library_item": "成員的個人文獻庫（owner_id，Story 3.16）",
-    "deleted_record": "移出文獻庫前的封存（owner_id，Story 3.16）",
+    "deleted_record": (
+        "移出文獻庫前的封存（owner_id，Story 3.16）、確認取代時被換掉的 pdf_file 的紀錄副本"
+        "（owner_id，Story 6.5b）"
+    ),
     "upload_batch": "成員上傳的批次（owner_id，Story 6.1）",
     "upload_item": "成員上傳的每一份 PDF 的紀錄（owner_id、原始檔名，Story 6.1）",
     "pdf_file": "成員保存的 PDF 的紀錄（owner_id，Story 6.1）",

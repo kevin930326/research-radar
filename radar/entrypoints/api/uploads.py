@@ -45,6 +45,18 @@
     `upload_file_gone`、狀態不改。
   - 非預期的例外換成只帶錯誤類別的 `UploadDecisionError`（在 `except` 之外丟、不串原例外）：資料庫
     例外的 DETAIL 可能帶手填的標題或 DOI，api 記失敗時會印出例外與它串著的原例外。
+- 換 PDF 與論文頁上傳（Story 6.5b）：
+  - `POST /api/v1/uploads` 的本文可以多帶 `target_paper_id`（論文頁「換成我自己下載的版本」）：只有
+    勾了聲明的批次能帶（沒勾 → 422 `request_invalid`）、只收一份（`file_count` 小於 1 照全站的
+    本文驗證回 422 `request_invalid`；大於 1、收第二份 → 422 `upload_too_many_files`）；那一篇
+    不存在、成員看不到、被排除 → 和不存在一樣的 404。
+  - `/upload-items/{item_id}/confirm-replace`（`confirm_upload_replace`）：確認取代；超過配額 → 409
+    `upload_quota_exceeded`（兩份都不動、狀態留著）；那一篇被排除了 → 409
+    `upload_paper_unavailable`。
+  - `/upload-items/{item_id}/place-on-paper`（`place_upload_on_paper`）：「放在這一篇」，論文取自
+    批次、本文不收論文 ID；那一篇被排除或看不到了 → 409 `upload_paper_unavailable`。
+  - 兩個決定的共同規則同上一段；帶目標建批次遇到非預期的例外也換成只帶錯誤類別的
+    `UploadDecisionError`（資料庫的 DETAIL 可能帶論文 ID）。
 - 上傳路由沒組（`openapi.json`、沒組上傳的測試，或 api 沒有物件儲存的設定）：全部端點照樣在，
   一律回 503 `upload_not_configured`（端點清單不因為有沒有物件儲存而不同）。
 - 這裡只做形狀轉換與錯誤代碼的對應，權限與檢查在 `services/uploads`。一定要在 `mount_web` 之前裝。
@@ -103,8 +115,11 @@ from radar.services.uploads import (
     UploadFileGoneError,
     UploadItemNotFoundError,
     UploadItemStatusChangedError,
+    UploadPaperUnavailableError,
+    UploadQuotaExceededError,
     UploadReceiveSetup,
     UploadRejectedError,
+    UploadTargetNotFoundError,
 )
 
 FILENAME_HEADER: Final = "X-Radar-Filename"
@@ -114,6 +129,8 @@ _MAX_LENGTH_DIGITS: Final = 20
 
 # 建一批：（成員, declared, share_out_of_scope, 份數）→ 這一批。
 type StartBatch = Callable[[MemberViewer, bool, bool, int], UploadBatch]
+# 建一批帶目標論文的（論文頁上傳，Story 6.5b）：（成員, declared, share_out_of_scope, 份數, 目標）。
+type StartTargetBatch = Callable[[MemberViewer, bool, bool, int, uuid.UUID], UploadBatch]
 # 收一份：（成員, 批次 ID, 檔名標頭, 宣告的大小, 讀下一塊）→ 收下的項目。
 type ReceiveItem = Callable[
     [MemberViewer, uuid.UUID, str, int | None, Callable[[], bytes]], UploadItem
@@ -148,6 +165,10 @@ class UploadRoutes:
     save_manual_entry: SaveManualEntry = field(default=lambda *_args: _never_called())
     decline: DeclineItems = field(default=lambda *_args: _never_called())
     retry: DecideItem = field(default=lambda *_args: _never_called())
+    # 換 PDF 與論文頁上傳（Story 6.5b）。
+    start_target_batch: StartTargetBatch = field(default=lambda *_args: _never_called())
+    confirm_replace: DecideItem = field(default=lambda *_args: _never_called())
+    place_on_paper: DecideItem = field(default=lambda *_args: _never_called())
     # 手填書目的年份上限用「今年」（測試換成固定的時鐘）。
     current_year: Callable[[], int] = field(default=lambda: _this_year())
 
@@ -250,6 +271,29 @@ def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) ->
     def retry(viewer: MemberViewer, item_id: uuid.UUID) -> UploadDecision:
         return upload_service.retry_upload_item(viewer, database, ready, item_id)
 
+    def start_target_batch(
+        viewer: MemberViewer,
+        declared: bool,
+        share_out_of_scope: bool,
+        file_count: int,
+        target_paper_id: uuid.UUID,
+    ) -> UploadBatch:
+        return upload_service.start_upload_batch(
+            viewer,
+            database,
+            ready.config,
+            declared=declared,
+            share_out_of_scope=share_out_of_scope,
+            file_count=file_count,
+            target_paper_id=target_paper_id,
+        )
+
+    def confirm_replace(viewer: MemberViewer, item_id: uuid.UUID) -> UploadDecision:
+        return upload_service.confirm_upload_replace(viewer, database, ready, item_id)
+
+    def place_on_paper(viewer: MemberViewer, item_id: uuid.UUID) -> UploadDecision:
+        return upload_service.place_upload_on_paper(viewer, database, ready, item_id)
+
     return UploadRoutes(
         unavailable=None,
         start_batch=start_batch,
@@ -263,6 +307,9 @@ def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) ->
         save_manual_entry=save_manual_entry,
         decline=decline,
         retry=retry,
+        start_target_batch=start_target_batch,
+        confirm_replace=confirm_replace,
+        place_on_paper=place_on_paper,
     )
 
 
@@ -275,6 +322,8 @@ class UploadBatchBody(BaseModel):
     share_out_of_scope: bool
     # 上限不寫在這裡：超過 `max_files_per_batch` 的由 services 回 `upload_too_many_files`。
     file_count: int = Field(ge=1)
+    # 論文頁上傳的目標論文（Story 6.5b）：只有勾了聲明、一份的批次能帶。
+    target_paper_id: uuid.UUID | None = None
 
 
 class UploadBatchResponse(BaseModel):
@@ -442,10 +491,34 @@ def _decide[T](call: Callable[[], T]) -> T:
         code = ErrorCode.UPLOAD_CANDIDATE_CHANGED
     except UploadFileGoneError:
         code = ErrorCode.UPLOAD_FILE_GONE
+    except UploadQuotaExceededError:
+        code = ErrorCode.UPLOAD_QUOTA_EXCEEDED
+    except UploadPaperUnavailableError:
+        code = ErrorCode.UPLOAD_PAPER_UNAVAILABLE
     except Exception as exc:
         error_type = type(exc).__name__
     if code is not None:
         raise _problem(code)
+    raise UploadDecisionError(error_type or "unknown")
+
+
+def _start_target_batch(call: Callable[[], UploadBatch]) -> UploadBatch:
+    """帶目標建批次：已知的例外換成固定代碼（目標不存在、看不到、被排除 → 和不存在一樣的 404）；其他
+    的換成 `UploadDecisionError`（在 `except` 之外丟：資料庫的 DETAIL 可能帶論文 ID）。"""
+    problem: ApiProblemError | None = None
+    error_type: str | None = None
+    try:
+        return call()
+    except InvalidUploadBatchError:
+        problem = _problem(ErrorCode.REQUEST_INVALID)
+    except UploadRejectedError as exc:
+        problem = _problem(exc.code)
+    except UploadTargetNotFoundError:
+        problem = _not_found()
+    except Exception as exc:
+        error_type = type(exc).__name__
+    if problem is not None:
+        raise problem
     raise UploadDecisionError(error_type or "unknown")
 
 
@@ -516,6 +589,7 @@ def _problem_response(description: str) -> dict[str, Any]:
 
 
 _BATCH_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
+    404: _problem_response("帶的目標論文不存在、看不到或被排除（`not_found`）"),
     422: _problem_response(
         "參數不合規則（`request_invalid`）或份數超過上限（`upload_too_many_files`）"
     ),
@@ -554,6 +628,20 @@ _RETRY_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
     **_DECISION_RESPONSES,
     409: _problem_response(
         "項目已經不是失敗（`upload_item_status_changed`）或 PDF 已經不在（`upload_file_gone`）"
+    ),
+}
+_REPLACE_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
+    **_DECISION_RESPONSES,
+    409: _problem_response(
+        "項目已經不在等確認取代（`upload_item_status_changed`）、超過配額"
+        "（`upload_quota_exceeded`，兩份都不動）或那一篇被排除了（`upload_paper_unavailable`）"
+    ),
+}
+_PLACE_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
+    **_DECISION_RESPONSES,
+    409: _problem_response(
+        "項目已經不在內容不符等確認（`upload_item_status_changed`）或那一篇被排除、看不到了"
+        "（`upload_paper_unavailable`）"
     ),
 }
 _DECLINE_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
@@ -609,17 +697,29 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         """建一批上傳（擁有者是登入的成員自己），回 201。勾了聲明又要分享、份數小於 1 →
         422 `request_invalid`；份數超過上限 → 422 `upload_too_many_files`；沒登入 401；`Origin`
         缺少或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409
-        `member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。"""
+        `member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。
+        帶 `target_paper_id`（論文頁上傳）：沒勾聲明 422 `request_invalid`；份數小於 1 一樣是 422
+        `request_invalid`，大於 1 422 `upload_too_many_files`；那一篇不存在、看不到、被排除 404
+        （三種一樣）。"""
         if routes.unavailable is not None:
             raise _problem(routes.unavailable)
-        try:
-            batch = routes.start_batch(
-                member.viewer, body.declared, body.share_out_of_scope, body.file_count
+        target = body.target_paper_id
+        viewer = member.viewer
+        if target is not None:
+            batch = _start_target_batch(
+                lambda: routes.start_target_batch(
+                    viewer, body.declared, body.share_out_of_scope, body.file_count, target
+                )
             )
-        except InvalidUploadBatchError:
-            raise _problem(ErrorCode.REQUEST_INVALID) from None
-        except UploadRejectedError as exc:
-            raise _problem(exc.code) from None
+        else:
+            try:
+                batch = routes.start_batch(
+                    viewer, body.declared, body.share_out_of_scope, body.file_count
+                )
+            except InvalidUploadBatchError:
+                raise _problem(ErrorCode.REQUEST_INVALID) from None
+            except UploadRejectedError as exc:
+                raise _problem(exc.code) from None
         response.headers.update(NO_STORE)
         return UploadBatchResponse(
             id=batch.id,
@@ -845,6 +945,43 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         _ready()
         item_uuid = _item_uuid(item_id)
         decision = _decide(lambda: routes.retry(member.viewer, item_uuid))
+        response.headers.update(NO_STORE)
+        return _decision_response(decision)
+
+    @router.post("/upload-items/{item_id}/confirm-replace", responses=_REPLACE_RESPONSES)
+    def confirm_upload_replace(
+        item_id: str,
+        member: Annotated[AuthenticatedMember, Depends(acting_member)],
+        response: Response,
+    ) -> UploadItemDecisionResponse:
+        """確認取代：等確認取代的項目換掉這一篇原本的 PDF（`matched`；原本那一份剛好也是同一份內容的
+        `duplicate`）。超過配額 409 `upload_quota_exceeded`（兩份都不動）；那一篇被排除了 409
+        `upload_paper_unavailable`。項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409
+        `upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403
+        `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
+        400 `expected_member_invalid`；api 沒有組上傳 503。"""
+        _ready()
+        item_uuid = _item_uuid(item_id)
+        decision = _decide(lambda: routes.confirm_replace(member.viewer, item_uuid))
+        response.headers.update(NO_STORE)
+        return _decision_response(decision)
+
+    @router.post("/upload-items/{item_id}/place-on-paper", responses=_PLACE_RESPONSES)
+    def place_upload_on_paper(
+        item_id: str,
+        member: Annotated[AuthenticatedMember, Depends(acting_member)],
+        response: Response,
+    ) -> UploadItemDecisionResponse:
+        """「放在這一篇」：論文頁上傳、讀出來像是另一篇的項目照樣放在當初那一篇（論文取自批次，本文不收
+        論文 ID）。回 200 與改成的狀態（`matched`；已經有內容不同的 PDF `replace_confirm`；同一份
+        `duplicate`）。那一篇被排除或看不到了 409 `upload_paper_unavailable`。項目不存在、是別人的、
+        ID 不是 UUID 都回同一個 404；狀態不對 409
+        `upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403
+        `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
+        400 `expected_member_invalid`；api 沒有組上傳 503。"""
+        _ready()
+        item_uuid = _item_uuid(item_id)
+        decision = _decide(lambda: routes.place_on_paper(member.viewer, item_uuid))
         response.headers.update(NO_STORE)
         return _decision_response(decision)
 

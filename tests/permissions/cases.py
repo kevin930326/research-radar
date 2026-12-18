@@ -42,8 +42,10 @@ from radar.repo.judgments import create_judgment_event
 from radar.repo.library import create_library_item
 from radar.repo.qa_history import create_qa_log, upsert_qa_usage
 from radar.repo.uploads import (
+    create_pdf_file,
     create_upload_batch,
     create_upload_item,
+    update_upload_item_outcome,
     update_upload_item_reading,
     update_upload_item_stored,
 )
@@ -388,9 +390,27 @@ def _paper_similar(ctx: PermissionContext) -> EndpointRequest:
     return EndpointRequest(query={"similar_to": str(anchor), "scope": "lab"})
 
 
+def _upload_batch_on_a_paper(ctx: PermissionContext) -> EndpointRequest:
+    # 論文頁上傳（Story 6.5b）：同一個建批次的端點帶目標論文＝A 的私人論文。B 帶它要得到和不存在
+    # 一樣的 404、什麼都不寫；A 自己帶建得起來（201）。
+    paper_id = _private_paper_in_owner_library(ctx)
+    return EndpointRequest(
+        body={
+            "declared": True,
+            "share_out_of_scope": False,
+            "file_count": 1,
+            "target_paper_id": str(paper_id),
+        },
+        owner_status=201,
+    )
+
+
 PARAMETER_CASES: Final[Mapping[str, EndpointCase]] = {
     "GET /api/v1/papers?q": EndpointCase(_PAPERS, _paper_search),
     "GET /api/v1/papers?similar_to": EndpointCase(_PAPERS, _paper_similar),
+    "POST /api/v1/uploads?target_paper_id": EndpointCase(
+        Endpoint("POST", "/api/v1/uploads"), _upload_batch_on_a_paper
+    ),
 }
 
 
@@ -649,3 +669,88 @@ def _retry_upload_item(ctx: PermissionContext) -> EndpointRequest:
     # 勾了聲明、保存好了的失敗項目（重試前看「保存好了」，不看物件儲存）。
     item = _owner_upload_item(ctx, (UploadStatus.IDENTIFYING, UploadStatus.FAILED), declared=True)
     return EndpointRequest(path_params={"item_id": str(item)})
+
+
+# --- 確認取代、放在這一篇（Story 6.5b）--------------------------------------------------------
+
+
+def _owner_replace_confirm_item(ctx: PermissionContext) -> uuid.UUID:
+    """A 勾了聲明的一批裡兩份（檔名有金絲雀）：第一份已經是 A 看得到的那一篇的 PDF（`matched`、
+    `pdf_file` 還在），第二份內容不同、等確認取代（`replace_confirm`）。回第二份。物件不在假的物件
+    儲存裡也沒關係：確認取代在交易完成之後才碰物件。"""
+    database = ctx.extras["database"]
+    owner = uuid.UUID(ctx.owner.member_id)
+    paper = create_paper(
+        database, doi="10.1/perm-replace", openalex_id="W6502", title=DECISION_TITLE
+    )
+    first, second = uuid.uuid7(), uuid.uuid7()
+    with database.transaction() as connection:
+        made = create_upload_batch(
+            connection, owner_id=owner, declared=True, share_out_of_scope=False
+        )
+        items = [
+            create_upload_item(
+                connection,
+                item_id=item_id,
+                batch_id=made.id,
+                owner_id=owner,
+                sha256=sha,
+                size_bytes=1000,
+                original_filename=f"{CANARY}.pdf",
+            )
+            for item_id, sha in ((first, "d" * 64), (second, "e" * 64))
+        ]
+        for item_id in (first, second):
+            assert update_upload_item_stored(connection, item_id)
+    for item_id in (first, second):
+        assert (
+            change_upload_item_status(SystemViewer(), database, item_id, UploadStatus.IDENTIFYING)
+            is not None
+        )
+    with database.transaction() as connection:
+        for item_id in (first, second):
+            assert update_upload_item_outcome(
+                connection, item_id, paper_id=paper, manual_reason=None
+            )
+        create_pdf_file(connection, items[0], paper_id=paper, declared_at=made.created_at)
+    for item_id, target in ((first, UploadStatus.MATCHED), (second, UploadStatus.REPLACE_CONFIRM)):
+        assert change_upload_item_status(SystemViewer(), database, item_id, target) is not None
+    return second
+
+
+@REGISTRY.case("POST", "/api/v1/upload-items/{item_id}/confirm-replace")
+def _confirm_upload_replace(ctx: PermissionContext) -> EndpointRequest:
+    # 不豁免：B 送 A 等確認取代的項目要得到和不存在一樣的 404、什麼都不改；A 自己送換得掉（200）。
+    return EndpointRequest(path_params={"item_id": str(_owner_replace_confirm_item(ctx))})
+
+
+@REGISTRY.case("POST", "/api/v1/upload-items/{item_id}/place-on-paper")
+def _place_upload_on_paper(ctx: PermissionContext) -> EndpointRequest:
+    # 不豁免：A 從論文頁上傳（批次的目標是 A 看得到的那一篇）、讀出來像是另一篇
+    # （`mismatch_confirm`）；B 送同一份請求要得到和不存在一樣的 404、什麼都不改；A 自己送放得
+    # 上去（200）。請求沒有本文：目標只取自批次。
+    database = ctx.extras["database"]
+    owner = uuid.UUID(ctx.owner.member_id)
+    paper = create_paper(database, doi="10.1/perm-place", openalex_id="W6503", title=DECISION_TITLE)
+    item_id = uuid.uuid7()
+    with database.transaction() as connection:
+        made = create_upload_batch(
+            connection,
+            owner_id=owner,
+            declared=True,
+            share_out_of_scope=False,
+            target_paper_id=paper,
+        )
+        create_upload_item(
+            connection,
+            item_id=item_id,
+            batch_id=made.id,
+            owner_id=owner,
+            sha256="f" * 64,
+            size_bytes=1000,
+            original_filename=f"{CANARY}.pdf",
+        )
+        assert update_upload_item_stored(connection, item_id)
+    for target in (UploadStatus.IDENTIFYING, UploadStatus.MISMATCH_CONFIRM):
+        assert change_upload_item_status(SystemViewer(), database, item_id, target) is not None
+    return EndpointRequest(path_params={"item_id": str(item_id)})
