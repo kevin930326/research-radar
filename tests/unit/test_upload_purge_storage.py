@@ -21,7 +21,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    NoCredentialsError,
+    ParamValidationError,
+    SSLError,
+)
 
 from radar.adapters.fake import FakeObjectStore
 from radar.adapters.object_store import ObjectStoreUnavailableError, S3ObjectStore
@@ -462,12 +468,51 @@ def test_s3_pending_uploads_that_say_truncated_without_a_marker_fail(
         (ValueError("只能刪暫存區的物件"), False),
         (RuntimeError("程式錯誤"), False),
         (TimeoutError("不是 botocore 的"), False),
+        (ParamValidationError(report="測試：參數不合規"), False),
+        (ObjectStoreUnavailableError("ParamValidationError", retried=False, access=False), False),
     ],
-    ids=["client-error", "botocore-error", "unavailable", "value-error", "runtime", "os-error"],
+    ids=[
+        "client-error",
+        "botocore-error",
+        "unavailable",
+        "value-error",
+        "runtime",
+        "os-error",
+        "param-validation",
+        "unavailable-not-access",
+    ],
 )
 def test_s3_store_errors_are_only_its_own_access_errors(error: Exception, expected: bool) -> None:
     # 第二輪修正（Codex R4）：清理只把這些當成「物件儲存暫時出錯、記一筆接著做」，其他整輪停下。
+    # 第三輪（Codex R2）：送出前就發現的參數錯誤是程式錯誤，不算。
     assert S3ObjectStore.is_store_error(error) is expected
+
+
+@pytest.mark.parametrize(
+    ("error", "counted"),
+    [
+        (ParamValidationError(report="測試：參數不合規"), False),
+        (NoCredentialsError(), False),
+        (SSLError(endpoint_url="test-endpoint", error="測試"), True),
+        (EndpointConnectionError(endpoint_url="test-endpoint"), True),
+        (ClientError({"Error": {"Code": "AccessDenied"}}, "DeleteObject"), True),
+    ],
+    ids=["param-validation", "no-credentials", "ssl", "endpoint-connection", "access-denied"],
+)
+def test_s3_errors_from_a_real_call_count_only_when_they_are_access_errors(
+    s3_store: S3ObjectStore, error: Exception, counted: bool
+) -> None:
+    # 第三輪修正（Codex R2）：經過重試那一層換過之後再分類。參數不合規、沒有金鑰是程式或設定的錯
+    # （清理整輪停下）；連線、SSL、錯誤回應才是物件儲存的存取錯誤（記一筆接著做）。
+    def failing(**_kwargs: Any) -> Any:
+        raise error
+
+    s3_store._client.delete_object = failing
+
+    with pytest.raises((ObjectStoreUnavailableError, ClientError)) as raised:
+        s3_store.discard_tmp_leftover("tmp/odd.pdf")
+
+    assert S3ObjectStore.is_store_error(raised.value) is counted
 
 
 @pytest.mark.parametrize(

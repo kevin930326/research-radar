@@ -1725,6 +1725,8 @@ def test_an_item_whose_status_cannot_change_is_skipped_and_the_rest_go_on(
     if name == "mark_upload_tmp_for_purge":
         assert [key for key in store.objects if "/tmp/" in key] == []
         assert result.tmp_deleted == 3
+        # 第三輪（Codex R3）：日誌記的是刪除的結果。
+        assert [log.get("tmp_discarded") for log in warnings] == [True]
         assert app_sql(db, "SELECT tmp_deleted_at FROM upload_item WHERE id = %s", bad) == [(None,)]
 
 
@@ -1743,13 +1745,49 @@ def test_a_declared_item_whose_status_cannot_change_keeps_its_tmp(
     monkeypatch.setattr(upload_purge, "mark_upload_tmp_for_purge", flaky)
     heartbeats = Heartbeats()
 
-    result = _purge(database, store, heartbeats=heartbeats)
+    with capture_logs() as logs:
+        result = _purge(database, store, heartbeats=heartbeats)
 
     assert (result.errors, result.tmp_deleted) == (1, 0)
     assert heartbeats.sent == []
     assert tmp in store.objects
     assert store.discards == []
     assert _status(db, item) == ("received", None, False)
+    assert [log.get("tmp_discarded") for log in logs if log.get("upload_item_id") == str(item)] == [
+        False
+    ]
+
+
+def test_an_item_whose_status_cannot_change_and_whose_tmp_cannot_be_deleted_logs_it_as_kept(
+    db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 第三輪（Codex R3）：沒勾聲明、狀態改不了、暫存檔又刪不掉：兩個錯誤、不送心跳，警告記的是
+    # 「沒刪掉」（拿到刪除結果才記，不是刪之前就記成刪了）。
+    class FlakyStore(FakeObjectStore):
+        def discard_tmp(self, key: str) -> None:
+            raise TimeoutError("暫時連不上")
+
+    store = FlakyStore()
+    item = _raw_item(database, alice, declared=False)
+    tmp = _put_tmp(store, item, minutes=61)
+
+    def flaky(*_args: Any, **_kwargs: Any) -> Any:
+        raise UploadItemChangedError
+
+    monkeypatch.setattr(upload_purge, "mark_upload_tmp_for_purge", flaky)
+    heartbeats = Heartbeats()
+
+    with capture_logs() as logs:
+        result = _purge(database, store, heartbeats=heartbeats)
+
+    assert (result.errors, result.tmp_deleted) == (2, 0)
+    assert heartbeats.sent == []
+    assert tmp in store.objects
+    assert _status(db, item) == ("received", None, False)
+    skipped = [log for log in logs if "tmp_discarded" in log]
+    assert [(log.get("upload_item_id"), log.get("tmp_discarded")) for log in skipped] == [
+        (str(item), False)
+    ]
 
 
 # --- 審查後：剛標成 expired 就當掉（P3） -------------------------------------------------------

@@ -253,18 +253,17 @@ def _purge_tmp_item(
         tally.errors += 1
         with database.transaction() as connection:
             state = find_upload_item_state(actor, connection, item_id, lock=False)
-        undeclared = state is None or not state.declared
+        discarded = False
+        if state is None or not state.declared:
+            discarded = discard_upload_tmp(setup.object_store, prefix=setup.prefix, item_id=item_id)
+            _count_discard(tally, discarded)
+        # 拿到刪除的結果才記：`tmp_discarded` 是這一輪真的刪掉了（勾了聲明的、刪不掉的都是 False）。
         log.warning(
             "purge-tmp：這一項的狀態改不了，這一輪不改它（沒勾聲明的暫存檔照刪）",
             upload_item_id=str(item_id),
             error_type=error_type,
-            tmp_discarded=undeclared,
+            tmp_discarded=discarded,
         )
-        if undeclared:
-            _count_discard(
-                tally,
-                discard_upload_tmp(setup.object_store, prefix=setup.prefix, item_id=item_id),
-            )
         return
     if mark.expired:
         tally.expired_unstored += 1

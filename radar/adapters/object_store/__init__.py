@@ -26,7 +26,9 @@
   `list_pending_uploads` 列暫存區沒完成的分段上傳（`ListMultipartUploads`）；`abort_pending_upload`
   中止一個、`discard_tmp_leftover` 刪暫存區底下檔名不合格式的物件（兩個都只收暫存區底下的鍵；
   已經不在不算錯）。每一頁、每一次中止與刪除各照 `_with_retry` 重試；說沒列完卻沒給記號時丟錯。
-  `is_store_error` 告訴清理哪些例外是這裡的存取錯誤（其他的整輪停下）。
+  `is_store_error` 告訴清理哪些例外是這裡的存取錯誤：錯誤回應、連線與逾時類（其他的整輪停下）。
+  送出前就發現的錯誤（例如 `ParamValidationError`：呼叫參數不合規，屬程式錯誤）照舊換成不含網址
+  的 `ObjectStoreUnavailableError`，但 `access` 是 False，`is_store_error` 不認。
 """
 
 from collections.abc import Callable
@@ -44,10 +46,12 @@ from botocore.exceptions import (
     ConnectionClosedError,
     ConnectTimeoutError,
     EndpointConnectionError,
+    HTTPClientError,
     IncompleteReadError,
     ReadTimeoutError,
     ResponseStreamingError,
 )
+from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from radar.adapters.heartbeat import parse_retry_after
 from radar.domain.storage_keys import (
@@ -95,14 +99,22 @@ _TRANSIENT_ERRORS = (
     ReadTimeoutError,
     ResponseStreamingError,
 )
+# 定時清理當成「物件儲存暫時出錯、記一筆接著做」的 botocore 錯誤：連線類（連不上、連線逾時、
+# SSL、代理）、HTTP 層（讀取逾時、連線被關、讀到一半斷掉）。其他 botocore 錯誤（例如
+# `ParamValidationError`、`NoCredentialsError`）是程式或設定的錯，清理整輪停下。
+_ACCESS_ERRORS = (BotoConnectionError, HTTPClientError, IncompleteReadError)
 
 
 class ObjectStoreUnavailableError(Exception):
     """連線類的錯誤（連不上、逾時、讀到一半斷掉）重試用完，或其他不重試的 botocore 錯誤
     （例如 `SSLError`）。訊息只有原本的錯誤類別，不含網址。
+
+    `access`：是不是存取錯誤（連線、逾時、物件儲存的回應不對）。`_with_retry` 遇到送出前就發現的
+    botocore 錯誤（例如 `ParamValidationError`）時是 False，`is_store_error` 不認（Story 6.6
+    第三輪修正）。
     """
 
-    def __init__(self, error_type: str, *, retried: bool = True) -> None:
+    def __init__(self, error_type: str, *, retried: bool = True, access: bool = True) -> None:
         message = (
             f"物件儲存連線失敗（{error_type}），重試用完"
             if retried
@@ -110,6 +122,7 @@ class ObjectStoreUnavailableError(Exception):
         )
         super().__init__(message)
         self.error_type = error_type
+        self.access = access
 
 
 class _RetryableStoreError(Exception):
@@ -468,9 +481,13 @@ class S3ObjectStore:
 
     @staticmethod
     def is_store_error(error: BaseException) -> bool:
-        """`error` 是不是這裡丟得出來的存取錯誤：`ClientError`（錯誤回應）、`BotoCoreError`、
-        `ObjectStoreUnavailableError`（連線類重試用完）。`ValueError`（鍵不合規）與其他例外都不是。"""
-        return isinstance(error, (ClientError, BotoCoreError, ObjectStoreUnavailableError))
+        """`error` 是不是這裡丟得出來的存取錯誤：`ClientError`（錯誤回應）、連線與逾時類的
+        botocore 錯誤、`access` 為真的 `ObjectStoreUnavailableError`。`ParamValidationError` 這類
+        送出前就發現的錯誤（換成 `access` 為假的 `ObjectStoreUnavailableError`）、`ValueError`
+        （鍵不合規）與其他例外都不是。"""
+        if isinstance(error, ObjectStoreUnavailableError):
+            return error.access
+        return isinstance(error, (ClientError, *_ACCESS_ERRORS))
 
     def _backoff(self, error: Exception) -> bool | float:
         """stamina 的退避判斷：不重試回 False；照一般退避回 True；照 `Retry-After` 回秒數。
@@ -510,7 +527,11 @@ class S3ObjectStore:
                 if is_retryable(exc):
                     error = _RetryableStoreError(exc)
                 elif isinstance(exc, BotoCoreError):
-                    error = ObjectStoreUnavailableError(type(exc).__name__, retried=False)
+                    error = ObjectStoreUnavailableError(
+                        type(exc).__name__,
+                        retried=False,
+                        access=isinstance(exc, _ACCESS_ERRORS),
+                    )
                 else:
                     raise
             raise error from None
