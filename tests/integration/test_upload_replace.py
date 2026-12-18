@@ -273,6 +273,29 @@ def test_a_paper_not_in_the_library_any_more_is_added_back(
     assert _library(db, alice) == [(paper, "upload", new)]
 
 
+def test_a_new_pdf_that_fails_or_is_another_paper_leaves_the_old_one(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # ADR-0013 第 8 點的前兩個情境：新的讀檔失敗 → 舊的還開得到；新的認出是別篇 → 舊的還在。取代只
+    # 發生在確認取代那一個交易裡。
+    paper = _tracked(database, DOI)
+    other = _tracked(database, "10.1/another", title="Another Paper About Something Else Entirely")
+    store = FakeObjectStore()
+    old = _item(database, store, alice, declared=True, doi=DOI)
+    assert _match(database, _setup(store, FakeLookup()), old) is MatchOutcome.MATCHED
+    failed = _item(database, store, alice, declared=True, doi=None, sha="b" * 64, read=False)
+    assert change_upload_item_status(SystemViewer(), database, failed, UploadStatus.FAILED)
+    elsewhere = _item(database, store, alice, declared=True, doi="10.1/another", sha="c" * 64)
+
+    assert _match(database, _setup(store, FakeLookup()), elsewhere) is MatchOutcome.MATCHED
+
+    assert _opens(db, store, alice, old)
+    assert sorted(_pdf_files(db, alice)) == sorted([(paper, old), (other, elsewhere)])
+    with pytest.raises(UploadItemStatusChangedError):
+        _replace(alice, database, store, failed)
+    assert _opens(db, store, alice, old)
+
+
 # --- 先算配額 -----------------------------------------------------------------------------------
 
 
