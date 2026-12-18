@@ -20,6 +20,7 @@ import uuid
 from dataclasses import replace
 from typing import Any
 
+import psycopg
 import pytest
 from structlog.testing import capture_logs
 
@@ -27,8 +28,14 @@ from radar.adapters.fake import FakeObjectStore
 from radar.domain.uploads import MIB, QuotaUsage, UploadStatus
 from radar.domain.viewer import MemberViewer, SystemViewer
 from radar.repo.db import Database
+from radar.repo.papers import find_upload_target
 from radar.repo.uploads import count_upload_quota, update_upload_item_reading
 from radar.services import uploads as upload_service
+from radar.services.library import (
+    add_library_item,
+    remove_library_item,
+    restore_library_item,
+)
 from radar.services.uploads import (
     MatchOutcome,
     UploadDecision,
@@ -61,13 +68,16 @@ from tests.integration.test_upload_decide import (
 from tests.integration.test_upload_match import (
     TITLE,
     FakeLookup,
+    _found,
     _item,
     _library,
     _match,
+    _parsed,
     _pdf_files,
     _row,
     _setup,
     _tracked,
+    _while_matching_holds_the_paper,
 )
 from tests.integration.test_upload_target import mismatched
 from tests.integration.upload_support import (
@@ -83,6 +93,7 @@ from tests.integration.upload_support import (
 )
 
 DOI = "10.1/replace-canary"
+PRIVATE_DOI = "10.1/private-import"
 
 
 @pytest.fixture
@@ -271,6 +282,34 @@ def test_a_paper_not_in_the_library_any_more_is_added_back(
     assert _replace(alice, database, store, new).status is UploadStatus.MATCHED
 
     assert _library(db, alice) == [(paper, "upload", new)]
+
+
+def test_a_private_paper_moved_out_of_the_library_is_still_replaced_and_added_back(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 審查 Q2 查過不改的理由：甲私下匯入的那一篇（外部查到、不在追蹤範圍、全實驗室看不到）已經有
+    # 甲的 PDF，第二份等確認取代的期間甲把它移出文獻庫——甲現在看不到它。這是正常的情況（TASK PR 4
+    # 第 1 點：確認時論文不在文獻庫的照 `matched` 一樣加入），確認取代照樣換掉、加回來。確認取代要是
+    # 加上「用上傳者身分再看一次」，這一條就會被擋成 `upload_paper_unavailable`。
+    store = FakeObjectStore()
+    lookup = FakeLookup({PRIVATE_DOI: _found(_parsed(PRIVATE_DOI))})
+    old = _item(database, store, alice, declared=True, doi=PRIVATE_DOI)
+    assert _match(database, _setup(store, lookup), old) is MatchOutcome.MATCHED
+    new = _item(database, store, alice, declared=True, doi=PRIVATE_DOI, sha="b" * 64, content=b"b")
+    assert _match(database, _setup(store, lookup), new) is MatchOutcome.REPLACE_CONFIRM
+    paper = _row(db, new)["paper"]
+    assert app_sql(db, "SELECT origin, lab_visible FROM paper WHERE id = %s", paper) == [
+        ("import", False)
+    ]
+    assert remove_library_item(alice, database, paper) is not None
+    with database.transaction() as connection:
+        assert find_upload_target(alice, connection, paper) is None
+
+    assert _replace(alice, database, store, new).status is UploadStatus.MATCHED
+
+    assert _pdf_files(db, alice) == [(paper, new)]
+    assert _library(db, alice) == [(paper, "upload", new)]
+    assert stored_key(alice, old) not in store.objects
 
 
 def test_a_new_pdf_that_fails_or_is_another_paper_leaves_the_old_one(
@@ -596,6 +635,7 @@ def test_through_the_api_the_answers_carry_only_fixed_codes(
         ("update_pdf_file_deleted", 1),
         ("create_audit_event", 1),
         ("create_pdf_file", 1),
+        ("update_upload_item_outcome", 1),
         ("update_upload_item_status", 1),
         ("create_audit_event", 2),
     ],
@@ -624,6 +664,36 @@ def test_a_crash_after_any_replace_write_rolls_back_and_a_rerun_replaces_once(
     assert app_sql(db, "SELECT count(*) FROM deleted_record") == [(1,)]
     assert [row[0] for row in _audit(db)] == ["replace_pdf_file", "confirm_upload_replace"]
     assert stored_key(alice, old) not in store.objects
+
+
+def test_a_crash_after_adding_the_paper_back_rolls_back_and_a_rerun_adds_it_once(
+    db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 審查 Q11：論文已經不在文獻庫、確認取代要把它加回來的那一步寫完就當掉：整個交易退回（舊的照樣
+    # 開得到、文獻庫還是沒有這一篇），重做只換一次、只加一筆。
+    store = FakeObjectStore()
+    paper, old, new = _old_and_new(database, store, alice)
+    assert remove_library_item(alice, database, paper) is not None
+    before = _snapshot(db)
+    with monkeypatch.context() as patched:
+        _crash_after(patched, "create_upload_library_item")
+        with pytest.raises(RuntimeError, match="當掉"):
+            _replace(alice, database, store, new)
+    assert _snapshot(db) == before
+    assert _library(db, alice) == []
+    assert _opens(db, store, alice, old)
+    assert store.deletes == []
+    events = [row[0] for row in _audit(db)]
+
+    assert _replace(alice, database, store, new).status is UploadStatus.MATCHED
+
+    assert _library(db, alice) == [(paper, "upload", new)]
+    assert _pdf_files(db, alice) == [(paper, new)]
+    assert [row[0] for row in _audit(db)] == [
+        *events,
+        "replace_pdf_file",
+        "confirm_upload_replace",
+    ]
 
 
 def test_a_release_that_failed_after_replacing_is_redone_by_the_next_click(
@@ -777,7 +847,16 @@ def test_replacing_logs_and_audits_nothing_identifying(
     paper, old, new = _old_and_new(database, store, alice, old_size=25 * MIB, new_size=50 * MIB)
     filler = counted_item(database, alice, mib=1455)
     names = app_sql(db, "SELECT original_filename FROM upload_item WHERE id IN (%s, %s)", old, new)
+    assert len(names) == 2
     assert all(FILENAME_CANARY in name for (name,) in names)
+    # 標題與 DOI 也真的在資料裡（審查 Q6：先證明金絲雀在，下面的「不在」才有意義）。
+    assert app_sql(db, "SELECT title FROM paper WHERE id = %s", paper) == [(TITLE,)]
+    assert app_sql(
+        db, "SELECT value_norm FROM external_id WHERE paper_id = %s AND scheme = 'doi'", paper
+    ) == [(DOI,)]
+    assert app_sql(db, "SELECT DISTINCT doi FROM upload_item WHERE id IN (%s, %s)", old, new) == [
+        (DOI,)
+    ]
 
     with capture_logs() as logs:
         with pytest.raises(UploadQuotaExceededError):
@@ -794,10 +873,12 @@ def test_replacing_logs_and_audits_nothing_identifying(
     events = [log["event"] for log in logs]
     assert "確認取代" in events
     assert events.count("確認取代：不換") == 2
-    text = str(logs) + str(app_sql(db, "SELECT detail FROM audit_event"))
-    for secret in (TITLE, DOI, FILENAME_CANARY):
-        assert secret not in text, secret
-    assert str(paper) not in str(logs)
+    # 稽核事件整列（含 `target_id`、`detail`）都看：論文 ID 也不在（審查 Q6）。
+    audit = str(app_sql(db, "SELECT * FROM audit_event"))
+    assert "replace_pdf_file" in audit
+    for secret in (TITLE, DOI, FILENAME_CANARY, str(paper)):
+        assert secret not in str(logs), secret
+        assert secret not in audit, secret
 
 
 # --- 配額的通用檢查（加上這一輪的決定）--------------------------------------------------------
@@ -815,13 +896,25 @@ def test_quota_invariant_holds_through_replace_place_and_manual_decisions(
     samples: list[QuotaUsage] = []
     stop = threading.Event()
     sampler_errors: list[BaseException] = []
+    progressed = threading.Condition()
 
     def sample() -> None:
         try:
             while not stop.is_set():
-                samples.append(_usage(database, alice))
+                usage = _usage(database, alice)
+                with progressed:
+                    samples.append(usage)
+                    progressed.notify_all()
         except BaseException as exc:
             sampler_errors.append(exc)
+
+    def sampled_again() -> None:
+        # 審查 Q21：每一步做完之後，背景至少又取樣一次才往下（等計數變大、有上限，不猜時間），
+        # 所以每一步留下的狀態都被取樣到，取樣真的和這一串操作交錯。
+        with progressed:
+            seen = len(samples)
+            assert progressed.wait_for(lambda: len(samples) > seen or bool(sampler_errors), 30)
+        assert sampler_errors == []
 
     _paper, _old, new = _old_and_new(database, store, alice, old_size=25 * MIB, new_size=50 * MIB)
     filler = counted_item(database, alice, mib=1440)
@@ -842,34 +935,42 @@ def test_quota_invariant_holds_through_replace_place_and_manual_decisions(
     worker.start()
     try:
         assert _counted(database, alice) == expected
+        sampled_again()
         # 確認取代：1,480 − 25 ＋ 50 ＝ 1,505 ＞ 1,500 → 拒絕、不變。
         with pytest.raises(UploadQuotaExceededError):
             confirm_upload_replace(alice, database, setup, new)
         assert _counted(database, alice) == expected
+        sampled_again()
         # 放在這一篇：交接，不加。
         placed = place_upload_on_paper(alice, database, setup, placing)
         assert placed.status is UploadStatus.MATCHED
         assert _counted(database, alice) == expected
+        sampled_again()
         # 存手填書目：交接，不加。
         save_upload_manual_entry(alice, database, setup, manual, MANUAL)
         assert _counted(database, alice) == expected
+        sampled_again()
         # 是這一篇：1,480 ＋ 5 ＝ 1,485，放得下 → 加 5。
         confirmed = confirm_upload_candidate(alice, database, setup, confirming, paper_id=candidate)
         assert confirmed.status is UploadStatus.MATCHED
         expected += 5 * MIB
         assert _counted(database, alice) == expected
+        sampled_again()
         # 不是：1,485 ＋ 6 ＝ 1,491，放得下 → 手動處理、加 6。
         rejected = reject_upload_candidate(alice, database, setup, rejecting)
         assert rejected.status is UploadStatus.NEEDS_MANUAL
         expected += 6 * MIB
         assert _counted(database, alice) == expected
+        sampled_again()
         # 不加入手動處理的那一份（還回 6）：1,485 − 25 ＋ 50 ＝ 1,510 還是超過 → 拒絕、不變。
         decline_upload_items(alice, database, setup, [rejecting])
         expected -= 6 * MIB
         assert _counted(database, alice) == expected
+        sampled_again()
         with pytest.raises(UploadQuotaExceededError):
             confirm_upload_replace(alice, database, setup, new)
         assert _counted(database, alice) == expected
+        sampled_again()
         # 還回 1,440 之後 45 − 25 ＋ 50 ＝ 70：換掉，已用＝原本 − 舊的 ＋ 新的。
         decline_upload_items(alice, database, setup, [filler])
         expected -= 1440 * MIB
@@ -877,13 +978,400 @@ def test_quota_invariant_holds_through_replace_place_and_manual_decisions(
         assert replaced.status is UploadStatus.MATCHED
         expected += (50 - 25) * MIB
         assert _counted(database, alice) == expected
+        sampled_again()
     finally:
         stop.set()
         worker.join(timeout=60)
 
     assert not worker.is_alive()
     assert sampler_errors == []
-    assert len(samples) > 1
+    assert len(samples) > 9
     for usage in samples:
         assert usage.counted <= quota
         assert usage.counted + usage.pending <= quota + grace
+
+
+# --- 審查後補的（PR 4 審查 Q3、Q5、Q10、Q13、Q17～Q19、Q22）--------------------------------------
+
+
+def test_an_undeclared_item_waiting_to_replace_is_refused_and_changes_nothing(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 審查 Q5：資料庫不擋「沒勾聲明的批次的項目停在 `replace_confirm`」（沒有 CHECK；程式不會做出
+    # 這種項目：沒勾聲明的對到已有 PDF 的論文是 `matched`）。直接用 SQL 做出來，狀態對、只有聲明
+    # 不對：確認取代照樣拒絕，甲原本的 PDF 不動、什麼都沒寫。
+    store = FakeObjectStore()
+    paper, old, _new = _old_and_new(database, store, alice)
+    undeclared = _item(database, store, alice, declared=False, doi=DOI, sha="c" * 64)
+    app_sql(
+        db,
+        "UPDATE upload_item SET status = 'replace_confirm', prior_status = 'identifying',"
+        " paper_id = %s, retention_started_at = now() WHERE id = %s",
+        paper,
+        undeclared,
+    )
+    assert _row(db, undeclared)["status"] == "replace_confirm"
+    assert app_sql(
+        db,
+        "SELECT batch.declared FROM upload_item JOIN upload_batch AS batch"
+        " ON batch.id = upload_item.batch_id WHERE upload_item.id = %s",
+        undeclared,
+    ) == [(False,)]
+    before = _snapshot(db)
+
+    with pytest.raises(UploadItemStatusChangedError):
+        _replace(alice, database, store, undeclared)
+
+    assert _snapshot(db) == before
+    assert _opens(db, store, alice, old)
+    assert store.deletes == []
+
+
+def test_the_database_never_lets_a_waiting_item_be_released(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 審查 Q5：「還停在 `replace_confirm`、新的那一份卻已經放掉」資料庫不允許（0028 的 CHECK
+    # `released_iff_terminal`：只有終點狀態有 `released_at`），所以確認取代不另外判斷這一種；放掉的
+    # 只會是已經變成終點的（`test_a_waiting_item_whose_pdf_was_released_is_refused`）。
+    store = FakeObjectStore()
+    _paper, _old, new = _old_and_new(database, store, alice)
+
+    with pytest.raises(psycopg.errors.CheckViolation) as refused:
+        app_sql(db, "UPDATE upload_item SET released_at = now() WHERE id = %s", new)
+
+    assert (
+        refused.value.diag.constraint_name == "ck_upload_item_ck_upload_item_released_iff_terminal"
+    )
+    assert (_row(db, new)["status"], _row(db, new)["released"]) == ("replace_confirm", None)
+
+
+def test_the_database_keeps_a_replaced_object_unwanted(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 審查 Q3 的前提：換掉之後，資料庫不讓舊的物件再被指著——另一筆 `pdf_file` 指不到它（交接只收
+    # 還沒放掉的項目、物件編號唯一）、標成已刪除的不能還原、舊的項目的 `released_at` 不能清掉。所以
+    # 換 PDF 的放掉流程裡，「舊的物件還有人要」這兩種只能用下一條的轉向做出來。
+    store = FakeObjectStore()
+    paper, old, new = _old_and_new(database, store, alice)
+    _replace(alice, database, store, new)
+
+    with pytest.raises(psycopg.errors.IntegrityError):
+        app_sql(
+            db,
+            "INSERT INTO pdf_file (owner_id, object_id, paper_id, sha256, size_bytes,"
+            " original_filename, uploaded_at, declared_at)"
+            " SELECT owner_id, object_id, paper_id, sha256, size_bytes, original_filename,"
+            " uploaded_at, declared_at FROM pdf_file WHERE object_id = %s",
+            old,
+        )
+    with pytest.raises(psycopg.errors.CheckViolation):
+        app_sql(db, "UPDATE pdf_file SET deleted_at = NULL WHERE object_id = %s", old)
+    with pytest.raises(psycopg.errors.CheckViolation):
+        app_sql(db, "UPDATE upload_item SET released_at = NULL WHERE id = %s", old)
+    assert _pdf_files(db, alice) == [(paper, new)]
+
+
+@pytest.mark.parametrize("held_by", ["pdf_file", "upload_item"])
+def test_releasing_after_replacing_never_deletes_an_object_still_wanted(
+    db: TestDatabase,
+    database: Database,
+    alice: MemberViewer,
+    monkeypatch: pytest.MonkeyPatch,
+    held_by: str,
+) -> None:
+    # 審查 Q3（PR 3 教訓 6）：換 PDF 交易後的放掉那一步，兩道保護各自守住。資料庫不讓舊的物件再被
+    # 指著（上一條），所以把那一次放掉轉向同一個流程裡真的還有人要的物件：
+    # - `pdf_file`：剛換上去的那一份（還沒刪的 `pdf_file` 指著它；它的項目已經是 `matched`、
+    #   放掉了）。
+    # - `upload_item`：同一篇另一個還在等確認取代的（項目還沒放掉；沒有 `pdf_file`）。
+    # 兩種都不能刪；只拿掉其中一道（故意改壞表 M29、M30）這一條就紅。
+    store = FakeObjectStore()
+    _paper, old, new = _old_and_new(database, store, alice)
+    waiting = _another(database, store, alice, sha="c" * 64)
+    still = new if held_by == "pdf_file" else waiting
+    real = vars(upload_service)["release_stored_pdf"]
+    asked: list[uuid.UUID] = []
+
+    def redirected(*args: Any, object_id: uuid.UUID, **kwargs: Any) -> Any:
+        asked.append(object_id)
+        return real(*args, object_id=still, **kwargs)
+
+    monkeypatch.setattr(upload_service, "release_stored_pdf", redirected)
+
+    assert _replace(alice, database, store, new).status is UploadStatus.MATCHED
+
+    assert asked == [old]
+    if held_by == "pdf_file":
+        assert app_sql(
+            db, "SELECT count(*) FROM pdf_file WHERE object_id = %s AND deleted_at IS NULL", new
+        ) == [(1,)]
+        assert _row(db, new)["released"] is not None
+    else:
+        assert _row(db, waiting)["released"] is None
+        assert app_sql(db, "SELECT count(*) FROM pdf_file WHERE object_id = %s", waiting) == [(0,)]
+    assert stored_key(alice, still) in store.objects
+    assert stored_key(alice, still) not in store.deletes
+
+
+def test_an_old_pdf_already_gone_is_still_refused_over_the_quota(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 審查 Q17：舊的已經不在（不算舊的、不扣）而已用 1,451 ＋ 新的 50 ＞ 1,500 → 照樣拒絕，
+    # 什麼都不改。
+    store = FakeObjectStore()
+    _paper, old, new = _old_and_new(database, store, alice, old_size=25 * MIB, new_size=50 * MIB)
+    app_sql(db, "UPDATE pdf_file SET deleted_at = now() WHERE object_id = %s", old)
+    counted_item(database, alice, mib=1451)
+    assert _counted(database, alice) == 1451 * MIB
+    before = _snapshot(db)
+
+    with pytest.raises(UploadQuotaExceededError):
+        _replace(alice, database, store, new)
+
+    assert _snapshot(db) == before
+    assert _row(db, new)["status"] == "replace_confirm"
+    assert stored_key(alice, new) in store.objects
+
+
+def test_at_a_full_quota_the_same_content_is_still_a_duplicate(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 審查 Q17：同一篇兩個在等、內容一樣。先換上第一個，已用剛好 1,500；第二個確認時內容和現在那一份
+    # 一樣 → `duplicate`（不檢查配額，不會被拒），放掉這一份，已用還是 1,500。
+    store = FakeObjectStore()
+    paper, _old, second = _old_and_new(
+        database, store, alice, old_size=25 * MIB, new_size=50 * MIB, sha="b" * 64
+    )
+    third = _another(database, store, alice, size=50 * MIB, sha="b" * 64)
+    counted_item(database, alice, mib=1450)
+    assert _replace(alice, database, store, second).status is UploadStatus.MATCHED
+    assert _counted(database, alice) == 1500 * MIB
+
+    decision = _replace(alice, database, store, third)
+
+    assert decision == UploadDecision(third, UploadStatus.DUPLICATE, UploadStatus.REPLACE_CONFIRM)
+    assert _counted(database, alice) == 1500 * MIB
+    assert _pdf_files(db, alice) == [(paper, second)]
+    assert stored_key(alice, third) not in store.objects
+    assert _opens(db, store, alice, second)
+
+
+def test_at_a_full_quota_a_smaller_pdf_replaces_the_old_one(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 審查 Q17：已用剛好 1,500（含舊的 50），換成 25 的：1,500 − 50 ＋ 25 ＝ 1,475 → 換掉。
+    store = FakeObjectStore()
+    paper, old, new = _old_and_new(database, store, alice, old_size=50 * MIB, new_size=25 * MIB)
+    counted_item(database, alice, mib=1450)
+    assert _counted(database, alice) == 1500 * MIB
+
+    assert _replace(alice, database, store, new).status is UploadStatus.MATCHED
+
+    assert _counted(database, alice) == 1475 * MIB
+    assert _pdf_files(db, alice) == [(paper, new)]
+    assert stored_key(alice, old) not in store.objects
+
+
+def test_two_papers_confirmed_at_once_with_room_for_one_replace_only_one(
+    db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 審查 Q18：兩篇各有一份在等確認取代（舊 25、新 50），已用 1,475，只放得下一份（1,475 − 25
+    # ＋ 50 ＝ 1,500；第二份再換就是 1,525）。兩個分頁同時按：第二個真的在等同一把配額鎖
+    # （`pg_locks`），第一個換掉之後第二個看到新的已用、被拒絕，它的舊的照樣開得到。
+    store = FakeObjectStore()
+    first_paper, first_old, first_new = _old_and_new(
+        database, store, alice, old_size=25 * MIB, new_size=50 * MIB
+    )
+    second_paper, second_old, second_new = _old_and_new(
+        database, store, alice, old_size=25 * MIB, new_size=50 * MIB, doi="10.1/second-paper"
+    )
+    counted_item(database, alice, mib=1425)
+    assert _counted(database, alice) == 1475 * MIB
+    setup = _decide(store)
+    results, errors, worker = _while_holding_the_quota_lock(
+        monkeypatch,
+        db,
+        alice,
+        "find_live_pdf_file",
+        lambda: confirm_upload_replace(alice, database, setup, second_new),
+    )
+
+    first = confirm_upload_replace(alice, database, setup, first_new)
+    worker.join(timeout=60)
+
+    assert not worker.is_alive()
+    assert first.status is UploadStatus.MATCHED
+    assert results == []
+    assert [type(error) for error in errors] == [UploadQuotaExceededError]
+    assert _counted(database, alice) == 1500 * MIB
+    assert sorted(_pdf_files(db, alice)) == sorted(
+        [(first_paper, first_new), (second_paper, second_old)]
+    )
+    assert _row(db, second_new)["status"] == "replace_confirm"
+    assert _opens(db, store, alice, second_old)
+    assert stored_key(alice, first_old) not in store.objects
+
+
+@pytest.mark.parametrize("first_click", ["confirm", "decline"])
+def test_confirming_and_declining_at_once_do_only_one(
+    db: TestDatabase,
+    database: Database,
+    alice: MemberViewer,
+    monkeypatch: pytest.MonkeyPatch,
+    first_click: str,
+) -> None:
+    # 審查 Q18：同一項，一個分頁按確認取代、另一個按不換：第二個真的在等同一把配額鎖（`pg_locks`），
+    # 結果只有先拿到鎖的那一個生效——先確認：換掉、「不換」安靜略過；先不換：新的放掉、舊的照留、確認
+    # 取代是狀態不對。
+    store = FakeObjectStore()
+    paper, old, new = _old_and_new(database, store, alice)
+    setup = _decide(store)
+    confirm = lambda: confirm_upload_replace(alice, database, setup, new)  # noqa: E731
+    decline = lambda: decline_upload_items(alice, database, setup, [new])  # noqa: E731
+    first_call, second_call, hook = (
+        (confirm, decline, "find_live_pdf_file")
+        if first_click == "confirm"
+        else (decline, confirm, "_change_locked")
+    )
+    results, errors, worker = _while_holding_the_quota_lock(
+        monkeypatch, db, alice, hook, second_call
+    )
+
+    first = first_call()
+    worker.join(timeout=60)
+
+    assert not worker.is_alive()
+    if first_click == "confirm":
+        assert getattr(first, "status", None) is UploadStatus.MATCHED
+        assert results == [[]]
+        assert errors == []
+        assert _pdf_files(db, alice) == [(paper, new)]
+        assert stored_key(alice, old) not in store.objects
+        assert _opens(db, store, alice, new)
+    else:
+        assert first == [UploadDecision(new, UploadStatus.DECLINED, UploadStatus.REPLACE_CONFIRM)]
+        assert results == []
+        assert [type(error) for error in errors] == [UploadItemStatusChangedError]
+        assert _pdf_files(db, alice) == [(paper, old)]
+        assert stored_key(alice, new) not in store.objects
+        assert _opens(db, store, alice, old)
+
+
+def test_after_another_members_404_the_owner_still_replaces(
+    db: TestDatabase, database: Database, alice: MemberViewer, bob: MemberViewer
+) -> None:
+    # 審查 Q19：乙拿甲的項目按確認取代得到 404 之後，甲自己照常換掉（乙那一次什麼都沒動到）。
+    store = FakeObjectStore()
+    paper, old, new = _old_and_new(database, store, alice)
+    with pytest.raises(UploadItemNotFoundError):
+        _replace(bob, database, store, new)
+
+    assert _replace(alice, database, store, new).status is UploadStatus.MATCHED
+
+    assert _pdf_files(db, alice) == [(paper, new)]
+    assert stored_key(alice, old) not in store.objects
+
+
+def test_two_members_replacing_on_the_same_paper_do_not_touch_each_other(
+    db: TestDatabase, database: Database, alice: MemberViewer, bob: MemberViewer
+) -> None:
+    # 審查 Q19：甲、乙對同一篇各有一份 PDF、各有一份在等確認取代。甲換掉不動到乙的 `pdf_file`、
+    # 物件、配額；乙之後自己換也不動到甲的。
+    store = FakeObjectStore()
+    paper, alice_old, alice_new = _old_and_new(database, store, alice)
+    bob_old = _item(database, store, bob, declared=True, doi=DOI)
+    assert _match(database, _setup(store, FakeLookup()), bob_old) is MatchOutcome.MATCHED
+    bob_new = _another(database, store, bob, sha="c" * 64)
+    bob_usage = _usage(database, bob)
+
+    assert _replace(alice, database, store, alice_new).status is UploadStatus.MATCHED
+
+    assert _pdf_files(db, bob) == [(paper, bob_old)]
+    assert _opens(db, store, bob, bob_old)
+    assert stored_key(bob, bob_new) in store.objects
+    assert _usage(database, bob) == bob_usage
+    assert _row(db, bob_new)["status"] == "replace_confirm"
+
+    assert _replace(bob, database, store, bob_new).status is UploadStatus.MATCHED
+
+    assert _pdf_files(db, alice) == [(paper, alice_new)]
+    assert _pdf_files(db, bob) == [(paper, bob_new)]
+    assert _opens(db, store, alice, alice_new)
+    assert stored_key(alice, alice_old) not in store.objects
+    assert stored_key(bob, bob_old) not in store.objects
+
+
+def test_through_the_api_a_duplicate_answers_200_without_caching(
+    db: TestDatabase, database: Database
+) -> None:
+    # 審查 Q22：走真的端點，內容和現在那一份一樣 → 200 `{id, status: duplicate, prior_status}`、
+    # `no-store`。
+    alice = _api_member(db)
+    store = FakeObjectStore()
+    _paper, _old, second = _old_and_new(database, store, alice, sha="b" * 64)
+    third = _another(database, store, alice, sha="b" * 64)
+    assert _replace(alice, database, store, second).status is UploadStatus.MATCHED
+    client = _api(database, store)
+
+    status, body, headers = _api_post(client, f"/api/v1/upload-items/{third}/confirm-replace", None)
+
+    assert (status, json.loads(body)) == (
+        200,
+        {"id": str(third), "status": "duplicate", "prior_status": "replace_confirm"},
+    )
+    assert headers["cache-control"] == "no-store"
+    assert stored_key(alice, third) not in store.objects
+
+
+def test_through_the_api_declining_answers_declined_from_replace_confirm(
+    db: TestDatabase, database: Database
+) -> None:
+    # 審查 Q13（ADR「畫面怎麼分得出」第 6 點）：走真的「不加入」端點按「不換」，回應是 `declined`、
+    # `prior_status` 是 `replace_confirm`，`no-store`；新的放掉、舊的還開得到。
+    alice = _api_member(db)
+    store = FakeObjectStore()
+    _paper, old, new = _old_and_new(database, store, alice)
+    client = _api(database, store)
+
+    status, body, headers = _api_post(
+        client, "/api/v1/upload-items/decline", {"item_ids": [str(new)]}
+    )
+
+    assert (status, json.loads(body)) == (
+        200,
+        {"items": [{"id": str(new), "status": "declined", "prior_status": "replace_confirm"}]},
+    )
+    assert headers["cache-control"] == "no-store"
+    assert stored_key(alice, new) not in store.objects
+    assert _opens(db, store, alice, old)
+
+
+@pytest.mark.parametrize("library", ["add", "remove", "restore"])
+def test_library_changes_on_the_same_paper_during_replace_do_not_wait(
+    db: TestDatabase,
+    database: Database,
+    alice: MemberViewer,
+    monkeypatch: pytest.MonkeyPatch,
+    library: str,
+) -> None:
+    # 審查 Q10：確認取代鎖住論文（`FOR NO KEY UPDATE`）、還拿著配額鎖與項目的時候，同一位成員在
+    # 論文頁加入、移出、復原同一篇都不用等（等滿 30 秒就失敗），兩邊都做完；最後這一篇在文獻庫裡。
+    store = FakeObjectStore()
+    paper, old, new = _old_and_new(database, store, alice)
+    if library in ("add", "restore"):
+        assert remove_library_item(alice, database, paper) is not None
+    action = {
+        "add": lambda: add_library_item(alice, database, paper),
+        "remove": lambda: remove_library_item(alice, database, paper),
+        "restore": lambda: restore_library_item(alice, database, paper),
+    }[library]
+    done = _while_matching_holds_the_paper(monkeypatch, action)
+
+    decision = _replace(alice, database, store, new)
+
+    assert decision.status is UploadStatus.MATCHED
+    assert len(done) == 1
+    assert done[0] is not None
+    assert [row[0] for row in _library(db, alice)] == [paper]
+    assert _pdf_files(db, alice) == [(paper, new)]
+    assert stored_key(alice, old) not in store.objects

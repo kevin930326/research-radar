@@ -3,7 +3,8 @@
 - `fits_target`（Kevin 2026-12-18 決定 6）：兩邊都有 DOI 只看 DOI；任何一邊沒有 DOI 看標題（不能比
   → 直接放；能比 → 分數**大於**門檻才是）。
 - `replace_quota_allows`（ADR-0013「同一篇的第二份 PDF」第 4 點）：已經算進配額的 − 舊的 ＋ 新的
-  ≤ 配額（不含寬限）；1,480／25／50 拒絕、1,475／25／50 放行；舊的只扣一次。
+  ≤ 配額（不含寬限）；1,480／25／50 拒絕、1,475／25／50 放行；和 `counted_quota_allows` 對照：
+  舊的只扣一次。
 """
 
 import pytest
@@ -11,7 +12,13 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from radar.config import load_uploads_config
-from radar.domain.uploads import MIB, QuotaUsage, fits_target, replace_quota_allows
+from radar.domain.uploads import (
+    MIB,
+    QuotaUsage,
+    counted_quota_allows,
+    fits_target,
+    replace_quota_allows,
+)
 
 CONFIG = load_uploads_config()
 TARGET = frozenset({"10.1/target"})
@@ -82,15 +89,18 @@ def test_the_replace_quota_cases_from_the_adr() -> None:
 
 
 @given(
-    counted=st.integers(min_value=0, max_value=2000 * MIB),
+    rest=st.integers(min_value=0, max_value=2000 * MIB),
     old=st.integers(min_value=0, max_value=60 * MIB),
     new=st.integers(min_value=1, max_value=60 * MIB),
     pending=st.integers(min_value=0, max_value=200 * MIB),
 )
-def test_the_replace_quota_subtracts_the_old_one_once_and_ignores_pending(
-    counted: int, old: int, new: int, pending: int
+def test_the_replace_quota_is_the_counted_check_without_the_old_one(
+    rest: int, old: int, new: int, pending: int
 ) -> None:
-    allowed = replace_quota_allows(
-        QuotaUsage(counted=counted, pending=pending), old_size=old, new_size=new, config=CONFIG
+    # 審查 Q14：不抄實作的算式，和「變成算進配額」的那一條檢查（`counted_quota_allows`）對照——確認
+    # 取代等於「先把舊的拿掉（只拿一次）、再把新的算進去」；舊的是已經算進配額的一部分，等著的
+    # （`pending`）不影響。
+    replaced = replace_quota_allows(
+        QuotaUsage(counted=rest + old, pending=pending), old_size=old, new_size=new, config=CONFIG
     )
-    assert allowed is (counted - old + new <= CONFIG.quota_bytes)
+    assert replaced is counted_quota_allows(QuotaUsage(counted=rest, pending=0), new, CONFIG)

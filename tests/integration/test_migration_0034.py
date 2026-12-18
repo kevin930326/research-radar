@@ -5,7 +5,8 @@
   （觸發器）。
 - 降版：有任何一批記著目標就拒絕（比照 0032、0033）：降版失敗、版本還是最新、欄位與約束都在、資料
   一列不少，錯誤訊息不帶值。都沒有值時拿掉全部，既有的列照樣在；再升版回到最新。
-- 一路降到 0032 以下：0034 先降、0033 再擋，整批退回，0034 的東西也都還在。
+- 降到 0032：0034 先降、0033 再擋，整批退回，0034 的東西也都還在。
+- 降到 0031：0034、0033 先降、0032 再擋，整批退回，前兩步的東西也都還在（審查 Q8）。
 
 測試不寫死最新的版本：停在哪一版明寫，「最新」一律用 `head_revision()`。資料全是測試自己編的。
 """
@@ -215,9 +216,35 @@ def test_downgrade_refuses_while_a_target_is_set(at_0033: TestDatabase) -> None:
     assert _admin(db, "SELECT * FROM upload_batch ORDER BY id") == before
 
 
-def test_downgrading_below_0032_rolls_back_the_0034_step_too(at_0033: TestDatabase) -> None:
-    # 0034 沒有值（這一步降得下去）、0033 的欄位有值（那一步拒絕）。一路降到 0032：整批退回，0034
-    # 已經降掉的那一步也回來——版本是最新、0034 的東西都在、資料一列不少。
+def _paper_rows(db: TestDatabase) -> list[tuple[Any, ...]]:
+    return _admin(db, "SELECT * FROM paper ORDER BY id")
+
+
+def _later_columns(db: TestDatabase) -> set[str]:
+    """0032（`upload_item.paper_id`、`manual_reason`）與 0033（`paper.manual_venue`、`manual_doi`）
+    加的欄位，現在還在的。"""
+    rows = _admin(
+        db,
+        "SELECT table_name || '.' || column_name FROM information_schema.columns"
+        " WHERE table_schema = 'public' AND (table_name, column_name) IN"
+        " (('upload_item', 'paper_id'), ('upload_item', 'manual_reason'),"
+        " ('paper', 'manual_venue'), ('paper', 'manual_doi'))",
+    )
+    return {row[0] for row in rows}
+
+
+LATER_COLUMNS = {
+    "upload_item.paper_id",
+    "upload_item.manual_reason",
+    "paper.manual_venue",
+    "paper.manual_doi",
+}
+
+
+def test_downgrading_to_0032_rolls_back_the_0034_step_too(at_0033: TestDatabase) -> None:
+    # 0034 沒有值（這一步降得下去）、0033 的欄位有值（那一步拒絕）。降到 0032：整批退回，0034
+    # 已經降掉的那一步也回來——版本是最新、0034 的東西都在、資料整列一樣（審查 Q8：原本名稱寫
+    # below 0032，實際是降到 0032、由 0033 擋下）。
     db = at_0033
     up = _alembic(db, "upgrade", "head")
     assert up.returncode == 0, up.stdout + up.stderr
@@ -226,7 +253,8 @@ def test_downgrading_below_0032_rolls_back_the_0034_step_too(at_0033: TestDataba
         "INSERT INTO paper (title, in_scope, lab_visible, origin, manual_venue)"
         " VALUES ('Fake manual entry', false, false, 'manual', 'Fake venue')",
     )
-    batches = _batches(db)
+    batches = _admin(db, "SELECT * FROM upload_batch ORDER BY id")
+    papers = _paper_rows(db)
 
     down = _alembic(db, "downgrade", "0032")
 
@@ -234,4 +262,47 @@ def test_downgrading_below_0032_rolls_back_the_0034_step_too(at_0033: TestDataba
     assert "0033 降版被拒" in down.stdout + down.stderr
     assert db.revisions() == {head_revision()}
     assert _objects(db) == ALL
-    assert _batches(db) == batches
+    assert _later_columns(db) == LATER_COLUMNS
+    assert _admin(db, "SELECT * FROM upload_batch ORDER BY id") == batches
+    assert _paper_rows(db) == papers
+
+
+def test_downgrading_to_0031_rolls_back_the_0034_and_0033_steps_too(
+    at_0033: TestDatabase,
+) -> None:
+    # 審查 Q8：0034、0033 都沒有值（兩步都降得下去）、0032 的欄位有值（那一步拒絕）。降到 0031：
+    # 整批退回，前兩步也回來——版本是最新、0034 與 0033 的東西都在、受影響的列整列一樣。
+    db = at_0033
+    up = _alembic(db, "upgrade", "head")
+    assert up.returncode == 0, up.stdout + up.stderr
+    member = _member(db)
+    batch = _batch(db, member, declared=True)
+    item = uuid.uuid7()
+    _admin(
+        db,
+        "INSERT INTO upload_item (id, batch_id, owner_id, sha256, size_bytes, original_filename)"
+        " VALUES (%s, %s, %s, %s, 10, 'x.pdf')",
+        item,
+        batch,
+        member,
+        "a" * 64,
+    )
+    _admin(db, "UPDATE upload_item SET manual_reason = 'not_found' WHERE id = %s", item)
+    assert _admin(db, "SELECT count(*) FROM paper WHERE manual_venue IS NOT NULL") == [(0,)]
+    batches = _admin(db, "SELECT * FROM upload_batch ORDER BY id")
+    items = _admin(db, "SELECT * FROM upload_item ORDER BY id")
+    papers = _paper_rows(db)
+
+    down = _alembic(db, "downgrade", "0031")
+
+    assert down.returncode != 0
+    output = down.stdout + down.stderr
+    assert "0032 降版被拒" in output
+    assert "0033 降版被拒" not in output
+    assert "0034 降版被拒" not in output
+    assert db.revisions() == {head_revision()}
+    assert _objects(db) == ALL
+    assert _later_columns(db) == LATER_COLUMNS
+    assert _admin(db, "SELECT * FROM upload_batch ORDER BY id") == batches
+    assert _admin(db, "SELECT * FROM upload_item ORDER BY id") == items
+    assert _paper_rows(db) == papers
