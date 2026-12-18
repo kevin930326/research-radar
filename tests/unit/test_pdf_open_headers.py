@@ -2,39 +2,56 @@
 
 - 物件儲存的 `open_stream`（S3 adapter 對 moto、替身各一組）：大小對、內容一段一段（S3 每段最多
   `GET_CHUNK_BYTES`）、不在丟 `ObjectNotFoundError`；S3 讀到一半斷掉不重試、換成
-  `ObjectStoreUnavailableError`、關掉回應；關掉沒讀完的也放掉連線；404 以外的錯不當成「不在」。
+  `ObjectStoreUnavailableError`、關掉回應；關掉沒讀完的也放掉連線；還沒讀就 `close` 也關得到底層
+  本文；404 以外的錯不當成「不在」。
+- 開啟 PDF 的回應（`PdfStreamResponse`，ASGI 直接驅動）：送完、讀一段後斷線、還沒送第一段就斷線、
+  送第一段之前就送不出去，四種都關掉物件儲存的回應本文；組回應時出錯由路由關掉、回 500。
 - 整組固定的回應標頭（`pdf_content_headers`）：`inline` 加兩種檔名（中文檔名的 `filename*` 解得回
   原名、備用檔名只有 ASCII）、`nosniff`、`private, no-store`、大小；不送 `Accept-Ranges`。
 - 轉址（`pdf_redirect`、`login_redirect`）：303、沒有本文、`no-store`；登入後回來的 `next` 過得了
-  後端的 `safe_next_path`（只有可印出的 ASCII）。
+  後端的 `safe_next_path`（只有可印出的 ASCII），ID 用正規化的寫法；ID 不是 UUID 只轉到登入頁、
+  不帶 `next`（送來的字不反射進 `Location`）。檔名帶換行也斷不開標頭。
 - 全站安全標頭只對開啟 PDF 的路徑不覆寫路由自己的標頭；其他路徑照舊覆寫。
 """
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, MutableMapping
+from dataclasses import replace
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+import anyio
 import pytest
 from botocore.exceptions import ClientError, ReadTimeoutError
 from fastapi.responses import Response
+from fastapi.testclient import TestClient
 from moto import mock_aws
+from starlette.requests import ClientDisconnect
 
 from radar.adapters import object_store as s3
 from radar.adapters.fake import FakeObjectStore
 from radar.adapters.object_store import S3ObjectStore, create_s3_client
 from radar.domain.auth import safe_next_path
 from radar.domain.storage_keys import ObjectNotFoundError, stored_pdf_key
+from radar.domain.viewer import MemberViewer
+from radar.entrypoints.api import uploads as uploads_api
+from radar.entrypoints.api.app import create_app
+from radar.entrypoints.api.auth import SESSION_COOKIE
 from radar.entrypoints.api.uploads import (
     LOGIN_PATH,
     PDF_NOT_FOUND_PATH,
+    PdfStreamResponse,
     ascii_filename,
+    install_upload_routes,
     login_redirect,
     pdf_content_headers,
     pdf_redirect,
+    upload_routes_unavailable,
 )
 from radar.entrypoints.api.web import apply_security_headers, security_headers
 from radar.ports import ObjectStore
+from radar.services.uploads import OpenedPdf
+from tests.unit.test_api_auth import GOOD_TOKEN, ORIGIN, FakeAuth
 
 BUCKET = "radar-test"
 ITEM = uuid.UUID("01890000-0000-7000-8000-0000000000bb")
@@ -111,8 +128,10 @@ class _Body:
     def __init__(self, *, broken: bool) -> None:
         self.broken = broken
         self.closed = False
+        self.started = False
 
     def iter_chunks(self, _size: int) -> Iterator[bytes]:
+        self.started = True
         yield b"%PDF-1.7 part"
         if self.broken:
             raise ReadTimeoutError(endpoint_url="https://s3.invalid")
@@ -164,6 +183,17 @@ def test_s3_open_stream_closes_the_body_when_the_reader_stops_early() -> None:
     assert client.body.closed
 
 
+def test_s3_open_stream_close_releases_the_body_before_anything_is_read() -> None:
+    # 還沒開始的產生器 `chunks.close()` 不跑它的 finally：`close` 直接關底層本文。
+    client = _ScriptedClient()
+    opened = _scripted(client).open_stream(STORED)
+    opened.chunks.close()
+    assert not client.body.closed
+    opened.close()
+    assert client.body.closed
+    assert not client.body.started
+
+
 def test_s3_open_stream_closes_the_body_after_reading_it_all() -> None:
     client = _ScriptedClient()
     opened = _scripted(client).open_stream(STORED)
@@ -176,6 +206,118 @@ def test_s3_open_stream_does_not_mistake_other_errors_for_missing() -> None:
     with pytest.raises(ClientError) as caught:
         _scripted(_ScriptedClient(error=denied)).open_stream(STORED)
     assert caught.value.response["Error"]["Code"] == "AccessDenied"
+
+
+# --- 開啟 PDF 的回應：不管怎麼結束都關掉物件儲存的回應本文 -------------------------------------
+
+
+def _opened(client: _ScriptedClient) -> OpenedPdf:
+    """真的 S3 adapter 打開的一份（`_ScriptedClient` 的本文），包成服務層交給路由的樣子。"""
+    opened = _scripted(client).open_stream(STORED)
+    return OpenedPdf(filename="a.pdf", size=opened.size, chunks=opened.chunks, close=opened.close)
+
+
+async def _drive(
+    response: PdfStreamResponse,
+    *,
+    spec_version: str = "2.0",
+    fail_on: int | None = None,
+    leave_at_once: bool = False,
+) -> list[MutableMapping[str, Any]]:
+    """ASGI 直接送這個回應，回送出去的訊息。`fail_on`：第幾則訊息（0 是回應的開頭）送不出去
+    （`OSError`，瀏覽器斷線）。`leave_at_once`：瀏覽器一開始就斷線，送出一直卡著（等斷線把它取消）。"""
+    sent: list[MutableMapping[str, Any]] = []
+    never = anyio.Event()
+
+    async def receive() -> dict[str, Any]:
+        if not leave_at_once:
+            await never.wait()  # 瀏覽器一直連著
+        return {"type": "http.disconnect"}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        if leave_at_once:
+            await never.wait()
+        if fail_on is not None and len(sent) == fail_on:
+            raise OSError("瀏覽器斷線")
+        sent.append(message)
+
+    scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": spec_version}}
+    await response(scope, receive, send)
+    return sent
+
+
+def test_the_pdf_response_closes_the_body_after_sending_it_all() -> None:
+    client = _ScriptedClient()
+
+    sent = anyio.run(_drive, PdfStreamResponse.for_opened(_opened(client)))
+
+    assert b"".join(message.get("body", b"") for message in sent) == b"%PDF-1.7 part rest"
+    assert client.body.closed
+
+
+def test_the_pdf_response_closes_the_body_when_the_browser_leaves_after_one_piece() -> None:
+    client = _ScriptedClient()
+    response = PdfStreamResponse.for_opened(_opened(client))
+
+    with pytest.raises(ClientDisconnect):
+        anyio.run(lambda: _drive(response, spec_version="2.4", fail_on=2))
+
+    assert client.body.started
+    assert client.body.closed
+
+
+def test_the_pdf_response_closes_the_body_when_the_start_cannot_be_sent() -> None:
+    # 還沒讀第一段就斷線：產生器沒開始，`chunks.close()` 關不到底層本文，要靠回應自己關。
+    client = _ScriptedClient()
+    response = PdfStreamResponse.for_opened(_opened(client))
+
+    with pytest.raises(ClientDisconnect):
+        anyio.run(lambda: _drive(response, spec_version="2.4", fail_on=0))
+
+    assert not client.body.started
+    assert client.body.closed
+
+
+def test_the_pdf_response_closes_the_body_when_the_browser_leaves_before_the_first_piece() -> None:
+    # 舊的 ASGI 版本：聽到斷線就取消送出，產生器還沒開始。
+    client = _ScriptedClient()
+
+    response = PdfStreamResponse.for_opened(_opened(client))
+
+    sent = anyio.run(lambda: _drive(response, leave_at_once=True))
+
+    assert sent == []
+    assert not client.body.started
+    assert client.body.closed
+
+
+def test_the_route_closes_the_body_when_building_the_response_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _ScriptedClient()
+
+    def open_pdf(_viewer: MemberViewer, _pdf_file_id: uuid.UUID) -> OpenedPdf:
+        return _opened(client)
+
+    def broken_headers(_filename: str, _size: int) -> dict[str, str]:
+        raise RuntimeError("組標頭時出錯")
+
+    monkeypatch.setattr(uploads_api, "pdf_content_headers", broken_headers)
+    app = create_app(readiness_check=lambda: True)
+    routes = replace(upload_routes_unavailable(), unavailable=None, open_pdf=open_pdf)
+    install_upload_routes(app, routes, FakeAuth().routes())
+    http = TestClient(app, base_url=ORIGIN, raise_server_exceptions=False)
+
+    response = http.get(
+        f"/api/v1/pdf-files/{ITEM}/content",
+        headers={"Cookie": f"{SESSION_COOKIE}={GOOD_TOKEN}"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 500
+    assert not response.content.startswith(b"%PDF-")
+    assert not client.body.started
+    assert client.body.closed
 
 
 # --- 整組固定的回應標頭 -------------------------------------------------------------------------
@@ -214,6 +356,7 @@ def test_a_chinese_filename_round_trips_through_filename_star() -> None:
         ('a"b\\c;d.pdf', "a_b_c_d.pdf"),
         ("論文", "document"),
         ("..pdf", "document.pdf"),
+        ("a\r\nSet-Cookie: x=1.pdf", "a__Set-Cookie__x_1.pdf"),
     ],
 )
 def test_the_fallback_filename_is_safe_ascii(original: str, fallback: str) -> None:
@@ -226,6 +369,14 @@ def test_quotes_and_separators_in_the_filename_cannot_break_the_header() -> None
     assert disposition.count(";") == 2
     assert disposition.count('"') == 2
     assert disposition.count("filename=") == 1  # 偽造的第二個 filename= 被編碼掉了
+
+
+def test_line_breaks_in_the_filename_cannot_start_another_header() -> None:
+    headers = pdf_content_headers("a\r\nSet-Cookie: x=1\r\n.pdf", 1)
+    for name, value in headers.items():
+        assert "\r" not in value, name
+        assert "\n" not in value, name
+    assert headers["Content-Disposition"].count(";") == 2
 
 
 def test_accept_ranges_is_never_sent() -> None:
@@ -244,7 +395,9 @@ def test_the_not_found_redirect_has_no_body_and_no_store() -> None:
     assert "content-disposition" not in response.headers
 
 
-@pytest.mark.parametrize("pdf_file_id", [str(ITEM), "not-a-uuid", "論文", "a/b?c=d"])
+@pytest.mark.parametrize(
+    "pdf_file_id", [str(ITEM), str(ITEM).upper(), ITEM.hex, f"{{{ITEM}}}", f"urn:uuid:{ITEM}"]
+)
 def test_the_login_redirect_comes_back_to_this_url(pdf_file_id: str) -> None:
     response = login_redirect(pdf_file_id)
     location = response.headers["location"]
@@ -252,11 +405,19 @@ def test_the_login_redirect_comes_back_to_this_url(pdf_file_id: str) -> None:
     assert parts.path == LOGIN_PATH
     (back,) = parse_qs(parts.query)["next"]
     assert safe_next_path(back) == back  # 站內路徑、只有可印出的 ASCII
-    assert back.startswith("/api/v1/pdf-files/")
-    assert back.endswith("/content")
-    assert back.count("/") == 5  # 路徑參數裡的 / 也編碼了，回不到別的路徑
+    assert back == f"/api/v1/pdf-files/{ITEM}/content"  # 正規化的寫法，不是送來的字
     assert response.status_code == 303
     assert response.body == b""
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("pdf_file_id", ["not-a-uuid", "論文", "a/b?c=d", "..", "%2e%2e", ""])
+def test_the_login_redirect_for_an_id_that_is_not_a_uuid_has_no_next(pdf_file_id: str) -> None:
+    response = login_redirect(pdf_file_id)
+    assert response.headers["location"] == LOGIN_PATH
+    assert response.status_code == 303
+    assert response.body == b""
+    assert response.headers["cache-control"] == "no-store"
 
 
 def test_the_login_redirect_for_a_real_id_is_exactly_this_url() -> None:

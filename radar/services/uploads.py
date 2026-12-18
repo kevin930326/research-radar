@@ -91,7 +91,7 @@ from radar.ports import ObjectStore
 from radar.repo.audit import create_audit_event
 from radar.repo.db import Database, DbConnection
 from radar.repo.deleted_records import create_deleted_record_copy
-from radar.repo.library import create_upload_library_item
+from radar.repo.library import create_upload_library_item, find_library_item
 from radar.repo.papers import (
     create_manual,
     find_paper_excluded_reason,
@@ -2352,6 +2352,16 @@ def _paper_usable(connection: DbConnection, paper_id: uuid.UUID) -> bool:
     return exists and excluded is None
 
 
+def _deleted_manual_entry(connection: DbConnection, item: UploadItem, paper_id: uuid.UUID) -> bool:
+    """（呼叫端的交易裡、論文已經鎖住）這篇是手填書目、上傳者的文獻庫又沒有它：上傳者刪掉的手填書目
+    （Story 6.7；手填書目移不出文獻庫，所以不在就是刪了），確認取代不能把它加回來。刪書目的交易也
+    鎖論文，所以結果到交易結束都成立。其他私人論文移出之後照舊可以換、加回（6.5b）。"""
+    facts = find_paper_processing_facts(SystemViewer(), connection, paper_id)
+    if facts is None or facts.origin is not PaperOrigin.MANUAL:
+        return False
+    return find_library_item(_owner_viewer(item), connection, paper_id) is None
+
+
 def _replace_quota_allows(
     connection: DbConnection,
     actor: MemberViewer,
@@ -2373,8 +2383,9 @@ def confirm_upload_replace(
     1. 鎖住（上傳者, 論文）：上傳者的配額鎖 → 項目那一列 → 論文（`FOR NO KEY UPDATE`）→ 這位成員對
        這篇還沒刪的 `pdf_file`（`FOR UPDATE`）。
     2. 重新判斷：項目要是 `replace_confirm`、勾了聲明、新的那一份保存好了而且還沒放掉，否則
-       `UploadItemStatusChangedError`、什麼都不動；論文不在或被排除了 →
-       `UploadPaperUnavailableError`（轉換表沒有往手動處理的邊，項目留著，成員可以按「不換」）。
+       `UploadItemStatusChangedError`、什麼都不動；論文不在或被排除了、是上傳者刪掉的手填書目
+       （Story 6.7）→ `UploadPaperUnavailableError`（轉換表沒有往手動處理的邊，項目留著，成員可以按
+       「不換」）。
        舊的已經沒了 → 照 `matched`；舊的內容變成和新的一樣 → `duplicate`。
     3. **先算配額**：已經算進配額的 − 舊的 ＋ 新的，超過配額 → `UploadQuotaExceededError`，
        兩份都不動、狀態留在 `replace_confirm`。
@@ -2407,7 +2418,9 @@ def confirm_upload_replace(
             or paper_id is None
         ):
             wrong = locked
-        elif not _paper_usable(connection, paper_id):
+        elif not _paper_usable(connection, paper_id) or _deleted_manual_entry(
+            connection, locked.item, paper_id
+        ):
             refused = UploadPaperUnavailableError()
         else:
             existing = find_live_pdf_file(
@@ -2570,11 +2583,13 @@ class PdfFileNotFoundError(Exception):
 
 @dataclass(frozen=True)
 class OpenedPdf:
-    """打開、還沒讀的那一份 PDF：原始檔名（只放進回應標頭，不寫日誌）、位元組數、一段一段的內容。"""
+    """打開、還沒讀的那一份 PDF：原始檔名（只放進回應標頭，不寫日誌）、位元組數、一段一段的內容，
+    以及直接關掉物件儲存連線的 `close`（還沒讀也關得到，`OpenedObject.close`）。"""
 
     filename: str
     size: int
     chunks: Generator[bytes]
+    close: Callable[[], None]
 
 
 def open_pdf_file(
@@ -2597,7 +2612,9 @@ def open_pdf_file(
     except ObjectNotFoundError:
         log.warning("開啟 PDF：紀錄還在，物件不見了", pdf_file_id=str(pdf.id))
         return None
-    return OpenedPdf(filename=pdf.original_filename, size=opened.size, chunks=opened.chunks)
+    return OpenedPdf(
+        filename=pdf.original_filename, size=opened.size, chunks=opened.chunks, close=opened.close
+    )
 
 
 def delete_pdf_file(

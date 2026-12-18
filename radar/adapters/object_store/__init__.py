@@ -24,7 +24,7 @@
   `ValueError`、不送請求。
 - `open_stream`（Story 6.7 開啟 PDF）：`get_object` 照 `_with_retry` 重試，回大小與一段一段
   （`GET_CHUNK_BYTES`）讀的內容；讀到一半斷掉不重試，換成不含網址的 `ObjectStoreUnavailableError`，
-  讀完或關掉時放掉連線。
+  讀完或關掉時放掉連線；`close` 直接關掉回應本文（還沒開始讀也關得到）。
 - 定時清理（Story 6.6）：`list_objects` 列上傳的兩區之一（`ListObjectsV2`，一頁一頁接著列）；
   `list_pending_uploads` 列暫存區沒完成的分段上傳（`ListMultipartUploads`）；`abort_pending_upload`
   中止一個、`discard_tmp_leftover` 刪暫存區底下檔名不合格式的物件（兩個都只收暫存區底下的鍵；
@@ -354,7 +354,10 @@ class S3ObjectStore:
             missing = True
         if missing:
             raise ObjectNotFoundError(key) from None
-        return OpenedObject(size=int(response["ContentLength"]), chunks=_chunks(response["Body"]))
+        body = response["Body"]
+        return OpenedObject(
+            size=int(response["ContentLength"]), chunks=_chunks(body), close=body.close
+        )
 
     def discard_tmp(self, key: str) -> None:
         """刪掉暫存區的一個物件（`delete_object`；沒有這個鍵不算錯，可重試的錯誤照

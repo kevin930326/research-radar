@@ -59,10 +59,12 @@
     `UploadDecisionError`（資料庫的 DETAIL 可能帶論文 ID）。
 - 開啟與刪除自己的 PDF（Story 6.7、ADR-0013「開啟 PDF」「2026-12-19 補：開啟與刪除」）：
   - `GET /api/v1/pdf-files/{pdf_file_id}/content`（`open_pdf_file`）：瀏覽器直接開的網址，**不回
-    JSON**。沒登入（session 無效或過期）→ 303 到 `/login?next=<這個網址>`；不是擁有者、已刪除、
-    不存在、ID 不是 UUID、紀錄還在但物件不見了 → 同一個 303 到 `PDF_NOT_FOUND_PATH`（狀態碼、
-    標頭、本文都一樣，不分原因）。擁有者 → 200，一邊從物件儲存讀一邊送（`PdfStreamResponse`），
-    標頭照 ADR-0013「開啟 PDF」第 4 點整組固定（`pdf_content_headers`；不送 `Accept-Ranges`）。
+    JSON**。沒登入（session 無效或過期）→ 303 到 `/login?next=<這個網址>`（ID 不是 UUID 時只到
+    `/login`）；不是擁有者、已刪除、不存在、ID 不是 UUID、紀錄還在但物件不見了 → 同一個 303 到
+    `PDF_NOT_FOUND_PATH`（狀態碼、標頭、本文都一樣，不分原因）。擁有者 → 200，一邊從物件儲存讀
+    一邊送（`PdfStreamResponse`，不管怎麼結束都關掉物件儲存的連線），標頭照 ADR-0013「開啟 PDF」
+    第 4 點整組固定（`pdf_content_headers`；不送 `Accept-Ranges`）。物件儲存連不上 → 500（不是
+    「找不到」）。
     GET 不檢查 `Origin` 也不比對預期成員（新分頁的導覽帶不了那個標頭）。檔名只進回應標頭，不寫日誌。
   - `DELETE /api/v1/pdf-files/{pdf_file_id}`（`delete_pdf_file`）：刪掉自己的 PDF，回 200 與
     `{id, paper_id, deleted_at}`；已經刪過的回同一個（重送一樣）。別人的、不存在、ID 不是 UUID →
@@ -77,7 +79,7 @@ import uuid
 from collections.abc import Callable, Coroutine, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Annotated, Any, Final
+from typing import Annotated, Any, Final, Self
 from urllib.parse import quote
 
 import anyio
@@ -89,6 +91,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from radar.domain.auth import AuthenticatedMember
 from radar.domain.contracts import UtcDateTime
@@ -468,9 +471,29 @@ _DEFAULT_ASCII_STEM: Final = "document"
 
 class PdfStreamResponse(StreamingResponse):
     """開啟自己的 PDF 的回應：一邊讀一邊送。`media_type` 讓 OpenAPI 與換人測試的框架認得這個端點
-    回的是 PDF（框架看路由宣告的回應類別）。"""
+    回的是 PDF（框架看路由宣告的回應類別）。
+
+    `for_opened` 組的回應自己拿著物件儲存的連線：送完、送到一半斷線、還沒送第一段就斷線或被取消，
+    `__call__` 結束時都呼叫 `OpenedPdf.close`（還沒開始的產生器關不到底層連線，見 `OpenedObject`）。
+    組回應時出錯由路由關掉。不改 `__init__`：FastAPI 產生 OpenAPI 時看它的參數。"""
 
     media_type = PDF_MEDIA_TYPE
+    _close: Callable[[], None] | None = None
+
+    @classmethod
+    def for_opened(cls, opened: OpenedPdf) -> Self:
+        response = cls(
+            _send_chunks(opened.chunks), headers=pdf_content_headers(opened.filename, opened.size)
+        )
+        response._close = opened.close
+        return response
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if self._close is not None:
+                self._close()
 
 
 def ascii_filename(filename: str) -> str:
@@ -507,8 +530,13 @@ def pdf_redirect(location: str) -> Response:
 
 
 def login_redirect(pdf_file_id: str) -> Response:
-    """沒登入時轉到登入頁，`next` 是這個網址（路徑參數百分比編碼，只有可印出的 ASCII）。"""
-    back = f"{API_V1_PREFIX}/pdf-files/{quote(pdf_file_id, safe='')}/content"
+    """沒登入時轉到登入頁，`next` 是這個網址。路徑參數先驗是不是 UUID：是就用正規化的寫法組回來的
+    網址（只有可印出的 ASCII），不是就只轉到登入頁、不帶 `next`（送來的字不反射進 `Location`）。"""
+    try:
+        back_id = uuid.UUID(pdf_file_id)
+    except ValueError:
+        return pdf_redirect(LOGIN_PATH)
+    back = f"{API_V1_PREFIX}/pdf-files/{back_id}/content"
     return pdf_redirect(f"{LOGIN_PATH}?next={quote(back, safe='')}")
 
 
@@ -1148,9 +1176,11 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         opened = routes.open_pdf(member.viewer, pdf_uuid)
         if opened is None:
             return pdf_redirect(PDF_NOT_FOUND_PATH)
-        return PdfStreamResponse(
-            _send_chunks(opened.chunks), headers=pdf_content_headers(opened.filename, opened.size)
-        )
+        try:
+            return PdfStreamResponse.for_opened(opened)
+        except BaseException:
+            opened.close()  # 組回應時出錯：回應還沒拿到連線，這裡關
+            raise
 
     @router.delete("/pdf-files/{pdf_file_id}", responses=_DELETE_PDF_RESPONSES)
     def delete_pdf_file(

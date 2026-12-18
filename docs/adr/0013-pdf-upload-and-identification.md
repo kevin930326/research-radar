@@ -654,23 +654,23 @@ FR-49 的兩個驗收測試各對應第 1、2 道：處理完後儲存空間裡�
 
 1. **開啟**（`GET /api/v1/pdf-files/{pdf_file_id}/content`，`services/uploads.open_pdf_file`）：
    - 先在一個讀的交易裡用只給擁有者的查詢（`repo/uploads.find_pdf_file`）讀那一列；交易結束之後才打開物件（`ObjectStore.open_stream`：一次 `GetObject`，拿到大小與一段一段的內容，還沒讀本文）。物件不見了就在這一步知道（「先確認物件還在」），轉到「找不到」。
-   - 一邊讀一邊送：每段 1 MiB（`GET_CHUNK_BYTES`），送完、瀏覽器中途斷線、讀到一半物件儲存出錯都會關掉連線。讀到一半出錯時回應已經送出 200 與標頭，瀏覽器看到的是沒傳完的檔案（`Content-Length` 對不上）。
+   - 一邊讀一邊送：每段 1 MiB（`GET_CHUNK_BYTES`），送完、瀏覽器中途斷線、讀到一半物件儲存出錯都會關掉連線。讀到一半出錯時回應已經送出 200 與標頭，瀏覽器看到的是沒傳完的檔案（`Content-Length` 對不上）。（第一輪修正）回應自己拿著物件儲存的連線（`OpenedObject.close`）：還沒送第一段就斷線或被取消、組回應時出錯，也都關掉，不等垃圾回收。
    - 標頭照「開啟 PDF」第 4 點，只寫在 `entrypoints/api/uploads.pdf_content_headers`：`Content-Type: application/pdf`、`Content-Disposition: inline; filename="<備用檔名>"; filename*=UTF-8''<百分比編碼的原始檔名>`、`X-Content-Type-Options: nosniff`、`Cache-Control: private, no-store`、`Content-Length`；不送 `Accept-Ranges`。備用檔名只留英數字與 `.`、`_`、`-`，其他換成 `_`；主檔名沒有英數字時（例如全是中文）換成 `document`、副檔名照留。安全標頭中介層對這個路徑不覆寫路由自己設好的標頭（`web.PDF_CONTENT_PATH`，架構文件 384、391 行），其他回應照舊。
    - **四種找不到一樣**：不是擁有者、已刪除、不存在、紀錄還在但物件不見了（加上 ID 不是 UUID）都回 303、`Location: /pdf-not-found`、`Cache-Control: no-store`、沒有本文。前端在 PR 7 做 `/pdf-not-found` 這一頁（文字照「開啟 PDF」第 6 點）。回應時間：別人的、已刪除、不存在都只查一次資料庫、不碰物件儲存；只有「自己的、物件不見了」多一次物件儲存的請求，而那只會發生在擁有者自己身上，別人量時間看不出任何一份別人的 PDF 存在。
-   - **沒登入**：303 到 `/login?next=<百分比編碼的 /api/v1/pdf-files/<id>/content>`。`next` 是 `/api/` 開頭的路徑，前端現在的 `safeNextPath` 會把它當站內路由用 router 導過去，走不通；PR 7 要讓登入後遇到 `/api/` 開頭的 `next` 改用整頁導覽（`location.assign`）。登入頁是假登入頁時一樣。
-   - GET 不檢查 `Origin`、不比對預期成員（新分頁的導覽帶不了那個標頭）；api 沒有組上傳時，登入的成員拿到 503 JSON（不是轉址），沒登入的照樣轉到登入頁。
+   - **沒登入**（沒有 cookie、session 無效或過期）：303 到 `/login?next=<百分比編碼的 /api/v1/pdf-files/<id>/content>`；`<id>` 用正規化的 UUID 寫法。（第一輪修正）ID 不是 UUID 時只轉到 `/login`、不帶 `next`，送來的字不反射進 `Location`。`next` 是 `/api/` 開頭的路徑，前端現在的 `safeNextPath` 會把它當站內路由用 router 導過去，走不通；PR 7 要讓登入後遇到 `/api/` 開頭的 `next` 改用整頁導覽（`location.assign`）。登入頁是假登入頁時一樣。
+   - GET 不檢查 `Origin`、不比對預期成員（新分頁的導覽帶不了那個標頭；不帶 `Origin` 的導覽有測試）；api 沒有組上傳時，登入的成員拿到 503 JSON（不是轉址），沒登入的照樣轉到登入頁。物件儲存連不上（不是「沒有這個鍵」）回 500 JSON，不轉到「找不到」、拿不到任何內容。
    - 檔名只進回應標頭，不寫日誌（物件不見了的警告只記 `pdf_file_id`）。
 2. **刪 PDF**（`DELETE /api/v1/pdf-files/{pdf_file_id}`，`services/uploads.delete_pdf_file`）：一個交易：上傳者的配額鎖 → `pdf_file` 那一列 `FOR UPDATE` → 還沒刪的才整列複製到 `deleted_record`（AD-26；`source_table = 'pdf_file'`）、記 `deleted_at`、寫稽核事件（`delete_pdf_file`，對象是那一份 `pdf_file`，細節只有論文 ID 與副本 ID）。交易完成之後呼叫 `release_stored_pdf`（沒人要才刪；刪不掉只記錯誤類別，6.6 的 `pdf/` 補刪會補）。已經刪過的不改紀錄、不寫稽核，只再放一次物件、回同一列（連按兩次一樣；上一次放掉之前當掉，這一次補上）。別人的、不存在、ID 不是 UUID 同一個 404。配額本來就只算還沒刪的 `pdf_file`，所以刪完立刻少掉；`library_item` 與 `added_via` 不動。
 3. **移出的兩個新拒絕**（`services/library.remove_library_item`）：這位成員對這篇有還沒刪的 `pdf_file` → 409 `library_item_has_pdf`；這篇 `origin = manual` → 409 `library_item_manual_entry`；兩種都符合先回有 PDF（先刪 PDF 才能刪書目）。只讀：不拿配額鎖、不鎖 `pdf_file`，所以和確認取代、刪 PDF 同時發生時不用等；等確認中的上傳項目不算。
-4. **刪手填書目**（`DELETE /api/v1/manual-entries/{paper_id}`，`services/library.delete_manual_entry`）：一個交易：（成員, 論文）的文獻庫鎖 → 自己的那一筆 `library_item` → 那一列手填的論文 `FOR NO KEY UPDATE` → 還有自己沒刪的 PDF 就 409 `manual_entry_has_pdf`、什麼都不改 → 文獻庫那一筆與論文列都複製到 `deleted_record`（新的來源 `paper`）→ 刪文獻庫那一筆 → 稽核事件（`delete_manual_entry`，對象是論文，細節只有 ID）。不在自己的文獻庫、不是手填的、已經刪過、別人的都是同一個 404。之後復原（`POST /api/v1/library/{paper_id}/restore`）看到論文列的副本就照「沒有封存」回 404，不把刪掉的書目帶回來。
+4. **刪手填書目**（`DELETE /api/v1/manual-entries/{paper_id}`，`services/library.delete_manual_entry`）：一個交易：（成員, 論文）的文獻庫鎖 → 自己的那一筆 `library_item` → 那一列手填的論文 `FOR NO KEY UPDATE` → 還有自己沒刪的 PDF 就 409 `manual_entry_has_pdf`、什麼都不改 → 文獻庫那一筆與論文列都複製到 `deleted_record`（新的來源 `paper`）→ 刪文獻庫那一筆 → 稽核事件（`delete_manual_entry`，對象是論文，細節只有 ID）。不在自己的文獻庫、不是手填的、已經刪過、別人的都是同一個 404。之後復原（`POST /api/v1/library/{paper_id}/restore`）看到論文列的副本就照「沒有封存」回 404，不把刪掉的書目帶回來。（第一輪修正）路由把非預期的例外換成只帶錯誤類別的 `ManualEntryDeleteError`（500；資料庫例外可能帶手填的標題、DOI），和刪 PDF 一樣。
    - **論文列這一輪不刪**（AD-26 說「先複製再刪」）：`upload_item.paper_id`、`pdf_file.paper_id` 的外鍵與 `upload_item` 的檢查條件擋著，app 的資料庫角色也沒有上傳表的刪除權限；要刪得改遷移，列成 Kevin 的決定。論文列留著時沒有任何人的文獻庫有它，手填書目又不分享，所以誰都讀不到。
    - 跟著這篇的資料（向量、分類與分類修正、中文摘要、搜尋用的資料、判斷事件、上傳項目與已刪的 `pdf_file` 紀錄）AD-26 沒寫到，這一輪都留著，列成 Kevin 的決定。
-5. **鎖的順序**：配額鎖 → `upload_item`（`FOR UPDATE`）→ 論文（`FOR NO KEY UPDATE`）→ `pdf_file`（`FOR UPDATE`），和確認取代一樣。刪 PDF 拿配額鎖 → `pdf_file`；和確認取代同時時後到的等前一個做完、照新的狀態走（取代先做完：要刪的舊的那一份已經被取代、標成已刪除，刪除回同一列、不多寫；刪先做完：取代照「沒有舊的」只加入新的）。刪手填書目拿文獻庫鎖 → `library_item` → 論文，讀 `pdf_file` 不上鎖；有 PDF 的不刪，所以不會和刪 PDF 交錯出不一致。
+5. **鎖的順序**：配額鎖 → `upload_item`（`FOR UPDATE`）→ 論文（`FOR NO KEY UPDATE`）→ `pdf_file`（`FOR UPDATE`），和確認取代一樣。刪 PDF 拿配額鎖 → `pdf_file`；和確認取代同時時後到的等前一個做完、照新的狀態走（取代先做完：要刪的舊的那一份已經被取代、標成已刪除，刪除回同一列、不多寫；刪先做完：取代照「沒有舊的」只加入新的）。刪手填書目拿文獻庫鎖 → `library_item` → 論文，讀 `pdf_file` 不上鎖；有 PDF 的不刪，所以不會和刪 PDF 交錯出不一致。所有建 `pdf_file` 的路都先鎖論文，所以刪書目鎖住論文之後讀到的「有沒有 PDF」是提交過的最新狀態。（第一輪修正）確認取代在鎖住論文之後多讀一次上傳者的 `library_item`（不上鎖，見第 9 點）。
 6. **新的錯誤代碼**：`library_item_has_pdf`、`library_item_manual_entry`、`manual_entry_has_pdf`（都是 409；INVENTORY 第三節三處照字母序加）。
 7. **換人與金絲雀測試**：權限測試的框架新增一種判定給回 `application/pdf` 的端點（看路由宣告的回應類別）：別人開 → 303 到 `/pdf-not-found`、沒有本文、沒有 `Content-Disposition`；本人開 → 200、`application/pdf`、內容以 `%PDF-` 開頭。既有三種判定不變。
-8. **50 MB 的記憶體**：在同一個行程裡用 `tracemalloc` 量（`tests/unit/test_pdf_open_memory.py`：真的 app、真的 S3 物件儲存程式、假的物件儲存回應，送一份自己產生的約 50 MB PDF），多用的記憶體高峰約 3.4 MiB，測試的上限是 8 MiB；`mem_limit`（api 350 MB）沒有在容器裡量，原因寫在決定紀錄。
-9. **已知限制**：
-   - 等確認中的上傳項目（`needs_confirm`、`replace_confirm`、辨認中）在書目刪掉之後確認，會把這篇再加回文獻庫（走既有的「對到論文就加回」）。
+8. **50 MB 的記憶體**：在同一個行程裡用 `tracemalloc` 量（`tests/unit/test_pdf_open_memory.py`：真的 app、真的 S3 物件儲存程式、假的物件儲存回應，送一份自己產生的約 50 MB PDF），多用的記憶體高峰約 3.4 MiB，測試的上限是 8 MiB；（第一輪修正）同一個量法另一條經過真的 `services/uploads.open_pdf_file` 與測試資料庫（`tests/integration/test_pdf_open_delete.py`），約 3.4 MiB。`mem_limit`（api 350 MB）沒有在容器裡量，原因寫在決定紀錄。
+9. **刪掉的書目不會被上傳加回來**（第一輪修正，原本列在已知限制）：確認取代（`confirm_upload_replace`）鎖住論文之後，論文是手填書目（`origin = manual`）而上傳者的文獻庫沒有它，就照「那一篇不能用」回 409 `upload_paper_unavailable`、什麼都不改（成員可以按「不換」）。只擋手填書目：其他私人論文移出文獻庫之後確認取代照舊換掉、加回（6.5b）。「是這一篇」、「放在這一篇」、對論文本來就用上傳者本人的身分看論文，刪掉的書目誰都看不到，所以本來就擋下。副作用：6.7 之前就被移出文獻庫的手填書目（那時還移得出），確認取代也一樣被擋下。
+10. **已知限制**：
    - 刪掉的手填書目還算在「私人論文」的數目裡，`radar backup --shared-only` 會因此拒絕。
    - 開啟時物件儲存連不上回 500（不是「找不到」）。
    - 讀到一半物件儲存出錯，瀏覽器拿到的是沒傳完的檔案。

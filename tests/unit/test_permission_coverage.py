@@ -14,7 +14,8 @@
   `as_of`，夾帶別的內容就失敗；金絲雀走真的日誌設定，寫進日誌就失敗。
 - PDF 端點（Story 6.7）：路由宣告回 `application/pdf` 的才走轉址的判定；B 要剛好被 303 轉到
   「找不到」、拿不到內容與檔名，A 要拿到 PDF。洩漏的、轉去別處的、帶本文或檔名的、主人自己也開不了
-  的、登記錯（路由沒宣告 PDF、路徑打錯）的都會紅；金絲雀出現在轉址的標頭也會紅。
+  的、登記錯（路由沒宣告 PDF、路徑打錯）的都會紅；轉址照規矩、金絲雀藏在多出來的標頭或日誌裡也會紅
+  （紅在秘密掃描那一步）。
 真的資料庫、真的兩位成員的版本在 `tests/integration/test_permissions.py`。
 """
 
@@ -1016,11 +1017,13 @@ def _pdf_app(
     extra_headers: dict[str, str] | None = None,
     owner_blocked: bool = False,
     declared_pdf: bool = True,
+    log_canary: bool = False,
 ) -> FastAPI:
     """一個只在這裡存在的「開啟 PDF」端點（只有 A 的 `PDF_ID`）。
 
     - `leaky`：故意忘了檢查擁有者。`location`／`body`／`extra_headers`：B 的轉址故意寫錯。
     - `owner_blocked`：主人自己也被轉走（對照要擋住）。`declared_pdf`：路由沒宣告回 PDF（登記錯）。
+    - `log_canary`：B 的轉址照規矩，但把 A 的金絲雀寫進日誌。
     """
     app = _notes_app()
     router = APIRouter()
@@ -1036,6 +1039,8 @@ def _pdf_app(
                 iter([PDF_BODY]),
                 headers={"Content-Disposition": f'inline; filename="{CANARY}.pdf"'},
             )
+        if log_canary:
+            diary_log.info("測試用：不小心把別人的檔名寫進日誌", text=f"{CANARY}.pdf")
         headers = {"Location": location, "Cache-Control": "no-store", **(extra_headers or {})}
         return FastApiResponse(status_code=303, content=body, headers=headers)
 
@@ -1110,12 +1115,23 @@ def test_the_pdf_hidden_check_on_its_own() -> None:
         )
 
 
-def test_pdf_canary_case_passes_and_catches_a_leaky_redirect(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_pdf_canary_case_passes_for_a_clean_endpoint(capsys: pytest.CaptureFixture[str]) -> None:
     configure_logging()
 
     run_canary_case(_pdf_case(), _app_context(_pdf_app()), _log_reader(capsys))
-    leaky = _pdf_app(location=f"/pdf-not-found?name={CANARY}")
-    with pytest.raises(AssertionError):
-        run_canary_case(_pdf_case(), _app_context(leaky), _log_reader(capsys))
+
+
+@pytest.mark.parametrize(
+    "app_options",
+    [{"extra_headers": {"X-Debug": CANARY}}, {"log_canary": True}],
+    ids=["header", "log"],
+)
+def test_pdf_canary_case_catches_the_canary_behind_a_proper_redirect(
+    app_options: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 轉址本身照規矩（303 到「找不到」、沒有本文、沒有檔名、`no-store`），過得了「看不到」的判定；
+    # 金絲雀藏在多出來的標頭或日誌裡，只有秘密掃描抓得到。
+    configure_logging()
+
+    with pytest.raises(AssertionError, match="出現了：金絲雀"):
+        run_canary_case(_pdf_case(), _app_context(_pdf_app(**app_options)), _log_reader(capsys))

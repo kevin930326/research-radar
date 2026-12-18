@@ -16,7 +16,8 @@
   兩種都是先檢查前一種，什麼都不改，前端靠代碼顯示原因）。
 - `DELETE /api/v1/manual-entries/{paper_id}`（Story 6.7、AD-26）：刪掉自己的手填書目（同時移出文獻
   庫），回 200 與 `{paper_id}`；還有自己的 PDF → 409 `manual_entry_has_pdf`。不是自己的、不是手填
-  書目、已經刪過 → 同一個 404（別人看不出它存在過）。
+  書目、已經刪過 → 同一個 404（別人看不出它存在過）。非預期的例外換成只帶錯誤類別的
+  `ManualEntryDeleteError`（500，日誌不帶標題、DOI）。
 - `POST /api/v1/library/{paper_id}/restore`：復原最近一次移出的那一筆；已經在文獻庫就回現在那一筆、
   不動封存。
 - 看不到、不存在、被排除、別人的、路徑參數不是 UUID：一律丟同一個
@@ -186,6 +187,32 @@ def _refused(code: ErrorCode) -> ApiProblemError:
     return ApiProblemError(code, headers=NO_STORE)
 
 
+class ManualEntryDeleteError(Exception):
+    """刪除手填書目遇到非預期的例外。訊息只有原本的錯誤類別、不串原例外（資料庫例外的 DETAIL 或
+    綁定參數可能帶手填的標題、DOI；同 `api/uploads.UploadDecisionError`）。api 回 500
+    `internal_error`。"""
+
+    def __init__(self, error_type: str) -> None:
+        self.error_type = error_type
+        super().__init__(f"刪除手填書目失敗（{error_type}）")
+
+
+def _delete_manual_entry(call: Callable[[], uuid.UUID | None]) -> uuid.UUID | None:
+    """刪除手填書目：還有自己的 PDF → 409；其他例外換成只帶錯誤類別的 `ManualEntryDeleteError`（在
+    `except` 之外丟，不帶原例外）。"""
+    has_pdf = False
+    error_type: str | None = None
+    try:
+        return call()
+    except ManualEntryHasPdfError:
+        has_pdf = True
+    except Exception as exc:
+        error_type = type(exc).__name__
+    if has_pdf:
+        raise _refused(ErrorCode.MANUAL_ENTRY_HAS_PDF)
+    raise ManualEntryDeleteError(error_type or "unknown")
+
+
 def _paper_id(value: str) -> uuid.UUID:
     try:
         return uuid.UUID(value)
@@ -296,10 +323,7 @@ def install_library_routes(app: FastAPI, routes: LibraryRoutes, auth_routes: Aut
         `X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對 400
         `expected_member_invalid`。"""
         target = _paper_id(paper_id)
-        try:
-            deleted = routes.delete_manual_entry(member.viewer, target)
-        except ManualEntryHasPdfError:
-            raise _refused(ErrorCode.MANUAL_ENTRY_HAS_PDF) from None
+        deleted = _delete_manual_entry(lambda: routes.delete_manual_entry(member.viewer, target))
         if deleted is None:
             raise _not_found()
         response.headers.update(NO_STORE)

@@ -16,7 +16,7 @@
 
 import re
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -136,10 +136,15 @@ _UPLOAD_AREA = re.compile(r"(?P<prefix>(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/)
 class OpenedObject:
     """打開、還沒讀的物件：`size` 是物件儲存回報的位元組數，`chunks` 一段一段給內容（讀完或
     `chunks.close()` 之後放掉連線）。讀到一半失敗時 `chunks` 丟出各實作自己的存取錯誤
-    （`ObjectStore.is_store_error` 認得）。"""
+    （`ObjectStore.is_store_error` 認得）。
+
+    `close` 直接關掉底層的回應本文：還沒讀、讀到一半、讀完都可以呼叫，呼叫幾次都一樣。還沒開始的
+    產生器 `chunks.close()` 不會跑它的 `finally`，所以還沒送第一段就結束（瀏覽器斷線、組回應時出錯）
+    要靠這一個放掉連線。"""
 
     size: int
     chunks: Generator[bytes]
+    close: Callable[[], None]
 
 
 @dataclass(frozen=True)

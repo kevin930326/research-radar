@@ -7,6 +7,8 @@ ADR-0013「開啟 PDF」第 3 點），不連資料庫、不開網路：
 - 用 `tracemalloc` 量整個請求期間 Python 配置的記憶體**峰值比開始前多多少**：一邊讀一邊送的話，
   峰值只有幾段（每段 `GET_CHUNK_BYTES`＝1 MiB）；整份讀進來的話至少 50 MiB。門檻 8 MiB（先量：本機
   2026-12-19 約 3.4 MiB），和 50 MiB 差得很遠，故意改成整份讀進來一定紅。
+- 這一條不連資料庫，用一個小的 `open_pdf` 代替服務層；經過真的 `services/uploads.open_pdf_file`
+  （55432 的測試資料庫）的同一個量法在 `tests/integration/test_pdf_open_delete.py`。
 - 這是行程內的量法；容器裡的總量（api 閒置約 122 MiB，ADR-0013 2026-12-10 實測）加上這個峰值，離
   `mem_limit` 350 MiB 還很遠。容器裡的實測沒有做，原因與選項寫在決定紀錄（pr3-decisions.md）。
 """
@@ -67,7 +69,9 @@ def _app(client: _GeneratedClient) -> Any:
     def open_pdf(_viewer: MemberViewer, pdf_file_id: uuid.UUID) -> OpenedPdf | None:
         assert pdf_file_id == PDF_FILE_ID
         opened = store.open_stream("pdf/x/y.pdf")
-        return OpenedPdf(filename="large.pdf", size=opened.size, chunks=opened.chunks)
+        return OpenedPdf(
+            filename="large.pdf", size=opened.size, chunks=opened.chunks, close=opened.close
+        )
 
     app = create_app(readiness_check=lambda: True)
     routes = replace(upload_routes_unavailable(), unavailable=None, open_pdf=open_pdf)

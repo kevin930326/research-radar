@@ -4,33 +4,41 @@
 - 開啟：擁有者拿到整份內容與整組固定的標頭（中文檔名不亂碼）；一邊讀一邊送（只用 `open_stream`、
   不用 `get`，一段一段給）。沒登入轉到登入頁、`next` 是這個網址。不是擁有者、已刪除、不存在、壞
   ID、紀錄還在但物件不見了：同一個轉址，狀態碼、標頭、本文都一樣；除了「物件不見了」（只會是自己的
-  紀錄）都不碰物件儲存。檔名不進日誌。
+  紀錄）都不碰物件儲存。檔名不進日誌。帶無效的 session 一樣轉到登入頁；不帶 `Origin` 的一般導覽開得
+  到；物件儲存連不上回 500（不是「找不到」、拿不到內容）。50 MiB 經過真的服務函式，記憶體只多幾段。
 - 刪 PDF：標成已刪除、整列複製到 `deleted_record`、稽核（不帶檔名），交易完成後放掉物件；已用空間
   立刻少掉；論文留在文獻庫、加入方式不變；再按一次回同一個、不多寫。別人的、不存在、壞 ID 同一個
-  404。每個寫入點之後當掉整個退回、重做只刪一次；放掉出錯回應照常、再按一次補放。
+  404。每個寫入點之後當掉整個退回、重做只刪一次；放掉出錯回應照常、再按一次補放；物件在刪除的交易
+  提交之後才放。
 - 同時：兩個刪除排隊（看 `pg_locks` 證明第二個在等配額鎖）、刪除與移出（移出不等、被拒）、刪除與
-  確認取代（兩種先後都只動一次）。
+  確認取代（兩種先後都只動一次）。刪手填書目要等論文的鎖。
 - 移出：有自己還沒刪的 PDF、手填書目各回固定的錯、什麼都不改；兩種都符合先回「有 PDF」；等確認中的
   上傳項目、已刪的 PDF、別人的 PDF 都不算。
 - 刪手填書目：文獻庫那一筆與論文列都複製到 `deleted_record`、移出文獻庫、稽核；之後自己也看不到、
-  加不回、復原不回來；有 PDF 拒絕；別人的、不是手填書目、已刪過、不存在同一個 404；每個寫入點之後
-  當掉整個退回；兩個同時刪只刪一次。
+  加不回、復原不回來，等確認取代的那一份也不能把它加回來；有 PDF 拒絕；別人的（含有 PDF 的）、不是
+  手填書目（含私人匯入、有自己 PDF 的）、已刪過、不存在同一個 404；每個寫入點之後當掉整個退回；兩個
+  同時刪只刪一次。
 
 論文、檔名、標題都是測試自己編的；PDF 只用測試自己組的位元組。
 """
 
 import threading
+import time
+import tracemalloc
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 from urllib.parse import quote
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 from httpx2 import Response
 from structlog.testing import capture_logs
 
 from radar.adapters.fake import FakeObjectStore
+from radar.adapters.object_store import S3ObjectStore
 from radar.domain.storage_keys import ObjectNotFoundError, OpenedObject
 from radar.domain.uploads import UploadStatus
 from radar.domain.viewer import MemberViewer, SystemViewer
@@ -64,14 +72,17 @@ from radar.services.library import (
 )
 from radar.services.uploads import (
     PdfFileNotFoundError,
+    UploadPaperUnavailableError,
     change_upload_item_status,
     confirm_upload_replace,
     delete_pdf_file,
+    find_upload_candidate,
     open_pdf_file,
     save_upload_manual_entry,
 )
-from tests.database import TestDatabase, migrate
+from tests.database import APP_ROLE, TestDatabase, migrate
 from tests.integration.test_upload_decide import (
+    JOURNALS,
     MANUAL,
     _api_member,
     _crash_after,
@@ -82,17 +93,21 @@ from tests.integration.test_upload_decide import (
 )
 from tests.integration.test_upload_match import (
     FakeLookup,
+    _found,
     _item,
     _library,
     _match,
+    _parsed,
     _pdf_files,
     _row,
     _setup,
     _tracked,
 )
-from tests.integration.upload_support import app_sql, new_member, stored_key
+from tests.integration.test_upload_target import target_item
+from tests.integration.upload_support import CONFIG, app_sql, new_member, stored_key
 from tests.llm_support import library_routes
 from tests.unit.test_api_auth import GOOD_TOKEN, ORIGIN, FakeAuth
+from tests.unit.test_pdf_open_memory import LIMIT_BYTES, MIB, SIZE, _GeneratedClient, _get
 
 DOI = "10.1/open-delete"
 FILENAME = "canary-filename-6f7a.pdf"
@@ -139,7 +154,7 @@ class _NoWholeReads(FakeObjectStore):
             for start in range(0, len(data), 64 * 1024):
                 yield data[start : start + 64 * 1024]
 
-        return OpenedObject(size=len(data), chunks=chunks())
+        return OpenedObject(size=len(data), chunks=chunks(), close=lambda: self.closes.append(key))
 
 
 def _own_pdf(
@@ -276,6 +291,7 @@ def test_the_owner_opens_the_whole_pdf_with_the_fixed_headers(
     assert response.status_code == 200
     assert response.content == CONTENT
     assert store.opens == [stored_key(alice, item)]
+    assert store.closes == [stored_key(alice, item)]
     assert response.headers["content-type"] == "application/pdf"
     assert response.headers["content-disposition"] == (
         f"inline; filename=\"{FILENAME}\"; filename*=UTF-8''{FILENAME}"
@@ -322,6 +338,38 @@ def test_opening_streams_piece_by_piece_without_reading_it_whole(
     assert first + rest == CONTENT
 
 
+def test_opening_a_50_mib_pdf_through_the_service_stays_far_below_the_whole_file(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 和 `tests/unit/test_pdf_open_memory.py` 同一個量法，但經過真的服務函式
+    # （`services/uploads.open_pdf_file` 查 55432 的測試資料庫）與真的路由組裝：服務層要是整份
+    # 讀進來，這一條也會紅。物件儲存是真的 S3 adapter，回應本文一段一段現做。
+    store = FakeObjectStore()
+    _paper, _item_id, pdf_id = _own_pdf(db, database, store, alice)
+    generated = _GeneratedClient(SIZE)
+    s3_store = S3ObjectStore(generated, "radar-test", attempts=1)
+    setup = replace(_decide(store), object_store=lambda: s3_store)
+    app = create_app(readiness_check=lambda: True)
+    install_upload_routes(app, build_upload_routes(database, setup), FakeAuth().routes())
+
+    tracemalloc.start()
+    try:
+        before, _ = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        status, headers, received, _largest = anyio.run(_get, app, _content(pdf_id))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert status == 200
+    assert headers[b"content-length"] == str(SIZE).encode()
+    assert received == SIZE
+    assert generated.body.closed
+    extra = peak - before
+    print(f"經過服務函式開啟 {SIZE / MIB:.1f} MiB：Python 配置的峰值多了 {extra / MIB:.2f} MiB")
+    assert extra < LIMIT_BYTES, f"峰值多了 {extra / MIB:.1f} MiB：像是整份讀進記憶體了"
+
+
 def test_four_kinds_of_not_found_look_exactly_the_same(
     db: TestDatabase, database: Database, alice: MemberViewer, bob: MemberViewer
 ) -> None:
@@ -364,12 +412,71 @@ def test_not_logged_in_goes_to_the_login_page_and_comes_back(
     client = _client(database, store)
 
     response = _send(client, "GET", _content(pdf_id), logged_in=False)
+    client.cookies.clear()
+    expired = client.get(
+        _content(pdf_id),
+        headers={"Cookie": f"{SESSION_COOKIE}=test-expired-session"},
+        follow_redirects=False,
+    )
+    bad_id = _send(client, "GET", _content("not-a-uuid"), logged_in=False)
 
     assert response.status_code == 303
     assert response.content == b""
     assert response.headers["location"] == (f"/login?next={quote(_content(pdf_id), safe='')}")
     assert response.headers["cache-control"] == "no-store"
+    # 帶了無效（或過期）的 session 和沒帶一樣；ID 不是 UUID 只轉到登入頁、不帶 `next`。
+    assert _shape(expired) == _shape(response)
+    assert (bad_id.status_code, bad_id.headers["location"]) == (303, "/login")
     assert store.opens == []
+
+
+def test_opening_without_an_origin_header_works_like_a_plain_navigation(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 新分頁的一般導覽通常不送 `Origin`；GET 不檢查它（不改任何東西）。
+    store = _NoWholeReads()
+    _paper, _item_id, pdf_id = _own_pdf(db, database, store, alice)
+    client = _client(database, store)
+    client.cookies.clear()
+
+    response = client.get(
+        _content(pdf_id),
+        headers={"Cookie": f"{SESSION_COOKIE}={GOOD_TOKEN}"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 200
+    assert response.content == CONTENT
+
+
+class _StoreDown(_NoWholeReads):
+    """物件儲存連不上（不是「沒有這個鍵」）。"""
+
+    def open_stream(self, key: str) -> OpenedObject:
+        self.opens.append(key)
+        raise ConnectionError("物件儲存連不上")
+
+
+def test_when_the_object_store_cannot_be_reached_opening_is_an_error_not_a_redirect(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 連不上不能被當成「找不到」（會誤導成「可能已經刪了」），也拿不到任何內容；日誌沒有檔名。
+    store = _StoreDown()
+    _paper, item, pdf_id = _own_pdf(db, database, store, alice)
+    client = _client(database, store)
+
+    with capture_logs() as logs:
+        response = _send(client, "GET", _content(pdf_id))
+
+    assert response.status_code == 500
+    assert response.headers["content-type"] == "application/problem+json"
+    assert response.json()["code"] == "internal_error"
+    assert "location" not in response.headers
+    assert "content-disposition" not in response.headers
+    assert b"%PDF-" not in response.content
+    assert store.opens == [stored_key(alice, item)]
+    assert logs
+    assert "canary-filename" not in repr(logs)
 
 
 def test_opening_when_uploads_are_not_configured(
@@ -555,6 +662,7 @@ def test_a_failed_release_still_answers_and_the_next_click_releases(
     assert [log["event"] for log in logs if log.get("log_level") == "warning"] == [
         "刪除 PDF：沒能放掉那一份，留給補刪"
     ]
+    assert "canary-filename" not in repr(logs)
 
     second = _send(client, "DELETE", f"/api/v1/pdf-files/{pdf_id}")
 
@@ -563,19 +671,52 @@ def test_a_failed_release_still_answers_and_the_next_click_releases(
     assert [row[0] for row in _audit(db)].count("delete_pdf_file") == 1
 
 
-def test_an_object_another_record_still_wants_is_not_deleted(
+def test_deleting_one_pdf_releases_only_its_own_object(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    # `release_stored_pdf` 只看物件編號：還有人要（例如同一個物件編號的項目還沒放掉）就不刪。
-    # 這裡用「同一份已經放掉、另一份還在」證明刪 PDF 只放自己那一份。
+    # 刪 PDF 只放自己那一份的物件；同一位成員的另一份 PDF（另一個物件）照樣在。
+    # 「同一個物件還被另一筆紀錄要著」在刪 PDF 這條路上做不出來（決定紀錄「第一輪修正」V6）：
+    # 物件編號就是來源上傳項目的 ID，`pdf_file.object_id` 唯一，來源項目在 `matched` 那一步就
+    # 放掉了，而且放掉之後不能清空；所以刪掉這一列之後，沒有別的紀錄能要這個物件。
     store = FakeObjectStore()
     _p1, first_item, first = _own_pdf(db, database, store, alice, doi="10.1/one")
     _p2, second_item, _second = _own_pdf(db, database, store, alice, doi="10.1/two", sha="b" * 64)
 
     delete_pdf_file(alice, database, _decide(store), first)
 
-    assert stored_key(alice, first_item) not in store.objects
+    assert store.deletes == [stored_key(alice, first_item)]
     assert stored_key(alice, second_item) in store.objects
+
+
+class _ChecksCommitted(FakeObjectStore):
+    """刪物件的那一刻，從另一條連線看刪除的紀錄（已刪除、副本、稽核）是不是已經提交。"""
+
+    def __init__(self, db: TestDatabase) -> None:
+        super().__init__()
+        self.db = db
+        self.seen: list[tuple[Any, ...]] = []
+
+    def delete(self, key: str) -> None:
+        ((deleted, copies, audits),) = app_sql(
+            self.db,
+            "SELECT (SELECT count(*) FROM pdf_file WHERE deleted_at IS NOT NULL),"
+            " (SELECT count(*) FROM deleted_record WHERE source_table = 'pdf_file'),"
+            " (SELECT count(*) FROM audit_event WHERE action = 'delete_pdf_file')",
+        )
+        self.seen.append((deleted, copies, audits))
+        super().delete(key)
+
+
+def test_the_object_is_released_only_after_the_deletion_is_committed(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    store = _ChecksCommitted(db)
+    _paper, item, pdf_id = _own_pdf(db, database, store, alice)
+
+    delete_pdf_file(alice, database, _decide(store), pdf_id)
+
+    assert store.seen == [(1, 1, 1)]
+    assert stored_key(alice, item) not in store.objects
 
 
 # --- 同時發生 -----------------------------------------------------------------------------------
@@ -794,13 +935,22 @@ def test_pending_items_deleted_pdfs_and_others_pdfs_do_not_block_moving_out(
     # 等確認中的上傳項目（候選是這一篇）不算。
     pending_paper = _tracked(database, "10.1/candidate-for-confirm")
     assert add_library_item(alice, database, pending_paper) is not None
-    _to_confirm(database, store, alice, declared=True)
+    pending = _to_confirm(database, store, alice, declared=True)
+    # 候選不存進 `upload_item`（顯示時即時算）：這時只有這一篇，等確認的那一項的候選就是它。
+    candidate = find_upload_candidate(alice, database, CONFIG, pending, journal_names=JOURNALS)
+    assert candidate is not None
+    assert candidate.paper_id == pending_paper
     # 已經刪掉的 PDF 不算。
     deleted_paper, _item_id, deleted = _own_pdf(db, database, store, alice, doi="10.1/was-mine")
     delete_pdf_file(alice, database, _decide(store), deleted)
     # 別人對同一篇的 PDF 不算。
     others_paper, _bobs_item, _bobs = _own_pdf(db, database, store, bob, doi="10.1/bobs")
     assert add_library_item(alice, database, others_paper) is not None
+
+    # 移出的時候，那一項還在等確認、沒放掉，勾了聲明（物件還在）。
+    pending_row = _row(db, pending)
+    assert (pending_row["status"], pending_row["released"]) == ("needs_confirm", None)
+    assert stored_key(alice, pending) in store.objects
 
     for paper in (pending_paper, deleted_paper, others_paper):
         assert remove_library_item(alice, database, paper) is not None, paper
@@ -844,6 +994,37 @@ def test_deleting_my_manual_entry_copies_removes_audits_and_hides_it(
     assert _row(db, item)["status"] == "matched"
 
 
+def test_confirming_a_replace_after_deleting_the_manual_entry_does_not_bring_it_back(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 審查 V1：手填書目有 PDF、論文頁又傳了一份新版（停在 `replace_confirm`）；先刪 PDF、再刪
+    # 書目，之後按「確認取代」：照「那一篇不能用」拒絕（成員可以按「不換」），不建 `pdf_file`、
+    # 不加回文獻庫。
+    store = FakeObjectStore()
+    paper, item = _manual_entry(db, database, store, alice, declared=True)
+    new = target_item(database, store, alice, paper, doi=MANUAL.doi, sha="b" * 64)
+    assert _match(database, _setup(store, FakeLookup()), new).value == "replace_confirm"
+    setup = _decide(store)
+    delete_pdf_file(alice, database, setup, _pdf_id(db, item))
+    assert delete_manual_entry(alice, database, paper) == paper
+    before = _snapshot(db)
+
+    with pytest.raises(UploadPaperUnavailableError):
+        confirm_upload_replace(alice, database, setup, new)
+    response = _send(
+        _client(database, store), "POST", f"/api/v1/upload-items/{new}/confirm-replace"
+    )
+
+    assert (response.status_code, response.json()["code"]) == (409, "upload_paper_unavailable")
+    assert _snapshot(db) == before
+    assert _row(db, new)["status"] == "replace_confirm"
+    assert _library(db, alice) == []
+    assert _pdf_files(db, alice) == []
+    with database.transaction() as connection:
+        assert get_paper(alice, connection, paper) is None
+    assert stored_key(alice, new) in store.objects
+
+
 def test_deleting_a_manual_entry_with_my_pdf_is_refused_and_changes_nothing(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
@@ -875,8 +1056,19 @@ def test_others_not_manual_deleted_and_missing_entries_are_the_same_404(
 ) -> None:
     store = FakeObjectStore()
     bobs, _bobs_item = _manual_entry(db, database, store, bob, declared=False)
+    bobs_with_pdf, _bobs_pdf_item = _manual_entry(db, database, store, bob, declared=True)
     tracked = _tracked(database, "10.1/not-manual")
     assert add_library_item(alice, database, tracked) is not None
+    # 不是手填書目、但有自己的 PDF：要回「不是手填書目」的 404，不是「先刪 PDF」的 409。
+    with_my_pdf, _pdf_item, _pdf = _own_pdf(db, database, store, alice, doi="10.1/mine-with-pdf")
+    # 自己私下匯入、全實驗室看不到的論文（`origin = import`）：也不是手填書目。
+    lookup = FakeLookup({"10.1/private-import": _found(_parsed("10.1/private-import"))})
+    imported_item = _item(database, store, alice, declared=False, doi="10.1/private-import")
+    assert _match(database, _setup(store, lookup), imported_item).value == "matched"
+    imported = _row(db, imported_item)["paper"]
+    assert app_sql(db, "SELECT origin, lab_visible FROM paper WHERE id = %s", imported) == [
+        ("import", False)
+    ]
     mine, _item_id = _manual_entry(db, database, store, alice, declared=False)
     assert delete_manual_entry(alice, database, mine) == mine
     client = _client(database, store)
@@ -886,7 +1078,10 @@ def test_others_not_manual_deleted_and_missing_entries_are_the_same_404(
         name: _shape(_send(client, "DELETE", f"/api/v1/manual-entries/{target}"))
         for name, target in (
             ("others", bobs),
+            ("others_with_pdf", bobs_with_pdf),
             ("not_manual", tracked),
+            ("not_manual_with_my_pdf", with_my_pdf),
+            ("private_import", imported),
             ("deleted", mine),
             ("missing", uuid.uuid7()),
             ("bad", "nope"),
@@ -966,6 +1161,46 @@ def test_two_deletes_of_the_same_entry_at_once_delete_it_once(
     assert [row[0] for row in _audit(db)].count("delete_manual_entry") == 1
 
 
+def test_deleting_a_manual_entry_waits_for_the_paper_lock(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 刪書目在看「有沒有 PDF」之前鎖住這篇（`FOR NO KEY UPDATE`）：正把 PDF 放到這篇的交易（對論文、
+    # 確認取代都先鎖論文）還沒結束，刪書目要等它，之後才看得到那份 PDF。這裡由另一條連線拿著同一級的
+    # 鎖，看 `pg_stat_activity` 證明刪書目真的卡在它後面（不猜時間），放開之後照常刪。
+    store = FakeObjectStore()
+    paper, _item_id = _manual_entry(db, database, store, alice, declared=False)
+    results: list[object] = []
+    errors: list[BaseException] = []
+    worker = threading.Thread(target=lambda: _record(results, errors, alice, database, paper))
+
+    with db.connect(APP_ROLE, autocommit=False) as holder:
+        holder.execute("SELECT 1 FROM paper WHERE id = %s FOR NO KEY UPDATE", (paper,))
+        worker.start()
+        deadline = time.monotonic() + 30
+        while not _blocked_by(db, holder.info.backend_pid):
+            assert worker.is_alive(), "刪書目沒有等論文的鎖就做完了"
+            assert time.monotonic() < deadline, "刪書目沒有在等論文的鎖"
+            time.sleep(0.01)
+        assert results == []
+        holder.rollback()
+    worker.join(timeout=60)
+
+    assert not worker.is_alive()
+    assert errors == []
+    assert results == [paper]
+
+
+def _blocked_by(db: TestDatabase, pid: int) -> bool:
+    """有沒有連線正在等 `pid` 那條連線拿著的鎖（`pg_blocking_pids`）。"""
+    ((waiting,),) = app_sql(
+        db,
+        "SELECT count(*) FROM pg_stat_activity"
+        " WHERE datname = current_database() AND %s = ANY(pg_blocking_pids(pid))",
+        pid,
+    )
+    return bool(waiting)
+
+
 def _record(
     results: list[object],
     errors: list[BaseException],
@@ -981,8 +1216,6 @@ def _record(
 
 def _wait_for_the_library_lock(db: TestDatabase, actor: MemberViewer, paper: uuid.UUID) -> None:
     """等到另一條執行緒確實卡在（成員, 論文）那把 advisory lock 上（看 `pg_locks`，不猜時間）。"""
-    import time
-
     from radar.domain.library import library_item_lock_key
     from tests.integration.test_upload_match import _waiting_for_advisory
 
