@@ -427,11 +427,13 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+@pytest.mark.parametrize("cutoff_after_start", [timedelta(days=30), -timedelta(hours=1)])
 @pytest.mark.parametrize(
     ("declared", "stored", "statuses"),
     [
         (True, True, (UploadStatus.IDENTIFYING, UploadStatus.FAILED)),
         (False, False, (UploadStatus.IDENTIFYING, UploadStatus.FAILED)),
+        (False, True, (UploadStatus.IDENTIFYING, UploadStatus.FAILED)),
         (True, False, (UploadStatus.IDENTIFYING, UploadStatus.FAILED)),
         (True, True, (UploadStatus.IDENTIFYING, UploadStatus.NEEDS_MANUAL)),
         (True, True, (UploadStatus.IDENTIFYING, UploadStatus.MISMATCH_CONFIRM)),
@@ -441,6 +443,7 @@ def _now() -> datetime:
     ids=[
         "declared-failed",
         "undeclared-failed",
+        "undeclared-stored-failed",
         "declared-unstored-failed",
         "needs_manual",
         "mismatch_confirm",
@@ -455,10 +458,12 @@ def test_the_retention_query_and_the_rule_agree(
     declared: bool,
     stored: bool,
     statuses: tuple[UploadStatus, ...],
+    cutoff_after_start: timedelta,
 ) -> None:
-    # `list_upload_items_past_retention` 和 `domain/uploads.retention_expired` 是同一個條件。
+    # `list_upload_items_past_retention` 和 `domain/uploads.retention_expired` 是同一個條件：狀態、
+    # 聲明、已保存，以及起算時間和 cutoff 的比較（cutoff 在起算之前一小時的不算到）。
     item = _raw_item(database, alice, declared=declared, stored=stored, statuses=statuses)
-    cutoff = _now() + timedelta(days=30)
+    cutoff = _now() + cutoff_after_start
     with database.transaction() as connection:
         listed = [
             found.id
@@ -472,7 +477,12 @@ def test_the_retention_query_and_the_rule_agree(
     assert current is not None
     expected = retention_expired(current, declared=state.declared, cutoff=cutoff)
     assert (item in listed) is expected
-    assert expected is (declared and stored and statuses[-1:] == (UploadStatus.FAILED,))
+    assert expected is (
+        declared
+        and stored
+        and statuses[-1:] == (UploadStatus.FAILED,)
+        and cutoff_after_start > timedelta(0)
+    )
 
 
 # --- 一筆紀錄一個檔多出來的測試情境（ADR-0013）第 2～11 列 -------------------------------------
@@ -682,6 +692,26 @@ def test_row9_a_purge_while_re_storing_expires_the_item_and_drops_the_copy(
     assert _status(db, item) == ("expired", "received", True)
     assert stored_key(alice, item) not in store.objects
     assert tmp_key(item) not in store.objects
+
+
+def test_a_copy_left_by_a_crash_before_recording_goes_in_the_same_round_as_its_tmp(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 勾了聲明、收下之後補搬：複製進 pdf/ 之後、記 stored_at 之前整個停掉。暫存檔放滿 61 分鐘，
+    # 那一份複製才放了 10 分鐘（pdf/ 補刪那一道還不會清）：清暫存區那一步標成 expired 的同時就
+    # 放掉它，不用等下一輪。
+    store = FakeObjectStore()
+    item = _raw_item(database, alice, declared=True)
+    tmp = _put_tmp(store, item, minutes=61)
+    copy = _put_stored(store, alice, item, minutes=10)
+
+    result = _purge(database, store)
+
+    assert _status(db, item) == ("expired", "received", True)
+    assert tmp not in store.objects
+    assert copy not in store.objects
+    assert result.unwanted_pdfs == 0
+    assert result.errors == 0
 
 
 def test_row10_releasing_the_same_object_twice_is_not_an_error(
