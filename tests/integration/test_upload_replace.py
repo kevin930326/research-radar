@@ -225,6 +225,12 @@ def test_confirming_replaces_the_old_pdf_with_the_new_one(
         alice.member_id,
     )
     assert content["object_id"] == str(old)
+    # 副本是標成已刪除之前的整列（`to_jsonb`），除了 `deleted_at` 之外和現在那一列一模一樣。
+    ((now,),) = app_sql(db, "SELECT to_jsonb(pdf_file) FROM pdf_file WHERE id = %s", old_pdf)
+    assert content["deleted_at"] is None
+    assert {k: v for k, v in content.items() if k != "deleted_at"} == {
+        k: v for k, v in now.items() if k != "deleted_at"
+    }
     # 文獻庫本來就有這一篇：不多一筆、不改。
     assert _library(db, alice) == library
     assert _audit(db) == [
@@ -563,7 +569,7 @@ def test_through_the_api_the_answers_carry_only_fixed_codes(
 @pytest.mark.parametrize(
     ("step", "on_call"),
     [
-        ("create_deleted_record", 1),
+        ("create_deleted_record_copy", 1),
         ("update_pdf_file_deleted", 1),
         ("create_audit_event", 1),
         ("create_pdf_file", 1),
