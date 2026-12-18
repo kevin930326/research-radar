@@ -3,8 +3,9 @@
 - 五個端點成功都是 200、帶 `Cache-Control: no-store`、回 `{id, status, prior_status}`（「不加入」回
   `{items: [...]}`）；上傳沒組都是 503。
 - 項目 ID 不是 UUID → 404、不呼叫 services；services 的例外對到固定代碼（404、409 三種）。
-- 手填書目：某一欄不收 → 422 那一欄的代碼、不呼叫 services；回應與日誌都沒有填的值。形狀不對
-  （年份是字串、多餘欄位）→ 422 `request_invalid`。
+- 手填書目：某一欄不收（含 pydantic 那一層擋下的缺標題、型別不對）→ 422 那一欄的代碼、不呼叫
+  services；回應與日誌都沒有填的值。過大的請求、多餘欄位、本文不是物件 → 422 `request_invalid`。
+- 壞 UUID 與不存在、別人的項目：404 的狀態碼、本文、標頭完全一樣。
 - 「不加入」：沒有 ID、超過上限、ID 不是 UUID → 422；只帶 `Origin` 與 session、不帶預期成員的標頭
   （關掉頁面時 `fetch(..., {keepalive: true})` 的送法）照樣收；沒有 `Origin` 403、沒登入 401。
 - 非預期的例外：500 `internal_error`；日誌那一行只有錯誤類別，不帶原例外的訊息（資料庫例外的
@@ -254,22 +255,115 @@ def test_a_bad_manual_field_is_named_and_not_echoed(
 
 
 @pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        ({"title": "ok title", "year": f"2024{CANARY}"}, "upload_manual_year_invalid"),
+        ({"title": "ok title", "year": True}, "upload_manual_year_invalid"),
+        ({"title": "ok title", "year": 2024.5}, "upload_manual_year_invalid"),
+        ({"title": "ok title", "authors": f"Wang {CANARY}"}, "upload_manual_authors_invalid"),
+        ({"title": "ok title", "authors": ["Wang", 7]}, "upload_manual_authors_invalid"),
+        ({"authors": ["Wang"]}, "upload_manual_title_invalid"),
+        ({"title": None}, "upload_manual_title_invalid"),
+        ({"title": 123}, "upload_manual_title_invalid"),
+        ({"title": "ok title", "venue": ["x"]}, "upload_manual_venue_invalid"),
+        ({"title": "ok title", "doi": 10.1}, "upload_manual_doi_invalid"),
+        # 好幾欄都不對：照欄位順序回第一欄（和 `parse_manual_entry` 一樣）。
+        ({"year": "x", "doi": 1}, "upload_manual_title_invalid"),
+        ({"title": "ok title", "doi": 1, "year": "x"}, "upload_manual_year_invalid"),
+    ],
+    ids=[
+        "year_string",
+        "year_bool",
+        "year_float",
+        "authors_string",
+        "author_not_string",
+        "no_title",
+        "title_null",
+        "title_number",
+        "venue_list",
+        "doi_number",
+        "title_first",
+        "year_before_doi",
+    ],
+)
+def test_a_field_the_body_check_rejects_is_named_and_not_echoed(
+    body: dict[str, Any], code: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 在 pydantic 那一層就擋下、定位得到某一欄的（缺標題、型別不對；審查 Q5）：回那一欄的代碼，
+    # 回應與日誌都沒有送來的值。
+    configure_logging()
+    capsys.readouterr()
+    fake = FakeDecisions()
+
+    response = _post(_client(fake.routes()), REQUESTS[2][0], body)
+
+    assert (response.status_code, _code(response)) == (422, code)
+    assert response.headers["cache-control"] == "no-store"
+    assert CANARY not in response.text
+    assert fake.calls == []
+    logs = capsys.readouterr()
+    assert CANARY not in logs.out + logs.err
+
+
+@pytest.mark.parametrize(
     "body",
     [
-        {"title": "ok title", "year": "2024"},
-        {"title": "ok title", "year": True},
-        {"title": "ok title", "authors": "Wang"},
         {"title": "ok title", "owner_id": str(uuid.uuid7())},
-        {"authors": ["Wang"]},
         {"title": "x" * 5001},
+        {"title": "ok title", "authors": ["x" * 2001]},
+        {"title": "ok title", "authors": ["Wang"] * 1001},
+        {"title": "ok title", "venue": "x" * 3001},
+        {"title": "ok title", "doi": "x" * 3001},
+        # 一欄型別不對、另一欄過大：整份當成過大的請求。
+        {"title": 123, "venue": "x" * 3001},
+        {"authors": ["Wang"], "extra": True},
+        ["not", "an", "object"],
     ],
-    ids=["year_string", "year_bool", "authors_string", "extra", "no_title", "huge_title"],
+    ids=[
+        "extra",
+        "huge_title",
+        "huge_author",
+        "too_many_authors",
+        "huge_venue",
+        "huge_doi",
+        "wrong_type_and_huge",
+        "missing_title_and_extra",
+        "not_an_object",
+    ],
 )
-def test_a_malformed_manual_body_is_request_invalid(body: dict[str, Any]) -> None:
+def test_a_malformed_manual_body_is_request_invalid(body: Any) -> None:
+    # 過大的請求、多餘欄位、本文不是物件：照舊 `request_invalid`（全站的處理器，日誌只記錯誤種類）。
     fake = FakeDecisions()
     response = _post(_client(fake.routes()), REQUESTS[2][0], body)
     assert (response.status_code, _code(response)) == (422, "request_invalid")
     assert fake.calls == []
+
+
+def test_the_author_length_limit_itself_is_accepted_by_the_body_check() -> None:
+    # 2,000 字元的一位作者過得了 pydantic（交給 `parse_manual_entry`，那裡的上限是 200：回作者欄的
+    # 代碼，不是 `request_invalid`）。
+    fake = FakeDecisions()
+    response = _post(
+        _client(fake.routes()), REQUESTS[2][0], {"title": "ok title", "authors": ["x" * 2000]}
+    )
+    assert (response.status_code, _code(response)) == (422, "upload_manual_authors_invalid")
+    assert fake.calls == []
+
+
+def test_a_not_found_is_identical_for_a_bad_id_and_a_missing_or_others_item() -> None:
+    # 壞 UUID（api 自己擋）與 services 說不存在或是別人的（同一個例外）：狀態碼、本文、標頭完全一樣
+    # （審查 Q17；請求 ID 每次都不同，不比）。
+    path, body = REQUESTS[0]
+    bad = _post(_client(FakeDecisions().routes()), path.replace(str(ITEM), "not-a-uuid"), body)
+    missing = _post(_client(FakeDecisions(error=UploadItemNotFoundError()).routes()), path, body)
+
+    def shape(response: httpx.Response) -> tuple[int, str, dict[str, str]]:
+        headers = {k: v for k, v in response.headers.items() if k.lower() != "x-request-id"}
+        return response.status_code, response.text, headers
+
+    assert shape(bad) == shape(missing)
+    assert shape(bad)[0] == 404
+    assert shape(bad)[2]["cache-control"] == "no-store"
 
 
 @pytest.mark.parametrize(

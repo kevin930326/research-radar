@@ -18,8 +18,9 @@
 import threading
 import time
 import uuid
-from collections.abc import Callable
-from datetime import UTC, datetime
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -30,11 +31,13 @@ from radar.domain.backup import BackupMode, SharedOnlyBackupRefusedError
 from radar.domain.jobs import IDENTIFY_UPLOAD
 from radar.domain.judgments import ActorRole, classification_fix
 from radar.domain.library import AddedVia
+from radar.domain.sweep import SWEEP_REGISTRY
 from radar.domain.taxonomy import TaxonomyField
 from radar.domain.uploads import (
     MIB,
     ManualEntry,
     PdfHead,
+    QuotaUsage,
     UploadsConfig,
     UploadStatus,
     upload_owner_lock_key,
@@ -43,9 +46,11 @@ from radar.domain.viewer import MemberViewer, SystemViewer
 from radar.repo.db import Database
 from radar.repo.judgments import create_judgment_event, list_classification_fix_events
 from radar.repo.library import create_library_item
-from radar.repo.uploads import count_upload_quota
+from radar.repo.uploads import count_upload_quota, update_upload_item_reading
 from radar.services import uploads as upload_service
 from radar.services.library import add_library_item, remove_library_item, restore_library_item
+from radar.services.members import set_member_admin
+from radar.services.sweep import sweep
 from radar.services.uploads import (
     IdentifySetup,
     MatchOutcome,
@@ -60,12 +65,15 @@ from radar.services.uploads import (
     decline_upload_items,
     identify_upload,
     reject_upload_candidate,
+    release_stored_pdf,
     retry_upload_item,
     save_upload_manual_entry,
 )
 from tests.backup_support import Seeded
 from tests.database import TestDatabase, migrate
 from tests.integration.test_backup_service import FakeDump, _backup, seeded, source
+from tests.integration.test_classification_fix_api import OTHER_PICK, OWNER_EMAIL, Api
+from tests.integration.test_effective_views import insert_classification
 from tests.integration.test_upload_match import (
     TITLE,
     FakeLookup,
@@ -200,6 +208,11 @@ def _counted(database: Database, owner: MemberViewer) -> int:
         return count_upload_quota(SystemViewer(), connection, owner_id=owner.member_id).counted
 
 
+def _usage(database: Database, owner: MemberViewer) -> QuotaUsage:
+    with database.transaction() as connection:
+        return count_upload_quota(SystemViewer(), connection, owner_id=owner.member_id)
+
+
 def _manual_papers(db: TestDatabase) -> list[tuple[Any, ...]]:
     return app_sql(
         db,
@@ -220,13 +233,18 @@ def _snapshot(db: TestDatabase) -> tuple[list[tuple[Any, ...]], ...]:
     )
 
 
-def _crash_after(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
-    """`services/uploads` 裡的 `name` 照常做完之後丟例外（模擬那一步之後當掉）。"""
+def _crash_after(monkeypatch: pytest.MonkeyPatch, name: str, *, on_call: int = 1) -> None:
+    """`services/uploads` 裡的 `name` 第 `on_call` 次照常做完之後丟例外（模擬那一步之後當掉）；
+    之前的幾次照常。"""
     real = vars(upload_service)[name]
+    calls: list[None] = []
 
     def crashed(*args: Any, **kwargs: Any) -> Any:
-        real(*args, **kwargs)
-        raise RuntimeError("當掉")
+        found = real(*args, **kwargs)
+        calls.append(None)
+        if len(calls) == on_call:
+            raise RuntimeError("當掉")
+        return found
 
     monkeypatch.setattr(upload_service, name, crashed)
 
@@ -381,6 +399,92 @@ def test_confirming_over_the_quota_is_over_quota_and_released(
     assert _counted(database, alice) == 1495 * MIB
 
 
+def test_confirming_a_paper_with_a_different_pdf_is_replace_confirm_and_keeps_both(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 甲已經有這一篇的 PDF（`pdf_file` 指著第一份），又上傳一份內容不同的、按「是這一篇」：等確認
+    # 取代（審查 Q7）。兩份都留著、`pdf_file` 與文獻庫不變、新的那一份沒有放掉；配額：舊的算進去，
+    # 新的在「還沒算的」。
+    paper = _tracked(database, "10.1/candidate")
+    store = FakeObjectStore()
+    first = _item(database, store, alice, declared=True, doi="10.1/candidate")
+    assert _match(database, _setup(store, FakeLookup()), first) is MatchOutcome.MATCHED
+    second = _to_confirm(database, store, alice, declared=True, sha="b" * 64)
+    library = _library(db, alice)
+
+    decision = confirm_upload_candidate(alice, database, _decide(store), second, paper_id=paper)
+
+    assert decision == UploadDecision(
+        second, UploadStatus.REPLACE_CONFIRM, UploadStatus.NEEDS_CONFIRM
+    )
+    assert _row(db, second) == {
+        "status": "replace_confirm",
+        "paper": paper,
+        "reason": None,
+        "released": None,
+    }
+    assert stored_key(alice, first) in store.objects
+    assert stored_key(alice, second) in store.objects
+    assert store.deletes == []
+    assert _pdf_files(db, alice) == [(paper, first)]
+    assert _library(db, alice) == library
+    assert _usage(database, alice) == QuotaUsage(counted=1000, pending=1000)
+
+
+def test_a_candidate_excluded_before_the_paper_is_locked_is_refused(
+    db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 重算候選之後、鎖住論文之前，每週更新剛好把那一篇排除（審查 Q1）：鎖住之後再算一次，回「候選
+    # 換了」（不是 500），什麼都沒寫。
+    paper = _tracked(database, "10.1/candidate")
+    store = FakeObjectStore()
+    item = _to_confirm(database, store, alice, declared=True)
+    before = _snapshot(db)
+    real = vars(upload_service)["_candidate_in"]
+    found: list[object] = []
+
+    def excluded_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        candidate = real(*args, **kwargs)
+        if not found:
+            app_sql(db, "UPDATE paper SET excluded_reason = 'editorial' WHERE id = %s", paper)
+        found.append(candidate)
+        return candidate
+
+    monkeypatch.setattr(upload_service, "_candidate_in", excluded_meanwhile)
+
+    with pytest.raises(UploadCandidateChangedError):
+        confirm_upload_candidate(alice, database, _decide(store), item, paper_id=paper)
+
+    first = found[0]
+    assert getattr(first, "paper_id", None) == paper  # 第一次算到的確實是它
+    assert _snapshot(db) == before
+    assert _row(db, item)["status"] == "needs_confirm"
+
+
+@pytest.mark.parametrize("status", [UploadStatus.NEEDS_CONFIRM, UploadStatus.NEEDS_MANUAL])
+def test_a_declared_item_not_yet_stored_is_a_status_change(
+    db: TestDatabase, database: Database, alice: MemberViewer, status: UploadStatus
+) -> None:
+    # 勾了聲明、還沒保存好的項目（照理不會停在這兩個狀態）：「是這一篇」「存手填書目」回「狀態不對」
+    # （409），不是 500，什麼都沒寫（審查 Q1）。
+    paper = _tracked(database, "10.1/candidate")
+    store = FakeObjectStore()
+    item = counted_item(database, alice, mib=1, status=status)
+    with database.transaction() as connection:
+        assert update_upload_item_reading(connection, item, doi=None, title=TITLE, page_count=3)
+    before = _snapshot(db)
+    decide: Callable[[], object] = (
+        (lambda: confirm_upload_candidate(alice, database, _decide(store), item, paper_id=paper))
+        if status is UploadStatus.NEEDS_CONFIRM
+        else (lambda: save_upload_manual_entry(alice, database, _decide(store), item, MANUAL))
+    )
+
+    with pytest.raises(UploadItemStatusChangedError):
+        decide()
+
+    assert _snapshot(db) == before
+
+
 def test_a_release_that_failed_after_confirming_is_redone_by_the_next_click(
     db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -459,7 +563,7 @@ def test_rejecting_the_candidate_needs_manual_entry(
     decision = reject_upload_candidate(alice, database, _decide(store), item)
 
     assert decision == UploadDecision(item, UploadStatus.NEEDS_MANUAL, UploadStatus.NEEDS_CONFIRM)
-    assert _row(db, item) | {"released": None} == {
+    assert _row(db, item) == {
         "status": "needs_manual",
         "paper": None,
         "reason": "not_found",
@@ -603,32 +707,96 @@ def test_a_shared_batch_does_not_share_a_manual_entry(
     ]
 
 
+def _without_ids(logs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """日誌去掉每一次都不同的項目 ID（比對兩種情況的日誌是不是一模一樣）。"""
+    return [{k: v for k, v in log.items() if k != "upload_item_id"} for log in logs]
+
+
+def _side_effects(db: TestDatabase, owner: MemberViewer) -> tuple[object, ...]:
+    return (
+        _paper_count(db),
+        app_sql(db, "SELECT scheme, value_norm FROM external_id ORDER BY scheme, value_norm"),
+        _library(db, owner),
+        app_sql(db, "SELECT count(*) FROM audit_event"),
+    )
+
+
 def test_a_manual_doi_is_never_matched_for_another_member(
     db: TestDatabase, database: Database, alice: MemberViewer, bob: MemberViewer
 ) -> None:
     # 乙手填了 DOI X。甲上傳一份讀得出 DOI X 的 PDF：資料庫裡查不到（不是識別碼），照常問外部、外部
-    # 也沒有 → 手動處理，和沒有人填過 X 時一樣；甲看不到乙那篇。甲自己也手填 X：另建一篇，不撞、
-    # 不報錯。
+    # 也沒有 → 手動處理。對照組（審查 Q11）：甲上傳一份讀得出 DOI Y（沒有人填過）的 PDF，結果、項目
+    # 那一列、送去外部的、日誌、副作用都一模一樣；甲看不到乙那篇，日誌沒有乙的成員、項目、論文 ID。
+    # 甲自己也手填 X：另建一篇，不撞、不報錯。
     store = FakeObjectStore()
     assert MANUAL.doi is not None
     bob_item = _to_manual(database, store, bob, declared=False)
     save_upload_manual_entry(bob, database, _decide(store), bob_item, MANUAL)
     ((bobs, *_rest),) = _manual_papers(db)
+    nobody = "10.9999/nobody-filled-41"
 
-    alice_item = _item(database, store, alice, declared=True, doi=MANUAL.doi, title=None)
-    lookup = FakeLookup()
-    with capture_logs() as logs:
-        outcome = _match(database, _setup(store, lookup), alice_item)
+    def upload(doi: str) -> tuple[uuid.UUID, tuple[object, ...]]:
+        item = _item(database, store, alice, declared=True, doi=doi, title=None)
+        before = _side_effects(db, alice)
+        lookup = FakeLookup()
+        with capture_logs() as logs:
+            outcome = _match(database, _setup(store, lookup), item)
+        after = _side_effects(db, alice)
+        assert lookup.sent == [doi]
+        for secret in (str(bobs), str(bob.member_id), str(bob_item)):
+            assert secret not in str(logs)
+        return item, (outcome, _row(db, item), _without_ids(logs), before, after)
 
-    assert outcome is MatchOutcome.NEEDS_MANUAL
-    assert lookup.sent == [MANUAL.doi]
-    assert _row(db, alice_item)["paper"] is None
+    filled_item, filled = upload(MANUAL.doi)
+    _nobody_item, control = upload(nobody)
+
+    assert filled[0] is MatchOutcome.NEEDS_MANUAL
+    assert filled[:3] == control[:3]
+    assert filled[3] == filled[4]
+    assert control[3] == control[4]
     assert not _sees(database, alice, bobs)
-    assert str(bobs) not in str(logs)
 
-    save_upload_manual_entry(alice, database, _decide(store), alice_item, MANUAL)
+    save_upload_manual_entry(alice, database, _decide(store), filled_item, MANUAL)
     assert [row[6] for row in _manual_papers(db)] == [MANUAL.doi, MANUAL.doi]
     assert _library(db, bob) == [(bobs, "shared_list", bob_item)]
+
+
+def test_a_manual_doi_of_an_existing_paper_is_saved_like_any_other(
+    db: TestDatabase, database: Database, alice: MemberViewer, bob: MemberViewer
+) -> None:
+    # 甲手填的 DOI 剛好是追蹤論文的、乙私下匯入那篇的、或沒有人有的（審查 Q11）：三種都照常新建一篇
+    # 手填書目，回應、日誌（去掉項目 ID）一模一樣；識別碼表不變，那兩篇不進甲的文獻庫，乙那篇甲還是
+    # 看不到。
+    store = FakeObjectStore()
+    tracked = _tracked(database, "10.1/known-tracked")
+    bobs, _bob_item, _first = _bobs_private_paper(database, store, bob, "10.1/known-private")
+    external = app_sql(db, "SELECT scheme, value_norm FROM external_id ORDER BY scheme, value_norm")
+
+    def save(doi: str) -> tuple[object, ...]:
+        item = _to_manual(database, store, alice, declared=False)
+        with capture_logs() as logs:
+            decision = save_upload_manual_entry(
+                alice, database, _decide(store), item, replace(MANUAL, doi=doi)
+            )
+        return decision.status, decision.prior_status, _without_ids(logs)
+
+    results = [save(doi) for doi in ("10.1/known-tracked", "10.1/known-private", "10.1/unknown")]
+
+    assert results[0] == results[1] == results[2]
+    assert results[0][0] is UploadStatus.MATCHED
+    assert [row[6] for row in _manual_papers(db)] == [
+        "10.1/known-tracked",
+        "10.1/known-private",
+        "10.1/unknown",
+    ]
+    assert (
+        app_sql(db, "SELECT scheme, value_norm FROM external_id ORDER BY scheme, value_norm")
+        == external
+    )
+    library = {row[0] for row in _library(db, alice)}
+    assert tracked not in library
+    assert bobs not in library
+    assert not _sees(database, alice, bobs)
 
 
 def test_a_manual_entry_is_never_another_members_title_candidate(
@@ -693,45 +861,66 @@ def test_a_crash_after_any_manual_write_rolls_back_and_a_rerun_saves_once(
 
 
 def test_others_cannot_read_classification_fixes_on_a_manual_entry(
-    db: TestDatabase, database: Database, alice: MemberViewer, bob: MemberViewer
+    db: TestDatabase, database: Database
 ) -> None:
-    # Kevin 決定 4：乙存了手填書目、在上面修正了分類。甲（就算這篇在甲的文獻庫裡、看得到它）和管理者
-    # 的成員身分都讀不到乙的修正紀錄；乙讀得到自己的；維運身分讀得到全部。
+    # Kevin 決定 4，經成員的 API 讀（審查 Q10）：乙存了手填書目。手填書目不做 AI 分類，成員 API 不收
+    # 修正（什麼都不寫）；所以乙的修正紀錄直接寫事件（和 `test_classification_fix_private` 同一個
+    # 做法），再用成員 API 讀：乙讀得到自己的；甲（就算這篇在甲的文獻庫裡、看得到它）和管理者身分的
+    # 甲都讀不到，回應裡沒有乙的姓名與理由；維運身分讀得到全部。
+    api = Api(database)
+    other = MemberViewer(member_id=api.other_id, is_admin=False)
     store = FakeObjectStore()
-    item = _to_manual(database, store, bob, declared=False)
-    save_upload_manual_entry(bob, database, _decide(store), item, MANUAL)
+    item = _to_manual(database, store, other, declared=False)
+    save_upload_manual_entry(other, database, _decide(store), item, MANUAL)
     ((paper, *_rest),) = _manual_papers(db)
+    # 讀歷史的 API 要有分類區塊才回（手填書目照 `plan_for` 不分類）：補一份當準備資料。
+    insert_classification(db, paper, ["e_commerce"], ["experiment"])
+    reason = "乙私下的理由"
+    pick = {**OTHER_PICK, "reason": reason}
+
+    refused = api.fix(paper, api.other_token, pick)
+    assert refused.status_code == 422, refused.text
+    assert app_sql(db, "SELECT count(*) FROM judgment_event") == [(0,)]
+
+    at = datetime.now(UTC)
     with database.transaction() as connection:
+        for field in (TaxonomyField.TOPIC, TaxonomyField.METHOD):
+            create_judgment_event(
+                connection,
+                classification_fix(
+                    member_id=other.member_id,
+                    actor_role=ActorRole.MEMBER,
+                    paper_id=paper,
+                    field=field,
+                    keys=pick[field.value],
+                    reason=reason,
+                ),
+                created_at=at,
+            )
         create_library_item(
             connection,
             SystemViewer(),
-            owner_id=alice.member_id,
+            owner_id=api.owner_id,
             paper_id=paper,
             added_via=AddedVia.MANUAL,
         )
-        create_judgment_event(
-            connection,
-            classification_fix(
-                member_id=bob.member_id,
-                actor_role=ActorRole.MEMBER,
-                paper_id=paper,
-                field=TaxonomyField.TOPIC,
-                keys=["e_commerce"],
-                reason="乙私下的理由",
-            ),
-            created_at=datetime.now(UTC),
-        )
 
-    def fixes(viewer: MemberViewer | SystemViewer) -> list[uuid.UUID]:
-        with database.transaction() as connection:
-            events = list_classification_fix_events(viewer, connection, [paper])
-        return [event.member_id for event in events]
+    def names(token: str) -> list[str]:
+        response = api.history(paper, token)
+        assert response.status_code == 200, response.text
+        if token != api.other_token:
+            assert reason not in response.text
+            assert "測試乙" not in response.text
+        return [entry["member_name"] for entry in response.json()["history"]]
 
-    assert _sees(database, alice, paper)
-    assert fixes(alice) == []
-    assert fixes(MemberViewer(member_id=alice.member_id, is_admin=True)) == []
-    assert fixes(bob) == [bob.member_id]
-    assert fixes(SystemViewer()) == [bob.member_id]
+    assert names(api.other_token) == ["測試乙"]
+    assert api.paper(paper, api.owner_token).status_code == 200
+    assert names(api.owner_token) == []
+    set_member_admin(SystemViewer(), database, email=OWNER_EMAIL)
+    assert names(api.owner_token) == []
+    with database.transaction() as connection:
+        events = list_classification_fix_events(SystemViewer(), connection, [paper])
+    assert {event.member_id for event in events} == {other.member_id}
 
 
 def test_shared_only_backup_refuses_once_a_manual_entry_is_saved(
@@ -809,6 +998,14 @@ def test_declining_skips_others_missing_and_unfit_items_silently(
     waiting = _to_confirm(database, store, alice, declared=False)
     bobs = _to_manual(database, store, bob, declared=False)
     before_bob = _row(db, bobs)
+    # 乙送甲自己可以不加入的兩項（`needs_manual`、`failed`）：和送兩個不存在的 ID 一模一樣（空的），
+    # 甲的兩項不變、沒有稽核事件。
+    alices = [mine, _to_status(database, store, alice, UploadStatus.FAILED, declared=False)]
+    before_alice = [_row(db, item) for item in alices]
+    assert decline_upload_items(bob, database, _decide(store), alices) == []
+    assert decline_upload_items(bob, database, _decide(store), [uuid.uuid7(), uuid.uuid7()]) == []
+    assert [_row(db, item) for item in alices] == before_alice
+    assert _audit(db) == []
 
     decided = decline_upload_items(
         alice, database, _decide(store), [bobs, uuid.uuid7(), waiting, mine, mine]
@@ -816,9 +1013,6 @@ def test_declining_skips_others_missing_and_unfit_items_silently(
 
     assert decided == [UploadDecision(mine, UploadStatus.DECLINED, UploadStatus.NEEDS_MANUAL)]
     assert _row(db, bobs) == before_bob
-    assert _row(db, waiting)["status"] == "needs_confirm"
-    # 乙送甲的：什麼都不改、回空的（和不存在的 ID 分不出來）。
-    assert decline_upload_items(bob, database, _decide(store), [waiting]) == []
     assert _row(db, waiting)["status"] == "needs_confirm"
     assert [row[3] for row in _audit(db)] == [mine]
 
@@ -871,6 +1065,63 @@ def test_declining_again_redoes_what_failed_after_the_transaction(
     assert [row[0] for row in _audit(db)] == ["decline_upload_item"] * 2
 
 
+def test_declining_when_the_object_store_cannot_be_opened_still_answers(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 交易完成之後連物件儲存都拿不到（取得那一步就丟例外，審查 Q3）：照樣回這一次改掉的兩項，每一項
+    # 只記一筆帶錯誤類別的警告、接著做下一項；同一份請求再送一次補刪、補記時間，不再寫稽核事件。
+    store = FakeObjectStore()
+    items = [
+        _to_status(database, store, alice, UploadStatus.FAILED, declared=False) for _ in range(2)
+    ]
+    for item in items:
+        store.put(tmp_key(item), b"%PDF-1.7 tmp", content_type="application/pdf")
+
+    def unreachable() -> FakeObjectStore:
+        raise RuntimeError("物件儲存連不上")
+
+    broken = UploadReceiveSetup(
+        config=CONFIG, object_store=unreachable, enqueue=Enqueued(), prefix=PREFIX
+    )
+    with capture_logs() as logs:
+        first = decline_upload_items(alice, database, broken, items)
+
+    assert {decision.id for decision in first} == set(items)
+    warnings = [log for log in logs if log["log_level"] == "warning"]
+    assert [(log["upload_item_id"], log["error_type"]) for log in warnings] == sorted(
+        (str(item), "RuntimeError") for item in items
+    )
+    assert all(tmp_key(item) in store.objects for item in items)
+
+    assert decline_upload_items(alice, database, _decide(store), items) == []
+
+    assert all(tmp_key(item) not in store.objects for item in items)
+    assert app_sql(db, "SELECT count(*) FROM upload_item WHERE tmp_deleted_at IS NOT NULL") == [
+        (2,)
+    ]
+    assert [row[0] for row in _audit(db)] == ["decline_upload_item"] * 2
+
+
+def test_a_release_never_deletes_an_object_a_pdf_file_still_points_to(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 決定之後放掉 PDF 用的是同一個 `release_stored_pdf`（審查 Q16）：要放掉的物件鍵還有 `pdf_file`
+    # 指著（這一項已經接上論文）時不刪。
+    paper = _tracked(database, "10.1/kept")
+    store = FakeObjectStore()
+    item = _item(database, store, alice, declared=True, doi="10.1/kept")
+    assert _match(database, _setup(store, FakeLookup()), item) is MatchOutcome.MATCHED
+    assert _pdf_files(db, alice) == [(paper, item)]
+
+    released = release_stored_pdf(
+        database, store, prefix=PREFIX, owner_id=alice.member_id, object_id=item
+    )
+
+    assert released is False
+    assert stored_key(alice, item) in store.objects
+    assert store.deletes == []
+
+
 @pytest.mark.parametrize("step", ["update_upload_item_status", "create_audit_event"])
 def test_a_crash_after_any_decline_write_rolls_back_the_whole_list(
     db: TestDatabase,
@@ -879,12 +1130,13 @@ def test_a_crash_after_any_decline_write_rolls_back_the_whole_list(
     monkeypatch: pytest.MonkeyPatch,
     step: str,
 ) -> None:
+    # 第二項寫完那一步才當掉：第一項已經寫好的也要一起退回（一個交易，不是一項一個）。
     store = FakeObjectStore()
     items = [_to_manual(database, store, alice, declared=True) for _ in range(2)]
     before = _snapshot(db)
     objects = dict(store.objects)
     with monkeypatch.context() as patched:
-        _crash_after(patched, step)
+        _crash_after(patched, step, on_call=2)
         with pytest.raises(RuntimeError, match="當掉"):
             decline_upload_items(alice, database, _decide(store), items)
     assert _snapshot(db) == before
@@ -964,6 +1216,34 @@ def test_retrying_without_the_pdf_changes_nothing(
     assert enqueue.calls == []
 
 
+def test_a_tmp_recorded_deleted_after_the_first_check_changes_nothing(
+    db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 第一次看（交易外）暫存檔還在；鎖住之前被清掉、記了刪除時間（審查 Q2）：鎖住之後重讀紀錄，回
+    # 「檔案不在」、狀態不改、沒有稽核事件、沒排工作。
+    store = FakeObjectStore()
+    item = _to_status(database, store, alice, UploadStatus.FAILED, declared=False, read=False)
+    store.put(tmp_key(item), b"%PDF-1.7 tmp", content_type="application/pdf")
+    real = vars(upload_service)["_file_still_there"]
+
+    def cleaned_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        there = real(*args, **kwargs)
+        store.discard_tmp(tmp_key(item))
+        app_sql(db, "UPDATE upload_item SET tmp_deleted_at = now() WHERE id = %s", item)
+        return there
+
+    monkeypatch.setattr(upload_service, "_file_still_there", cleaned_meanwhile)
+    enqueue = Enqueued()
+
+    with pytest.raises(UploadFileGoneError):
+        retry_upload_item(alice, database, _decide(store, enqueue), item)
+
+    assert store.tmp_checks == [tmp_key(item)]
+    assert _row(db, item)["status"] == "failed"
+    assert _audit(db) == []
+    assert enqueue.calls == []
+
+
 def test_retrying_another_status_changes_nothing(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
@@ -982,6 +1262,8 @@ def test_a_retry_whose_enqueue_fails_stays_identifying_for_the_sweep(
 ) -> None:
     store = FakeObjectStore()
     item = _to_status(database, store, alice, UploadStatus.FAILED, declared=True, read=False)
+    usage = _usage(database, alice)
+    assert usage == QuotaUsage(counted=1000, pending=0)
 
     def broken(*_args: object) -> bool:
         raise RuntimeError("佇列暫時連不上")
@@ -995,6 +1277,22 @@ def test_a_retry_whose_enqueue_fails_stays_identifying_for_the_sweep(
     assert decision.status is UploadStatus.IDENTIFYING
     assert _row(db, item)["status"] == "identifying"
     assert [log["error_type"] for log in logs if log["log_level"] == "warning"] == ["RuntimeError"]
+
+    # sweep 真的補排：`identifying` 那一條（卡住的時間設成一瞬間）排一次 `identify_upload`。配額只算
+    # 一次：從「已經算的」移到「還沒算的」，合計不變，補排也不變。
+    (entry,) = [
+        e for e in SWEEP_REGISTRY if e.table == "upload_item" and e.start_status == "identifying"
+    ]
+    enqueued = Enqueued()
+    sweep(
+        database,
+        [replace(entry, stuck_after=timedelta(microseconds=1))],
+        enqueued,
+        lambda: 0,
+        lambda _check: None,
+    )
+    assert enqueued.calls == [(IDENTIFY_UPLOAD.name, {"upload_item_id": item})]
+    assert _usage(database, alice) == QuotaUsage(counted=0, pending=1000)
 
 
 def test_failing_again_after_a_retry_restarts_the_retention(
@@ -1154,6 +1452,94 @@ def test_two_tabs_declining_overlapping_lists_decline_each_once(
     assert sorted(row[3] for row in _audit(db)) == sorted([x, y])
 
 
+def test_two_tabs_rejecting_at_once_reject_once(
+    db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 兩個分頁同時按「不是」（審查 Q8）：第二個真的卡在同一把配額鎖上（`pg_locks`），第一個做完之後
+    # 它回「狀態不對」；只有一筆稽核事件。
+    _tracked(database, "10.1/candidate")
+    store = FakeObjectStore()
+    item = _to_confirm(database, store, alice, declared=True)
+    setup = _decide(store)
+    results, errors, worker = _while_holding_the_quota_lock(
+        monkeypatch,
+        db,
+        alice,
+        "update_upload_item_outcome",
+        lambda: reject_upload_candidate(alice, database, setup, item),
+    )
+
+    first = reject_upload_candidate(alice, database, setup, item)
+    worker.join(timeout=60)
+
+    assert not worker.is_alive()
+    assert first.status is UploadStatus.NEEDS_MANUAL
+    assert results == []
+    assert [type(error) for error in errors] == [UploadItemStatusChangedError]
+    assert _row(db, item)["status"] == "needs_manual"
+    assert [row[0] for row in _audit(db)] == ["reject_upload_candidate"]
+
+
+def test_two_tabs_retrying_at_once_queue_one_identify(
+    db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 兩個分頁同時按「重試」（審查 Q8）：兩邊交易外都看到 `failed`、檔案在；第二個卡在配額鎖上，
+    # 拿到時已經是 `identifying` → 「狀態不對」。辨認工作只排一次、稽核一筆、配額只算一次。
+    store = FakeObjectStore()
+    item = _to_status(database, store, alice, UploadStatus.FAILED, declared=True, read=False)
+    enqueue = Enqueued()
+    setup = _decide(store, enqueue)
+    results, errors, worker = _while_holding_the_quota_lock(
+        monkeypatch,
+        db,
+        alice,
+        "update_upload_item_status",
+        lambda: retry_upload_item(alice, database, setup, item),
+    )
+
+    first = retry_upload_item(alice, database, setup, item)
+    worker.join(timeout=60)
+
+    assert not worker.is_alive()
+    assert first.status is UploadStatus.IDENTIFYING
+    assert results == []
+    assert [type(error) for error in errors] == [UploadItemStatusChangedError]
+    assert enqueue.calls == [(IDENTIFY_UPLOAD.name, {"upload_item_id": item})]
+    assert [row[0] for row in _audit(db)] == ["retry_upload_item"]
+    assert _usage(database, alice) == QuotaUsage(counted=0, pending=1000)
+
+
+def test_recording_a_declined_tmp_deletion_takes_the_quota_lock_first(
+    db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 「不加入」交易之後補記暫存檔的刪除時間，也照鎖的順序先拿上傳者的配額鎖（審查 Q4）：記的那一刻
+    # 同一位成員的另一個決定真的在等這把鎖（`pg_locks`），之後兩邊都做完。
+    store = FakeObjectStore()
+    item = _to_status(database, store, alice, UploadStatus.FAILED, declared=False)
+    store.put(tmp_key(item), b"%PDF-1.7 tmp", content_type="application/pdf")
+    setup = _decide(store)
+    results, errors, worker = _while_holding_the_quota_lock(
+        monkeypatch,
+        db,
+        alice,
+        "update_upload_item_tmp_deleted",
+        lambda: decline_upload_items(alice, database, setup, [uuid.uuid7()]),
+    )
+
+    with capture_logs() as logs:
+        decided = decline_upload_items(alice, database, setup, [item])
+    worker.join(timeout=60)
+
+    assert not worker.is_alive()
+    assert errors == []
+    assert results == [[]]
+    assert len(decided) == 1
+    assert [log for log in logs if log["log_level"] == "warning"] == []
+    assert app_sql(
+        db, "SELECT tmp_deleted_at IS NOT NULL FROM upload_item WHERE id = %s", item
+    ) == [(True,)]
+
+
 def test_receiving_while_a_decision_holds_the_quota_lock_waits_and_both_finish(
     db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1247,19 +1633,32 @@ def test_decisions_log_and_audit_nothing_identifying(
     paper = _tracked(database, "10.1/candidate")
     store = FakeObjectStore()
     confirm = _to_confirm(database, store, alice, declared=True)
+    rejecting = _to_confirm(database, store, alice, declared=True)
     manual = _to_manual(database, store, alice, declared=True)
     failed = _to_status(database, store, alice, UploadStatus.FAILED, declared=True)
     declining = _to_manual(database, store, alice, declared=True)
     wrong = _to_confirm(database, store, alice, declared=False)
     setup = _decide(store)
+    # 每一項的原始檔名都帶著 FILENAME_CANARY（`_item` 寫的），下面的檢查才有意義。
+    names = app_sql(db, "SELECT original_filename FROM upload_item")
+    assert len(names) == 6
+    assert all(FILENAME_CANARY in name for (name,) in names)
 
     with capture_logs() as logs:
         confirm_upload_candidate(alice, database, setup, confirm, paper_id=paper)
+        reject_upload_candidate(alice, database, setup, rejecting)
         save_upload_manual_entry(alice, database, setup, manual, MANUAL)
         retry_upload_item(alice, database, setup, failed)
         decline_upload_items(alice, database, setup, [declining])
         with pytest.raises(UploadCandidateChangedError):
             confirm_upload_candidate(alice, database, setup, wrong, paper_id=uuid.uuid7())
+        # 狀態不對時補放的那條路（已經 `declined` 的再按一次）。
+        with pytest.raises(UploadItemStatusChangedError):
+            reject_upload_candidate(alice, database, setup, declining)
+    events = [log["event"] for log in logs]
+    assert "不是這一篇" in events
+    # 「不加入」放掉一次，狀態不對時補放又一次。
+    assert events.count("保存的 PDF 已刪除") == 2
 
     ((manual_paper, *_rest),) = _manual_papers(db)
     text = str(logs) + str(app_sql(db, "SELECT detail FROM audit_event"))

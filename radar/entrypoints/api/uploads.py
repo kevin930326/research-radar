@@ -35,8 +35,8 @@
     `paper_id`；不是用上傳者身分重算出來的那一篇 → 409 `upload_candidate_changed`。
   - `/upload-items/{item_id}/reject-candidate`（`reject_upload_candidate`）：「不是」。
   - `/upload-items/{item_id}/manual-entry`（`save_upload_manual_entry`）：存手填書目；欄位不收 →
-    422 `upload_manual_<欄位>_invalid`（`title`、`authors`、`year`、`venue`、`doi`），本文不回顯
-    送來的值。
+    422 `upload_manual_<欄位>_invalid`（`title`、`authors`、`year`、`venue`、`doi`；缺標題、型別
+    不對也是），本文不回顯送來的值；超過本文的大小上限、多餘欄位是 422 `request_invalid`。
   - `/upload-items/decline`（`decline_upload_items`）：「不加入」，本文 `item_ids`（最多
     `MAX_DECLINE_ITEMS` 個）；別人的、不存在的、狀態不對的安靜略過，回傳只列這一次改掉的。關掉頁面
     時前端用 `fetch(..., {keepalive: true})` 送（瀏覽器自己帶 `Origin`、可以帶預期成員的標頭），所以
@@ -51,7 +51,7 @@
 """
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Annotated, Any, Final
@@ -60,6 +60,8 @@ import anyio
 import anyio.from_thread
 import anyio.to_thread
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 from starlette.requests import ClientDisconnect
 
@@ -68,6 +70,7 @@ from radar.domain.contracts import UtcDateTime
 from radar.domain.errors import ErrorCode
 from radar.domain.uploads import (
     MAX_FILENAME_HEADER_LENGTH,
+    MAX_MANUAL_AUTHOR_LENGTH,
     InvalidManualEntryError,
     InvalidUploadFilenameError,
     ManualEntry,
@@ -317,13 +320,18 @@ class UploadManualEntryBody(BaseModel):
     """存手填書目送來的內容：標題（必填）、作者（字串的清單）、年份、出處、DOI（選填）。
 
     這裡只擋形狀（字串、整數、多餘欄位）與過大的請求；必填、長度、字元、年份範圍、DOI 格式由
-    `domain/uploads.parse_manual_entry` 驗，不收的回那一欄的代碼。
+    `domain/uploads.parse_manual_entry` 驗，不收的回那一欄的代碼。這裡擋下、定位得到某一欄的（缺
+    標題、型別不對）也回那一欄的代碼（`_ManualEntryRoute`）；超過下面這幾個上限的是過大的請求，回
+    `request_invalid`。
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     title: StrictStr = Field(max_length=5000)
-    authors: list[StrictStr] = Field(default_factory=list, max_length=1000)
+    # 每位作者也有上限（審查 Q14）：不讓一格極長的字串先被正規化、逐字掃過才擋下。
+    authors: list[Annotated[StrictStr, Field(max_length=MAX_MANUAL_AUTHOR_LENGTH * 10)]] = Field(
+        default_factory=list, max_length=1000
+    )
     year: StrictInt | None = None
     venue: StrictStr | None = Field(default=None, max_length=3000)
     doi: StrictStr | None = Field(default=None, max_length=3000)
@@ -372,6 +380,51 @@ _MANUAL_FIELD_CODES: Final = {
     ManualField.VENUE: ErrorCode.UPLOAD_MANUAL_VENUE_INVALID,
     ManualField.DOI: ErrorCode.UPLOAD_MANUAL_DOI_INVALID,
 }
+
+
+# pydantic 擋下的錯誤裡，`loc` 第二格是這幾個名字的，對到那一欄的代碼；「太長、太多」是過大的請求，
+# 不對到欄位（照舊 `request_invalid`）。
+_MANUAL_BODY_FIELDS: Final = {field.value: field for field in ManualField}
+_SIZE_ERROR_TYPES: Final = frozenset({"string_too_long", "too_long"})
+
+
+def manual_body_error_code(errors: Sequence[Mapping[str, Any]]) -> ErrorCode | None:
+    """存手填書目的本文被 pydantic 擋下時回哪一欄的代碼（審查 Q5）：每一個錯誤都定位得到書目的某一欄
+    （`("body", "<欄位>", ...)`）、而且不是過大，才回欄位的代碼（好幾欄時照 `ManualField` 的順序回
+    第一欄，和 `parse_manual_entry` 一樣）；有任何一個是過大、多餘欄位、本文不是物件或 JSON 壞掉，回
+    None（交給全站的處理器回 `request_invalid`）。只看錯誤的種類與位置，不看輸入值。"""
+    fields: set[ManualField] = set()
+    for error in errors:
+        loc = tuple(error.get("loc", ()))
+        name = loc[1] if len(loc) >= 2 and loc[0] == "body" else None
+        if error.get("type") in _SIZE_ERROR_TYPES or name not in _MANUAL_BODY_FIELDS:
+            return None
+        fields.add(_MANUAL_BODY_FIELDS[name])
+    if not fields:
+        return None
+    first = min(fields, key=list(ManualField).index)
+    return _MANUAL_FIELD_CODES[first]
+
+
+class _ManualEntryRoute(APIRoute):
+    """存手填書目的路由：本文在 pydantic 那一層就被擋下、而且定位得到某一欄的（缺標題、標題不是
+    字串、年份不是整數），回那一欄的 `upload_manual_<欄位>_invalid`（422），畫面指得出是哪一欄；
+    其他的原樣交給全站的處理器（`request_invalid`，日誌只記錯誤種類）。回應與日誌都不帶送來的值。"""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def route(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                code = manual_body_error_code(exc.errors())
+                if code is None:
+                    raise
+            # 在 `except` 之外丟：驗證錯誤（帶輸入值）不留在 `__context__`。
+            raise _problem(code)
+
+        return route
 
 
 def _decide[T](call: Callable[[], T]) -> T:
@@ -726,7 +779,6 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         response.headers.update(NO_STORE)
         return _decision_response(decision)
 
-    @router.post("/upload-items/{item_id}/manual-entry", responses=_MANUAL_RESPONSES)
     def save_upload_manual_entry(
         item_id: str,
         body: UploadManualEntryBody,
@@ -734,7 +786,8 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         response: Response,
     ) -> UploadItemDecisionResponse:
         """存手填書目：要手動處理的項目建一篇只有自己看得到的手填書目、加入文獻庫（`matched`）。某一欄
-        不收 422 `upload_manual_<欄位>_invalid`（本文不回顯送來的值、什麼都不寫）。
+        不收（含缺標題、型別不對）422 `upload_manual_<欄位>_invalid`（本文不回顯送來的值、什麼都不
+        寫）；超過大小上限、多餘欄位 422 `request_invalid`。
         項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409
         `upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403
         `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
@@ -755,6 +808,14 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         decision = _decide(lambda: routes.save_manual_entry(member.viewer, item_uuid, entry))
         response.headers.update(NO_STORE)
         return _decision_response(decision)
+
+    router.add_api_route(
+        "/upload-items/{item_id}/manual-entry",
+        save_upload_manual_entry,
+        methods=["POST"],
+        responses=_MANUAL_RESPONSES,
+        route_class_override=_ManualEntryRoute,
+    )
 
     @router.post("/upload-items/decline", responses=_DECLINE_RESPONSES)
     def decline_upload_items(

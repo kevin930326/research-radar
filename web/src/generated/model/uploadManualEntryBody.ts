@@ -9,12 +9,17 @@
  * 存手填書目送來的內容：標題（必填）、作者（字串的清單）、年份、出處、DOI（選填）。
  *
  * 這裡只擋形狀（字串、整數、多餘欄位）與過大的請求；必填、長度、字元、年份範圍、DOI 格式由
- * `domain/uploads.parse_manual_entry` 驗，不收的回那一欄的代碼。
+ * `domain/uploads.parse_manual_entry` 驗，不收的回那一欄的代碼。這裡擋下、定位得到某一欄的（缺
+ * 標題、型別不對）也回那一欄的代碼（`_ManualEntryRoute`）；超過下面這幾個上限的是過大的請求，回
+ * `request_invalid`。
  */
 export interface UploadManualEntryBody {
   /** @maxLength 5000 */
   title: string;
-  /** @maxItems 1000 */
+  /**
+     * @maxItems 1000
+     * @items.maxLength 2000
+     */
   authors?: string[];
   year?: number | null;
   venue?: string | null;

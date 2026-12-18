@@ -1885,7 +1885,8 @@ export const getSaveUploadManualEntryUrl = (itemId: string,) => {
 
 /**
  * 存手填書目：要手動處理的項目建一篇只有自己看得到的手填書目、加入文獻庫（`matched`）。某一欄
- * 不收 422 `upload_manual_<欄位>_invalid`（本文不回顯送來的值、什麼都不寫）。
+ * 不收（含缺標題、型別不對）422 `upload_manual_<欄位>_invalid`（本文不回顯送來的值、什麼都不
+ * 寫）；超過大小上限、多餘欄位 422 `request_invalid`。
  * 項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409
  * `upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403
  * `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對

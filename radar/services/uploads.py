@@ -1651,6 +1651,33 @@ def _decided(state: UploadItemState, target: UploadStatus) -> UploadDecision:
     return UploadDecision(id=state.id, status=target, prior_status=state.status)
 
 
+def _ready_to_settle(locked: _Locked, status: UploadStatus) -> bool:
+    """這一項還在 `status`，而且勾了聲明的已經保存好（`settle_upload_match` 的狀態函式不准還沒保存
+    好的變成 `matched`：照理不會遇到，遇到時和「狀態不對」同一個 409，不是 500；審查 Q1）。"""
+    if locked.state.status is not status:
+        return False
+    return not locked.state.declared or locked.state.stored_at is not None
+
+
+def _still_the_candidate(
+    connection: DbConnection, setup: UploadReceiveSetup, locked: _Locked, paper_id: uuid.UUID
+) -> bool:
+    """（呼叫端的交易裡、已經拿了配額鎖與項目那一列）用上傳者的身分重算候選，是 `paper_id` 才鎖住
+    那篇論文（`FOR NO KEY UPDATE`，鎖的順序照舊：項目之後才是論文），**鎖住之後再算一次**（審查
+    Q1）：第一次算完到鎖住之間那篇剛好被每週更新排除、或不在了，第二次就不是它，回 False（409
+    `upload_candidate_changed`），不會走到 `settle_upload_match` 的第二道而變成 500。鎖住之後別人
+    改不了這篇的 `excluded_reason`，所以第二次算的結果到交易結束都成立。"""
+    viewer = _owner_viewer(locked.item)
+    config, journals = setup.config, setup.journal_names
+    candidate = _candidate_in(connection, viewer, locked.item, config, journals)
+    if candidate is None or candidate.paper_id != paper_id:
+        return False
+    # 只為了鎖住那篇：結果不用看，不在了、被排除、看不到了的，下面那一次都不會再是候選。
+    find_paper_excluded_reason(SystemViewer(), connection, paper_id, lock=True)
+    again = _candidate_in(connection, viewer, locked.item, config, journals)
+    return again is not None and again.paper_id == paper_id
+
+
 def confirm_upload_candidate(
     actor: MemberViewer,
     database: Database,
@@ -1662,8 +1689,10 @@ def confirm_upload_candidate(
     """「是這一篇」（`needs_confirm`）：用上傳者的 `MemberViewer` 重算候選（`_candidate_in`，和畫面
     顯示的同一段），送來的 `paper_id` 不是那一篇就回 `UploadCandidateChangedError`、什麼都不改（別人
     的私人論文 ID 也是這個錯）。是同一篇就照 `settle_upload_match`（`matched`／`duplicate`／
-    `replace_confirm`／`over_quota`），交易完成之後 `duplicate`、`over_quota` 放掉這一份。不排 AI：
-    候選一定是上傳者本來就看得到的論文，由每週更新處理。
+    `replace_confirm`／`over_quota`），交易完成之後 `duplicate`、`over_quota` 放掉這一份
+    （`replace_confirm` 不放：新的那一份等 6.5b 決定取代或不加入）。重算之後才鎖論文、鎖住之後再
+    算一次（`_still_the_candidate`）；勾了聲明而還沒保存好的當成狀態不對。不排 AI：候選一定是上傳者
+    本來就看得到的論文，由每週更新處理。
 
     Raises:
         PermissionDeniedError: `actor` 不能上傳。
@@ -1676,36 +1705,28 @@ def confirm_upload_candidate(
         locked = _lock_own(connection, actor, item_id)
         if locked is None:
             raise UploadItemNotFoundError
-        if locked.state.status is not UploadStatus.NEEDS_CONFIRM:
+        if not _ready_to_settle(locked, UploadStatus.NEEDS_CONFIRM):
             wrong = locked
+        elif not _still_the_candidate(connection, setup, locked, paper_id):
+            changed = True
         else:
-            candidate = _candidate_in(
+            target = settle_upload_match(
+                actor,
                 connection,
-                _owner_viewer(locked.item),
-                locked.item,
-                setup.config,
-                setup.journal_names,
+                state=locked.state,
+                item=locked.item,
+                batch=locked.batch,
+                paper_id=paper_id,
+                config=setup.config,
             )
-            if candidate is None or candidate.paper_id != paper_id:
-                changed = True
-            else:
-                target = settle_upload_match(
-                    actor,
-                    connection,
-                    state=locked.state,
-                    item=locked.item,
-                    batch=locked.batch,
-                    paper_id=paper_id,
-                    config=setup.config,
-                )
-                _decision_audit(
-                    connection,
-                    actor,
-                    CONFIRM_UPLOAD_CANDIDATE_ACTION,
-                    item_id,
-                    locked.state.status,
-                    target,
-                )
+            _decision_audit(
+                connection,
+                actor,
+                CONFIRM_UPLOAD_CANDIDATE_ACTION,
+                item_id,
+                locked.state.status,
+                target,
+            )
     if wrong is not None:
         raise _reject_wrong_status(database, setup, wrong)
     if changed:
@@ -1787,7 +1808,7 @@ def save_upload_manual_entry(
         locked = _lock_own(connection, actor, item_id)
         if locked is None:
             raise UploadItemNotFoundError
-        if locked.state.status is not UploadStatus.NEEDS_MANUAL:
+        if not _ready_to_settle(locked, UploadStatus.NEEDS_MANUAL):
             wrong = locked
         else:
             paper_id = create_manual(connection, entry)
@@ -1845,8 +1866,9 @@ def decline_upload_items(
     decided: list[UploadDecision] = []
     cleanup: list[_Locked] = []
     with database.transaction() as connection:
+        # 迴圈前這把上傳者的配額鎖讓同一位成員的「不加入」（兩個分頁同時送的）整個排隊，兩邊不會
+        # 互等；照 ID 排序之後依序鎖是第二道（`_lock_own` 每一項再拿同一把鎖，可以重入）。
         Database.transaction_lock(connection, upload_owner_lock_key(actor.member_id))
-        # 排序之後依序鎖，兩個分頁同時送重疊的清單也不會互等。
         for item_id in sorted(set(item_ids)):
             locked = _lock_own(connection, actor, item_id)
             if locked is None:
@@ -1862,30 +1884,51 @@ def decline_upload_items(
             decided.append(_decided(locked.state, target))
             cleanup.append(locked)
     for locked in cleanup:
-        _clean_up_declined(database, setup, locked)
+        _clean_up_declined(actor, database, setup, locked)
     log.info("不加入", count=len(decided))
     return decided
 
 
-def _clean_up_declined(database: Database, setup: UploadReceiveSetup, locked: _Locked) -> None:
+def _clean_up_declined(
+    actor: MemberViewer, database: Database, setup: UploadReceiveSetup, locked: _Locked
+) -> None:
+    """（交易完成之後）放掉一項不加入的：勾了聲明的放掉保存的 PDF；沒勾的刪暫存檔、刪成功才記時間。
+    每一項的錯誤（含取得物件儲存這一步）只記錯誤類別、接著做下一項（審查 Q3）：項目已經是
+    `declined`，同一份請求再送一次會補做。"""
     item = locked.item
     if locked.batch.declared:
         _release_after_decision(database, setup, item, declared=True)
         return
     if item.tmp_deleted_at is not None:
         return
-    if not discard_upload_tmp(setup.object_store(), prefix=setup.prefix, item_id=item.id):
-        return
     error_type: str | None = None
     try:
-        with database.transaction() as connection:
-            update_upload_item_tmp_deleted(connection, item.id)
+        discarded = discard_upload_tmp(setup.object_store(), prefix=setup.prefix, item_id=item.id)
+        if discarded:
+            _record_tmp_deleted(actor, database, item.id)
     except Exception as exc:
         error_type = type(exc).__name__
     if error_type is not None:
         log.warning(
-            "不加入：暫存檔刪了，沒能記下時間", upload_item_id=str(item.id), error_type=error_type
+            "不加入：暫存檔沒能收拾完，留給下一次",
+            upload_item_id=str(item.id),
+            error_type=error_type,
         )
+
+
+def _record_tmp_deleted(actor: MemberViewer, database: Database, item_id: uuid.UUID) -> None:
+    """記下暫存檔刪掉的時間：照鎖的順序先拿配額鎖、再鎖項目那一列重讀，還是沒勾聲明的 `declined`、
+    還沒記過才記（審查 Q4）。"""
+    with database.transaction() as connection:
+        locked = _lock_own(connection, actor, item_id)
+        if (
+            locked is None
+            or locked.state.status is not UploadStatus.DECLINED
+            or locked.batch.declared
+            or locked.item.tmp_deleted_at is not None
+        ):
+            return
+        update_upload_item_tmp_deleted(connection, item_id)
 
 
 def retry_upload_item(
@@ -1908,7 +1951,10 @@ def retry_upload_item(
         raise UploadItemNotFoundError
     if item.status is not UploadStatus.FAILED:
         raise UploadItemStatusChangedError
-    # 物件儲存的查詢不在資料庫交易裡；查完到改狀態之間檔案被清掉的，辨認工作照既有的路收尾。
+    # 物件儲存的查詢（`tmp_exists`）不在資料庫交易裡。鎖住之後再看一次紀錄（`stored_at`、
+    # `tmp_deleted_at`，審查 Q2）：查完到鎖住之間被記成刪掉的也回 `upload_file_gone`、不改狀態。
+    # 紀錄沒變、物件卻在這段空檔被刪掉的（沒有記刪除時間的路徑），辨認工作照既有的路收尾（沒勾聲明、
+    # 暫存檔不在 → `expired`）。
     if not _file_still_there(setup, item, declared=batch.declared):
         raise UploadFileGoneError
     with database.transaction() as connection:
@@ -1917,6 +1963,8 @@ def retry_upload_item(
             raise UploadItemNotFoundError
         if locked.state.status is not UploadStatus.FAILED:
             raise UploadItemStatusChangedError
+        if not _file_recorded(locked.item, declared=locked.batch.declared):
+            raise UploadFileGoneError
         target = _change_locked(connection, locked.state, UploadStatus.IDENTIFYING)
         _decision_audit(
             connection, actor, RETRY_UPLOAD_ITEM_ACTION, item_id, locked.state.status, target
@@ -1936,9 +1984,17 @@ def retry_upload_item(
     return _decided(locked.state, target)
 
 
-def _file_still_there(setup: UploadReceiveSetup, item: UploadItem, *, declared: bool) -> bool:
+def _file_recorded(item: UploadItem, *, declared: bool) -> bool:
+    """紀錄上 PDF 還在：勾了聲明的保存好了；沒勾的暫存檔還沒記刪除。"""
     if declared:
         return item.stored_at is not None
-    if item.tmp_deleted_at is not None:
+    return item.tmp_deleted_at is None
+
+
+def _file_still_there(setup: UploadReceiveSetup, item: UploadItem, *, declared: bool) -> bool:
+    """紀錄上還在，而且沒勾聲明的暫存檔在物件儲存裡真的還在。"""
+    if not _file_recorded(item, declared=declared):
         return False
+    if declared:
+        return True
     return setup.object_store().tmp_exists(upload_tmp_key(item.id, prefix=setup.prefix))

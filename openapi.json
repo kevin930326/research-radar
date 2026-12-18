@@ -1439,7 +1439,7 @@
     "/api/v1/upload-items/{item_id}/manual-entry": {
       "post": {
         "summary": "Save Upload Manual Entry",
-        "description": "存手填書目：要手動處理的項目建一篇只有自己看得到的手填書目、加入文獻庫（`matched`）。某一欄\n不收 422 `upload_manual_<欄位>_invalid`（本文不回顯送來的值、什麼都不寫）。\n項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409\n`upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403\n`origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對\n400 `expected_member_invalid`；api 沒有組上傳 503。",
+        "description": "存手填書目：要手動處理的項目建一篇只有自己看得到的手填書目、加入文獻庫（`matched`）。某一欄\n不收（含缺標題、型別不對）422 `upload_manual_<欄位>_invalid`（本文不回顯送來的值、什麼都不\n寫）；超過大小上限、多餘欄位 422 `request_invalid`。\n項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409\n`upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403\n`origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對\n400 `expected_member_invalid`；api 沒有組上傳 503。",
         "operationId": "save_upload_manual_entry",
         "parameters": [
           {
@@ -4013,7 +4013,8 @@
           },
           "authors": {
             "items": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 2000
             },
             "type": "array",
             "maxItems": 1000,
@@ -4061,7 +4062,7 @@
           "title"
         ],
         "title": "UploadManualEntryBody",
-        "description": "存手填書目送來的內容：標題（必填）、作者（字串的清單）、年份、出處、DOI（選填）。\n\n這裡只擋形狀（字串、整數、多餘欄位）與過大的請求；必填、長度、字元、年份範圍、DOI 格式由\n`domain/uploads.parse_manual_entry` 驗，不收的回那一欄的代碼。"
+        "description": "存手填書目送來的內容：標題（必填）、作者（字串的清單）、年份、出處、DOI（選填）。\n\n這裡只擋形狀（字串、整數、多餘欄位）與過大的請求；必填、長度、字元、年份範圍、DOI 格式由\n`domain/uploads.parse_manual_entry` 驗，不收的回那一欄的代碼。這裡擋下、定位得到某一欄的（缺\n標題、型別不對）也回那一欄的代碼（`_ManualEntryRoute`）；超過下面這幾個上限的是過大的請求，回\n`request_invalid`。"
       },
       "UploadStatus": {
         "type": "string",
