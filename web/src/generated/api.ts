@@ -33,7 +33,12 @@ import type {
   UploadBatchBody,
   UploadBatchResponse,
   UploadBatchSeenResponse,
-  UploadItemResponse
+  UploadConfirmBody,
+  UploadDeclineBody,
+  UploadDeclineResponse,
+  UploadItemDecisionResponse,
+  UploadItemResponse,
+  UploadManualEntryBody
 } from './model';
 
 export type HTTPStatusCode1xx = 100 | 101 | 102 | 103;
@@ -1669,4 +1674,400 @@ export const markUploadBatchSeen = async (batchId: string, options?: RequestInit
 
   const data: markUploadBatchSeenResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as markUploadBatchSeenResponse
+}
+
+
+
+export type confirmUploadCandidateResponse200 = {
+  data: UploadItemDecisionResponse
+  status: 200
+}
+
+export type confirmUploadCandidateResponse404 = {
+  data: ProblemDetails
+  status: 404
+}
+
+export type confirmUploadCandidateResponse409 = {
+  data: ProblemDetails
+  status: 409
+}
+
+export type confirmUploadCandidateResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type confirmUploadCandidateResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 404 | 409 | 503>
+}
+
+export type confirmUploadCandidateResponseSuccess = (confirmUploadCandidateResponse200) & {
+  headers: Headers;
+};
+export type confirmUploadCandidateResponseError = (confirmUploadCandidateResponse404 | confirmUploadCandidateResponse409 | confirmUploadCandidateResponse503 | confirmUploadCandidateResponseDefault) & {
+  headers: Headers;
+};
+
+export type confirmUploadCandidateResponse = (confirmUploadCandidateResponseSuccess | confirmUploadCandidateResponseError)
+
+export const getConfirmUploadCandidateUrl = (itemId: string,) => {
+
+
+
+
+  return `/api/v1/upload-items/${itemId}/confirm-candidate`
+}
+
+/**
+ * 「是這一篇」：等確認的項目接上送來的那一篇（要是用上傳者身分重算出來的候選，不是 → 409
+ * `upload_candidate_changed`）。回 200 與改成的狀態（`matched`、`duplicate`、
+ * `replace_confirm`、`over_quota`）。
+ * 項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409
+ * `upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403
+ * `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
+ * 400 `expected_member_invalid`；api 沒有組上傳 503。
+ * @summary Confirm Upload Candidate
+ */
+export const confirmUploadCandidate = async (itemId: string,
+    uploadConfirmBody: UploadConfirmBody, options?: RequestInit): Promise<confirmUploadCandidateResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getConfirmUploadCandidateUrl(itemId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(uploadConfirmBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: confirmUploadCandidateResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as confirmUploadCandidateResponse
+}
+
+
+
+export type rejectUploadCandidateResponse200 = {
+  data: UploadItemDecisionResponse
+  status: 200
+}
+
+export type rejectUploadCandidateResponse404 = {
+  data: ProblemDetails
+  status: 404
+}
+
+export type rejectUploadCandidateResponse409 = {
+  data: ProblemDetails
+  status: 409
+}
+
+export type rejectUploadCandidateResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type rejectUploadCandidateResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 404 | 409 | 503>
+}
+
+export type rejectUploadCandidateResponseSuccess = (rejectUploadCandidateResponse200) & {
+  headers: Headers;
+};
+export type rejectUploadCandidateResponseError = (rejectUploadCandidateResponse404 | rejectUploadCandidateResponse409 | rejectUploadCandidateResponse503 | rejectUploadCandidateResponseDefault) & {
+  headers: Headers;
+};
+
+export type rejectUploadCandidateResponse = (rejectUploadCandidateResponseSuccess | rejectUploadCandidateResponseError)
+
+export const getRejectUploadCandidateUrl = (itemId: string,) => {
+
+
+
+
+  return `/api/v1/upload-items/${itemId}/reject-candidate`
+}
+
+/**
+ * 「不是」：等確認的項目改成要手動處理（`needs_manual`；勾了聲明而放不進配額的
+ * `over_quota`）。回 200 與改成的狀態。
+ * 項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409
+ * `upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403
+ * `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
+ * 400 `expected_member_invalid`；api 沒有組上傳 503。
+ * @summary Reject Upload Candidate
+ */
+export const rejectUploadCandidate = async (itemId: string, options?: RequestInit): Promise<rejectUploadCandidateResponse> => {
+
+  const res = await fetch(getRejectUploadCandidateUrl(itemId),
+  {
+    ...options,
+    method: 'POST'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: rejectUploadCandidateResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as rejectUploadCandidateResponse
+}
+
+
+
+export type saveUploadManualEntryResponse200 = {
+  data: UploadItemDecisionResponse
+  status: 200
+}
+
+export type saveUploadManualEntryResponse404 = {
+  data: ProblemDetails
+  status: 404
+}
+
+export type saveUploadManualEntryResponse409 = {
+  data: ProblemDetails
+  status: 409
+}
+
+export type saveUploadManualEntryResponse422 = {
+  data: ProblemDetails
+  status: 422
+}
+
+export type saveUploadManualEntryResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type saveUploadManualEntryResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 404 | 409 | 422 | 503>
+}
+
+export type saveUploadManualEntryResponseSuccess = (saveUploadManualEntryResponse200) & {
+  headers: Headers;
+};
+export type saveUploadManualEntryResponseError = (saveUploadManualEntryResponse404 | saveUploadManualEntryResponse409 | saveUploadManualEntryResponse422 | saveUploadManualEntryResponse503 | saveUploadManualEntryResponseDefault) & {
+  headers: Headers;
+};
+
+export type saveUploadManualEntryResponse = (saveUploadManualEntryResponseSuccess | saveUploadManualEntryResponseError)
+
+export const getSaveUploadManualEntryUrl = (itemId: string,) => {
+
+
+
+
+  return `/api/v1/upload-items/${itemId}/manual-entry`
+}
+
+/**
+ * 存手填書目：要手動處理的項目建一篇只有自己看得到的手填書目、加入文獻庫（`matched`）。某一欄
+ * 不收 422 `upload_manual_<欄位>_invalid`（本文不回顯送來的值、什麼都不寫）。
+ * 項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409
+ * `upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403
+ * `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
+ * 400 `expected_member_invalid`；api 沒有組上傳 503。
+ * @summary Save Upload Manual Entry
+ */
+export const saveUploadManualEntry = async (itemId: string,
+    uploadManualEntryBody: UploadManualEntryBody, options?: RequestInit): Promise<saveUploadManualEntryResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getSaveUploadManualEntryUrl(itemId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(uploadManualEntryBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: saveUploadManualEntryResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as saveUploadManualEntryResponse
+}
+
+
+
+export type declineUploadItemsResponse200 = {
+  data: UploadDeclineResponse
+  status: 200
+}
+
+export type declineUploadItemsResponse422 = {
+  data: ProblemDetails
+  status: 422
+}
+
+export type declineUploadItemsResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type declineUploadItemsResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 422 | 503>
+}
+
+export type declineUploadItemsResponseSuccess = (declineUploadItemsResponse200) & {
+  headers: Headers;
+};
+export type declineUploadItemsResponseError = (declineUploadItemsResponse422 | declineUploadItemsResponse503 | declineUploadItemsResponseDefault) & {
+  headers: Headers;
+};
+
+export type declineUploadItemsResponse = (declineUploadItemsResponseSuccess | declineUploadItemsResponseError)
+
+export const getDeclineUploadItemsUrl = () => {
+
+
+
+
+  return `/api/v1/upload-items/decline`
+}
+
+/**
+ * 「不加入」（關掉頁面時也會送）：自己的、要手動處理／等確認取代／失敗／內容不符的項目改成
+ * `declined`、放掉 PDF。別人的、不存在的、狀態不對的安靜略過；回 200 與這一次改掉的項目。
+ * @summary Decline Upload Items
+ */
+export const declineUploadItems = async (uploadDeclineBody: UploadDeclineBody, options?: RequestInit): Promise<declineUploadItemsResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getDeclineUploadItemsUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(uploadDeclineBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: declineUploadItemsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as declineUploadItemsResponse
+}
+
+
+
+export type retryUploadItemResponse200 = {
+  data: UploadItemDecisionResponse
+  status: 200
+}
+
+export type retryUploadItemResponse404 = {
+  data: ProblemDetails
+  status: 404
+}
+
+export type retryUploadItemResponse409 = {
+  data: ProblemDetails
+  status: 409
+}
+
+export type retryUploadItemResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type retryUploadItemResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 404 | 409 | 503>
+}
+
+export type retryUploadItemResponseSuccess = (retryUploadItemResponse200) & {
+  headers: Headers;
+};
+export type retryUploadItemResponseError = (retryUploadItemResponse404 | retryUploadItemResponse409 | retryUploadItemResponse503 | retryUploadItemResponseDefault) & {
+  headers: Headers;
+};
+
+export type retryUploadItemResponse = (retryUploadItemResponseSuccess | retryUploadItemResponseError)
+
+export const getRetryUploadItemUrl = (itemId: string,) => {
+
+
+
+
+  return `/api/v1/upload-items/${itemId}/retry`
+}
+
+/**
+ * 「重試」：失敗的項目重新辨認（`identifying`）。PDF 已經不在 409 `upload_file_gone`
+ * （狀態不改）。
+ * 項目不存在、是別人的、ID 不是 UUID 都回同一個 404；狀態不對 409
+ * `upload_item_status_changed`（什麼都不改）；沒登入 401；`Origin` 缺少或不是本站 403
+ * `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對
+ * 400 `expected_member_invalid`；api 沒有組上傳 503。
+ * @summary Retry Upload Item
+ */
+export const retryUploadItem = async (itemId: string, options?: RequestInit): Promise<retryUploadItemResponse> => {
+
+  const res = await fetch(getRetryUploadItemUrl(itemId),
+  {
+    ...options,
+    method: 'POST'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: retryUploadItemResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as retryUploadItemResponse
 }

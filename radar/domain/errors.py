@@ -241,6 +241,20 @@ class ErrorCode(StrEnum):
     # 不接受的檔案（`upload_not_pdf` 以下）不建紀錄、暫存的部分刪掉
     # 記「這一批看過了」時還有項目在處理中（Story 6.4；409），不記
     UPLOAD_BATCH_PROCESSING = "upload_batch_processing"
+    # 「是這一篇」送的論文不是伺服器現在重算出來的那一篇候選（含別人的私人論文、不存在的、已經不像
+    # 了；Story 6.5a；409）：什麼都不改，畫面重新讀
+    UPLOAD_CANDIDATE_CHANGED = "upload_candidate_changed"
+    # 「重試」時檔案已經不在（勾了聲明而沒保存好、沒勾而暫存檔不在；Story 6.5a；409），狀態不動
+    UPLOAD_FILE_GONE = "upload_file_gone"
+    # 這一項現在的狀態做不了這件事（已經處理過、另一個分頁先按了；Story 6.5a；409）：什麼都不改，
+    # 畫面重新讀
+    UPLOAD_ITEM_STATUS_CHANGED = "upload_item_status_changed"
+    # 手填書目有一欄不收（Story 6.5a；422）：一欄一個代碼，畫面指得出是哪一欄
+    UPLOAD_MANUAL_AUTHORS_INVALID = "upload_manual_authors_invalid"
+    UPLOAD_MANUAL_DOI_INVALID = "upload_manual_doi_invalid"
+    UPLOAD_MANUAL_TITLE_INVALID = "upload_manual_title_invalid"
+    UPLOAD_MANUAL_VENUE_INVALID = "upload_manual_venue_invalid"
+    UPLOAD_MANUAL_YEAR_INVALID = "upload_manual_year_invalid"
     UPLOAD_NOT_CONFIGURED = "upload_not_configured"  # 上傳路由沒有組進 api（503）
     UPLOAD_NOT_PDF = "upload_not_pdf"  # 內容開頭不是 `%PDF-`（含空的；422）
     UPLOAD_QUOTA_EXCEEDED = "upload_quota_exceeded"  # 勾了聲明：超過「配額＋寬限」（409）
