@@ -32,18 +32,27 @@ BENCH_COMPOSE = ROOT / "compose.bench.yaml"
 BENCH_MEASURE = ROOT / "deploy" / "bench_measure.py"
 PLAIN_START = "exec python -m radar.entrypoints.worker"
 MAIN_IMPORT = "from radar.entrypoints.worker.main import main"
-# 子行程最前面加的檢查：任何連線、查主機名稱都丟錯（稽核掛勾），建 Anthropic 的 client（同步、
-# 非同步的基底類別）也丟錯。
-GUARD_PRELUDE = (
+# 兩種攔截共用（2026-12-19 第三輪）：任何連線、查主機名稱（稽核掛勾），建 Anthropic 的
+# client（同步、非同步的基底類別），在丟錯**之前**先記一次嘗試（`_watch['connects']`、
+# `_watch['clients']`），行程結束時印一行 `WATCH`。受測程式自己接住例外、繼續跑，次數也還在。
+TRY_WATCH = (
     "import sys\n"
+    "_watch = {'connects': 0, 'clients': 0}\n"
     "def _deny(event, _args):\n"
     "    if event.startswith(('socket.connect', 'socket.getaddrinfo', 'socket.gethostbyname',"
     " 'socket.sendto', 'socket.sendmsg')):\n"
+    "        _watch['connects'] += 1\n"
     "        raise RuntimeError('連線：' + event)\n"
     "sys.addaudithook(_deny)\n"
-    "import anthropic._base_client as _base\n"
     "def _no_client(self, *_args, **_kwargs):\n"
+    "    _watch['clients'] += 1\n"
     "    raise RuntimeError('建了 client：' + type(self).__name__)\n"
+    "import atexit, json as _json\n"
+    "atexit.register(lambda: print('WATCH ' + _json.dumps(_watch), flush=True))\n"
+)
+# 子行程最前面加的檢查：先 import anthropic，再換掉兩種 client 的建構函式。
+GUARD_PRELUDE = (
+    TRY_WATCH + "import anthropic._base_client as _base\n"
     "_base.SyncAPIClient.__init__ = _no_client\n"
     "_base.AsyncAPIClient.__init__ = _no_client\n"
 )
@@ -56,15 +65,9 @@ GUARD_PRELUDE = (
 CLEAN_PRELUDE = (
     "import sys\n"
     "assert not any(n == 'anthropic' or n.startswith('anthropic.') for n in sys.modules)\n"
-    "def _deny(event, _args):\n"
-    "    if event.startswith(('socket.connect', 'socket.getaddrinfo', 'socket.gethostbyname',"
-    " 'socket.sendto', 'socket.sendmsg')):\n"
-    "        raise RuntimeError('連線：' + event)\n"
-    "sys.addaudithook(_deny)\n"
-    "import atexit, importlib.abc, importlib.machinery, json as _json\n"
-    "_watch = {'patched': 0}\n"
-    "def _no_client(self, *_args, **_kwargs):\n"
-    "    raise RuntimeError('建了 client：' + type(self).__name__)\n"
+    + TRY_WATCH
+    + "import importlib.abc, importlib.machinery\n"
+    "_watch['patched'] = 0\n"
     "class _FirstLoad(importlib.abc.MetaPathFinder):\n"
     "    def find_spec(self, name, path, target=None):\n"
     "        if name != 'anthropic._base_client':\n"
@@ -79,13 +82,16 @@ CLEAN_PRELUDE = (
     "        spec.loader.exec_module = exec_module\n"
     "        return spec\n"
     "sys.meta_path.insert(0, _FirstLoad())\n"
-    "atexit.register(lambda: print('WATCH ' + _json.dumps(_watch), flush=True))\n"
 )
 # 受測片段開始前那一刻 anthropic 有沒有已經載入（要是沒有：第一次載入發生在片段裡）。
 BEFORE_SNIPPET = (
     "_watch['loaded_before'] = any("
     "n == 'anthropic' or n.startswith('anthropic.') for n in sys.modules)\n"
 )
+
+
+# 正常路徑：沒有任何連線或建 client 的嘗試。
+NO_TRIES = {"connects": 0, "clients": 0}
 
 
 def _watch(output: str) -> dict[str, Any]:
@@ -226,6 +232,8 @@ def test_preload_opens_no_connection_and_prints_the_record(
     stdout, stderr = process.communicate(timeout=120)
 
     assert process.returncode == 0, stderr[-2000:]
+    # 沒有任何連線或建 client 的嘗試（就算被接住也會記到）。
+    assert _watch(stdout) == NO_TRIES
     events = bench.llm_library_events(stdout)
     assert len(events) == 1
     # 印的 PID 就是 import 程式庫的那個行程（容器裡它是主行程、PID 1，判讀要求 1）。
@@ -292,6 +300,7 @@ def test_marker_path_runs_the_guards_before_starting(tmp_path: Path) -> None:
 
     assert code == 0, output[-2000:]
     assert len(bench.llm_library_events(output)) == 1
+    assert _watch(output) == NO_TRIES
     # 先讀完設定、過三道保護，才開始接工作；沒有建 client、沒有連線（替身會丟錯）。
     assert calls == [
         "load_domain_config",
@@ -312,7 +321,7 @@ def test_marker_path_from_a_clean_process_loads_the_library_for_the_first_time(
     code, calls, output = _run_marker_path(tmp_path, "pass", clean=True)
 
     assert code == 0, output[-2000:]
-    assert _watch(output) == {"patched": 1, "loaded_before": False}
+    assert _watch(output) == {**NO_TRIES, "patched": 1, "loaded_before": False}
     assert len(bench.llm_library_events(output)) == 1
     assert calls[-2:] == ["guards:bench", "start"]
 
@@ -337,7 +346,42 @@ def test_clean_prelude_really_stops_building_a_client(tmp_path: Path, client: st
 
     assert result.returncode != 0
     assert f"RuntimeError: 建了 client：{client}" in result.stderr
-    assert _watch(result.stdout) == {"patched": 1}
+    assert _watch(result.stdout) == {"connects": 0, "clients": 1, "patched": 1}
+
+
+@pytest.mark.parametrize("prelude", ["guard", "clean"])
+@pytest.mark.parametrize(
+    ("attempt", "counted"),
+    [
+        ("import anthropic\nanthropic.Anthropic(api_key='test-audience')\n", "clients"),
+        ("import anthropic\nanthropic.AsyncAnthropic(api_key='test-audience')\n", "clients"),
+        ("import socket\nsocket.create_connection(('127.0.0.1', 9), timeout=1)\n", "connects"),
+        ("import socket\nsocket.getaddrinfo('localhost', 9)\n", "connects"),
+    ],
+    ids=["client", "async-client", "connect", "lookup"],
+)
+def test_attempts_are_counted_even_when_the_program_catches_them(
+    tmp_path: Path, prelude: str, attempt: str, counted: str
+) -> None:
+    # 受測程式自己接住攔截丟的錯、繼續跑到正常結束：結束碼是 0，但嘗試次數還是記到了
+    # （上面幾條斷言次數是 0，所以這種情況也抓得到）。
+    body = "try:\n" + "".join(f"    {line}\n" for line in attempt.splitlines())
+    body += "except RuntimeError:\n    pass\n"
+    head = GUARD_PRELUDE if prelude == "guard" else CLEAN_PRELUDE
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", head + body],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_clean_environment(),
+        cwd=tmp_path,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr[-2000:]
+    watch = _watch(result.stdout)
+    assert watch[counted] >= 1
+    assert all(watch[name] == 0 for name in NO_TRIES if name != counted)
 
 
 @pytest.mark.parametrize("case", ["第一道", "第二道", "第三道"])
@@ -346,6 +390,7 @@ def test_marker_path_does_not_start_when_a_guard_fails(tmp_path: Path, case: str
 
     assert code == 1, output[-2000:]
     assert len(bench.llm_library_events(output)) == 1
+    assert _watch(output) == NO_TRIES
     assert "guards:bench" in calls
     assert "start" not in calls
     assert "設定錯誤，無法啟動" in output
