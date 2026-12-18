@@ -44,6 +44,10 @@ class JobSpec:
 
     `retry_when_stalled`：worker 不在了（被砍、重開）而停在「執行中」時，sweep 要不要把它改回排隊。
     False 的工作改成 failed、不再排（例如每晚備份：寧可少一晚，也不要在記憶體不夠時一直重跑）。
+
+    `priority`：排入時帶的優先序（Procrastinate 的 `priority`：數字大的先做，同樣大的照排入順序）。
+    預設 0；小於 0 的工作在 worker 有空位時讓其他工作先做（例如上傳的新論文一篇一個的 AI 處理，
+    一次排很多篇時不擋住每週 Batch 的送出與匯入）。重試、卡住後重排都沿用排入時的優先序。
     """
 
     name: str
@@ -51,6 +55,7 @@ class JobSpec:
     schedule: str | None = None
     lock: str | None = None
     retry_when_stalled: bool = True
+    priority: int = 0
 
     def __post_init__(self) -> None:
         if not _JOB_NAME.fullmatch(self.name):
@@ -62,6 +67,8 @@ class JobSpec:
                 raise ValueError(f"鎖的名稱要是非空字串：{self.lock!r}")
             if self.queue is Queue.PDF:
                 raise ValueError(f"pdf 佇列的工作一律用 {PDF_LOCK!r} 這把鎖，不能另設：{self.name}")
+        if type(self.priority) is not int:
+            raise ValueError(f"優先序要是整數：{self.priority!r}")
 
     @property
     def check(self) -> str:
@@ -139,6 +146,17 @@ IDENTIFY_UPLOAD = JobSpec("identify_upload", Queue.PDF)
 # sweep 補排。
 MATCH_UPLOAD = JobSpec("match_upload", Queue.INGEST, lock="match_upload")
 
+# 上傳的新論文馬上做 AI（Story 6.4c、ADR-0015「2026-12-18 補」）：`match_upload` 經外部查到、
+# 寫進資料庫而對到的那一項，交易完成後排入 `process_imported_paper(upload_item_id)`：照 `plan_for`
+# 用互動呼叫做中文重點、分類、研究模型，再排入 `embed_papers` 做向量。參數是上傳項目 ID、不是
+# 論文 ID：Procrastinate 的日誌會印工作參數，上傳這條路的日誌不記論文 ID（PR 1 定的規則）。
+# `ai` 佇列、帶 `process_imported_paper` 這把鎖（同時只跑一篇）；優先序 -1：一次傳 100 篇時一篇
+# 一個工作，每做完一篇 worker 先挑優先序 0 的工作（每週 Batch 的規劃、送出、匯入），不讓它們排在
+# 100 篇後面。沒做完的由每週更新的 Batch 規劃補（它掃全部論文），所以沒有 sweep 那一條。
+PROCESS_IMPORTED_PAPER = JobSpec(
+    "process_imported_paper", Queue.AI, lock="process_imported_paper", priority=-1
+)
+
 JOBS: tuple[JobSpec, ...] = (
     SWEEP,
     WEEKLY_UPDATE,
@@ -151,6 +169,7 @@ JOBS: tuple[JobSpec, ...] = (
     BACKUP_DATABASE,
     IDENTIFY_UPLOAD,
     MATCH_UPLOAD,
+    PROCESS_IMPORTED_PAPER,
 )
 
 

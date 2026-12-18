@@ -40,6 +40,7 @@ from radar.domain.jobs import (
     MATCH_UPLOAD,
     PLAN_LLM_BATCHES,
     POLL_BATCHES,
+    PROCESS_IMPORTED_PAPER,
     RUN_DEMO_EXPORT,
     RUN_WEEKLY_UPDATE,
     SUBMIT_LLM_BATCH,
@@ -68,6 +69,7 @@ from radar.services.backup import run_backup
 from radar.services.demo_export import DemoExportSetup, fail_demo_export, run_demo_export
 from radar.services.doi_lookup import lookup_paper_by_doi
 from radar.services.embeddings import embed_papers
+from radar.services.imported_paper_ai import ImportedPaperAiSetup, process_imported_paper
 from radar.services.llm_batches import (
     LlmBatchSetup,
     plan_llm_batches,
@@ -497,11 +499,40 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
                 exclusion_rules=domain_config.exclusion_rules,
                 journal_names=frozenset(j.name for j in domain_config.journals.journals),
                 clock=partial(datetime.now, UTC),
+                # 外部查到、寫進資料庫而對到論文的，交易完成後排 `process_imported_paper`
+                # （Story 6.4c）。
+                enqueue=parts.enqueue,
             ),
             upload_item_id,
             # 只有最後一次重試出錯才把項目移出 `identifying`（還在重試的批次照樣算處理中）。
             final_attempt=is_final_attempt(),
         )
+
+    def process_imported_paper_job(upload_item_id: uuid.UUID) -> None:
+        # 上傳的新論文馬上做 AI（Story 6.4c）：`match_upload` 對到外部查到的論文之後排入。AI 設定
+        # 每次讀（和 Batch 一樣，改設定不用重開 worker），互動呼叫。provider 只在真的要呼叫模型時
+        # 才建（手填書目、被排除的、項目不在時不建、不需要金鑰）；建了就在這個工作結束時關掉。
+        setup = ImportedPaperAiSetup(
+            gateway=build_gateway_config(
+                settings, load_models_config(), call_mode=CallMode.INTERACTIVE
+            ),
+            budget=load_budget_config(),
+            zh_summary_rules=load_zh_summary_rules(),
+            taxonomy=load_taxonomy(),
+            context_values=load_context_values(),
+        )
+        with ExitStack() as stack:
+            process_imported_paper(
+                SystemViewer(),
+                parts.database,
+                partial(open_llm_provider, stack),
+                setup,
+                parts.enqueue,
+                upload_item_id,
+                clock=lambda: datetime.now(UTC),
+                # 暫時性失敗：還有重試就丟例外讓工作層重試；最後一次就停下、留給每週規劃。
+                final_attempt=is_final_attempt(),
+            )
 
     register_job(app, SWEEP, sweep_job, **retry)
     register_job(app, WEEKLY_UPDATE, weekly_update_job, **retry)
@@ -550,3 +581,7 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
     # 對論文照一般的工作層重試：還在重試的出錯留在 `identifying`（重試接著做）；最後一次也出錯時服務
     # 把項目改成 `lookup_deferred`（一小時後 sweep 補排），滿了放棄外部的時間就收尾成手動處理。
     register_job(app, MATCH_UPLOAD, match_upload_job, **retry)
+    # 上傳的新論文的 AI 照一般的工作層重試（`job_max_retries` 次，第 n 次前等 n × `job_retry_wait`
+    # 秒）：暫時性失敗、資料庫出錯時重跑；做好的那幾項被閘門的 `should_run` 略過，不重付。熔斷、
+    # 預算用完、重試用完都正常結束，沒做完的由每週更新的 Batch 規劃補。
+    register_job(app, PROCESS_IMPORTED_PAPER, process_imported_paper_job, **retry)
