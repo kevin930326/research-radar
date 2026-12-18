@@ -525,3 +525,37 @@ FR-49 的兩個驗收測試各對應第 1、2 道：處理完後儲存空間裡�
    - **論文 ID 看得出時間**（已知限制；Kevin 2026-12-18 決定 3：不改）：論文 ID 是 UUIDv7，A 上傳對到 B 先前私下匯入的那一篇時，從 ID 裡的時間看得出「之前有人匯入過」（看不出是誰；`origin` 兩種情況都是 `import`）。
    - **工作失敗的日誌不帶論文 ID**（2026-12-18 審查後補）：Procrastinate 記工作失敗時把例外（含 traceback 與串著的原例外）和工作參數（上傳項目 ID）記在同一行，PostgreSQL 的 DETAIL 可能帶鍵值（例如論文 ID），兩者就接得起「這次上傳對到哪篇論文」。worker 的 `match_upload` 工作把非預期的例外換成只帶錯誤類別的 `UploadMatchJobError` 再丟（不串原例外，和其他工作的 `AdapterSetupError` 同一個寫法）；`ConfigError`（只列變數名稱與檔名）照原樣。工作層的重試次數不變；最後一次出錯時服務先把項目移出 `identifying` 才丟例外，換例外在那之後，不影響。真的 worker 跑一次帶論文 ID 的資料庫例外，Procrastinate 與 structlog 的日誌都沒有論文 ID（測試守）。辨認的 `identify_upload` 工作同一個寫法（`UploadIdentifyJobError`）：check 約束擋下時 DETAIL 是 `Failing row contains (…)`，帶上傳者 ID、原始檔名、讀出的 DOI 與標題；`UploadTmpNotDiscardedError`（刻意交給工作層重試，訊息只有上傳項目 ID）與 `ConfigError` 照原樣，重試次數不變（測試守）。
 10. **修正分類的紀錄只有本人讀得到**（Kevin 2026-12-18 決定 4）：`paper.origin` 是 `import` 或 `manual`（成員私下加入的）的論文，成員讀歷史（GET）與送出修正（POST）的回應裡只有**自己的**修正紀錄（姓名、時間、選了什麼、理由），別人的一筆都不回；`tracked`、`expansion` 的論文照舊大家都看得到。條件寫在 `repo/visibility.py` 的 `visible_classification_fix_events`（成員：`origin` 不是這兩種，或這筆是自己的；維運身分全部；公開身分丟錯），`list_classification_fix_events` 接上。有效的分類值、「已核對」、修正人數不經這裡，看得到這篇的人照樣看到改後的結果；意見不同的管理清單（維運身分）不變。之後這篇變成全實驗室看得到也**不**放寬。代價（Kevin 知道）：這篇之後變成全實驗室看得到時，大家看到「已核對」、修正人數與改後的分類，卻看不到是誰、為什麼改；同一篇上別人的修正理由，連一起加了這一篇的成員也看不到。「已核對」、修正人數與「意見不同」的標記本身仍看得出「有別人修正過」，意見不同時也看得出「有人選了不一樣的」（看不出是誰）。只有人工修正、沒有 AI 分類的那一篇，分類區塊的時間是最後一次修正的時間，可能是別人的（API 要先有 AI 分類才收修正，只有 AI 結果事後被拿掉才會碰到）。
+
+## 2026-12-18 補：成員的決定（Story 6.5a）
+
+原文與上面幾段補記不改；這一段補 Story 6.5a 實作時定下的細節。細的理由在
+`docs/runs/epic-6e-1218/reviews/pr3-decisions.md`。
+
+1. **五個端點**（都是 `POST`，登入、`Origin`、`X-Radar-Expected-Member` 的檢查和其他寫入的端點一樣，回應帶 `Cache-Control: no-store`）：
+   - `/api/v1/upload-items/{item_id}/confirm-candidate`「是這一篇」，本文 `paper_id`。
+   - `/api/v1/upload-items/{item_id}/reject-candidate`「不是」。
+   - `/api/v1/upload-items/{item_id}/manual-entry`「存手填書目」，本文 `title`（必填）、`authors`、`year`、`venue`、`doi`。
+   - `/api/v1/upload-items/decline`「不加入」，本文 `item_ids`（最多 200 個）。
+   - `/api/v1/upload-items/{item_id}/retry`「重試」。
+   回應是 `{id, status, prior_status}`；「不加入」回 `{items: [...]}`，只列這一次改掉的。
+2. **轉換**（都走既有的轉換表，沒有加新的邊）：
+   - 是這一篇：`needs_confirm` → `matched`／`duplicate`／`replace_confirm`／`over_quota`（`settle_upload_match`）。
+   - 不是：`needs_confirm` → `needs_manual`（原因 `not_found`）或 `over_quota`。
+   - 存手填書目：`needs_manual` → `matched`。
+   - 不加入：`needs_manual`、`replace_confirm`、`failed`、`mismatch_confirm` → `declined`（同一步填 `released_at`）。
+   - 重試：`failed` → `identifying`。
+3. **共同規則**：只動自己的項目；別人的、不存在的、ID 不是 UUID 都回同一個 404（「不加入」是安靜略過，回傳看不出哪些 ID 存在）。一個交易寫完，鎖的順序和對論文一樣：上傳者的配額鎖 → 上傳項目那一列 → 論文（`FOR NO KEY UPDATE`）→ `pdf_file`；「不加入」一次鎖好幾項時照 ID 排序。狀態不對（另一個分頁先按了、工作同時改掉）→ 409 `upload_item_status_changed`、什麼都不改，所以連按兩下、兩個分頁同時按，結果和按一次一樣或第二次拿到固定代碼。每個決定一筆稽核事件，只記項目 ID 與前後狀態（存手填書目那一筆的目標是新的論文，另記項目 ID）；不記檔名、標題、DOI。日誌只有項目 ID、結果與錯誤類別。非預期的例外在 api 換成只帶錯誤類別的 `UploadDecisionError`（不串原例外：資料庫的 DETAIL 可能帶手填的標題或 DOI），回 500。
+4. **是這一篇**：送來的論文 ID 不直接用。伺服器用上傳者的身分重算候選（和畫面顯示候選同一段程式），不是同一篇就回 409 `upload_candidate_changed`、什麼都不改；別人的私人論文 ID 也是這個錯（和「候選換了」、不存在的 ID 分不出來）。不排 AI：候選一定是上傳者本來就看得到的論文，由每週更新處理。
+5. **不是**：這一刻做準確的配額檢查（勾了聲明、還沒算進配額的放不進去 → `over_quota`，交易後放掉）。
+6. **存手填書目**：
+   - 欄位當使用者輸入驗證（`domain/uploads.parse_manual_entry`）：標題必填、去頭尾空白後不能是空的、最多 500 字元；作者最多 100 位、每位 200 字元；年份 1800～今年＋1；出處最多 300 字元；DOI 要認得（存正規化後的寫法）；每一欄都不收控制字元與看不見的格式字元。不收的回那一欄的代碼（`upload_manual_<欄位>_invalid`，422），本文不回顯填的值。
+   - 一律新建一篇（`repo/papers.create_manual`）：`origin = manual`、不在追蹤範圍、只有本人看得到；批次勾了「也加入實驗室文獻庫」也不分享（`update_paper_shared_by_upload` 不改手填書目），所以 `radar backup --shared-only` 會擋下。
+   - 手填的 DOI 只當成員自己的文字存（`paper.manual_doi`），不寫進 `external_id`：不和既有論文撞，別人上傳同一個 DOI 也對不到它、看不出它存在。出處存 `paper.manual_venue`。兩欄由遷移 0033 加，只有手填書目可以有值（CHECK）。
+   - 是誰填的（AD-6）記在稽核事件 `save_upload_manual_entry`（成員、目標論文），**不**放在 `paper`：`paper` 在備份裡是共用資料，不能有成員欄位或指到 `member` 的外鍵（ADR-0051，架構測試守）。
+   - `needs_manual` 本來就算進配額，存手填書目是交接：不檢查、不加用量。
+   - 不排 AI。`plan_for` 照 ADR-0015 對手填書目只做標題的向量（每週更新做）；要不要連向量都不做，留給 Kevin 決定（見決定紀錄）。
+   - `PaperDetail` 等既有回應的形狀不變，論文頁還看不到出處與手填的 DOI（已知限制，畫面那幾個 Story 再加）。
+7. **不加入**：交易完成之後逐項放掉：勾了聲明、保存好了 → `release_stored_pdf`（還有人要就不刪：等確認取代的那一份放掉，原本 `pdf_file` 指著的留著）；沒勾聲明、暫存檔還沒記刪除 → 刪暫存檔、刪成功才記時間。這幾步出錯只記警告；同一份請求再送一次會重做（已經是 `declined` 的自己的項目也做）。關掉頁面時前端用 `fetch(..., {keepalive: true})` 送：瀏覽器自己帶 `Origin` 與 cookie，預期成員的標頭可以帶（沒帶時不比對），所以既有的檢查不用放寬（不用 `sendBeacon`：它不能帶標頭、內容型別受限）。
+8. **重試**：PDF 要還在才改：勾了聲明的要已經保存好；沒勾的要暫存檔還沒記刪除、而且物件儲存裡真的還在（新加的 `ObjectStore.tmp_exists`，S3 是一個 `HeadObject`，只收暫存區的鍵）。不在 → 409 `upload_file_gone`、狀態不改。交易完成後才排入 `identify_upload`；排入失敗只記警告，`identifying` 2 小時沒動由 sweep 補排。再失敗時保留期重新起算（`failed` 在 `RETENTION_STATUSES` 裡）。
+9. **交易完成、放掉之前當掉**：「是這一篇」「不是」的 `over_quota`／`duplicate`、「不加入」的 `declined`，下一次點同一個決定（回 409 或空的）時先再放一次；都沒有再點時，物件留到 6.6 的 `pdf/` 補刪（已知限制，和對論文同一個）。
+10. **遷移 0033**：`paper` 加 `manual_venue`、`manual_doi`（可以是空的）與三個 CHECK（不是空字串；只有 `origin = 'manual'` 可以有值）。不加「手填書目一定有值」的 CHECK。加 CHECK 時在 ACCESS EXCLUSIVE 鎖下掃一遍 `paper`（一萬多篇不到一秒）。降版比照 0032：兩欄任何一欄有值就拒絕、整批退回、資料不動；都沒值時照常降版。
