@@ -1217,7 +1217,7 @@ def _write_and_settle(
     """外部查到的那一篇寫進去（`upsert_by_external_id`，`origin=import`）再結算，**整段包在保存點
     裡**：結果是 `over_quota`（勾了聲明、放不進配額；`settle_upload_match` 或 `_to_manual` 判的，
     和不寫入時同一個檢查）時退回保存點，再把項目改成 `over_quota`——**新建的、更新既有的都不留**
-    （Opus 確認低 3 (a)）：論文表一列、一個欄位都不變（含 `lab_visible`、追蹤範圍、書目、
+    （Opus 確認低 3 (a)）：論文表一列、一個欄位都不變（含全實驗室看得到的旗標、追蹤範圍、書目、
     `updated_at`），不留一篇沒有人的文獻庫指著的私人論文（`radar backup --shared-only` 會因它
     被拒絕），超額的上傳者也不會因為外部的新資料讓別人私下匯入的那一篇變成全實驗室看得到而看出
     「之前有人匯入過」。沒超額時照 `upsert_by_external_id` 的規則寫（和每週更新同一條路）。

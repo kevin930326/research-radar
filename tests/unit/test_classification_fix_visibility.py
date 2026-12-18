@@ -59,5 +59,5 @@ def test_bad_aliases_are_refused(aliases: dict[str, str]) -> None:
     with pytest.raises(ValueError, match="別名"):
         visible_classification_fix_events(
             MemberViewer(member_id=MEMBER, is_admin=False),
-            **aliases,  # type: ignore[arg-type]
+            **aliases,
         )
