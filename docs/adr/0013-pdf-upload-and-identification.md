@@ -218,6 +218,7 @@
 | `needs_manual` | `matched` | 「保存的 PDF」第 9 點最後一段（存檔是交接）；Story 6.5 |
 | `needs_manual` | `declined` | 「不加入」第 5 點 |
 | `mismatch_confirm` | `matched` | 「保存的 PDF」第 9 點最後一段（放在這一篇是交接）；Story 6.5 |
+| `mismatch_confirm` | `duplicate`、`replace_confirm` | 2026-12-18 補（Story 6.5b）：按「放在這一篇」而這位成員對那一篇已經有 PDF，照「同一篇的第二份 PDF」第 1 點（內容相同 `duplicate`、不同 `replace_confirm`）；見最後「2026-12-18 補：換 PDF 與論文頁上傳」 |
 | `mismatch_confirm` | `declined` | 「還沒定的事」（換一個 PDF）；狀態表 `declined` 的來源 |
 | `replace_confirm` | `matched`、`duplicate` | 「同一篇的第二份 PDF」第 4 點（按確認時重新判斷：舊的沒有了直接 `matched`，內容相同 `duplicate`） |
 | `replace_confirm` | `declined` | 「同一篇的第二份 PDF」第 5 點（不換） |
@@ -245,8 +246,11 @@
   只有本人看得到的書目（「辨認」第 3 點、「同一篇的第二份 PDF」第 2 點「手填的是另一筆書目」），不會已經有這位成員的
   `pdf_file`。
 - `mismatch_confirm` 按「放在這一篇」而那一篇已經有 PDF（→ `replace_confirm`／`duplicate`）：文件沒寫。「配額的另外
-  幾個測試情境」第四列只寫了對到還沒有 PDF 的論文；留給 Story 6.5。
-- `needs_confirm` 確認後發現是論文頁上傳的另一篇（→ `mismatch_confirm`）：文件沒寫；留給 Story 6.5。
+  幾個測試情境」第四列只寫了對到還沒有 PDF 的論文；留給 Story 6.5。**2026-12-18 補：Story 6.5b 已經加進上表**
+  （Kevin 2026-12-18 決定，TASK PR 4 第 4 點）。
+- `needs_confirm` 確認後發現是論文頁上傳的另一篇（→ `mismatch_confirm`）：文件沒寫；留給 Story 6.5。**2026-12-18
+  補：不加**。論文頁上傳的項目只和批次的目標比、不列候選，所以永遠不會停在 `needs_confirm`；一般批次的
+  `needs_confirm` 沒有目標論文可以「不符」。這條邊走不到，加了只是多一條沒人用的路。
 
 ### 不加入（2026-11-13 補，UX 文件決定清單第 31、34 項）
 
@@ -569,3 +573,40 @@ FR-49 的兩個驗收測試各對應第 1、2 道：處理完後儲存空間裡�
       - **遷移 0033 降版的鎖順序和程式相反**：降版先 `LOCK TABLE paper`，程式是先鎖上傳項目再鎖論文；在線降版可能和進行中的決定互等，卡住時整批降版退回、資料一列不少。**降版前要先停 api 與 worker**（原本只寫了 worker）。
       - **刪暫存檔和記刪除時間之間按重試，會先接受**：沒勾聲明的暫存檔都是先刪物件、刪成功之後才另外記 `tmp_deleted_at`；`failed` 的項目在這兩步中間剛好按「重試」，物件已經不在、紀錄還沒寫，鎖內重讀紀錄看不出來，所以重試會先接受（改回 `identifying`、寫稽核事件、排入辨認），再由辨認工作照既有的路收成 `expired`。規格「檔案不在就回 `upload_file_gone`、狀態不改」在這段空檔做不到；結果仍是項目收掉、沒有留下檔案。
       - **重送已經不加入的項目會再放一次 PDF**：「不加入」對已經是 `declined` 的自己的項目也重做放掉與刪暫存檔（補做上一次交易後沒做完的），所以同一份清單送很多次，每次都會查資料庫、對物件儲存送刪除；一次最多 200 項、只對自己的項目、刪不存在的不算錯，結果不變。
+
+## 2026-12-18 補：換 PDF 與論文頁上傳（Story 6.5b）
+
+原文與上面幾段補記不改；這一段補 Story 6.5b 實作時定下的細節。細的理由在
+`docs/runs/epic-6e-1218/reviews/pr4-decisions.md`。
+
+1. **兩個新端點**（都是 `POST`，登入、`Origin`、`X-Radar-Expected-Member` 的檢查和其他寫入的端點一樣，回應帶 `Cache-Control: no-store`、`{id, status, prior_status}`，沒有本文）：
+   - `/api/v1/upload-items/{item_id}/confirm-replace`「確認取代」：`replace_confirm` → `matched`（舊的剛好也是同一份內容 → `duplicate`）。
+   - `/api/v1/upload-items/{item_id}/place-on-paper`「放在這一篇」：`mismatch_confirm` → `matched`／`replace_confirm`／`duplicate`。
+   - 只動自己的項目；別人的、不存在的、ID 不是 UUID 都回同一個 404。狀態不對、沒勾聲明、新的那一份已經放掉 → 409 `upload_item_status_changed`、什麼都不改；連按兩下、兩個分頁同時按，第二次拿到這個代碼。
+   - 新的錯誤代碼 `upload_paper_unavailable`（409）：要放上去的那一篇被排除（或「放在這一篇」時上傳者已經看不到它）。什麼都不改、項目留在原本的狀態，成員可以按「不換」或「換一個 PDF」（轉換表沒有從這兩個狀態往手動處理的邊，不另外加）。
+   - 確認取代超過配額沿用 `upload_quota_exceeded`（409）。
+2. **兩條新的邊**：`mismatch_confirm` → `duplicate`、`replace_confirm`（上面轉換表加了一列；「讀過、沒有放進表的」同步註明）。`needs_confirm` → `mismatch_confirm` 不加（理由寫在那一段）。
+3. **確認取代的順序**（「同一篇的第二份 PDF」第 4 點，一步都不換；一個交易）：
+   1. 上傳者的配額鎖 → 項目那一列 → 論文（`FOR NO KEY UPDATE`）→ 這位成員對這篇還沒刪的 `pdf_file`（`FOR UPDATE`）。
+   2. 鎖住之後重新判斷：項目還是 `replace_confirm`、勾了聲明、新的那一份保存好了而且還沒放掉；論文還在、沒被排除。舊的已經沒有 → 照 `matched`；舊的內容變成和新的一樣（同一篇另一個項目先換上去的）→ `duplicate`。
+   3. **先算配額**：已經算進配額的（這時含舊的、不含新的）− 舊的 ＋ 新的 ≤ 配額（`domain/uploads.replace_quota_allows`），不含寬限。超過 → 兩份都不動、狀態留在 `replace_confirm`。
+   4. 通過之後才把舊的 `pdf_file` 標成已刪除（列留著，填 `deleted_at`）：同一個交易先整列複製到 `deleted_record`（`source_table = 'pdf_file'`，AD-26 的紀錄副本、不是 PDF），再寫一筆稽核事件 `replace_pdf_file`（目標是那一列 `pdf_file`、另記項目 ID）。
+   5. 建新的 `pdf_file`、`matched`、論文不在文獻庫的照 `matched` 一樣加回來：都交給 `settle_upload_match`（唯一的「變成 `matched`」函式）。這時它看到的是「沒有 PDF」，會再檢查一次配額——和第 3 步同一個數字，是第二道。稽核事件 `confirm_upload_replace`（只記前後狀態）。
+   6. 交易完成之後用舊的那一份的物件編號呼叫 `release_stored_pdf`（還有人要就不刪）；`duplicate` 放掉新的這一份。取得物件儲存與刪除的錯誤都只記錯誤類別、回應照常。
+   - **交易完成、放掉之前當掉**：下一次按確認取代（回 409）時，對這位成員這一篇已經標成已刪除的每一份再放一次（`release_stored_pdf` 不在不算錯、還有人要就不刪）；都沒有再按，物件留到 6.6 的 `pdf/` 補刪（和其他決定同一個已知限制）。
+   - 確認取代不要求上傳者現在還看得到那一篇（對到的那一刻看得到）；論文被移出文獻庫的，換上去時照 `matched` 加回來（TASK PR 4 第 1 點）。
+4. **論文頁上傳**：
+   - `POST /api/v1/uploads` 的本文可以多帶 `target_paper_id`。只有勾了聲明的批次能帶（沒勾 → 422 `request_invalid`）；只收一份（`file_count` 不是 1、收第二份都回 422 `upload_too_many_files`）；目標要是上傳者本人看得到、沒有被排除的（管理者也只看本人看得到的），否則和不存在一樣回 404。回應的形狀不變。
+   - 遷移 0034：`upload_batch.target_paper_id`（可以是空的；外鍵到 `paper`、有索引）；CHECK「有目標一定勾了聲明」；觸發器：建好之後目標不能改、不能清掉（0028 的 `upload_batch_guard` 那個函式不改，另外加一個只看這一欄的）。被批次指著的論文刪不掉（和 `upload_item.paper_id`、`pdf_file.paper_id` 同一個慣例）。
+   - `match_upload` 對帶目標的項目**只和目標比**：不查外部、不列候選、不新建論文，所以不會變成 `needs_confirm`、`lookup_deferred`。一個交易裡鎖住目標、用上傳者本人的身分再看一次：看不到了 → `needs_manual`（`not_found`，不透露原因）；被排除了 → `needs_manual`（`non_research`）。
+   - 是不是那一篇（`domain/uploads.fits_target`，Kevin 2026-12-18 決定 6）：兩邊都有 DOI 只比 DOI；任何一邊沒有 DOI 比標題（和標題候選同一個算法、分數**大於** `title_match_min_similarity` 才是）；PDF 的標題讀不到、太短、太通用、等於期刊名 → 相信使用者、直接放。是 → `settle_upload_match`（`matched`／`duplicate`／`replace_confirm`／`over_quota`）；不是 → `mismatch_confirm`，這一刻從還沒算的變成算進的，放不進就 `over_quota`、交易後放掉。
+   - 出錯收尾（最後一次重試）：帶目標的不進 `lookup_deferred`，直接照「放棄外部之後」那一條收成 `needs_manual`（`not_found`）或 `over_quota`。卡在 `identifying` 的照舊由 sweep 補排 `identify_upload`。
+   - `/me/status`：`mismatch_confirm` 算等確認（原本就是），放上去之後不算。
+5. **放在這一篇**：目標取自批次，請求裡帶的論文 ID 一律不用。交接不加用量（「配額的另外幾個情境」最後一列：1,490 還是 1,490）。已經有 PDF：內容不同 → `replace_confirm`（這一份從這一刻起不算配額，等確認取代）；相同 → `duplicate`（交易後放掉這一份）。稽核事件 `place_upload_on_paper`。
+6. **換一個 PDF**：走 6.5a 的「不加入」（`POST /api/v1/upload-items/decline`），`declined`、`prior_status` 是 `mismatch_confirm`，放掉這一份；沒有復原。
+7. **稽核與日誌**：兩個決定、建批次、對論文的日誌只有項目或批次 ID、結果、原因代碼與錯誤類別；稽核事件只記 ID 與前後狀態。不記檔名、標題、DOI、目標論文 ID。帶目標建批次遇到非預期的錯誤也換成只帶錯誤類別的 `UploadDecisionError`。
+8. **已知限制**：
+   - **畫面還沒有**：論文頁的「換成我自己下載的版本」、確認取代的畫面（舊的與新的檔名、頁數、上傳日期）、`upload_paper_unavailable` 的那一句話都還沒做；這一輪只做後端（TASK 決定 7）。
+   - **確認取代不看上傳者現在看不看得到那一篇**：只看論文還在、沒被排除。對到的那一刻一定看得到；之後上傳者把私人匯入的那一篇移出文獻庫，再按確認取代會把它加回來（和 `matched` 一樣）。
+   - **舊的那一份的物件在交易後才刪**：放掉之前當掉、而且成員之後不再按確認取代，舊的物件留到 6.6 的 `pdf/` 補刪。
+   - **遷移 0034 降版**：有任何一批記著目標就拒絕，整批降版退回、資料一列不少；要降版先由管理者決定怎麼處理那些列。降版先 `LOCK TABLE upload_batch`，和進行中的收檔可能互等，降版前先停 api 與 worker。
