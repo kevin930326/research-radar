@@ -677,6 +677,43 @@ def list_deleted_pdf_file_objects(
     return [uuid.UUID(str(object_id)) for (object_id,) in rows]
 
 
+def list_upload_items_past_retention(
+    viewer: Viewer, connection: Connection, *, cutoff: datetime, limit: int
+) -> list[UploadItem]:
+    """保留期到了的項目（Story 6.6、ADR-0013「保留 7 天」第 1、2 點；和
+    `domain/uploads.retention_expired` 同一個條件）：還沒放掉、保留期的起算時間不晚於 `cutoff`，
+    而且是 `replace_confirm`，或勾了聲明、已經保存好的 `failed`。照起算時間、ID 排序，最多 `limit`
+    筆。只給 `SystemViewer`（清理是系統的事）；不上鎖（呼叫端逐項鎖住重讀再改）。
+
+    Raises:
+        TypeError: `viewer` 不是 `SystemViewer`。
+    """
+    system_only = visible_to_system_only(viewer)
+    columns = ", ".join(f"upload_item.{name.strip()}" for name in _ITEM_COLUMNS.split(","))
+    rows = (
+        connection.execute(
+            text(
+                f"SELECT {columns} FROM upload_item"
+                " JOIN upload_batch ON upload_batch.id = upload_item.batch_id"
+                f" WHERE {system_only} AND upload_item.released_at IS NULL"
+                " AND upload_item.retention_started_at <= :cutoff"
+                " AND (upload_item.status = :waiting OR (upload_item.status = :failed"
+                " AND upload_batch.declared AND upload_item.stored_at IS NOT NULL))"
+                " ORDER BY upload_item.retention_started_at, upload_item.id LIMIT :limit"
+            ),
+            {
+                "cutoff": cutoff,
+                "waiting": UploadStatus.REPLACE_CONFIRM.value,
+                "failed": UploadStatus.FAILED.value,
+                "limit": limit,
+            },
+        )
+        .mappings()
+        .all()
+    )
+    return [_item(row) for row in rows]
+
+
 def find_upload_batch_for_seen(
     viewer: Viewer, connection: Connection, batch_id: uuid.UUID
 ) -> tuple[UploadBatch, int] | None:

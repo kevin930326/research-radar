@@ -317,6 +317,34 @@ class UploadItem:
     manual_reason: ManualReason | None = None
 
 
+# 定時清理刪暫存檔時一起標成 `expired` 的狀態（ADR-0013「三道防線」：還沒讀完、也還沒搬好的，
+# `stored_at` 要是空的；轉換表這三條 → `expired` 的邊本來就在）。
+TMP_EXPIRING_STATUSES: Final = frozenset({_S.RECEIVED, _S.IDENTIFYING, _S.FAILED})
+
+
+def expires_with_tmp(state: UploadItemState) -> bool:
+    """清掉這一項的暫存檔時要不要一起標成 `expired`：還沒放掉、在 `TMP_EXPIRING_STATUSES`、
+    `stored_at` 是空的（已經搬好的不標，ADR-0013「三道防線」）。"""
+    return (
+        state.released_at is None
+        and state.status in TMP_EXPIRING_STATUSES
+        and state.stored_at is None
+    )
+
+
+def retention_expired(item: UploadItem, *, declared: bool, cutoff: datetime) -> bool:
+    """保留期到了沒（ADR-0013「保留 7 天」第 1、2 點；
+    `repo/uploads.list_upload_items_past_retention` 用同一個條件）：還沒放掉、保留期的起算時間
+    不晚於 `cutoff`（現在減保留天數），而且是 `replace_confirm`（從開始等確認起算），或勾了
+    聲明、已經保存好的 `failed`（從最後一次失敗起算）。"""
+    started = item.retention_started_at
+    if item.released_at is not None or started is None or started > cutoff:
+        return False
+    if item.status is _S.REPLACE_CONFIRM:
+        return True
+    return item.status is _S.FAILED and declared and item.stored_at is not None
+
+
 @dataclass(frozen=True)
 class PdfFile:
     """`pdf_file` 的一列（擁有者才讀得到）。`object_id` 是當初那個上傳項目的 ID。"""
@@ -371,6 +399,19 @@ class UploadsConfig(BaseModel):
     title_match_min_words: int = Field(default=2, ge=1, le=20, strict=True)
     # 外部暫時查不了（`lookup_deferred`）的項目，從收下算起超過幾小時就不再查外部、改用標題比對。
     lookup_give_up_hours: int = Field(default=48, ge=1, le=24 * 30, strict=True)
+    # 定時清理（Story 6.6、ADR-0013「保存的 PDF」第 6 點、「三道防線」、「保留 7 天」）。
+    # 暫存區的物件、沒完成的分段上傳放（開始）滿幾分鐘就清。下限 60：不短於收一份的時間上限
+    # （`receive_total_seconds` 最多 3600 秒），收到一半的不會被中止；上限一天（R2 的規則是
+    # 第 3 道）。
+    purge_tmp_after_minutes: int = Field(default=60, ge=60, le=24 * 60, strict=True)
+    # `pdf/` 補刪：物件在儲存空間放滿幾分鐘才清（第二道保護：就算紀錄比物件晚出現，剛進來的
+    # 也不清）。
+    purge_pdf_after_minutes: int = Field(default=60, ge=60, le=24 * 60, strict=True)
+    # `pdf/` 補刪：一輪要清的超過這麼多個就一個都不清、寫錯誤日誌、不送心跳（像是接錯資料庫）。
+    purge_max_unwanted_pdfs: int = Field(default=20, ge=1, le=1000, strict=True)
+    # 保留期（天）：勾了聲明、已保存的 `failed`（從最後一次失敗起算）與 `replace_confirm`
+    # （從開始等確認起算）到期變成 `expired`、放掉新的那一份。
+    retention_days: int = Field(default=7, ge=1, le=365, strict=True)
 
     @property
     def max_file_bytes(self) -> int:

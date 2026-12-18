@@ -68,9 +68,11 @@ from radar.domain.uploads import (
     UploadStatus,
     counted_quota_allows,
     decode_upload_filename,
+    expires_with_tmp,
     fits_target,
     receive_quota_allows,
     replace_quota_allows,
+    retention_expired,
     title_similarity_band,
     upload_owner_lock_key,
     usable_match_title,
@@ -219,6 +221,93 @@ def discard_upload_tmp(object_store: ObjectStore, *, prefix: str, item_id: uuid.
         log.warning("暫存檔沒有刪掉", upload_item_id=str(item_id), error_type=error_type)
         return False
     return True
+
+
+# --- 定時清理要改的狀態（Story 6.6、ADR-0013「三道防線」「保留 7 天」「2026-12-19 補」） ----------
+#
+# 物件儲存的列出、刪除與整輪的順序在 `services/upload_purge.py`；改 `upload_item` 的狀態只在這個
+# 模組（架構測試），所以那兩步各一個函式放在這裡。鎖的順序和成員的決定一樣：上傳者的配額鎖 →
+# 項目那一列。
+
+
+@dataclass(frozen=True)
+class TmpPurgeMark:
+    """清一個暫存檔之前記好的事：`expired` 為真表示這一次把項目標成 `expired`；`declared`、
+    `owner_id` 是那一列的值（找不到紀錄時 `owner_id` 是 None）。"""
+
+    expired: bool
+    declared: bool
+    owner_id: uuid.UUID | None
+
+
+def mark_upload_tmp_for_purge(
+    actor: SystemViewer, database: Database, item_id: uuid.UUID
+) -> TmpPurgeMark:
+    """（定時清理）暫存檔放滿時間、要刪之前：照鎖的順序鎖住那一列重讀，還沒讀完、也還沒搬好的
+    （`domain/uploads.expires_with_tmp`）標成 `expired`；沒勾聲明的同一個交易記下暫存檔刪掉的時間
+    （交易完成後呼叫端就刪；刪不掉時下一輪照樣列到、照樣刪，所以紀錄先寫、重跑結果一樣）。找不到
+    紀錄的什麼都不寫。一個交易。
+
+    Raises:
+        UploadItemChangedError: 鎖住之後 UPDATE 沒改到那一列（交易退回）。
+    """
+    with database.transaction() as connection:
+        seen = find_upload_item_state(actor, connection, item_id, lock=False)
+    if seen is None:
+        return TmpPurgeMark(expired=False, declared=False, owner_id=None)
+    expired = False
+    with database.transaction() as connection:
+        Database.transaction_lock(connection, upload_owner_lock_key(seen.owner_id))
+        state = find_upload_item_state(actor, connection, item_id, lock=True)
+        if state is None:
+            return TmpPurgeMark(expired=False, declared=False, owner_id=None)
+        if expires_with_tmp(state):
+            if update_upload_item_status(connection, state, UploadStatus.EXPIRED) is None:
+                raise UploadItemChangedError
+            expired = True
+        if not state.declared:
+            update_upload_item_tmp_deleted(connection, item_id)
+    if expired:
+        log.info("清理：暫存檔放太久、也還沒搬好，標成過期", upload_item_id=str(item_id))
+    return TmpPurgeMark(expired=expired, declared=state.declared, owner_id=state.owner_id)
+
+
+def expire_retained_upload_item(
+    actor: SystemViewer,
+    database: Database,
+    item_id: uuid.UUID,
+    *,
+    owner_id: uuid.UUID,
+    cutoff: datetime,
+) -> UploadItemState | None:
+    """（定時清理）保留期到了的一項：照鎖的順序（`owner_id` 的配額鎖 → 項目那一列）鎖住重讀，
+    `domain/uploads.retention_expired` 還成立才改成 `expired`（同一步填 `released_at`）；回改好的
+    狀態。查完到鎖住之間成員按了重試、刪除、確認取代或不換的，已經不是到期的那一項，回 None、
+    不改。一個交易；放掉 PDF 由呼叫端在交易完成後做。
+
+    Raises:
+        UploadItemChangedError: 鎖住之後 UPDATE 沒改到那一列（交易退回）。
+    """
+    with database.transaction() as connection:
+        Database.transaction_lock(connection, upload_owner_lock_key(owner_id))
+        state = find_upload_item_state(actor, connection, item_id, lock=True)
+        item = find_upload_item(actor, connection, item_id)
+        if (
+            state is None
+            or item is None
+            or state.owner_id != owner_id
+            or not retention_expired(item, declared=state.declared, cutoff=cutoff)
+        ):
+            return None
+        changed = update_upload_item_status(connection, state, UploadStatus.EXPIRED)
+        if changed is None:
+            raise UploadItemChangedError
+    log.info(
+        "清理：保留期到了，標成過期",
+        upload_item_id=str(item_id),
+        prior_status=state.status.value,
+    )
+    return changed
 
 
 # --- 建批次與收檔（Story 6.2、ADR-0013「上傳」「傳到一半的檔案」、ADR-0078） ----------------------
