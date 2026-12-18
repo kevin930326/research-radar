@@ -36,12 +36,20 @@ from radar.domain.library import AddedVia
 from radar.domain.policy import CloudPolicy, ContentSource, clear_for_cloud
 from radar.domain.qa import QaRoute
 from radar.domain.taxonomy import TaxonomyField
+from radar.domain.uploads import UploadStatus
 from radar.domain.viewer import MemberViewer, SystemViewer
 from radar.repo.judgments import create_judgment_event
 from radar.repo.library import create_library_item
 from radar.repo.qa_history import create_qa_log, upsert_qa_usage
+from radar.repo.uploads import (
+    create_upload_batch,
+    create_upload_item,
+    update_upload_item_reading,
+    update_upload_item_stored,
+)
 from radar.services.library import remove_library_item
 from radar.services.qa_history import usage_date
+from radar.services.uploads import change_upload_item_status
 from tests.integration.test_effective_views import insert_classification, insert_header
 from tests.integration.test_retrieval import put_vector
 from tests.llm_support import create_hidden_paper, create_paper, execute
@@ -551,3 +559,93 @@ def _mark_upload_batch_seen(ctx: PermissionContext) -> EndpointRequest:
     )
     assert created.status_code == 201, created.text
     return EndpointRequest(path_params={"batch_id": created.json()["id"]}, owner_status=200)
+
+
+# --- 上傳項目的決定（Story 6.5a）--------------------------------------------------------------
+
+# 「是這一篇」的候選：A 看得到的一篇（追蹤範圍內），項目讀出的標題和它一樣。
+DECISION_TITLE = "Permission Case Paper About Platform Governance"
+
+
+def _owner_upload_item(
+    ctx: PermissionContext,
+    path: tuple[UploadStatus, ...],
+    *,
+    declared: bool = False,
+    title: str | None = None,
+) -> uuid.UUID:
+    """A 的一批裡一個項目（檔名有金絲雀），照 `path` 一步一步改到最後一個狀態；勾了聲明的先記成保存
+    好了（物件不在假的物件儲存裡也沒關係：這幾個決定在交易完成之後才碰物件）。`title` 是讀出的
+    標題（有給才記讀過）。"""
+    database = ctx.extras["database"]
+    owner = uuid.UUID(ctx.owner.member_id)
+    item_id = uuid.uuid7()
+    with database.transaction() as connection:
+        made = create_upload_batch(
+            connection, owner_id=owner, declared=declared, share_out_of_scope=False
+        )
+        create_upload_item(
+            connection,
+            item_id=item_id,
+            batch_id=made.id,
+            owner_id=owner,
+            sha256="d" * 64,
+            size_bytes=1000,
+            original_filename=f"{CANARY}.pdf",
+        )
+        if declared:
+            assert update_upload_item_stored(connection, item_id)
+    for index, target in enumerate(path):
+        assert change_upload_item_status(SystemViewer(), database, item_id, target) is not None
+        if index == 0 and title is not None:
+            with database.transaction() as connection:
+                assert update_upload_item_reading(
+                    connection, item_id, doi=None, title=title, page_count=3
+                )
+    return item_id
+
+
+_TO_CONFIRM: Final = (UploadStatus.IDENTIFYING, UploadStatus.NEEDS_CONFIRM)
+_TO_MANUAL: Final = (UploadStatus.IDENTIFYING, UploadStatus.NEEDS_MANUAL)
+
+
+@REGISTRY.case("POST", "/api/v1/upload-items/{item_id}/confirm-candidate")
+def _confirm_upload_candidate(ctx: PermissionContext) -> EndpointRequest:
+    # 不豁免：A 等確認的項目、候選是 A 看得到的那一篇；B 送同一份請求要得到和不存在一樣的 404、
+    # 什麼都不改；A 自己送接得上（200）。
+    paper = create_paper(
+        ctx.extras["database"], doi="10.1/perm-confirm", openalex_id="W6501", title=DECISION_TITLE
+    )
+    item = _owner_upload_item(ctx, _TO_CONFIRM, title=DECISION_TITLE)
+    return EndpointRequest(path_params={"item_id": str(item)}, body={"paper_id": str(paper)})
+
+
+@REGISTRY.case("POST", "/api/v1/upload-items/{item_id}/reject-candidate")
+def _reject_upload_candidate(ctx: PermissionContext) -> EndpointRequest:
+    item = _owner_upload_item(ctx, _TO_CONFIRM, title=DECISION_TITLE)
+    return EndpointRequest(path_params={"item_id": str(item)})
+
+
+@REGISTRY.case("POST", "/api/v1/upload-items/{item_id}/manual-entry")
+def _save_upload_manual_entry(ctx: PermissionContext) -> EndpointRequest:
+    # 手填的標題放金絲雀：B 的回應與日誌都不能出現它（手填的內容不寫日誌）。
+    item = _owner_upload_item(ctx, _TO_MANUAL)
+    return EndpointRequest(
+        path_params={"item_id": str(item)},
+        body={"title": f"{CANARY} manual title", "authors": ["Tester"], "doi": "10.1/perm-m"},
+    )
+
+
+@REGISTRY.case("POST", "/api/v1/upload-items/decline")
+def _decline_upload_items(ctx: PermissionContext) -> EndpointRequest:
+    # 不豁免：B 送 A 的項目 ID 要得到空清單（略過、看不出那些 ID 存在）、什麼都不改；A 自己送
+    # 改得掉。
+    item = _owner_upload_item(ctx, _TO_MANUAL)
+    return EndpointRequest(body={"item_ids": [str(item)]})
+
+
+@REGISTRY.case("POST", "/api/v1/upload-items/{item_id}/retry")
+def _retry_upload_item(ctx: PermissionContext) -> EndpointRequest:
+    # 勾了聲明、保存好了的失敗項目（重試前看「保存好了」，不看物件儲存）。
+    item = _owner_upload_item(ctx, (UploadStatus.IDENTIFYING, UploadStatus.FAILED), declared=True)
+    return EndpointRequest(path_params={"item_id": str(item)})
