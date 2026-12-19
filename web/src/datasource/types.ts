@@ -20,6 +20,7 @@ import type {
   ZhSummaryBlock,
 } from "../generated/model";
 import type { qa } from "./api/qa";
+import type { uploads } from "./api/uploads";
 
 /** 這份建置是哪一個站：成員版或示範站。 */
 export type SiteKind = "member" | "demo";
@@ -257,6 +258,10 @@ export type QaSource = typeof qa;
 export type { MemberStatusResult, QaAskResult } from "./api/qa";
 export type { QaProgress } from "./api/qa-stream";
 
+/** 上傳頁與導覽列的上傳進度（Story 6.8）。只有成員版一種實作，不另外寫 interface（同 QaSource）。 */
+export type UploadSource = typeof uploads;
+export type { SendResult, UploadRead, UploadWrite } from "./api/uploads";
+
 /**
  * 示範站論文清單的一列（Story 3.14 示範站；`preview/<匯出編號>/papers-index.json` 第 i 個值＋`titles.json` 第 i 個標題，
  * demo-openapi.json 的 `DemoPapersIndex`、`DemoTitles`）。欄位照匯出的原樣，只把來歷的位置換成來歷本身。
@@ -357,6 +362,8 @@ export interface DataSource {
   library: LibrarySource | null;
   /** 問答（Story 5.4）；示範站沒有，是 null。 */
   qa: QaSource | null;
+  /** 上傳（Story 6.8）；示範站沒有，是 null。 */
+  uploads: UploadSource | null;
   /** 示範站的論文清單（Story 3.14 示範站）與論文頁（Story 3.9）；成員版沒有（篇數連結開找論文），是 null。 */
   demoPapers: DemoPaperSource | null;
 }
