@@ -121,10 +121,56 @@
       "heading": "我的文獻庫",
       "add": "加入我的文獻庫",
       "added": "已加入",
-      "remove": "移出"
+      "remove": "移出",
+      "hasPdf": "這篇有你上傳的 PDF。要移出，請先刪除 PDF",
+      "manualEntry": "這篇是你手動輸入的。要移出，請刪除這筆書目"
     },
     "similar": {
       "open": "找相似論文"
+    },
+    "badge": {
+      "manual": "使用者輸入",
+      "unverified": "未經 OpenAlex 驗證",
+      "onlyYou": "只有你看得到",
+      "outOfScope": "追蹤範圍外",
+      "outOfScopeInfo": "不在 14 本追蹤期刊或 2016 年以前，不計入趨勢與關係排行表"
+    },
+    "manualEntry": {
+      "noAbstract": "手填的書目沒有摘要，也沒有中文重點"
+    },
+    "myPdf": {
+      "heading": "我的 PDF",
+      "none": "還沒有上傳 PDF",
+      "deleted": "已刪除 PDF",
+      "replace": "換成我自己下載的版本",
+      "pick": "選一個 PDF",
+      "repick": "換一個",
+      "accepts": "只接受 PDF，50 MB 以內",
+      "notPdf": "不是 PDF",
+      "tooLarge": "超過 50 MB，壓縮後再上傳",
+      "declare": "這是我自己用學校權限下載的",
+      "declareNote": "會保存，只有你看得到。研究模型仍然只根據摘要。",
+      "noSpace": "空間剩 {{mb}} MB，這個 PDF 放不下",
+      "toLibrary": "到我的文獻庫刪 PDF",
+      "upload": "上傳",
+      "cancel": "取消",
+      "progress": "上傳進度",
+      "uploading": "上傳中",
+      "percent": "{{percent}}%",
+      "identifying": "辨認中…",
+      "failed": "沒有上傳成功",
+      "retry": "重試",
+      "mismatch": "這個 PDF 看起來是另一篇：",
+      "mismatchAsk": "還是要放在這一篇嗎？",
+      "keep": "放在這一篇",
+      "other": "換一個 PDF",
+      "open": "開啟 PDF",
+      "onlyYou": "只有你看得到",
+      "storedOnly": "只保存，不擷取",
+      "delete": "刪除 PDF",
+      "deleteEntry": "刪除這筆書目",
+      "cannotUndo": "刪除後無法復原",
+      "confirmDelete": "確定刪除"
     }
   }
 }

@@ -64,7 +64,15 @@ const LATER_OR_MEMBER_ONLY = readFileSync(fileURLToPath(new URL("../../docs/ux/r
 
 /** 成員才有的功能（State Patterns「全站共用」的「示範站的後端功能」：不存在，不顯示入口）。 */
 async function expectNoMemberFeatures(page: Page): Promise<void> {
-  for (const key of ["paper:paper.library.heading", "paper:paper.library.add", "paper:paper.summary.reported"]) {
+  for (const key of [
+    "paper:paper.library.heading",
+    "paper:paper.library.add",
+    "paper:paper.summary.reported",
+    "paper:paper.myPdf.heading",
+    "paper:paper.myPdf.none",
+    "paper:paper.myPdf.replace",
+    "paper:paper.myPdf.open",
+  ]) {
     await expect(page.getByText(text(key)), key).toHaveCount(0);
   }
   // 「沒有產生成功」：成員版與示範站現在同字（55 條第 31 條），改看那一行標的 key（parts.tsx 的 useFailedText）。
@@ -90,6 +98,7 @@ async function expectNoMemberFeatures(page: Page): Promise<void> {
     expect(hit, line).toEqual([]);
   }
   await expect(page.locator("[data-library]")).toHaveCount(0);
+  await expect(page.locator("[data-my-pdf-block]")).toHaveCount(0);
   await expect(page.locator("a[href*='login']")).toHaveCount(0);
 }
 

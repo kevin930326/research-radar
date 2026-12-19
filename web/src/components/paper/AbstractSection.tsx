@@ -31,19 +31,25 @@ export function AbstractSection({ abstract }: { abstract: PaperAbstractData }) {
   );
 }
 
+/** 沒有摘要那一塊的替換內容（成員版給；Story 6.10 的手填書目用）：標題與訊息條換成給的字，沒有「到出版社頁面」。 */
+export interface NoAbstractReplacement {
+  heading: string;
+  message: string;
+}
+
 /** 沒有摘要：「中文重點與原文摘要」一塊，說明＋到出版社頁面的連結（沒有 DOI 時不放連結）。 */
-export function NoAbstractSection({ doiUrl }: { doiUrl: string | null }) {
+export function NoAbstractSection({ doiUrl, replacement }: { doiUrl: string | null; replacement?: NoAbstractReplacement }) {
   const { t } = useTranslation("paper");
   return (
     <section data-block="no-abstract" aria-labelledby="paper-no-abstract" className={SECTION_CLASS}>
-      <SectionHeading id="paper-no-abstract" title={t("paper.noAbstract.heading")} />
+      <SectionHeading id="paper-no-abstract" title={replacement?.heading ?? t("paper.noAbstract.heading")} />
       <div className="mt-[20px] flex items-start gap-[14px]">
         <span className="flex text-text-secondary">
           <InfoGlyph className="mt-[7px] shrink-0" />
         </span>
         <div>
-          <div className="text-s17 leading-170 text-text-primary">{t("paper.noAbstract.message")}</div>
-          {doiUrl === null ? null : (
+          <div className="text-s17 leading-170 text-text-primary">{replacement?.message ?? t("paper.noAbstract.message")}</div>
+          {doiUrl === null || replacement !== undefined ? null : (
             <div className="mt-2 text-s14 tracking-004">
               <a
                 href={doiUrl}

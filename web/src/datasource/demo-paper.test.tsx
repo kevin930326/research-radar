@@ -213,6 +213,11 @@ const MEMBER_ONLY = [
   "paper:paper.library.added",
   "paper:paper.library.remove",
   "paper:paper.summary.reported",
+  "paper:paper.myPdf.heading",
+  "paper:paper.myPdf.none",
+  "paper:paper.myPdf.replace",
+  "paper:paper.myPdf.open",
+  "paper:paper.myPdf.delete",
 ];
 /**
  * 「沒有產生成功」那一行：成員版的 paper.state.failed 和示範站的 demo.paper.failed 現在同字（55 條第 31 條），
@@ -254,6 +259,7 @@ function expectNoMemberFeatures(html: string) {
   const fixedTail = t("paper:paper.classification.fixed").split("}}")[1]!.trim();
   expect(html).not.toContain(fixedTail);
   expect(html).not.toContain("data-library");
+  expect(html).not.toContain("data-my-pdf-block");
 }
 
 describe("demo paper page", () => {

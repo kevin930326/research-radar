@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link, Outlet, createRoute, lazyRouteComponent, redirect, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 
 import { BackButton, BackProvider } from "../components/BackButton";
@@ -13,13 +13,14 @@ import { LoadFailed } from "../components/states/LoadFailed";
 import { Offline } from "../components/states/Offline";
 import { NotFound } from "../components/states/NotFound";
 import { PageLoading } from "../components/states/PageLoading";
-import type { PaperPage as PaperPageData } from "../datasource/types";
+import type { LibraryRemoveRefusal, PaperPage as PaperPageData } from "../datasource/types";
 import { CoveragePage, NUMBER_LINK_CLASS } from "../pages/CoveragePage";
 import { HomePage } from "../pages/HomePage";
 import { LibraryPage } from "../pages/LibraryPage";
 import { LoginPage } from "../pages/LoginPage";
 import { NoticePage } from "../pages/NoticePage";
 import { PaperPage } from "../pages/PaperPage";
+import { PdfNotFoundPage } from "../pages/PdfNotFoundPage";
 import { QaPage, type QaAddress } from "../pages/QaPage";
 import { SearchPage } from "../pages/SearchPage";
 import { TrendPage } from "../pages/TrendPage";
@@ -32,6 +33,7 @@ import { classificationFixesQuery, useSendClassificationFix } from "./classifica
 import { useSendSummaryReport } from "./summary-report";
 import { alreadyFollowed, libraryShown, useFollowMemberChange, useLibraryChange } from "./library-change";
 import { useMemberChangeHints } from "./member-broadcast";
+import { removeBlockedBy, usePaperMyPdf } from "./paper-my-pdf";
 import { useUploadsDone } from "./upload-queries";
 import { memberSwapInProgress, resumeUploads, subscribeUploads, switchUploadsTo, uploadSnapshot, watchCachedMember } from "./upload-session";
 import { isQaPath, memberToKeep, type ShownMember } from "./qa-member";
@@ -883,7 +885,8 @@ function PaperWithNames({ page, readAs }: { page: PaperPageData; readAs: ReadAs 
       await navigate({ to: "/login", search: { next: href, expired: true as const }, replace: true });
     })();
   }, [signedOut, queryClient, navigate, href]);
-  const library = usePaperLibrary(page, readAs);
+  const myPdf = usePaperMyPdf(page, readAs);
+  const library = usePaperLibrary(page, readAs, removeBlockedBy(page, myPdf.pdfShown));
   const fix = useClassificationFix(page, readAs);
   const report = useSummaryReport(page, readAs);
   if (signedOut) {
@@ -898,6 +901,7 @@ function PaperWithNames({ page, readAs }: { page: PaperPageData; readAs: ReadAs 
       onRetryNames={() => void names.refetch({ cancelRefetch: false })}
       library={library}
       findSimilar
+      myPdf={myPdf.control}
     />
   );
 }
@@ -909,10 +913,15 @@ function PaperWithNames({ page, readAs }: { page: PaperPageData; readAs: ReadAs 
  * 就照新的 `in_my_library` 顯示，不沿用舊的狀態（審查 F9）。移出時已經不在（404）也算移出了。
  * 寫入帶 `readAs`（loader 讀這一頁時的成員），不是路由 context 現在的成員：409 之後路由先換成下一位、論文頁在背景重讀，
  * 重讀回來之前畫面還是上一位的資料，這時再按一次也要帶上一位（後端回 409，不會寫進下一位的文獻庫；審查 fix1 H2）。
+ * `blockedBy`（Story 6.10）：有自己的 PDF、或是自己手填的書目時，「移出」不送出，只展開／收起原因；畫面以為可以移出、
+ * 後端回 409 拒絕時（例如在別的分頁剛上傳了 PDF）也顯示那一句原因。
  */
-function usePaperLibrary(page: PaperPageData, readAs: ReadAs): LibraryControl {
+function usePaperLibrary(page: PaperPageData, readAs: ReadAs, blockedBy: LibraryRemoveRefusal | null): LibraryControl {
+  // 顯示中的原因，和顯示時的 `blockedBy`：擋下的理由變了（例如刪掉了 PDF）就不再顯示。後端拒絕的那一次 `blockedBy` 是 null。
+  const [why, setWhy] = useState<{ reason: LibraryRemoveRefusal; blockedBy: LibraryRemoveRefusal | null } | null>(null);
+  const onRefused = useCallback((reason: LibraryRemoveRefusal) => setWhy({ reason, blockedBy: null }), []);
   // 論文頁不套用「舊 409 不重跑」（#114 收尾 R3-3）：背景重讀失敗、畫面停在上一位的資料時，按下去照常跑換人流程。
-  const change = useLibraryChange(readAs, { skipOld409: false });
+  const change = useLibraryChange(readAs, { skipOld409: false, onRefused });
   const [changed, setChanged] = useState<{ page: PaperPageData; inLibrary: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const [focusToken, setFocusToken] = useState(0);
@@ -928,6 +937,7 @@ function usePaperLibrary(page: PaperPageData, readAs: ReadAs): LibraryControl {
       if (outcome !== "failed") {
         setChanged({ page, inLibrary: action === "add" });
         setFocusToken((token) => token + 1);
+        setWhy(null);
       }
     });
   };
@@ -936,7 +946,15 @@ function usePaperLibrary(page: PaperPageData, readAs: ReadAs): LibraryControl {
     busy,
     focusToken,
     onAdd: () => run("add"),
-    onRemove: () => run("remove"),
+    onRemove: () => {
+      if (blockedBy !== null) {
+        setWhy(why !== null && why.blockedBy === blockedBy ? null : { reason: blockedBy, blockedBy });
+        return;
+      }
+      run("remove");
+    },
+    why: why !== null && why.blockedBy === blockedBy ? why.reason : null,
+    removeBlocked: blockedBy !== null,
   };
 }
 
@@ -1099,7 +1117,14 @@ function FollowMemberChange({ result }: { result: object }) {
   );
 }
 
-const appTree = appRoute.addChildren([indexRoute, noticeRoute, coverageRoute, trendRoute, searchRoute, libraryRoute, uploadRoute, qaRoute, paperRoute]);
+/** 「找不到這份 PDF」（Story 6.10）：開啟 PDF 的網址打不開時後端轉到這裡（不分原因）。 */
+const pdfNotFoundRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/pdf-not-found",
+  component: PdfNotFoundPage,
+});
+
+const appTree = appRoute.addChildren([indexRoute, noticeRoute, coverageRoute, trendRoute, searchRoute, libraryRoute, uploadRoute, qaRoute, paperRoute, pdfNotFoundRoute]);
 
 export const routeTree = import.meta.env.DEV
   ? rootRoute.addChildren([loginRoute, appTree, ...devRoutes()])

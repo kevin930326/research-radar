@@ -226,13 +226,21 @@ export type LibraryListResult = { kind: "found"; list: LibraryList; readAs?: Rea
  * - `signedOut`：沒登入或登入過期（401）。
  * - `memberChanged`：帶了「這個分頁以為的成員」，後端說和現在登入的人不同（409 `member_changed`，另一個分頁換了人），
  *   什麼都沒寫（ADR-0055）。
+ * - `refused`：移出被拒（有自己的 PDF、或是自己手填的書目；Story 6.7），什麼都沒改。
  * 其他錯誤（網路、伺服器錯誤）丟出例外。
  */
 export type LibraryChangeResult =
   | { kind: "done"; item: LibraryItem }
   | { kind: "notFound" }
   | { kind: "signedOut" }
-  | { kind: "memberChanged" };
+  | { kind: "memberChanged" }
+  | { kind: "refused"; reason: LibraryRemoveRefusal };
+
+/**
+ * 移出被拒的原因（Story 6.7 的 409；State Patterns「8. 論文頁」最後兩列）：這篇有自己上傳的 PDF（`library_item_has_pdf`）、
+ * 這篇是自己手填的書目（`library_item_manual_entry`）。
+ */
+export type LibraryRemoveRefusal = "hasPdf" | "manualEntry";
 
 /**
  * 我的文獻庫（只有成員版有；示範站沒有文獻庫）。

@@ -62,6 +62,14 @@ export function declarationFromCheckbox(declaredChecked: boolean, shareChecked: 
   return declaration;
 }
 
+/**
+ * 這份選擇是不是勾選框做出來的（論文頁的「換成我自己下載的版本」用，Story 6.10：送出前檢查，不是就不送）。
+ * 只看是不是 `declarationFromCheckbox` 做的，不看勾了沒有。
+ */
+export function isCheckboxDeclaration(declaration: Declaration): boolean {
+  return madeByCheckbox.has(declaration);
+}
+
 /** 同時傳幾份（設計稿「上傳中」那一張同時有 4 份在走百分比）。 */
 const PARALLEL = 4;
 
