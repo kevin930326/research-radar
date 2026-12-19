@@ -6,6 +6,8 @@
  */
 import type { ClassificationBlock } from './classificationBlock.ts';
 import type { FullTextLinks } from './fullTextLinks.ts';
+import type { ManualEntryResponse } from './manualEntryResponse.ts';
+import type { MyPdfResponse } from './myPdfResponse.ts';
 import type { PaperAbstract } from './paperAbstract.ts';
 import type { PaperBiblio } from './paperBiblio.ts';
 import type { ResearchModelBlock } from './researchModelBlock.ts';
@@ -17,6 +19,12 @@ import type { ZhSummaryBlock } from './zhSummaryBlock.ts';
  *
  * 沒有目前的摘要時 `abstract` 是 null；一個快照都還沒發佈時 `snapshot` 是 null。
  * `in_my_library`：這篇在不在**目前登入的成員自己**的文獻庫（Story 3.17、ADR-0053）。
+ *
+ * ADR-0013「2026-12-19 補：畫面要讀的端點」加的三欄（都有預設值；只有成員版有，示範站的
+ * `DemoPaper` 沒有）：
+ * - `my_pdfs`：目前登入的成員自己對這篇還沒刪的 PDF（清單，現在最多一份；沒有是空的）。
+ * - `is_my_manual_entry`：這篇是不是登入的成員自己的手填書目（畫面決定放不放「刪除這筆書目」）。
+ * - `manual_entry`：自己的手填書目填的出處與 DOI；不是自己的手填書目時是 null。
  */
 export interface PaperPageResponse {
   paper: PaperBiblio;
@@ -27,4 +35,7 @@ export interface PaperPageResponse {
   full_text_links: FullTextLinks;
   snapshot: SnapshotRef | null;
   in_my_library: boolean;
+  my_pdfs?: MyPdfResponse[];
+  is_my_manual_entry?: boolean;
+  manual_entry?: ManualEntryResponse | null;
 }

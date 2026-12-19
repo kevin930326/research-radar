@@ -8,7 +8,10 @@
   services 之前擋下，什麼都不讀不寫。沒帶標頭照常（權限只看 session；這個標頭防的是自己人的舊
   分頁，不是惡意請求）。論文頁與找論文清單用同一個比對。
 - `GET /api/v1/library`：自己的文獻庫的一頁（`items`、`next_cursor`、`total`）；別人讀到的是自己的
-  （沒有就是空清單）。`cursor` 不是上一頁給的寫法 → 422 `request_invalid`。
+  （沒有就是空清單）。`cursor` 不是上一頁給的寫法 → 422 `request_invalid`。篩選（Story 6.11、
+  ADR-0013「2026-12-19 補：畫面要讀的端點」）：`added_via`（一次一種）、`has_my_pdf`、
+  `out_of_scope`，可以同時用，`total` 是篩選之後的；都不帶時和沒有篩選一模一樣。每一筆另帶
+  `has_my_pdf`（自己還沒刪的 PDF）與 `is_manual_entry`（手填書目），有預設值。
 - `PUT /api/v1/library/{paper_id}`：加入（`added_via = manual`）；已經在就回原本那一筆。
 - `DELETE /api/v1/library/{paper_id}`：移出，回移出前的那一筆，但 `paper.in_my_library` 是假
   （ADR-0053 更新 2026-11-21；200，不是 204：換人測試的對照要有本文）。自己對這篇有還沒刪的 PDF
@@ -35,7 +38,7 @@ from functools import partial
 from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from radar.domain.auth import AuthenticatedMember
 from radar.domain.contracts import PaperRow, UtcDateTime
@@ -45,6 +48,7 @@ from radar.domain.library import (
     AddedVia,
     LibraryCursor,
     LibraryEntry,
+    LibraryFilter,
     LibraryPage,
     decode_library_cursor,
 )
@@ -80,6 +84,7 @@ class LibraryRoutes:
     `journal_key`：ISSN-L → 設定檔的期刊代號（不是追蹤的期刊回 None）。
     `delete_manual_entry`（Story 6.7）：刪掉自己的手填書目，回論文 ID；不是自己的、不是手填書目、
     已經刪過回 None。有預設值（既有的呼叫端不用改），預設的那個一呼叫就丟錯。
+    `list_filtered`（Story 6.11）：有篩選時的清單（沒有篩選時照舊呼叫 `list_page`）；預設值同上。
     """
 
     list_page: Callable[[MemberViewer, LibraryCursor | None], LibraryPage]
@@ -88,6 +93,9 @@ class LibraryRoutes:
     restore: LibraryChange
     journal_key: Callable[[str | None], str | None]
     delete_manual_entry: DeleteManualEntry = field(default=lambda *_args: _never_called())
+    list_filtered: Callable[[MemberViewer, LibraryCursor | None, LibraryFilter], LibraryPage] = (
+        field(default=lambda *_args: _never_called())
+    )
 
 
 def _never_called(*_args: object) -> Any:
@@ -99,6 +107,11 @@ def build_library_routes(database: Database, journals: JournalsConfig) -> Librar
 
     def list_page(viewer: MemberViewer, after: LibraryCursor | None) -> LibraryPage:
         return library_service.list_library(viewer, database, after=after)
+
+    def list_filtered(
+        viewer: MemberViewer, after: LibraryCursor | None, filters: LibraryFilter
+    ) -> LibraryPage:
+        return library_service.list_library(viewer, database, after=after, filters=filters)
 
     def add(actor: MemberViewer, paper_id: uuid.UUID) -> LibraryEntry | None:
         return library_service.add_library_item(actor, database, paper_id)
@@ -119,17 +132,21 @@ def build_library_routes(database: Database, journals: JournalsConfig) -> Librar
         restore=restore,
         journal_key=partial(journal_key_for, journals),
         delete_manual_entry=delete_manual_entry,
+        list_filtered=list_filtered,
     )
 
 
 class LibraryItemResponse(BaseModel):
-    """文獻庫的一筆：論文列、怎麼加入的、加入的時間（UTC）。"""
+    """文獻庫的一筆：論文列、怎麼加入的、加入的時間（UTC）；`has_my_pdf`：自己對這篇有沒有還沒刪的
+    PDF（不看加入方式）；`is_manual_entry`：這篇是不是手填書目（Story 6.11，有預設值）。"""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     paper: PaperRow
     added_via: AddedVia
     added_at: UtcDateTime
+    has_my_pdf: StrictBool = False
+    is_manual_entry: StrictBool = False
 
 
 class LibraryPageResponse(BaseModel):
@@ -175,6 +192,8 @@ def library_item_response(
         paper=PaperRow.from_facts(entry.paper, journal_key(entry.paper.journal_issn_l)),
         added_via=entry.item.added_via,
         added_at=entry.item.added_at,
+        has_my_pdf=entry.has_my_pdf,
+        is_manual_entry=entry.is_manual_entry,
     )
 
 
@@ -251,17 +270,29 @@ def install_library_routes(app: FastAPI, routes: LibraryRoutes, auth_routes: Aut
         member: Annotated[AuthenticatedMember, Depends(acting_member)],
         response: Response,
         cursor: str | None = None,
+        added_via: AddedVia | None = None,
+        has_my_pdf: bool = False,
+        out_of_scope: bool = False,
     ) -> LibraryPageResponse:
         """自己的文獻庫的一頁（一頁的篇數見 `client-config`）；`cursor` 是上一頁的 `next_cursor`，
         格式不對 422，沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、
-        格式不對 400 `expected_member_invalid`。"""
+        格式不對 400 `expected_member_invalid`。篩選可以同時用（「且」，`total` 是篩選之後的）：
+        `added_via` 只列這種加入方式（`upload` 我上傳的、`shared_list` 別人分享的、`manual` 我自己
+        加入的）；`has_my_pdf` 為真只列自己有還沒刪的 PDF 的（不看加入方式）；`out_of_scope` 為真
+        只列追蹤範圍外的。翻下一頁要帶同一組篩選；值不收 422 `request_invalid`。"""
         after = None
         if cursor is not None:
             try:
                 after = decode_library_cursor(cursor)
             except ValueError:
                 raise ApiProblemError(ErrorCode.REQUEST_INVALID, headers=NO_STORE) from None
-        page = routes.list_page(member.viewer, after)
+        filters = LibraryFilter(
+            added_via=added_via, has_my_pdf=has_my_pdf, out_of_scope=out_of_scope
+        )
+        if filters == LibraryFilter():
+            page = routes.list_page(member.viewer, after)
+        else:
+            page = routes.list_filtered(member.viewer, after, filters)
         response.headers.update(NO_STORE)
         return LibraryPageResponse(
             items=tuple(library_item_response(entry, routes.journal_key) for entry in page.entries),

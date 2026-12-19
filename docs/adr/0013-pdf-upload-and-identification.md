@@ -675,3 +675,17 @@ FR-49 的兩個驗收測試各對應第 1、2 道：處理完後儲存空間裡�
    - 開啟時物件儲存連不上回 500（不是「找不到」）。
    - 讀到一半物件儲存出錯，瀏覽器拿到的是沒傳完的檔案。
    - 瀏覽器內建檢視器在 CSP 下能不能顯示、另存檔名對不對（「開啟 PDF」第 8 點的四件事），PR 7 做畫面時實測。
+
+## 2026-12-19 補：畫面要讀的端點
+
+原文與上面幾段補記不改；這一段補上傳頁、我的文獻庫、論文頁要讀的端點（給 Story 6.8～6.11 的畫面用）。路徑、欄位與理由的細節在 `docs/runs/epic-6f-1219/reviews/pr4-decisions.md`。
+
+1. **上傳項目清單**（`GET /api/v1/upload-items`，`services/uploads.list_upload_items`）：回 `{items, total}`。列的是這位成員還沒有結果的項目（`released_at` 是空的：處理中、等確認、暫時查不到、失敗；不管哪一批），加上最近 `list_recent_days`（`config/uploads.yaml`，預設 7）天建立的批次的全部項目；「7 天」照資料庫的現在時間算。排序是批次的建立時間與 ID、再來是項目的建立時間與 ID，舊到新。一次最多 `UPLOAD_LIST_LIMIT`＝200 項；超過時分四層挑（不管哪一批，前一層挑完才輪到下一層，同一層裡新的先挑）：等確認的（`needs_confirm`、`needs_manual`、`replace_confirm`、`mismatch_confirm`，和 `/me/status` 的「等確認」同一組，`declined` 不算）、處理中的（`received`、`identifying`）、其他還沒有結果的（`lookup_deferred`、`failed`）、最後才是 7 天內批次裡其他的項目；挑好的照上面的順序回（第二輪修正前只分「還沒有結果的」與「其他」兩層，較新的 `failed` 夠多時會擠掉舊的等確認項目）。保證的是：等確認的不超過 200 項時，`/me/status` 算到的等確認項目一定都在清單上。`total` 是全部的數目（`total` 比 `items` 多就是「還有更多」）。`?batch_id=` 只列那一批的全部項目（不管幾天前）；不存在、別人的、不是 UUID 同一個 404。
+   - 等確認取代到了保留期（7 天）變成 `expired` 時，那一批也已經建立超過 7 天，所以**預設清單不列它**；用那一批的 `batch_id` 讀得到（`status=expired`、`prior_status=replace_confirm`）。這是照規格字面的範圍（「處理中、等確認＋7 天內的批次」），要不要把剛到期的也列進預設清單列為 Kevin 的決定。
+   - 每項帶：`id`、`batch_id`、`filename`（原始檔名，沒勾聲明的也回給本人；不寫日誌）、`status`、`prior_status`、`manual_reason`、`declared`、`size_bytes`、`page_count`、`created_at`，以及 `paper`（對到的）、`candidate`（`needs_confirm` 現在最像的那一篇，和「是這一篇」重算候選是同一段程式）、`target_paper`（論文頁上傳的目標）、`replace`（只有 `replace_confirm` 才有：`current` 原本的那一份、`incoming` 新的這一份，各帶檔名、頁數、上傳時間、大小；原本的在等確認的期間被刪了，`current` 是 null）。
+   - 三篇論文都只在這位成員**現在**看得到時才帶（`repo/paper_rows.find_paper_rows`，帶 `visible_papers`）；看不到時那一欄是 null，項目本身照列。刪掉的手填書目論文列還在、但誰都看不到，所以清單上是 null，回應裡沒有它的標題、出處、DOI。
+2. **已用空間**（`GET /api/v1/me/storage`，`services/uploads.storage_usage`）：`{used_bytes, limit_bytes}`。`used_bytes` 就是 `repo/uploads.count_upload_quota(...).counted`（收檔與對論文的配額檢查用的同一個查詢，等確認取代、還在處理的不算），`limit_bytes` 是 `quota_bytes`（不含寬限）。50 MiB 的寬限只用在收檔的粗檢查（已經算的＋還沒算的＋這一份）；項目要算進配額時檢查的是「已經算的＋這一份不超過配額」，超過就成為 `over_quota`、不算進去，所以照配額流程 `used_bytes` 不會超過 `limit_bytes`。
+3. **`client-config`** 加 `upload_status_poll_seconds`：前端多久問一次上傳狀態（秒），值來自 `config/uploads.yaml` 的 `status_poll_seconds`；yaml、設定類別、`ClientConfig` 的預設都是 5。
+4. **我的文獻庫**（`GET /api/v1/library`）：加三個查詢參數：`added_via`（`upload`、`shared_list`、`manual` 選一個，不給是全部）、`has_my_pdf`、`out_of_scope`（兩個獨立開關，預設 false）。三個可以一起用（都要符合）；`total` 是篩選之後的篇數，翻頁的 `cursor` 照舊。「有我的 PDF」看這位成員還沒刪的 `pdf_file`，不看加入方式；「追蹤範圍外」看論文的 `in_scope`（子查詢一樣帶 `visible_papers`）。「有我的 PDF」的篩選、總篇數與每一列的 `has_my_pdf` 用同一次讀到的 PDF，兩者不會對不上。三個都是預設值時走原本那一條路（同一句 SQL、同樣的順序）。每一列加 `has_my_pdf`、`is_manual_entry`（論文的 `origin` 是 `manual`）；`added_via` 原本就有。
+5. **論文頁**（`GET /api/v1/papers/{id}`）：加 `my_pdfs`（這位成員對這篇還沒刪的 PDF：`id`、`filename`、`uploaded_at`；沒有是空的陣列）、`is_my_manual_entry`（這篇是手填書目、而且在他自己的文獻庫）、`manual_entry`（`is_my_manual_entry` 為真時才有：`venue`、`doi`；其他是 null）。示範站用自己的回應類別，這三欄都沒有（`demo-openapi.json` 沒變，有測試守）。
+6. **已知限制**：清單一次最多 200 項，前端沒有翻頁（`total` 比項數大時只能提示有沒列出來的；等確認的超過 200 項時，連它們也會被切掉、先切舊的；等確認的不到 200 項而處理中或失敗的很多時，被切的是較舊的處理中或失敗項目）；`has_my_pdf` 篩選先讀出這位成員全部還沒刪的 PDF 的論文 ID 再組進查詢，PDF 很多時查詢會變長（配額 1.5 GB 以內、一篇最多一份，上限是幾千篇）。

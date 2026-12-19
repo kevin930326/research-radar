@@ -58,6 +58,7 @@ from radar.domain.qa import QaRoute
 from radar.domain.snapshot import DATA_TIMEZONE, Snapshot, SnapshotStatus
 from radar.domain.taxonomy import Taxonomy, TaxonomyField
 from radar.domain.trend_config import MonthDay, TrendConfig, check_month_day
+from radar.domain.uploads import DEFAULT_UPLOAD_STATUS_POLL_SECONDS
 
 
 class CubeDim(StrEnum):
@@ -816,6 +817,9 @@ class ClientConfig(BaseModel):
     - `timezone`：畫面上的日期換成哪個時區（IANA 名稱）。
     - `library_page_size`：文獻庫清單一頁幾篇（Story 3.16）。
     - `paper_list_page_size`：找論文清單一頁幾篇（Story 3.13）。
+    - `upload_status_poll_seconds`：有 PDF 還在處理時，導覽列與上傳頁每幾秒查一次上傳進度
+      （`config/uploads.yaml` 的 `status_poll_seconds`；ADR-0013「2026-12-19 補：畫面要讀的
+      端點」）。
     """
 
     model_config = _FROZEN
@@ -823,16 +827,23 @@ class ClientConfig(BaseModel):
     timezone: _Text
     library_page_size: int = Field(ge=1, strict=True)
     paper_list_page_size: int = Field(ge=1, strict=True)
+    upload_status_poll_seconds: int = Field(
+        default=DEFAULT_UPLOAD_STATUS_POLL_SECONDS, ge=1, strict=True
+    )
 
 
-def build_client_config() -> ClientConfig:
+def build_client_config(
+    *, upload_status_poll_seconds: int = DEFAULT_UPLOAD_STATUS_POLL_SECONDS
+) -> ClientConfig:
     """前端的設定值：時區是資料截止日用的那一個（`domain/snapshot.DATA_TIMEZONE`）；文獻庫一頁的
     篇數是 `domain/library.LIBRARY_PAGE_SIZE`，找論文清單一頁的篇數是
-    `domain/paper_list.PAPER_LIST_PAGE_SIZE`。"""
+    `domain/paper_list.PAPER_LIST_PAGE_SIZE`；查上傳進度的間隔由 api 啟動時從
+    `config/uploads.yaml` 讀來（預設和設定檔一樣）。"""
     return ClientConfig(
         timezone=DATA_TIMEZONE.key,
         library_page_size=LIBRARY_PAGE_SIZE,
         paper_list_page_size=PAPER_LIST_PAGE_SIZE,
+        upload_status_poll_seconds=upload_status_poll_seconds,
     )
 
 

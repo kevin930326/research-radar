@@ -1,6 +1,6 @@
 # 上傳 PDF 的上限（Story 6.2、6.3、ADR-0013、ADR-0078）。radar/config.py 的 load_uploads_config
 # 驗證；api 與 worker 啟動時各讀一次，寫錯就不啟動（AD-18）。大小的單位都是 MiB（1 MiB = 1,048,576 位元組）。
-# 這些數字不給前端（client-config 是 Story 6.8 的事）。
+# 這些數字不給前端；只有最後一節的 status_poll_seconds 經 client-config 給前端。
 
 # 一批最多幾份（建批次時的份數、每收一份時這一批已經有的份數都看它）。
 max_files_per_batch: 100
@@ -68,3 +68,11 @@ purge_max_unwanted_pdfs: 20
 # 保留期（天）：勾了聲明、已保存的處理失敗（從最後一次失敗起算）與等確認取代（從開始等確認起算），
 # 到期就變成 expired、放掉新的那一份；等確認取代的舊的那一份不動。
 retention_days: 7
+
+# --- 畫面要讀的端點（ADR-0013「2026-12-19 補：畫面要讀的端點」） -----------------------------------
+
+# 上傳頁列出最近幾天建立的批次的全部項目（還沒有結果的不管哪一批都列）。
+list_recent_days: 7
+
+# 導覽列與上傳頁在有 PDF 還在處理時，每幾秒查一次上傳進度（client-config 的 upload_status_poll_seconds）。
+status_poll_seconds: 5

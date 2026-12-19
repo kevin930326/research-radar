@@ -402,7 +402,7 @@
     "/api/v1/client-config": {
       "get": {
         "summary": "Client Config",
-        "description": "前端要用的設定值（時區）；沒登入 401。",
+        "description": "前端要用的設定值（時區、兩種清單一頁的篇數、查上傳進度的間隔）；沒登入 401。",
         "operationId": "client_config",
         "responses": {
           "200": {
@@ -431,7 +431,7 @@
     "/api/v1/library": {
       "get": {
         "summary": "List Library",
-        "description": "自己的文獻庫的一頁（一頁的篇數見 `client-config`）；`cursor` 是上一頁的 `next_cursor`，\n格式不對 422，沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、\n格式不對 400 `expected_member_invalid`。",
+        "description": "自己的文獻庫的一頁（一頁的篇數見 `client-config`）；`cursor` 是上一頁的 `next_cursor`，\n格式不對 422，沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、\n格式不對 400 `expected_member_invalid`。篩選可以同時用（「且」，`total` 是篩選之後的）：\n`added_via` 只列這種加入方式（`upload` 我上傳的、`shared_list` 別人分享的、`manual` 我自己\n加入的）；`has_my_pdf` 為真只列自己有還沒刪的 PDF 的（不看加入方式）；`out_of_scope` 為真\n只列追蹤範圍外的。翻下一頁要帶同一組篩選；值不收 422 `request_invalid`。",
         "operationId": "list_library",
         "parameters": [
           {
@@ -448,6 +448,42 @@
                 }
               ],
               "title": "Cursor"
+            }
+          },
+          {
+            "name": "added_via",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/AddedVia"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Added Via"
+            }
+          },
+          {
+            "name": "has_my_pdf",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Has My Pdf"
+            }
+          },
+          {
+            "name": "out_of_scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Out Of Scope"
             }
           }
         ],
@@ -1988,6 +2024,112 @@
           }
         }
       }
+    },
+    "/api/v1/upload-items": {
+      "get": {
+        "summary": "List Upload Items",
+        "description": "上傳頁要列的自己的項目：還沒有結果的不管哪一批，加上最近幾天建立的批次的全部項目（批次\n時間、批次內順序，舊到新）；最多 200 項，超過時還沒有結果的先挑、剩下的名額給新的，`total`\n比項數大。`batch_id` 只列那一批（不存在、是別人的、不是 UUID 都回同一個 404）。論文只帶自己\n現在看得到的（看不到是 null）。沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409\n`member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。",
+        "operationId": "list_upload_items",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Batch Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadItemListResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "帶的批次不存在或是別人的（`not_found`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "api 沒有組上傳（`upload_not_configured`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/me/storage": {
+      "get": {
+        "summary": "Storage Usage",
+        "description": "自己的已用空間與上限（位元組；我的文獻庫右欄）。已用的和配額檢查是同一個數字（等確認取代、\n還在處理的不算）。沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409\n`member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。",
+        "operationId": "storage_usage",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageUsageResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "api 沒有組上傳（`upload_not_configured`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2276,6 +2418,12 @@
             "type": "integer",
             "minimum": 1.0,
             "title": "Paper List Page Size"
+          },
+          "upload_status_poll_seconds": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Upload Status Poll Seconds",
+            "default": 5
           }
         },
         "additionalProperties": false,
@@ -2286,7 +2434,7 @@
           "paper_list_page_size"
         ],
         "title": "ClientConfig",
-        "description": "前端要用的設定值（AD-18）。\n\n- `timezone`：畫面上的日期換成哪個時區（IANA 名稱）。\n- `library_page_size`：文獻庫清單一頁幾篇（Story 3.16）。\n- `paper_list_page_size`：找論文清單一頁幾篇（Story 3.13）。"
+        "description": "前端要用的設定值（AD-18）。\n\n- `timezone`：畫面上的日期換成哪個時區（IANA 名稱）。\n- `library_page_size`：文獻庫清單一頁幾篇（Story 3.16）。\n- `paper_list_page_size`：找論文清單一頁幾篇（Story 3.13）。\n- `upload_status_poll_seconds`：有 PDF 還在處理時，導覽列與上傳頁每幾秒查一次上傳進度\n  （`config/uploads.yaml` 的 `status_poll_seconds`；ADR-0013「2026-12-19 補：畫面要讀的\n  端點」）。"
       },
       "ConstructItem": {
         "properties": {
@@ -2802,6 +2950,16 @@
             "type": "string",
             "format": "date-time",
             "title": "Added At"
+          },
+          "has_my_pdf": {
+            "type": "boolean",
+            "title": "Has My Pdf",
+            "default": false
+          },
+          "is_manual_entry": {
+            "type": "boolean",
+            "title": "Is Manual Entry",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -2812,7 +2970,7 @@
           "added_at"
         ],
         "title": "LibraryItemResponse",
-        "description": "文獻庫的一筆：論文列、怎麼加入的、加入的時間（UTC）。"
+        "description": "文獻庫的一筆：論文列、怎麼加入的、加入的時間（UTC）；`has_my_pdf`：自己對這篇有沒有還沒刪的\nPDF（不看加入方式）；`is_manual_entry`：這篇是不是手填書目（Story 6.11，有預設值）。"
       },
       "LibraryPageResponse": {
         "properties": {
@@ -2865,6 +3023,50 @@
         ],
         "title": "ManualEntryDeletedResponse",
         "description": "刪掉的手填書目：論文 ID。"
+      },
+      "ManualEntryResponse": {
+        "properties": {
+          "venue": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Venue"
+          },
+          "doi": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doi"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "venue",
+          "doi"
+        ],
+        "title": "ManualEntryResponse",
+        "description": "自己的手填書目成員填的出處與 DOI（DOI 是文字、不是識別碼，所以不另給連結）；沒填是 null。"
+      },
+      "ManualReason": {
+        "type": "string",
+        "enum": [
+          "not_found",
+          "non_research",
+          "identifier_conflict"
+        ],
+        "title": "ManualReason",
+        "description": "`upload_item.manual_reason`：為什麼要手動處理（Story 6.4、遷移 0032；畫面靠它分得出「這是\n非研究文章」與「認不出來」）。"
       },
       "MatchMode": {
         "type": "string",
@@ -2940,6 +3142,33 @@
         ],
         "title": "MemberStatus",
         "description": "`GET /api/v1/me/status`（架構文件「背景進度」）：問答的欄位——今天還能問幾題（台北時間的\n日期）、每天的上限、問答是不是熔斷了（只檢索）；上傳的三個數字（Story 6.4，只算自己的）：\n\n- `processing_uploads`：處理中（`received`、`identifying`）的上傳。\n- `unseen_uploads`：做完、還沒記「看過了」的批次裡的上傳（`lookup_deferred` 算這一批處理完）。\n- `awaiting_confirmation`：等確認的篇數（`needs_confirm`、`needs_manual`、`replace_confirm`、\n  `mismatch_confirm`；不含 `declined`。前端顯示前再扣掉還沒送出的「不加入」，ADR-0013）。"
+      },
+      "MyPdfResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "filename": {
+            "type": "string",
+            "title": "Filename"
+          },
+          "uploaded_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Uploaded At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "filename",
+          "uploaded_at"
+        ],
+        "title": "MyPdfResponse",
+        "description": "論文頁「我的 PDF」的一份（只有擁有者自己讀得到）：`pdf_file` 的 ID（開啟與刪除用）、原始\n檔名、上傳的時間（UTC）。"
       },
       "PaperAbstract": {
         "properties": {
@@ -3262,6 +3491,29 @@
           "in_my_library": {
             "type": "boolean",
             "title": "In My Library"
+          },
+          "my_pdfs": {
+            "items": {
+              "$ref": "#/components/schemas/MyPdfResponse"
+            },
+            "type": "array",
+            "title": "My Pdfs",
+            "default": []
+          },
+          "is_my_manual_entry": {
+            "type": "boolean",
+            "title": "Is My Manual Entry",
+            "default": false
+          },
+          "manual_entry": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ManualEntryResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -3277,7 +3529,7 @@
           "in_my_library"
         ],
         "title": "PaperPageResponse",
-        "description": "論文頁的資料：書目、目前的摘要、三個 AI 區塊（同一個信封）、全文連結、快照。\n\n沒有目前的摘要時 `abstract` 是 null；一個快照都還沒發佈時 `snapshot` 是 null。\n`in_my_library`：這篇在不在**目前登入的成員自己**的文獻庫（Story 3.17、ADR-0053）。"
+        "description": "論文頁的資料：書目、目前的摘要、三個 AI 區塊（同一個信封）、全文連結、快照。\n\n沒有目前的摘要時 `abstract` 是 null；一個快照都還沒發佈時 `snapshot` 是 null。\n`in_my_library`：這篇在不在**目前登入的成員自己**的文獻庫（Story 3.17、ADR-0053）。\n\nADR-0013「2026-12-19 補：畫面要讀的端點」加的三欄（都有預設值；只有成員版有，示範站的\n`DemoPaper` 沒有）：\n- `my_pdfs`：目前登入的成員自己對這篇還沒刪的 PDF（清單，現在最多一份；沒有是空的）。\n- `is_my_manual_entry`：這篇是不是登入的成員自己的手填書目（畫面決定放不放「刪除這筆書目」）。\n- `manual_entry`：自己的手填書目填的出處與 DOI；不是自己的手填書目時是 null。"
       },
       "PaperRow": {
         "properties": {
@@ -4076,6 +4328,28 @@
         "title": "SnapshotRef",
         "description": "快照（AD-19）：編號與截止時間（發佈的時間，UTC）。截至日期由前端換成台北時間的日期。"
       },
+      "StorageUsageResponse": {
+        "properties": {
+          "used_bytes": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Used Bytes"
+          },
+          "limit_bytes": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Limit Bytes"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "used_bytes",
+          "limit_bytes"
+        ],
+        "title": "StorageUsageResponse",
+        "description": "已用空間與上限（位元組）：已用的是算進配額的那一群（還沒刪的 PDF 與停在要手動處理、內容不符\n等確認、失敗的項目；等確認取代、還在處理的不算），和配額檢查同一個查詢。"
+      },
       "SummaryField": {
         "type": "string",
         "enum": [
@@ -4367,6 +4641,30 @@
         "title": "UploadItemDecisionResponse",
         "description": "一個決定之後的項目：ID、現在的狀態、改之前的狀態。"
       },
+      "UploadItemListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/UploadListItemResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "items",
+          "total"
+        ],
+        "title": "UploadItemListResponse",
+        "description": "上傳頁的清單：最多 `UPLOAD_LIST_LIMIT` 項（批次時間、批次內順序，舊到新；超過時還沒有\n結果的一律先挑、剩下的名額給新的），`total` 是全部的數目（比 `items` 多表示有項目沒列出來）。"
+      },
       "UploadItemResponse": {
         "properties": {
           "id": {
@@ -4397,6 +4695,188 @@
         ],
         "title": "UploadItemResponse",
         "description": "收下的一份：ID、所在的批次、狀態（剛收下一律是 `received`）、大小（位元組）。"
+      },
+      "UploadListItemResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "batch_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Batch Id"
+          },
+          "filename": {
+            "type": "string",
+            "title": "Filename"
+          },
+          "status": {
+            "$ref": "#/components/schemas/UploadStatus"
+          },
+          "prior_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UploadStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "manual_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ManualReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "declared": {
+            "type": "boolean",
+            "title": "Declared"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "title": "Size Bytes"
+          },
+          "page_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Count"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "paper": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UploadListPaperResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "candidate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UploadListPaperResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_paper": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UploadListPaperResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replace": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UploadReplaceResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "batch_id",
+          "filename",
+          "status",
+          "prior_status",
+          "manual_reason",
+          "declared",
+          "size_bytes",
+          "page_count",
+          "created_at",
+          "paper",
+          "candidate",
+          "target_paper",
+          "replace"
+        ],
+        "title": "UploadListItemResponse",
+        "description": "上傳頁清單的一項。`status` 與 `prior_status` 一起決定那一列的字（前端的一個函式，ADR-0013\n「畫面怎麼分得出」）；`manual_reason` 是要手動處理的原因代碼。`paper`（對到的）、`candidate`\n（`needs_confirm` 現在最像的那一篇）、`target_paper`（論文頁上傳的目標）看不到或沒有時是 null；\n`replace` 只有 `replace_confirm` 才有。`filename` 是原始檔名（只有擁有者讀得到）。"
+      },
+      "UploadListPaperResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "journal": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Journal"
+          },
+          "journal_issn_l": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Journal Issn L"
+          },
+          "publication_year": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Publication Year"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "journal",
+          "journal_issn_l",
+          "publication_year"
+        ],
+        "title": "UploadListPaperResponse",
+        "description": "上傳頁清單上的一篇論文（對到的、候選、批次的目標；只帶這位成員現在看得到的）：ID、標題、期刊\n代號（不是追蹤的期刊是 null，這時看 `journal_issn_l`）、出版年。"
       },
       "UploadManualEntryBody": {
         "properties": {
@@ -4457,6 +4937,69 @@
         ],
         "title": "UploadManualEntryBody",
         "description": "存手填書目送來的內容：標題（必填）、作者（字串的清單）、年份、出處、DOI（選填）。\n\n這裡只擋形狀（字串、整數、多餘欄位）與過大的請求；必填、長度、字元、年份範圍、DOI 格式由\n`domain/uploads.parse_manual_entry` 驗，不收的回那一欄的代碼。這裡擋下、定位得到某一欄的（缺\n標題、型別不對）也回那一欄的代碼（`_ManualEntryRoute`）；超過下面這幾個上限的是過大的請求，回\n`request_invalid`。"
+      },
+      "UploadPdfVersionResponse": {
+        "properties": {
+          "filename": {
+            "type": "string",
+            "title": "Filename"
+          },
+          "page_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Count"
+          },
+          "uploaded_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Uploaded At"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "title": "Size Bytes"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "filename",
+          "page_count",
+          "uploaded_at",
+          "size_bytes"
+        ],
+        "title": "UploadPdfVersionResponse",
+        "description": "取代確認的一份 PDF：原始檔名、頁數（還沒讀是 null）、上傳的時間（UTC）、大小（位元組）。"
+      },
+      "UploadReplaceResponse": {
+        "properties": {
+          "current": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UploadPdfVersionResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "incoming": {
+            "$ref": "#/components/schemas/UploadPdfVersionResponse"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "current",
+          "incoming"
+        ],
+        "title": "UploadReplaceResponse",
+        "description": "取代確認要的兩份：`current` 是原本的（這位成員對那一篇還沒刪的 PDF；等確認的期間被刪掉了是\nnull）、`incoming` 是新的（這個項目）。"
       },
       "UploadStatus": {
         "type": "string",

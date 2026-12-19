@@ -99,7 +99,9 @@ class DeletedLibraryItem:
 
 @dataclass(frozen=True, slots=True)
 class LibraryEntry:
-    """文獻庫的一筆，加上論文列要的欄位。
+    """文獻庫的一筆，加上論文列要的欄位。`has_my_pdf`：讀的人自己對這篇有沒有還沒刪的 `pdf_file`
+    （不看加入方式、不算等確認的上傳項目）；`is_manual_entry`：這篇是不是手填書目（`origin =
+    manual`）。兩個都預設假：沒有算的地方不會說成「有」（Story 6.11）。
 
     Raises:
         ValueError: 論文列不是這一筆的那篇論文。
@@ -107,10 +109,22 @@ class LibraryEntry:
 
     item: LibraryItem
     paper: PaperRowFacts
+    has_my_pdf: bool = False
+    is_manual_entry: bool = False
 
     def __post_init__(self) -> None:
         if self.paper.paper_id != self.item.paper_id:
             raise ValueError("論文列要是這一筆的那篇論文")
+
+
+@dataclass(frozen=True, slots=True)
+class LibraryFilter:
+    """文獻庫清單的篩選（Story 6.11）：加入方式一次選一個（None 是全部）、只列「有我的 PDF」、只列
+    「追蹤範圍外」；可以同時用（「且」）。預設什麼都不篩，結果與順序和沒有篩選時一樣。"""
+
+    added_via: AddedVia | None = None
+    has_my_pdf: bool = False
+    out_of_scope: bool = False
 
 
 @dataclass(frozen=True, slots=True)

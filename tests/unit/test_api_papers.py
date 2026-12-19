@@ -134,6 +134,9 @@ def test_paper_reads_as_the_session_member_and_returns_the_page() -> None:
         "full_text_links",
         "snapshot",
         "in_my_library",
+        "my_pdfs",
+        "is_my_manual_entry",
+        "manual_entry",
     }
     assert body["paper"]["doi_url"] == "https://doi.org/10.1/abc"
     assert body["paper"]["journal"] == "misq"
@@ -223,6 +226,7 @@ def test_display_names_and_client_config() -> None:
         "timezone": "Asia/Taipei",
         "library_page_size": 50,
         "paper_list_page_size": 20,
+        "upload_status_poll_seconds": 5,
     }
     assert names.headers["cache-control"] == config.headers["cache-control"] == "no-store"
 
