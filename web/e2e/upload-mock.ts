@@ -1,4 +1,5 @@
 // e2e 用的上傳替身（Story 6.8）：上傳項目清單、已用空間、建一批、收一份 PDF、記成看過了、重試、刪除（「不加入」同一個端點）。
+// Story 6.9 加：是這一篇、不是、存手填書目、換成新的（等確認的項目處理掉時，我的狀態的等確認篇數跟著扣，照後端重算的結果）。
 // api-mock.ts 先問這裡，不是上傳的路徑回 undefined、照原本的處理。規則照後端 entrypoints/api/uploads.py：先檢查登入、再比預期成員。
 // 「處理中」「做完還沒看」的數字在我的狀態（qa-mock.ts 的 state.qa.status），測試自己設；「做完還沒看」每一批幾個記在
 // unseenByBatch，記成看過了時只扣那一批的（還有項目在處理中的批次照後端回 409 upload_batch_processing、不記）。
@@ -8,7 +9,7 @@ import type { Request, Route } from "@playwright/test";
 import type { MemberResponse, MemberStatus, StorageUsageResponse, UploadListItemResponse, UploadStatus } from "../src/generated/model";
 import uploadFixture from "./fixtures/uploads.json" with { type: "json" };
 
-type Scenario = "done" | "processing" | "overQuota";
+type Scenario = "done" | "processing" | "overQuota" | "many" | "replace";
 export const UPLOAD_FIXTURES = uploadFixture as unknown as {
   storage: StorageUsageResponse;
   storageFull: StorageUsageResponse;
@@ -63,6 +64,17 @@ export interface UploadMockState {
   unseenByBatch: Record<string, number>;
   /** 接下來幾次記成看過了的結果（用完是 ok）。 */
   seenQueue: Result[];
+  /** 是這一篇、不是、存手填書目、換成新的的結果（等 actionGate 之後才看；換成新的另外有 replaceResult）。 */
+  decisionResult: Result;
+  /** 換成新的：ok、或空間不夠（409 upload_quota_exceeded，兩份都不動）。 */
+  replaceResult: "ok" | "upload_quota_exceeded";
+  /** 照項目 ID 指定下一次決定的錯誤（狀態碼、錯誤代碼；用一次就拿掉，再送一次照常處理）。比 decisionResult 優先。 */
+  decisionProblems: Record<string, [number, string]>;
+  /**
+   * 收到的決定（依序；含「不加入」）：哪一種、哪些項目、帶的預期成員、本文。登入、預期成員的檢查之前就記（被拒絕的也在：
+   * 測試看得到「用誰的身分送了誰的項目」）。是不是 keepalive 送的這裡看不到。
+   */
+  decisions: { kind: "confirm" | "reject" | "manual" | "replace" | "decline"; ids: string[]; expected: string | null; body: unknown }[];
   /** 瀏覽器中止的請求（api-mock.ts 從頁面的 requestfailed 記下來；收檔時拿來判斷要不要記成收下）。 */
   aborted: WeakSet<Request>;
 }
@@ -94,6 +106,10 @@ export function createUploadState(): UploadMockState {
     unseenByBatch: {},
     aborted: new WeakSet(),
     seenQueue: [],
+    decisionResult: "ok",
+    replaceResult: "ok",
+    decisionProblems: {},
+    decisions: [],
   };
 }
 
@@ -103,6 +119,15 @@ const BATCH_ID = "00000000-0000-4000-8000-0000000000c1";
 
 function isUploadPath(path: string): boolean {
   return path === "/api/v1/upload-items" || path.startsWith("/api/v1/upload-items/") || path === "/api/v1/uploads" || path.startsWith("/api/v1/uploads/") || path === "/api/v1/me/storage";
+}
+
+const AWAITING: readonly UploadStatus[] = ["needs_confirm", "needs_manual", "replace_confirm", "mismatch_confirm"];
+
+/** 一個項目換狀態；從等確認變成不是等確認時，我的狀態的等確認篇數扣一（後端每次讀都重算，替身照著扣）。 */
+function settle(item: UploadListItemResponse, status: MemberStatus, next: Partial<UploadListItemResponse> & { status: UploadStatus }): void {
+  const wasAwaiting = AWAITING.includes(item.status);
+  Object.assign(item, { prior_status: item.status, ...next });
+  if (wasAwaiting && !AWAITING.includes(item.status)) status.awaiting_confirmation = Math.max(0, status.awaiting_confirmation - 1);
 }
 
 async function created(route: Route, value: unknown): Promise<void> {
@@ -135,6 +160,13 @@ export async function answerUploadRequest(
   const path = new URL(request.url()).pathname;
   const method = request.method();
   if (!isUploadPath(path)) return undefined;
+  const decision = /^\/api\/v1\/upload-items\/([^/]+)\/(confirm-candidate|reject-candidate|manual-entry|confirm-replace)$/.exec(path);
+  const kinds: Record<string, "confirm" | "reject" | "manual" | "replace"> = { "confirm-candidate": "confirm", "reject-candidate": "reject", "manual-entry": "manual", "confirm-replace": "replace" };
+  if (method === "POST" && (decision !== null || path === "/api/v1/upload-items/decline")) {
+    const body = request.postData() === null ? null : (request.postDataJSON() as unknown);
+    const ids = decision === null ? (body as { item_ids: string[] }).item_ids : [decodeURIComponent(decision[1]!)];
+    state.decisions.push({ kind: decision === null ? "decline" : kinds[decision[2]!]!, ids, expected: request.headers()["x-radar-expected-member"] ?? null, body });
+  }
   if (asker === null) {
     await problem(route, 401, "not_authenticated");
     return true;
@@ -229,9 +261,41 @@ export async function answerUploadRequest(
     await state.actionGate;
     if (await refused(route, state.actionResult, problem)) return true;
     const ids = (request.postDataJSON() as { item_ids: string[] }).item_ids;
-    for (const item of state.items.filter((candidate) => ids.includes(candidate.id))) Object.assign(item, { prior_status: item.status, status: "declined" });
+    for (const item of state.items.filter((candidate) => ids.includes(candidate.id) && candidate.status !== "declined")) settle(item, status, { status: "declined" });
     if (state.declineDrops) state.items = state.items.filter((candidate) => !ids.includes(candidate.id));
     await ok(route, {});
+    return true;
+  }
+  if (method === "POST" && decision !== null) {
+    const id = decodeURIComponent(decision[1]!);
+    const kind = kinds[decision[2]!]!;
+    const body = request.postData() === null ? null : (request.postDataJSON() as unknown);
+    await state.actionGate;
+    const once = state.decisionProblems[id];
+    if (once !== undefined) {
+      delete state.decisionProblems[id];
+      await problem(route, ...once);
+      return true;
+    }
+    if (await refused(route, state.decisionResult, problem)) return true;
+    const item = state.items.find((candidate) => candidate.id === id);
+    const expected = { confirm: "needs_confirm", reject: "needs_confirm", manual: "needs_manual", replace: "replace_confirm" }[kind];
+    if (item === undefined || item.status !== expected) {
+      await problem(route, 409, "upload_item_status_changed");
+      return true;
+    }
+    if (kind === "replace" && state.replaceResult === "upload_quota_exceeded") {
+      await problem(route, 409, "upload_quota_exceeded");
+      return true;
+    }
+    if (kind === "confirm") settle(item, status, { status: "matched", paper: item.candidate, candidate: null });
+    else if (kind === "reject") settle(item, status, { status: "needs_manual", candidate: null, manual_reason: "not_found" });
+    else if (kind === "manual") {
+      const entry = body as { title: string; year: number | null };
+      const paper = { id: `00000000-0000-4000-8000-0000000009${id.slice(-2)}`, title: entry.title, journal: null, journal_issn_l: null, publication_year: entry.year };
+      settle(item, status, { status: "matched", paper });
+    } else settle(item, status, { status: "matched", replace: null });
+    await ok(route, { id, status: item.status, prior_status: item.prior_status });
     return true;
   }
   await problem(route, 404, "not_found");

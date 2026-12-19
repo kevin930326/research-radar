@@ -1,9 +1,12 @@
 import { Link } from "@tanstack/react-router";
+import type { MouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { UploadListItemResponse } from "../../generated/model";
+import { prefersReducedMotion } from "../../hooks/use-reduced-motion";
 import type { LocalRow } from "../../routes/upload-session";
 import type { RowCategory, RowView } from "../../pages/upload-rows";
+import { PaperTitle } from "../PaperText";
 import { GoArrow } from "../qa/parts";
 
 // 上傳頁第二段的表格（Story 6.8；設計稿 docs/ux/reference/screens/upload.html 的 .ftable、.frow）：每個 PDF 一列，
@@ -12,7 +15,17 @@ import { GoArrow } from "../qa/parts";
 
 /** 表格的一列：後端的項目（照 status 畫），或這一頁還沒進系統的（上傳中、已取消、不接受、送不出去）。 */
 export type TableRow =
-  | { key: string; filename: string; category: RowCategory; outOfScope: boolean; kind: "item"; item: UploadListItemResponse; view: RowView }
+  | {
+      key: string;
+      filename: string;
+      category: RowCategory;
+      outOfScope: boolean;
+      kind: "item";
+      item: UploadListItemResponse;
+      view: RowView;
+      /** 這一頁剛存的手填書目：多「使用者輸入」「未經 OpenAlex 驗證」兩個標記（清單分不出手填的，重新整理後就沒有；PR 6 決定紀錄）。 */
+      manual: boolean;
+    }
   | { key: string; filename: string; category: RowCategory; outOfScope: false; kind: "local"; local: LocalRow };
 
 interface RowActions {
@@ -34,6 +47,7 @@ const SM_FACE =
 // 「取消」「刪除」兩個字寬 27px：可點範圍撐到 44×44、置中，左右負外距各 8.5px 抵掉，看得到的字照設計稿的位置（ADR-0037）。
 const TXT_BUTTON =
   "-mx-[8.5px] -my-[8px] inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center justify-center bg-transparent p-[0px] text-s13 leading-normal tracking-004 whitespace-nowrap text-text-secondary transition-[color] duration-200 hover:text-text-primary disabled:cursor-default";
+const TAG = "inline-flex h-[22px] items-center border border-border px-2 font-mono text-s12 leading-normal tracking-004 whitespace-nowrap text-text-reading";
 const GOLD_LINK = "-my-[8px] inline-flex min-h-tap-target items-center text-s15 leading-normal text-accent-gold no-underline hover:underline";
 
 export function UploadTable({ rows, actions }: { rows: readonly TableRow[]; actions: RowActions }) {
@@ -91,8 +105,8 @@ function LocalStatus({ row, onCancel }: { row: LocalRow; onCancel: (key: string)
   }
 }
 
-/** 空間不夠，沒有加入＋到我的文獻庫刪 PDF（辨認完才發現的、收檔時伺服器就說放不下的都是這樣）。 */
-function OverQuota() {
+/** 空間不夠，沒有加入＋到我的文獻庫刪 PDF（辨認完才發現的、收檔時伺服器就說放不下的都是這樣；第三段的卡片也用）。 */
+export function OverQuota() {
   const { t } = useTranslation("upload");
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-[2px]">
@@ -135,22 +149,13 @@ function ItemStatus({ row, actions }: { row: Extract<TableRow, { kind: "item" }>
     case "title":
       return (
         <>
-          {item.paper === null ? null : (
-            // 標題一行 24px 高：上下各補 10px 透明的可點範圍（ADR-0037，同找論文的 RowTitle），負外距抵掉。
-            <Link
-              to="/papers/$paperId"
-              params={{ paperId: item.paper.id }}
-              className="-my-[10px] block py-[10px] font-display text-s18 leading-135 tracking-0005 text-pretty text-text-primary no-underline decoration-1 underline-offset-[5px] hover:underline"
-            >
-              {item.paper.title}
-            </Link>
-          )}
-          <Mark view={view.mark} outOfScope={row.outOfScope} />
+          {item.paper === null ? null : <TitleLink paperId={item.paper.id} title={item.paper.title} />}
+          <Mark view={view.mark} outOfScope={row.outOfScope} manual={row.manual} />
         </>
       );
     case "card":
       return (
-        <a href={`#upload-card-${item.id}`} className={GOLD_LINK}>
+        <a href={`#${cardAnchor(item.id)}`} onClick={(event) => goToCard(event, item.id)} className={GOLD_LINK}>
           {t(`upload.row.${view.text}`)}
           <GoArrow />
         </a>
@@ -177,7 +182,45 @@ function ItemStatus({ row, actions }: { row: Extract<TableRow, { kind: "item" }>
   }
 }
 
-function Mark({ view, outOfScope }: { view: "added" | "duplicate" | "replaced" | "kept"; outOfScope: boolean }) {
+/** 第三段那一張的位置（表格的「可能是這一篇，請確認 →」等連到這裡）。 */
+export function cardAnchor(itemId: string): string {
+  return `upload-card-${itemId}`;
+}
+
+/** 點了跳到第三段的那一張：捲到中間、焦點移到那一張的第一個按鈕或輸入框（設計稿的做法；ADR-0037 焦點跟著走）。那一張不在時照連結原本的樣子。 */
+function goToCard(event: MouseEvent<HTMLAnchorElement>, itemId: string): void {
+  const card = document.getElementById(cardAnchor(itemId));
+  if (card === null) return;
+  event.preventDefault();
+  card.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+  card.querySelector<HTMLElement>("button, input")?.focus({ preventScroll: true });
+}
+
+/** 有中日韓文字的標題是中文（手填的中文論文）；其他當英文（a11y-floor 的語言檢查同一個判斷）。 */
+const CJK = /[\u3400-\u9fff\uf900-\ufaff]/;
+
+/**
+ * 論文標題（連到論文頁；表格與第三段的卡片共用）。`large`：第三段候選與要不要換那一張的 19px。
+ * 經全站的 PaperTitle 加 `lang` 與 `data-paper-text`（ADR-0010 第 17 點、ADR-0037 第 5 項；PR 6 第一輪修正 I10）：
+ * 有中日韓文字給 zh-Hant，否則 en。字級、行高、字距照原本寫在連結上（PaperTitle 只當外層，不影響看得到的樣子）。
+ */
+export function TitleLink({ paperId, title, large = false }: { paperId: string; title: string; large?: boolean }) {
+  return (
+    <PaperTitle as="p" size="row" wrap="pretty" lang={CJK.test(title) ? "zh-Hant" : "en"}>
+      {/* 標題一行 24px 高：上下各補 10px 透明的可點範圍（ADR-0037，同找論文的 RowTitle），負外距抵掉。 */}
+      <Link
+        to="/papers/$paperId"
+        params={{ paperId }}
+        className={`-my-[10px] block py-[10px] font-display leading-135 tracking-0005 text-pretty text-text-primary no-underline decoration-1 underline-offset-[5px] hover:underline ${large ? "text-s19" : "text-s18"}`}
+      >
+        {title}
+      </Link>
+    </PaperTitle>
+  );
+}
+
+/** 標題下面那一行的標記（已加入、重複、已換成新的 PDF、沒有換）。`manual`：這一頁剛存的手填書目，多兩個標記（設計稿「確認完」）。 */
+export function Mark({ view, outOfScope, manual = false }: { view: "added" | "duplicate" | "replaced" | "kept"; outOfScope: boolean; manual?: boolean }) {
   const { t } = useTranslation("upload");
   if (view === "duplicate" || view === "kept") {
     return (
@@ -192,10 +235,12 @@ function Mark({ view, outOfScope }: { view: "added" | "duplicate" | "replaced" |
         <span aria-hidden="true" className="size-[5px] rounded-full bg-accent-gold" />
         {t(`upload.row.${view}`)}
       </span>
-      {outOfScope ? (
-        <span className="ml-3 inline-flex h-[22px] items-center border border-border px-2 font-mono text-s12 leading-normal tracking-004 whitespace-nowrap text-text-reading">
-          {t("upload.row.outOfScope")}
-        </span>
+      {outOfScope ? <span className={`ml-3 ${TAG}`}>{t("upload.row.outOfScope")}</span> : null}
+      {manual ? (
+        <>
+          <span className={`${outOfScope ? "ml-2" : "ml-3"} ${TAG}`}>{t("upload.confirm.manual")}</span>
+          <span className={`ml-2 ${TAG}`}>{t("upload.confirm.unverified")}</span>
+        </>
       ) : null}
     </div>
   );
