@@ -32,7 +32,7 @@ import {
 import { UploadConfirm, type ConfirmCard } from "./UploadConfirm";
 import { needsCard } from "./upload-confirm";
 import { splitTemplate } from "./paper-format";
-import { MAX_FILES, TOGGLE_DEFAULT_LIMIT, formatBytes, inProgress, notAdded, remainingMb, summarize, uploadRowView } from "./upload-rows";
+import { MAX_FILES, TOGGLE_DEFAULT_LIMIT, formatBytes, inProgress, notAdded, remainingMb, storageRatio, summarize, uploadRowView } from "./upload-rows";
 
 // 上傳與匯入（Story 6.8；EXPERIENCE.md 畫面 14 第一、二段、State Patterns「14. 上傳與匯入」；設計稿 docs/ux/reference/screens/upload.html）。
 // 第三段「要你確認的」是 Story 6.9（UploadConfirm.tsx）：表格裡「可能是這一篇，請確認」這類連結跳到那一張（#upload-card-<項目 ID>）。
@@ -788,7 +788,7 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
 /** `full`：選的 PDF 放不下（第一段顯示「空間剩 N MB」時），或有辨認完空間不夠的列：字與條改成金色（設計稿「空間不夠」「辨認完空間不夠」兩張）。 */
 function StorageRail({ used, limit, full }: { used: number; limit: number; full: boolean }) {
   const { t } = useTranslation("upload");
-  const ratio = limit > 0 ? Math.min(1, used / limit) : 1;
+  const ratio = storageRatio(used, limit);
   return (
     <aside data-upload-storage className="sticky top-8 mt-[46px] ml-[40px] hidden box-content w-rail-width shrink-0 border-l border-hairline pl-8 split:block">
       <h2 className="font-mono text-s13 leading-normal tracking-008 text-text-secondary">{t("upload.storage.label")}</h2>

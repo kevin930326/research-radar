@@ -53,7 +53,7 @@ import { trendModel } from "./trend-model";
 //   （ADR-0055「讀取 409 期間清單是骨架」；審查 G-s1-H、D 補審 #1）。
 // - 文獻庫是空的時：一句「你的文獻庫還沒有論文。」＋上傳區（Story 6.11；EXPERIENCE.md 畫面 11 第 3 點、決定第 182～184 項）。
 //   按了到上傳頁；拖 PDF 上去也到上傳頁，帶著已選的 PDF（carryFiles，記下是哪一位帶的），停在「已選 N 個 PDF」。首頁不開始上傳、
-//   不做下載聲明；帶過去的 PDF 只在記憶體裡（upload-session.ts）。首頁是成員版才有的頁面（示範站的首頁是 DemoHomePage）。
+//   不做下載聲明；帶過去的 PDF 只在記憶體裡（upload-session.ts）。首頁是成員版才有的頁面（示範站還沒有首頁，Epic 13）。
 // 關係排行表照 AR-67 不放；問答在導覽列（Story 5.5），設計稿的首頁沒有它的入口。
 
 /** 第三步最多幾篇（EXPERIENCE.md 畫面 11）。 */
@@ -553,12 +553,22 @@ function LibraryBlock({ query, switching, memberId }: { query: UseQueryResult<Li
  * 拖 PDF 上去時：不在首頁上傳，帶著這幾份到上傳頁（carryFiles 綁這一位；上傳頁的勾選框照預設不勾，要按「開始」才傳）。
  * 拖著經過時和滑過同一個樣子（設計稿沒有畫拖著經過的樣子，列進決定紀錄）。字直接放在連結裡（照設計稿；桌機與手機的字
  * 用 useDesktop 換，不放兩個藏起來的 span）。
+ * 讀拖進來的東西是非同步的（資料夾一層一層打開）：只認最後一次拖放，讀完時這一塊已經不在（離開首頁、文獻庫不再是空的）就不帶、
+ * 不換頁（同上傳頁的上傳區；審查 T2）。讀失敗時也不帶、不換頁（EXPERIENCE 沒有這種情況的句子，不寫字，列成已知限制）。
  */
 function HomeDrop({ memberId }: { memberId: string }) {
   const { t } = useTranslation("home");
   const navigate = useNavigate();
   const [over, setOver] = useState(false);
   const desktop = useDesktop();
+  // 第幾次拖放；卸載時也加一，之前那幾次讀完時就不算數。
+  const drops = useRef(0);
+  useEffect(() => {
+    const current = drops;
+    return () => {
+      current.current += 1;
+    };
+  }, []);
   const carrying = (event: DragEvent) => event.dataTransfer.types.includes("Files");
   return (
     <div className="mt-[18px]">
@@ -576,11 +586,16 @@ function HomeDrop({ memberId }: { memberId: string }) {
           if (!carrying(event)) return;
           event.preventDefault();
           setOver(false);
-          void droppedFiles(event.dataTransfer).then((files) => {
-            if (files.length === 0) return;
-            carryFiles(memberId, files);
-            void navigate({ to: "/upload" });
-          });
+          drops.current += 1;
+          const drop = drops.current;
+          void droppedFiles(event.dataTransfer).then(
+            (files) => {
+              if (drop !== drops.current || files.length === 0) return;
+              carryFiles(memberId, files);
+              void navigate({ to: "/upload" });
+            },
+            () => undefined,
+          );
         }}
         className="box-border block w-full border border-dashed border-border bg-transparent px-6 py-[34px] text-center text-s16 leading-170 tracking-002 text-text-reading no-underline transition-[border-color,color] duration-200 hover:border-text-primary hover:text-text-primary data-over:border-text-primary data-over:text-text-primary"
       >

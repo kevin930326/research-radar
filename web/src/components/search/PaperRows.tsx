@@ -142,6 +142,8 @@ export function OpenFullText({ href, size = "row" }: { href: string; size?: "row
  * 文字按鈕「移出」（設計稿 button.txt.rm：13px、第三層字色，那一列亮時變閱讀字色，滑到自己變主要字色）。
  * 看得到的 28px；可點範圍高 44px、左右各外擴 9px（設計稿 .txt.hit），負外距抵掉。報讀名稱帶論文標題（設計稿的 aria-label）。
  * 左外距由呼叫端給（`className`，要含左右 9px 的抵銷：想離前一個東西 10px 就給 1px）。
+ * `reason`（我的文獻庫，Story 6.11）：按了會展開、收起不能移出的原因時給，按鈕帶 aria-expanded、aria-controls 指到放原因的那一塊，
+ * 展開時 aria-describedby 也指到它（同論文頁 LibraryBlock 的「移出」）。沒給時照舊。
  */
 export function RemoveText({
   title,
@@ -149,12 +151,14 @@ export function RemoveText({
   busy,
   onRemove,
   className = "",
+  reason,
 }: {
   title: string;
   label: string;
   busy: boolean;
   onRemove: () => void;
   className?: string;
+  reason?: { id: string; expanded: boolean };
 }) {
   const { t } = useTranslation("search");
   return (
@@ -164,6 +168,9 @@ export function RemoveText({
       disabled={busy}
       aria-busy={busy || undefined}
       aria-label={t("search.row.removeLabel", { title })}
+      aria-expanded={reason?.expanded}
+      aria-controls={reason?.id}
+      aria-describedby={reason?.expanded === true ? reason.id : undefined}
       onClick={onRemove}
       className={`-my-2 -mr-[9px] inline-flex h-tap-target shrink-0 cursor-pointer items-center bg-transparent px-[9px] py-[0px] text-s13 tracking-004 whitespace-nowrap text-text-tertiary transition-[color] duration-200 group-focus-within:text-text-reading group-hover:text-text-reading hover:text-text-primary disabled:cursor-default ${className}`}
     >

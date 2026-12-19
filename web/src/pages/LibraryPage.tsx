@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -17,7 +17,7 @@ import { clientConfigQuery, displayNamesQuery, libraryListKey, libraryListQuery 
 import { uploadStorageQuery, useAwaitingConfirmation } from "../routes/upload-queries";
 import { LIBRARY_VIAS, hasLibraryFilters, libraryFiltersKey } from "./library-filters";
 import { externalUrl, formatCount, splitTemplate } from "./paper-format";
-import { bytesParts } from "./upload-rows";
+import { bytesParts, storageRatio } from "./upload-rows";
 
 // 我的文獻庫（Story 3.17；EXPERIENCE.md 畫面 13、State Patterns「13. 我的文獻庫」；設計稿 docs/ux/reference/screens/library.html）。
 // 標題、篇數、論文列（勾選框、標題、期刊 · 年份、「移出」＋「開啟全文」）、勾選後的選取列、再載入。
@@ -155,8 +155,9 @@ export function LibraryPage({
   // 新狀態，靠這兩份擋掉第二次送出，也不讓篇數多扣或多加。
   const sending = useRef(new Set<string>());
   const goneNow = useRef(new Set<string>());
-  // 篇數＝API 的 total 加上「讀到清單之後」移出（−1）與復原（+1）的篇數；更早的已經算在 total 裡。
-  const [changes, setChanges] = useState<{ at: number; delta: number }[]>([]);
+  // 篇數＝API 的 total 加上「讀到清單之後」在同一組篩選移出（−1）與復原（+1）的篇數；更早的已經算在 total 裡。
+  // 別組篩選的清單不知道有沒有那一篇，不拿來加減：移出、復原之後把別組的快取丟掉（切過去時重讀；審查 T1）。
+  const [changes, setChanges] = useState<{ at: number; delta: number; filters: string }[]>([]);
   const [notes, setNotes] = useState<Note[]>([]);
   const [opened, setOpened] = useState<number | null>(null);
   const [focus, setFocus] = useState<{ id: string; target: "remove" | "restore" | "gone" } | null>(null);
@@ -250,6 +251,8 @@ export function LibraryPage({
       return;
     }
     if (sending.current.has(id)) return;
+    // 按下去時是哪一組篩選（這一列在這一組的清單裡）。
+    const madeIn = filtersKey;
     sending.current.add(id);
     setBusy((current) => setOf(current, id, true));
     void change(id, action).then((outcome) => {
@@ -267,7 +270,13 @@ export function LibraryPage({
         else next.delete(id);
         return next;
       });
-      if (changed) setChanges((current) => [...current, { at: Date.now(), delta: action === "remove" ? -1 : 1 }]);
+      if (changed) {
+        setChanges((current) => [...current, { at: Date.now(), delta: action === "remove" ? -1 : 1, filters: madeIn }]);
+        // 別組篩選的清單（快取）：沒在看的丟掉，切過去時重讀；正在看的（送出途中換了篩選）重讀。
+        const others = (query: Query) => !sameFilters(query.queryKey, memberId, madeIn);
+        queryClient.removeQueries({ queryKey: ["library"], type: "inactive", predicate: others });
+        void queryClient.invalidateQueries({ queryKey: ["library"], type: "active", predicate: others });
+      }
       if (action === "remove") setSelected((current) => setOf(current, id, false));
       clearNotes();
       // 不能復原的那一列沒有按鈕可以接焦點：焦點交給「已移出」那一段字。
@@ -280,7 +289,8 @@ export function LibraryPage({
   let dock: ReactNode = null;
   // 清單上面（等確認、篩選、手機的「上傳或匯入」）與右欄：有讀到論文才有（設計稿「載入中」「錯誤」「空的」沒有）。
   let top: ReactNode = null;
-  let rail: ReactNode = <aside data-library-rail className={RAIL_CLASS} />;
+  // 錯誤時沒有右欄（不畫空的 aside：報讀器的地標清單會多一個空的「補充」區；審查 T11）。
+  let rail: ReactNode = null;
   let bottom: ReactNode = null;
   const storageFound = storage.data?.kind === "found" ? storage.data.data : null;
   const filtered = hasLibraryFilters(filters);
@@ -316,12 +326,14 @@ export function LibraryPage({
     bottom = storageFound === null ? null : <Storage usage={storageFound} withPdf={null} mobile />;
   } else if (found.total === 0 && found.items.length === 0) {
     top = <TopBar awaiting={awaiting} filters={filters} onFilters={onFilters} total={0} />;
-    body = <NoMatch onClear={() => onFilters({})} />;
+    body = <NoMatch onClear={() => clearFilters(onFilters)} />;
     rail = <Rail usage={storageFound} withPdf={withPdf} />;
     bottom = storageFound === null ? null : <Storage usage={storageFound} withPdf={withPdf} mobile />;
   } else {
     const items = found.items.slice(0, limit);
-    const count = found.total + changes.filter((entry) => entry.at > list.dataUpdatedAt).reduce((sum, entry) => sum + entry.delta, 0);
+    const count =
+      found.total +
+      changes.filter((entry) => entry.filters === filtersKey && entry.at > list.dataUpdatedAt).reduce((sum, entry) => sum + entry.delta, 0);
     const goneShown = items.filter((item) => gone.has(item.paper.id)).length;
     const picked = items.filter((item) => selected.has(item.paper.id) && !gone.has(item.paper.id));
     const over = picked.length > MAX_OPEN;
@@ -383,7 +395,7 @@ export function LibraryPage({
               <button
                 type="button"
                 data-library-clear
-                onClick={() => onFilters({})}
+                onClick={() => clearFilters(onFilters)}
                 className="-my-[2px] ml-[11px] inline-flex h-tap-target cursor-pointer items-center bg-transparent px-[9px] py-[0px] text-s13 tracking-004 whitespace-nowrap text-text-tertiary transition-[color] duration-200 hover:text-text-primary"
               >
                 {t("library.filters.clear")}
@@ -664,15 +676,29 @@ function LibraryRow({ item, first, names, selected, refusal, gone, restorable, b
   const { t } = useTranslation("library");
   const paper = item.paper;
   const doiUrl = externalUrl(paper.doi_url);
+  // 放原因的那一塊（一直在，見下面）；按了「移出」會展開、收起原因的（前端先擋的、或伺服器擋過的）帶 aria-expanded。
+  const whyId = `library-why-${paper.id}`;
+  const expandable = removeBlocked(item) !== null || refusal !== null;
   const remove = (className: string) => (
-    <RemoveText title={paper.title} label={t("library.row.remove")} busy={busy} onRemove={onRemove} className={className} />
+    <RemoveText
+      title={paper.title}
+      label={t("library.row.remove")}
+      busy={busy}
+      onRemove={onRemove}
+      className={className}
+      reason={expandable ? { id: whyId, expanded: refusal !== null } : undefined}
+    />
   );
   return (
     // 沒移出時 li 自己就是一排（勾選框、文字、右側動作；設計稿 .lbody），不多包一層：標題的文字離 li 的上框線不超過
     // 四層，比對工具才量得到每列上方的髮線（設計稿也是三層）。
+    // 排法是格子：第一行勾選框、文字、右側動作（900px 以上 120 寬），不能移出的原因在第二行、對齊文字那一欄。原因排在右側動作
+    // 後面，按 Tab 的順序和看的順序一樣（「移出」→「開啟全文」→ 原因裡的連結；審查 T3）。
     <li
       data-library-row={paper.id}
-      className={`group py-[20px] split:py-[22px] ${first ? "" : "border-t border-hairline"} ${gone ? "" : "flex items-start gap-2 split:gap-3"}`}
+      className={`group py-[20px] split:py-[22px] ${first ? "" : "border-t border-hairline"} ${
+        gone ? "" : "grid grid-cols-[auto_minmax(0px,1fr)] items-start gap-x-2 split:grid-cols-[auto_minmax(0px,1fr)_120px] split:gap-x-3"
+      }`}
     >
       {gone ? (
         <div data-library-gone className="flex min-h-[28px] items-center gap-4">
@@ -729,11 +755,14 @@ function LibraryRow({ item, first, names, selected, refusal, gone, restorable, b
               {remove("-ml-[9px]")}
               {doiUrl === null ? null : <OpenFullText href={doiUrl} size="compact" />}
             </div>
-            {refusal === null ? null : <RemoveReason paperId={paper.id} refusal={refusal} />}
           </div>
           <div className="hidden min-h-[28px] w-[120px] shrink-0 items-center justify-between split:flex">
             {remove("-ml-[9px]")}
             {doiUrl === null ? null : <OpenFullText href={doiUrl} size="compact" />}
+          </div>
+          {/* 一直在頁面上（role=status 要先在，換字時報讀器才會唸；同論文頁 LibraryBlock）；沒有原因時是空的、不佔高度。 */}
+          <div role="status" id={whyId} data-library-why-region className="col-start-2">
+            {refusal === null ? null : <RemoveReason paperId={paper.id} refusal={refusal} />}
           </div>
         </>
       )}
@@ -753,7 +782,7 @@ function removeBlocked(item: LibraryItem): LibraryRemoveRefusal | null {
 
 /**
  * 不能直接移出的原因（設計稿 .why：上 12、圖示＋14px／1.7 的閱讀字色；後半句是到論文頁的金色連結）。
- * 讀得到（role=status）；900px 以上在期刊 · 年份下面，899px 以下在「移出」那一行下面（設計稿）。
+ * 放在那一列一直在的報讀區（role=status）裡；900px 以上在期刊 · 年份下面，899px 以下在「移出」那一行下面（設計稿）。
  */
 function RemoveReason({ paperId, refusal }: { paperId: string; refusal: LibraryRemoveRefusal }) {
   const { t } = useTranslation("library");
@@ -761,7 +790,7 @@ function RemoveReason({ paperId, refusal }: { paperId: string; refusal: LibraryR
   const linkText = t(refusal === "hasPdf" ? "library.why.hasPdfLink" : "library.why.manualEntryLink");
   const at = sentence.indexOf(linkText);
   return (
-    <div role="status" data-library-why={refusal} className="mt-3 flex items-start gap-[10px] text-s14 leading-170 text-text-reading">
+    <div data-library-why={refusal} className="mt-3 flex items-start gap-[10px] text-s14 leading-170 text-text-reading">
       <span className="flex text-text-secondary">
         <NoticeIcon className="mt-[6px]" />
       </span>
@@ -874,7 +903,7 @@ function nearlyFull(usage: StorageUsageResponse): boolean {
 function Storage({ usage, withPdf, mobile = false }: { usage: StorageUsageResponse; withPdf: LibraryFilters | null; mobile?: boolean }) {
   const { t } = useTranslation("library");
   const full = nearlyFull(usage);
-  const ratio = usage.limit_bytes > 0 ? Math.min(1, usage.used_bytes / usage.limit_bytes) : 1;
+  const ratio = storageRatio(usage.used_bytes, usage.limit_bytes);
   const used = bytesParts(usage.used_bytes);
   const limit = bytesParts(usage.limit_bytes);
   return (
@@ -884,7 +913,7 @@ function Storage({ usage, withPdf, mobile = false }: { usage: StorageUsageRespon
         {t("library.rail.used", { used: used.value, usedUnit: used.unit, limit: limit.value, limitUnit: limit.unit })}
       </p>
       <div aria-hidden="true" className="mt-3 h-[2px] bg-hairline">
-        <div className={`h-[2px] ${full ? "bg-accent-gold" : "bg-text-secondary"}`} style={{ width: `${String(Math.round(ratio * 100))}%` }} />
+        <div data-library-bar className={`h-[2px] ${full ? "bg-accent-gold" : "bg-text-secondary"}`} style={{ width: `${String(Math.round(ratio * 100))}%` }} />
       </div>
       {full ? <p className="mt-[10px] text-s14 leading-170 text-text-reading">{t("library.rail.full")}</p> : null}
       {withPdf === null || usage.used_bytes === 0 ? null : (
@@ -1081,6 +1110,15 @@ function Filters({
       />
     </div>
   );
+}
+
+/**
+ * 「清除篩選」（寫篇數那一行後面、篩到 0 篇的那一顆）：按了之後自己會不見，焦點先移到一定還在的地方（同找論文的 focusFilters；
+ * 審查 T4）：900px 以上是篩選列的「全部」，899px 以下是「篩選」按鈕。
+ */
+function clearFilters(onFilters: (filters: LibraryFilters) => void) {
+  document.querySelector<HTMLElement>(isDesktop() ? "[data-library-via='all']" : "[data-mobile-filter]")?.focus();
+  onFilters({});
 }
 
 /** 篩到 0 篇（State Patterns「13. 我的文獻庫」）：「沒有符合的論文」＋「清除篩選」，緊接在篩選列下面（設計稿 .none）。 */

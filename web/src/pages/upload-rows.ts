@@ -110,6 +110,11 @@ export function bytesParts(bytes: number): { value: string; unit: "MB" | "GB" } 
   return { value: String(Number((bytes / GIB).toFixed(2))), unit: "GB" };
 }
 
+/** 用量條的長度（0～1）：已用÷上限，超過上限算滿；上限是 0 時算滿。上傳頁與我的文獻庫右欄共用（Story 6.11）。 */
+export function storageRatio(used: number, limit: number): number {
+  return limit > 0 ? Math.min(1, used / limit) : 1;
+}
+
 /** 空間的數字（bytesParts 的數字＋空格＋單位）。 */
 export function formatBytes(bytes: number): string {
   const { value, unit } = bytesParts(bytes);
