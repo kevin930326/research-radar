@@ -125,7 +125,8 @@
 //   http://127.0.0.1:4180/__mock?uploads=done            清單換成這一份：empty（沒有）／done（全部完成）／processing（辨認中）／overQuota（辨認完空間不夠）
 //   http://127.0.0.1:4180/__mock?uploadStorage=full      已用空間：normal（212 MB／1.5 GB）／full（1.46 GB／1.5 GB）
 //   http://127.0.0.1:4180/__mock?uploadsUnseen=1         我的狀態的「做完還沒看」（導覽列的小圓點）：算在假清單的第一批；記成看過了只扣那一批的，
-//                                                         這一次收下的 PDF 那一批做完了也算（還有在辨認的批次不算、記看過了回 409）
+//                                                         這一次收下的 PDF 那一批做完了也算（還有在辨認的批次不算、記看過了回 409；
+//                                                         只能記自己清單上的批次，別人的回 404）
 //   http://127.0.0.1:4180/__mock?uploadIdentified=4      收下的前幾份馬上有結果、其餘一直是「辨認中」（-1 是照 6 秒）
 //   http://127.0.0.1:4180/__mock?uploadPick=12           打開上傳頁時自動選這幾個假 PDF（比對工具不能選檔；0 是不選）
 //   http://127.0.0.1:4180/__mock?uploadPickKb=4096       自動選的每個 PDF 多大（KB；預設 64）
@@ -1034,7 +1035,9 @@ async function upload(req, res, path) {
   const seen = /^\/api\/v1\/uploads\/([^/]+)\/seen$/.exec(path);
   if (req.method === "POST" && seen !== null) {
     // 還有項目在處理中的批次照後端回 409、不記（ADR-0013；Story 6.4）。
+    // 只准記目前這一位自己的批次（清單上有那一批的項目）；別人的、不存在的照後端回同一個 404，不動別人的未讀。
     const batch = decodeURIComponent(seen[1]);
+    if (!items.some((item) => item.batch_id === batch)) return problem(res, 404, "not_found");
     if (busyBatches(items).has(batch)) return problem(res, 409, "upload_batch_processing");
     uploadSeen.add(batch);
     uploadUnseen.delete(batch);
