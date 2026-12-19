@@ -1,10 +1,12 @@
 // 成員版全站共用的上傳狀態（Story 6.8 建骨架，6.9、6.11 接著用；ADR-0013「不加入」第 2 點、Kevin 2026-12-19 決定 7）：
 // - 這一頁正在傳的 PDF（離開上傳頁、在站內換頁也繼續傳，回來還在；重新整理或關掉分頁就沒了，已經傳完的由後端繼續處理）。
-// - 還沒送出的「不加入」（6.9 用；導覽列、上傳頁、我的文獻庫上方的等確認篇數都要先扣掉）。
+// - 還沒送出的「不加入」（6.9；ADR-0013「不加入」決定 B）：按了不送，離開上傳頁時才送（站內換頁 sendPendingDeclines、
+//   關頁／重新整理／連到站外 pagehide 的 keepalive）。等確認的篇數全站只有一個算法：awaitingAfterDeclines。
 // - 從首頁帶過來的已選 PDF（6.11 用；到上傳頁停在「已選 N 個 PDF」，不自己開始上傳）。記下是哪一位帶的，拿的時候比對。
 // 不接受、已取消、空間不夠的列沒有進系統，只在當下這一頁列出來（EXPERIENCE.md 畫面 14）：上傳頁進出時拿掉（dropPageOnlyRows）。
 // 只放在記憶體裡（這個模組的變數），不寫 localStorage、sessionStorage、IndexedDB（決定 7）。只有成員版的路由 import 它。
 import { datasource } from "../datasource";
+import { declineBatches } from "../datasource/decline-batches";
 import type { SendResult, UploadSource } from "../datasource/types";
 import { MAX_FILE_BYTES } from "../pages/upload-rows";
 
@@ -21,6 +23,12 @@ export interface LocalRow {
   batchId: string | null;
 }
 
+/** 一筆「不加入」：`sending` 正在用一般的請求送；`sentAt` 送到的時間（之後讀到的等確認篇數已經不含它）。 */
+export interface DeclineEntry {
+  readonly sending: boolean;
+  readonly sentAt: number | null;
+}
+
 export interface UploadShared {
   memberId: string | null;
   rows: readonly LocalRow[];
@@ -28,8 +36,11 @@ export interface UploadShared {
   paused: ReadonlySet<string>;
   /** 收檔時伺服器說登入過期（401）或換了人（409）：整個佇列停下，交給上傳頁照全站做法處理。 */
   stopped: "signedOut" | "memberChanged" | null;
-  /** 還沒送出的「不加入」（項目 ID；6.9 用）。 */
-  pendingDeclines: ReadonlySet<string>;
+  /**
+   * 按了「不加入」的（項目 ID → 送出的狀態）：還沒送、正在送、送到了（`sentAt`：伺服器回了、或 pagehide 用 keepalive 送出的時間）。
+   * 都是 `memberId` 這一位按的；換人、登出、重新整理就沒了。等確認篇數怎麼扣見 awaitingAfterDeclines。
+   */
+  pendingDeclines: ReadonlyMap<string, DeclineEntry>;
   /** 從首頁帶過來、還沒交給上傳頁的 PDF（6.11 用），和帶的是哪一位。 */
   carried: { memberId: string; files: readonly File[] } | null;
 }
@@ -64,7 +75,7 @@ interface Job {
   onSent: () => void;
 }
 
-const EMPTY: UploadShared = { memberId: null, rows: [], paused: new Set(), stopped: null, pendingDeclines: new Set(), carried: null };
+const EMPTY: UploadShared = { memberId: null, rows: [], paused: new Set(), stopped: null, pendingDeclines: new Map(), carried: null };
 let state: UploadShared = EMPTY;
 let jobs: Job[] = [];
 /** 建批次期間（還沒有批次）的列：key → 那一份 PDF。這段期間按了「取消」，交還給上傳頁從已選的拿掉（建批失敗後重按「開始」不會再送）。 */
@@ -106,11 +117,12 @@ function clear(memberId: string | null): void {
   for (const job of jobs) job.controller?.abort();
   jobs = [];
   unbatched.clear();
-  set({ ...EMPTY, memberId, pendingDeclines: new Set() });
+  set({ ...EMPTY, memberId, pendingDeclines: new Map() });
 }
 
 /**
- * 換了人（或登出：`null`）：上一位還在傳的全部中止，畫面上的列、不加入、帶過來的 PDF 都不留。
+ * 換了人（或登出：`null`）：上一位還在傳的全部中止，畫面上的列、不加入、帶過來的 PDF 都不留。上一位還沒送出的「不加入」
+ * 丟掉、不送（不能用新的人的身分送；伺服器上那幾篇還在等上一位確認，ADR-0013「不加入」第 6 點；PR 6 決定紀錄）。
  * 佇列因為 401、409 停下過的，同一位再登入也從頭來。
  */
 export function switchUploadsTo(memberId: string | null): void {
@@ -309,6 +321,130 @@ async function send(job: Job, memberId: string): Promise<void> {
     updateRow(job.key, { state: "failed" });
   }
   pump();
+}
+
+
+// --- 「不加入」（Story 6.9；ADR-0013「不加入」決定 B） -------------------------------------------------------------
+
+/**
+ * 等確認的篇數（全站只有這一個算法）：伺服器的 `awaiting_confirmation` 先扣掉還沒送出的「不加入」。送到了的（`sentAt`），
+ * 只在伺服器的數字是送到之前讀的（`readAt` 比較早）時才扣：之後讀到的已經不含它，不會扣兩次。
+ * 上傳頁「要你確認的」標題旁、我的文獻庫上方（6.11）都經 routes/upload-queries.ts 的 useAwaitingConfirmation 用它。
+ */
+export function awaitingAfterDeclines(serverCount: number, readAt: number, pending: ReadonlyMap<string, DeclineEntry>): number {
+  const counted = [...pending.values()].filter((entry) => declineApplies(entry, readAt)).length;
+  return Math.max(0, serverCount - counted);
+}
+
+/**
+ * 伺服器的資料（`readAt` 讀到的時間）要不要再套上這一筆「不加入」：還沒送到的一律套；送到了的只套在送到之前讀的資料上
+ * （之後讀的以伺服器為準：真的不加入了就是 declined；keepalive 沒送到就還在等確認，照樣能再處理）。
+ * 等確認篇數、表格那一列、第三段那一張都照這一條。
+ */
+export function declineApplies(entry: DeclineEntry | undefined, readAt: number): boolean {
+  return entry !== undefined && (entry.sentAt === null || readAt < entry.sentAt);
+}
+
+/** 這一位按的「不加入」（換人那一刻共用狀態還是上一位的：回空的）。 */
+export function pendingDeclinesOf(shared: UploadShared, memberId: string): ReadonlyMap<string, DeclineEntry> {
+  return shared.memberId === memberId ? shared.pendingDeclines : EMPTY.pendingDeclines;
+}
+
+/** 還能「復原」的：還沒送、也不在送。 */
+export function undoable(entry: DeclineEntry | undefined): boolean {
+  return entry !== undefined && !entry.sending && entry.sentAt === null;
+}
+
+function setDeclines(change: (pending: Map<string, DeclineEntry>) => void): void {
+  const pending = new Map(state.pendingDeclines);
+  change(pending);
+  set({ pendingDeclines: pending });
+}
+
+/**
+ * 按「不加入」：不送請求，只記下來（離開上傳頁時才送）。第一次按的時候掛上 pagehide。
+ * 已經記成送到了（`sentAt`）的那一筆又按得到，表示之後讀到的伺服器資料還是要手填書目（keepalive 沒送到、或重讀比它先到）：
+ * 換成新的一筆「還沒送」，照樣能復原、離開時再送（PR 6 第一輪修正 I1）。還沒送、在送的那一筆不重記。
+ */
+export function declineLater(memberId: string, itemId: string): void {
+  if (state.memberId !== memberId) return;
+  const entry = state.pendingDeclines.get(itemId);
+  if (entry !== undefined && entry.sentAt === null) return;
+  listenForPageHide();
+  setDeclines((pending) => pending.set(itemId, { sending: false, sentAt: null }));
+}
+
+/** 「復原」：拿掉還沒送出的那一筆（在送的、送了的不能復原）。已經填的內容在上傳頁，不在這裡。 */
+export function undoDecline(memberId: string, itemId: string): void {
+  if (state.memberId !== memberId || !undoable(state.pendingDeclines.get(itemId))) return;
+  setDeclines((pending) => pending.delete(itemId));
+}
+
+/** 換人途中（快取的「我是誰」不是按「不加入」的那一位）：不送，丟掉（不能用別人的身分送）。 */
+function declinesBlocked(memberId: string): boolean {
+  return readCachedMember !== null && memberSwapInProgress(readCachedMember(), memberId);
+}
+
+/**
+ * 站內離開上傳頁（上傳頁卸下、登出之前）：用一般的請求送還沒送的「不加入」（每批最多 200 項），等它回來記下送到的時間，再 `afterSent`（重讀
+ * 等確認篇數）；這段期間等確認篇數照樣扣掉它們（ADR-0013 第 3 點）。帶按的那一位的預期成員（ADR-0055），不是路由現在的人。
+ * 沒有送成（斷線、伺服器錯誤、401、409）就拿掉：伺服器上那幾篇還在等確認，回來可以再按一次（第 6 點）。換人途中不送、拿掉。
+ */
+export async function sendPendingDeclines(afterSent: (memberId: string) => Promise<unknown>): Promise<void> {
+  const memberId = state.memberId;
+  const ids = [...state.pendingDeclines].filter(([, entry]) => undoable(entry)).map(([id]) => id);
+  if (memberId === null || ids.length === 0) return;
+  if (declinesBlocked(memberId)) {
+    setDeclines((pending) => ids.forEach((id) => pending.delete(id)));
+    return;
+  }
+  setDeclines((pending) => ids.forEach((id) => pending.set(id, { sending: true, sentAt: null })));
+  // 一次最多 200 項（後端的上限；關頁時同一個分批）：每一批各自記結果，送到的記時間、沒送成的拿掉。
+  const sent = await Promise.all(
+    declineBatches(ids).map(async (batch) => {
+      const result = await source()
+        .decline(batch, memberId)
+        .catch(() => null);
+      if (state.memberId !== memberId) return false;
+      const done = result?.kind === "done";
+      const sentAt = Date.now();
+      setDeclines((pending) =>
+        batch.forEach((id) => {
+          if (!pending.get(id)?.sending) return;
+          if (done) pending.set(id, { sending: false, sentAt });
+          else pending.delete(id);
+        }),
+      );
+      return done;
+    }),
+  );
+  // 全部批次都回來之後，有任何一批送到才重讀等確認篇數（只重讀一次）。
+  if (state.memberId === memberId && sent.some(Boolean)) await afterSent(memberId).catch(() => undefined);
+}
+
+/**
+ * 關掉分頁、重新整理、連到站外（pagehide 叫；單元測試直接叫）：還沒送到的（含正在送的，那一個請求關頁時可能被中止）一律用
+ * keepalive 再送一次（同一份清單重送結果一樣），記成送到了，不能再復原。從上一頁快取還原時上傳頁重讀這一批的狀態。
+ */
+export function sendDeclinesOnPageHide(): void {
+  const memberId = state.memberId;
+  const ids = [...state.pendingDeclines].filter(([, entry]) => entry.sentAt === null).map(([id]) => id);
+  if (memberId === null || ids.length === 0) return;
+  if (declinesBlocked(memberId)) {
+    setDeclines((pending) => ids.forEach((id) => pending.delete(id)));
+    return;
+  }
+  source().declineOnLeave(ids, memberId);
+  const sentAt = Date.now();
+  setDeclines((pending) => ids.forEach((id) => pending.set(id, { sending: false, sentAt })));
+}
+
+let pageHideListened = false;
+// 不用 unload（新版的 Chrome 不執行，也會讓頁面進不了上一頁快取）。
+function listenForPageHide(): void {
+  if (pageHideListened || typeof window === "undefined") return;
+  pageHideListened = true;
+  window.addEventListener("pagehide", sendDeclinesOnPageHide);
 }
 
 /** 測試用：回到一開始（沒有人、沒有列、沒有讀快取的函式）。 */

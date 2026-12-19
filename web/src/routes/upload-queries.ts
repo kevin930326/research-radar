@@ -7,12 +7,13 @@
 // 讀到 401、409（登入過期、換了人）就安靜地停：不叫換人、登出的流程（那些由其他讀取發現）。
 import { queryOptions, useQuery } from "@tanstack/react-query";
 import { useLocation } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { datasource } from "../datasource";
 import type { UploadRead, UploadSource } from "../datasource/types";
 import { clientConfigQuery } from "./paper-queries";
 import { isQaPath } from "./qa-member";
+import { awaitingAfterDeclines, pendingDeclinesOf, subscribeUploads, uploadSnapshot } from "./upload-session";
 
 /** 成員版才有的上傳讀寫函式；示範站沒有上傳。 */
 export function uploadSource(): UploadSource {
@@ -117,4 +118,19 @@ export function useUploadsDone(memberId: string): boolean {
     if (!isQaPath(pathname)) void refetch({ cancelRefetch: false });
   }, [pathname, refetch]);
   return found !== null && found.unseen_uploads > 0 && !isUploadPath(pathname);
+}
+
+/**
+ * 等確認的篇數（Story 6.9；全站只有一個算法 awaitingAfterDeclines）：導覽列讀的那一份我的狀態（["upload-status", …]，導覽列換頁時讀、
+ * 處理中時輪詢；這裡只看、不自己讀，不多送請求）扣掉這一位還沒送出的「不加入」。上傳頁「要你確認的」標題旁、
+ * 我的文獻庫上方的「有 N 篇等你確認」（6.11）都用它。還沒讀到是 null。
+ */
+export function useAwaitingConfirmation(memberId: string): number | null {
+  const status = useQuery({ ...uploadStatusQuery(memberId, DEFAULT_POLL_SECONDS), enabled: false });
+  const pending = useSyncExternalStore(
+    subscribeUploads,
+    () => pendingDeclinesOf(uploadSnapshot(), memberId),
+    () => pendingDeclinesOf(uploadSnapshot(), memberId),
+  );
+  return status.data?.kind === "found" ? awaitingAfterDeclines(status.data.data.awaiting_confirmation, status.dataUpdatedAt, pending) : null;
 }

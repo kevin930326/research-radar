@@ -83,6 +83,34 @@
       "label": "儲存空間",
       "value": "{{used}}／{{limit}}",
       "note": "只有保存下來的 PDF 佔空間"
+    },
+    "confirm": {
+      "heading": "要你確認的",
+      "later": "可以先不處理，之後從我的文獻庫回來",
+      "inDatabase": "資料庫裡的論文",
+      "yes": "是這一篇",
+      "no": "不是",
+      "title": "標題",
+      "authors": "作者",
+      "year": "年份",
+      "venue": "期刊或出處",
+      "doi": "DOI（選填）",
+      "needTitle": "請填標題",
+      "save": "儲存",
+      "saveNote": "儲存後只有你看得到",
+      "saveAll": "全部儲存（{{count}} 篇）",
+      "decline": "不加入",
+      "undo": "復原",
+      "manual": "使用者輸入",
+      "unverified": "未經 OpenAlex 驗證",
+      "current": "原本的",
+      "incoming": "新的",
+      "version": "{{pages}} 頁 · {{date}} 上傳",
+      "versionNoPages": "{{date}} 上傳",
+      "swap": "換成新的",
+      "keep": "不換",
+      "swapNote": "原本的會刪除，無法復原",
+      "noSpace": "空間不夠：新的比原本的多 {{more}} MB，你剩 {{left}} MB"
     }
   }
 }
