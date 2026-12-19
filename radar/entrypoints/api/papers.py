@@ -205,11 +205,37 @@ def build_paper_routes(
     )
 
 
+class MyPdfResponse(BaseModel):
+    """論文頁「我的 PDF」的一份（只有擁有者自己讀得到）：`pdf_file` 的 ID（開啟與刪除用）、原始
+    檔名、上傳的時間（UTC）。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: uuid.UUID
+    filename: str
+    uploaded_at: UtcDateTime
+
+
+class ManualEntryResponse(BaseModel):
+    """自己的手填書目成員填的出處與 DOI（DOI 是文字、不是識別碼，所以不另給連結）；沒填是 null。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    venue: str | None
+    doi: str | None
+
+
 class PaperPageResponse(BaseModel):
     """論文頁的資料：書目、目前的摘要、三個 AI 區塊（同一個信封）、全文連結、快照。
 
     沒有目前的摘要時 `abstract` 是 null；一個快照都還沒發佈時 `snapshot` 是 null。
     `in_my_library`：這篇在不在**目前登入的成員自己**的文獻庫（Story 3.17、ADR-0053）。
+
+    ADR-0013「2026-12-19 補：畫面要讀的端點」加的三欄（都有預設值；只有成員版有，示範站的
+    `DemoPaper` 沒有）：
+    - `my_pdfs`：目前登入的成員自己對這篇還沒刪的 PDF（清單，現在最多一份；沒有是空的）。
+    - `is_my_manual_entry`：這篇是不是登入的成員自己的手填書目（畫面決定放不放「刪除這筆書目」）。
+    - `manual_entry`：自己的手填書目填的出處與 DOI；不是自己的手填書目時是 null。
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -222,6 +248,9 @@ class PaperPageResponse(BaseModel):
     full_text_links: FullTextLinks
     snapshot: SnapshotRef | None
     in_my_library: StrictBool
+    my_pdfs: tuple[MyPdfResponse, ...] = ()
+    is_my_manual_entry: StrictBool = False
+    manual_entry: ManualEntryResponse | None = None
 
 
 def paper_page_response(page: PaperPage) -> PaperPageResponse:
@@ -236,6 +265,16 @@ def paper_page_response(page: PaperPage) -> PaperPageResponse:
         full_text_links=FullTextLinks.from_facts(facts),
         snapshot=None if page.snapshot is None else SnapshotRef.from_snapshot(page.snapshot),
         in_my_library=facts.in_my_library,
+        my_pdfs=tuple(
+            MyPdfResponse(id=pdf.id, filename=pdf.original_filename, uploaded_at=pdf.uploaded_at)
+            for pdf in page.my_pdfs
+        ),
+        is_my_manual_entry=page.is_my_manual_entry,
+        manual_entry=(
+            ManualEntryResponse(venue=facts.manual_venue, doi=facts.manual_doi)
+            if page.is_my_manual_entry
+            else None
+        ),
     )
 
 
@@ -404,7 +443,7 @@ def install_paper_routes(app: FastAPI, routes: PaperRoutes, auth_routes: AuthRou
 
     @router.get("/client-config")
     def client_config(request: Request, response: Response) -> ClientConfig:
-        """前端要用的設定值（時區）；沒登入 401。"""
+        """前端要用的設定值（時區、兩種清單一頁的篇數、查上傳進度的間隔）；沒登入 401。"""
         current_member(request, auth_routes)
         response.headers.update(NO_STORE)
         return routes.client_config

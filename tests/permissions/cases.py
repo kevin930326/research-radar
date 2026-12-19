@@ -408,11 +408,24 @@ def _upload_batch_on_a_paper(ctx: PermissionContext) -> EndpointRequest:
     )
 
 
+def _list_upload_items_of_a_batch(ctx: PermissionContext) -> EndpointRequest:
+    # 畫面要讀的端點（ADR-0013「2026-12-19 補」）只列一批：帶 A 的批次 ID，B 要得到和不存在一樣的
+    # 404；A 自己讀得到那一批的項目（檔名有金絲雀）。
+    item_id = _owner_upload_item(ctx, _TO_MANUAL, declared=True)
+    with ctx.extras["database"].transaction() as connection:
+        item = find_upload_item(SystemViewer(), connection, item_id)
+    assert item is not None
+    return EndpointRequest(query={"batch_id": str(item.batch_id)})
+
+
 PARAMETER_CASES: Final[Mapping[str, EndpointCase]] = {
     "GET /api/v1/papers?q": EndpointCase(_PAPERS, _paper_search),
     "GET /api/v1/papers?similar_to": EndpointCase(_PAPERS, _paper_similar),
     "POST /api/v1/uploads?target_paper_id": EndpointCase(
         Endpoint("POST", "/api/v1/uploads"), _upload_batch_on_a_paper
+    ),
+    "GET /api/v1/upload-items?batch_id": EndpointCase(
+        Endpoint("GET", "/api/v1/upload-items"), _list_upload_items_of_a_batch
     ),
 }
 
@@ -833,3 +846,30 @@ def _delete_manual_entry(ctx: PermissionContext) -> EndpointRequest:
         )
     assert item is not None
     return EndpointRequest(path_params={"paper_id": str(paper_id)})
+
+
+# --- 畫面要讀的端點（ADR-0013「2026-12-19 補：畫面要讀的端點」）-----------------------------------
+
+
+@REGISTRY.case("GET", "/api/v1/upload-items")
+def _list_upload_items(ctx: PermissionContext) -> EndpointRequest:
+    # 不豁免：A 有一項要手動處理的（檔名有金絲雀）；B 讀到的是自己的空清單（total 0），回應與日誌都
+    # 不能出現 A 的檔名；A 自己讀得到那一項。
+    _owner_upload_item(ctx, _TO_MANUAL)
+    return EndpointRequest()
+
+
+@REGISTRY.case(
+    "GET",
+    "/api/v1/me/storage",
+    exempt=(
+        "只回呼叫者自己的已用空間與上限（位元組），不收成員 ID；A 的用量不影響 B 由 "
+        "tests/integration/test_upload_reads.py 的整合測試守"
+    ),
+    status=200,
+)
+def _storage_usage(ctx: PermissionContext) -> EndpointRequest:
+    # A 有一份算進配額的（勾了聲明、要手動處理，檔名有金絲雀）；B 讀到的是自己的 0，回應與日誌都
+    # 沒有 A 的任何東西。
+    _owner_upload_item(ctx, _TO_MANUAL, declared=True)
+    return EndpointRequest()

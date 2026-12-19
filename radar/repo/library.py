@@ -12,6 +12,7 @@
 """
 
 import uuid
+from collections.abc import Sequence
 from typing import Final
 
 from sqlalchemy import (
@@ -213,10 +214,41 @@ def find_library_item(
     return None if row is None else _item(row)
 
 
+def _filter_sql(
+    added_via: AddedVia | None, paper_ids: Sequence[uuid.UUID] | None, out_of_scope: bool
+) -> tuple[str, dict[str, object]]:
+    """清單篩選（Story 6.11）接在 WHERE 後面的條件與參數；三個都沒給時是空字串（和沒有篩選時同一句
+    SQL）。條件之間是「且」。"""
+    sql = ""
+    params: dict[str, object] = {}
+    if added_via is not None:
+        sql += " AND library_item.added_via = :added_via"
+        params["added_via"] = AddedVia(added_via).value
+    if paper_ids is not None:
+        sql += " AND library_item.paper_id = ANY (:only_paper_ids)"
+        params["only_paper_ids"] = list(paper_ids)
+    if out_of_scope:
+        sql += (
+            " AND EXISTS (SELECT 1 FROM paper AS scope_paper"
+            " WHERE scope_paper.id = library_item.paper_id AND NOT scope_paper.in_scope)"
+        )
+    return sql, params
+
+
 def list_library_items(
-    viewer: Viewer, connection: Connection, *, after: LibraryCursor | None, limit: int
+    viewer: Viewer,
+    connection: Connection,
+    *,
+    after: LibraryCursor | None,
+    limit: int,
+    added_via: AddedVia | None = None,
+    paper_ids: Sequence[uuid.UUID] | None = None,
+    out_of_scope: bool = False,
 ) -> list[LibraryItem]:
     """`viewer` 看得到的文獻庫的筆，照 `added_at DESC, id DESC`，從 `after` 之後最多 `limit` 筆。
+
+    篩選（Story 6.11，都不給就是全部）：`added_via` 只列這種加入方式；`paper_ids` 只列這幾篇（空的
+    就是沒有；「有我的 PDF」由呼叫端給論文 ID）；`out_of_scope` 只列追蹤範圍外的論文。
 
     Raises:
         ValueError: `limit` 不是正整數。
@@ -225,17 +257,19 @@ def list_library_items(
         raise ValueError("limit 要是正整數")
     visible = visible_library_items(viewer, alias="library_item")
     keyset = "" if after is None else " AND (added_at, id) < (:after_at, :after_id)"
+    filters, params = _filter_sql(added_via, paper_ids, out_of_scope)
     rows = (
         connection.execute(
             text(
                 f"SELECT {_COLUMNS} FROM library_item"
-                f" WHERE {visible}{keyset}"
+                f" WHERE {visible}{keyset}{filters}"
                 " ORDER BY added_at DESC, id DESC LIMIT :limit"
             ),
             {
                 "after_at": None if after is None else after.added_at,
                 "after_id": None if after is None else after.item_id,
                 "limit": limit,
+                **params,
             },
         )
         .mappings()
@@ -244,10 +278,19 @@ def list_library_items(
     return [_item(row) for row in rows]
 
 
-def count_library_items(viewer: Viewer, connection: Connection) -> int:
-    """`viewer` 看得到的文獻庫的筆數（只數 `library_item`，不接論文表）。"""
+def count_library_items(
+    viewer: Viewer,
+    connection: Connection,
+    *,
+    added_via: AddedVia | None = None,
+    paper_ids: Sequence[uuid.UUID] | None = None,
+    out_of_scope: bool = False,
+) -> int:
+    """`viewer` 看得到的文獻庫的筆數（只數 `library_item`，不接論文表）；篩選和
+    `list_library_items` 一樣（`out_of_scope` 才看論文的範圍）。"""
     visible = visible_library_items(viewer, alias="library_item")
+    filters, params = _filter_sql(added_via, paper_ids, out_of_scope)
     value = connection.execute(
-        text(f"SELECT count(*) FROM library_item WHERE {visible}")
+        text(f"SELECT count(*) FROM library_item WHERE {visible}{filters}"), params
     ).scalar_one()
     return int(value)

@@ -69,6 +69,15 @@
   - `DELETE /api/v1/pdf-files/{pdf_file_id}`（`delete_pdf_file`）：刪掉自己的 PDF，回 200 與
     `{id, paper_id, deleted_at}`；已經刪過的回同一個（重送一樣）。別人的、不存在、ID 不是 UUID →
     同一個 404。登入、`Origin`、預期成員的檢查和上面的決定一樣。
+- 畫面要讀的（ADR-0013「2026-12-19 補：畫面要讀的端點」）：都是 `GET`、登入與預期成員的檢查和上面
+  一樣、回應帶 `Cache-Control: no-store`。
+  - `GET /api/v1/upload-items`（`list_upload_items`）：上傳頁要列的項目 `{items, total}`：還沒有
+    結果的不管哪一批，加上最近 `list_recent_days` 天建立的批次的全部項目（批次時間、批次內順序，
+    舊到新）；最多 `UPLOAD_LIST_LIMIT` 項，超過時回最新的、`total` 比項數大。`batch_id` 只列那一批
+    （不存在、別人的、不是 UUID → 同一個 404）。論文三欄只帶這位成員現在看得到的，看不到是 null。
+    原始檔名只回給擁有者、不寫日誌。
+  - `GET /api/v1/me/storage`（`storage_usage`）：已用空間與上限（位元組）；已用的和配額檢查讀同一個
+    查詢（`repo/uploads.count_upload_quota`）。
 - 上傳路由沒組（`openapi.json`、沒組上傳的測試，或 api 沒有物件儲存的設定）：全部端點照樣在，
   一律回 503 `upload_not_configured`（端點清單不因為有沒有物件儲存而不同）。
 - 這裡只做形狀轉換與錯誤代碼的對應，權限與檢查在 `services/uploads`。一定要在 `mount_web` 之前裝。
@@ -97,6 +106,7 @@ from starlette.types import Receive, Scope, Send
 from radar.domain.auth import AuthenticatedMember
 from radar.domain.contracts import UtcDateTime
 from radar.domain.errors import ErrorCode
+from radar.domain.paper_rows import PaperRowFacts
 from radar.domain.uploads import (
     MAX_FILENAME_HEADER_LENGTH,
     MAX_MANUAL_AUTHOR_LENGTH,
@@ -104,9 +114,13 @@ from radar.domain.uploads import (
     InvalidUploadFilenameError,
     ManualEntry,
     ManualField,
+    ManualReason,
     PdfFile,
+    StorageUsage,
     UploadBatch,
     UploadItem,
+    UploadList,
+    UploadListEntry,
     UploadsConfig,
     UploadStatus,
     parse_manual_entry,
@@ -169,6 +183,9 @@ type DeclineItems = Callable[[MemberViewer, list[uuid.UUID]], list[UploadDecisio
 # 刪掉之後的那一列。
 type OpenPdf = Callable[[MemberViewer, uuid.UUID], OpenedPdf | None]
 type DeletePdf = Callable[[MemberViewer, uuid.UUID], PdfFile]
+# 畫面要讀的：（成員, 批次 ID 或 None）→ 上傳頁的清單；（成員）→ 已用空間。
+type ListItems = Callable[[MemberViewer, uuid.UUID | None], UploadList]
+type ReadStorage = Callable[[MemberViewer], StorageUsage]
 
 
 @dataclass(frozen=True)
@@ -199,6 +216,11 @@ class UploadRoutes:
     # 開啟與刪除自己的 PDF（Story 6.7）。
     open_pdf: OpenPdf = field(default=lambda *_args: _never_called())
     delete_pdf: DeletePdf = field(default=lambda *_args: _never_called())
+    # 畫面要讀的（ADR-0013「2026-12-19 補：畫面要讀的端點」）。`journal_key` 是 ISSN-L → 期刊代號
+    # （預設一律 None：清單上的論文不帶期刊代號，`journal_issn_l` 照給）。
+    list_items: ListItems = field(default=lambda *_args: _never_called())
+    storage: ReadStorage = field(default=lambda *_args: _never_called())
+    journal_key: Callable[[str | None], str | None] = field(default=lambda _issn_l: None)
     # 手填書目的年份上限用「今年」（測試換成固定的時鐘）。
     current_year: Callable[[], int] = field(default=lambda: _this_year())
 
@@ -241,8 +263,14 @@ def receive_limits(config: UploadsConfig) -> ReceiveLimits:
     )
 
 
-def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) -> UploadRoutes:
-    """用資料庫與收檔的設定組好上傳路由；`setup` 是 None 時一律回 `upload_not_configured`。"""
+def build_upload_routes(
+    database: Database,
+    setup: UploadReceiveSetup | None,
+    *,
+    journal_key: Callable[[str | None], str | None] = lambda _issn_l: None,
+) -> UploadRoutes:
+    """用資料庫與收檔的設定組好上傳路由；`setup` 是 None 時一律回 `upload_not_configured`。
+    `journal_key`（ISSN-L → 期刊代號）給上傳頁清單上的論文用。"""
     if setup is None:
         return upload_routes_unavailable()
     ready = setup
@@ -330,6 +358,12 @@ def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) ->
     def delete_pdf(viewer: MemberViewer, pdf_file_id: uuid.UUID) -> PdfFile:
         return upload_service.delete_pdf_file(viewer, database, ready, pdf_file_id)
 
+    def list_items(viewer: MemberViewer, batch_id: uuid.UUID | None) -> UploadList:
+        return upload_service.list_upload_items(viewer, database, ready, batch_id=batch_id)
+
+    def storage(viewer: MemberViewer) -> StorageUsage:
+        return upload_service.storage_usage(viewer, database, ready.config)
+
     return UploadRoutes(
         unavailable=None,
         start_batch=start_batch,
@@ -348,6 +382,9 @@ def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) ->
         place_on_paper=place_on_paper,
         open_pdf=open_pdf,
         delete_pdf=delete_pdf,
+        list_items=list_items,
+        storage=storage,
+        journal_key=journal_key,
     )
 
 
@@ -458,6 +495,143 @@ class PdfFileDeletedResponse(BaseModel):
     id: uuid.UUID
     paper_id: uuid.UUID
     deleted_at: UtcDateTime
+
+
+# --- 畫面要讀的回應（ADR-0013「2026-12-19 補：畫面要讀的端點」） --------------------------------
+
+
+class UploadListPaperResponse(BaseModel):
+    """上傳頁清單上的一篇論文（對到的、候選、批次的目標；只帶這位成員現在看得到的）：ID、標題、期刊
+    代號（不是追蹤的期刊是 null，這時看 `journal_issn_l`）、出版年。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: uuid.UUID
+    title: str
+    journal: str | None
+    journal_issn_l: str | None
+    publication_year: int | None
+
+
+class UploadPdfVersionResponse(BaseModel):
+    """取代確認的一份 PDF：原始檔名、頁數（還沒讀是 null）、上傳的時間（UTC）、大小（位元組）。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    filename: str
+    page_count: int | None
+    uploaded_at: UtcDateTime
+    size_bytes: int
+
+
+class UploadReplaceResponse(BaseModel):
+    """取代確認要的兩份：`current` 是原本的（這位成員對那一篇還沒刪的 PDF；等確認的期間被刪掉了是
+    null）、`incoming` 是新的（這個項目）。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    current: UploadPdfVersionResponse | None
+    incoming: UploadPdfVersionResponse
+
+
+class UploadListItemResponse(BaseModel):
+    """上傳頁清單的一項。`status` 與 `prior_status` 一起決定那一列的字（前端的一個函式，ADR-0013
+    「畫面怎麼分得出」）；`manual_reason` 是要手動處理的原因代碼。`paper`（對到的）、`candidate`
+    （`needs_confirm` 現在最像的那一篇）、`target_paper`（論文頁上傳的目標）看不到或沒有時是 null；
+    `replace` 只有 `replace_confirm` 才有。`filename` 是原始檔名（只有擁有者讀得到）。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: uuid.UUID
+    batch_id: uuid.UUID
+    filename: str
+    status: UploadStatus
+    prior_status: UploadStatus | None
+    manual_reason: ManualReason | None
+    declared: bool
+    size_bytes: int
+    page_count: int | None
+    created_at: UtcDateTime
+    paper: UploadListPaperResponse | None
+    candidate: UploadListPaperResponse | None
+    target_paper: UploadListPaperResponse | None
+    replace: UploadReplaceResponse | None
+
+
+class UploadItemListResponse(BaseModel):
+    """上傳頁的清單：最多 `UPLOAD_LIST_LIMIT` 項（批次時間、批次內順序，舊到新；超過時是最新的
+    那些），`total` 是全部的數目（比 `items` 多表示還有更早的沒列）。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    items: tuple[UploadListItemResponse, ...]
+    total: int = Field(ge=0)
+
+
+class StorageUsageResponse(BaseModel):
+    """已用空間與上限（位元組）：已用的是算進配額的那一群（還沒刪的 PDF 與停在要手動處理、內容不符
+    等確認、失敗的項目；等確認取代、還在處理的不算），和配額檢查同一個查詢。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    used_bytes: int = Field(ge=0)
+    limit_bytes: int = Field(ge=1)
+
+
+def _listed_paper(
+    facts: PaperRowFacts | None, journal_key: Callable[[str | None], str | None]
+) -> UploadListPaperResponse | None:
+    if facts is None:
+        return None
+    return UploadListPaperResponse(
+        id=facts.paper_id,
+        title=facts.title,
+        journal=journal_key(facts.journal_issn_l),
+        journal_issn_l=facts.journal_issn_l,
+        publication_year=facts.publication_year,
+    )
+
+
+def upload_list_item_response(
+    entry: UploadListEntry, journal_key: Callable[[str | None], str | None]
+) -> UploadListItemResponse:
+    """services 的一項 → 回應的形狀（只轉換）。"""
+    item = entry.item
+    replace = None
+    if item.status is UploadStatus.REPLACE_CONFIRM:
+        current = entry.current_pdf
+        replace = UploadReplaceResponse(
+            current=None
+            if current is None
+            else UploadPdfVersionResponse(
+                filename=current.original_filename,
+                page_count=current.page_count,
+                uploaded_at=current.uploaded_at,
+                size_bytes=current.size_bytes,
+            ),
+            incoming=UploadPdfVersionResponse(
+                filename=item.original_filename,
+                page_count=item.page_count,
+                uploaded_at=item.created_at,
+                size_bytes=item.size_bytes,
+            ),
+        )
+    return UploadListItemResponse(
+        id=item.id,
+        batch_id=item.batch_id,
+        filename=item.original_filename,
+        status=item.status,
+        prior_status=item.prior_status,
+        manual_reason=item.manual_reason,
+        declared=entry.declared,
+        size_bytes=item.size_bytes,
+        page_count=item.page_count,
+        created_at=item.created_at,
+        paper=_listed_paper(entry.paper, journal_key),
+        candidate=_listed_paper(entry.candidate, journal_key),
+        target_paper=_listed_paper(entry.target_paper, journal_key),
+        replace=replace,
+    )
 
 
 # --- 開啟 PDF 的回應（ADR-0013「開啟 PDF」第 4、6 點） -----------------------------------------
@@ -840,6 +1014,13 @@ _SEEN_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
     409: _problem_response("這一批還有項目在處理中（`upload_batch_processing`）"),
     503: _problem_response("api 沒有組上傳（`upload_not_configured`）"),
 }
+_LIST_ITEMS_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
+    404: _problem_response("帶的批次不存在或是別人的（`not_found`）"),
+    503: _problem_response("api 沒有組上傳（`upload_not_configured`）"),
+}
+_STORAGE_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
+    503: _problem_response("api 沒有組上傳（`upload_not_configured`）"),
+}
 # PUT 的本文是 PDF 的原始內容、檔名標頭由處理函式自己讀（FastAPI 看不到這兩樣），文件在這裡補。
 _ITEM_REQUEST_BODY: Final[dict[str, Any]] = {
     "parameters": [
@@ -1215,5 +1396,42 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         return PdfFileDeletedResponse(
             id=deleted.id, paper_id=deleted.paper_id, deleted_at=deleted.deleted_at
         )
+
+    @router.get("/upload-items", responses=_LIST_ITEMS_RESPONSES)
+    def list_upload_items(
+        member: Annotated[AuthenticatedMember, Depends(acting_member)],
+        response: Response,
+        batch_id: str | None = None,
+    ) -> UploadItemListResponse:
+        """上傳頁要列的自己的項目：還沒有結果的不管哪一批，加上最近幾天建立的批次的全部項目（批次
+        時間、批次內順序，舊到新）；最多 200 項，超過時是最新的那些、`total` 比項數大。`batch_id`
+        只列那一批（不存在、是別人的、不是 UUID 都回同一個 404）。論文只帶自己現在看得到的（看不到
+        是 null）。沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、
+        格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。"""
+        _ready()
+        batch_uuid = None if batch_id is None else _item_uuid(batch_id)
+        try:
+            found = routes.list_items(member.viewer, batch_uuid)
+        except UploadBatchNotFoundError:
+            raise _not_found() from None
+        response.headers.update(NO_STORE)
+        return UploadItemListResponse(
+            items=tuple(
+                upload_list_item_response(entry, routes.journal_key) for entry in found.entries
+            ),
+            total=found.total,
+        )
+
+    @router.get("/me/storage", responses=_STORAGE_RESPONSES)
+    def storage_usage(
+        member: Annotated[AuthenticatedMember, Depends(acting_member)], response: Response
+    ) -> StorageUsageResponse:
+        """自己的已用空間與上限（位元組；我的文獻庫右欄）。已用的和配額檢查是同一個數字（等確認取代、
+        還在處理的不算）。沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409
+        `member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。"""
+        _ready()
+        usage = routes.storage(member.viewer)
+        response.headers.update(NO_STORE)
+        return StorageUsageResponse(used_bytes=usage.used_bytes, limit_bytes=usage.limit_bytes)
 
     app.include_router(router)

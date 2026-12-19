@@ -447,7 +447,7 @@ def find_paper_page_facts(
                 "SELECT paper.id, paper.origin, paper.title, paper.authors,"
                 " paper.publication_year, paper.journal_issn_l, paper.volume, paper.issue,"
                 " paper.first_page, paper.last_page, paper.cited_by_count, paper.in_scope,"
-                " paper.is_retracted,"
+                " paper.is_retracted, paper.manual_venue, paper.manual_doi,"
                 " (SELECT d.value_norm FROM external_id AS d"
                 "  WHERE d.paper_id = paper.id AND d.scheme = :doi"
                 "  ORDER BY d.created_at, d.id LIMIT 1) AS doi,"
@@ -497,7 +497,27 @@ def find_paper_page_facts(
         openalex_id=row["openalex_id"],
         abstract=abstract,
         in_my_library=row["in_my_library"],
+        manual_venue=row["manual_venue"],
+        manual_doi=row["manual_doi"],
     )
+
+
+def find_manual_entry_ids(
+    viewer: Viewer, connection: Connection, paper_ids: Sequence[uuid.UUID]
+) -> frozenset[uuid.UUID]:
+    """這幾篇裡 `viewer` 看得到、而且是手填書目（`origin = manual`）的論文 ID（我的文獻庫每一列的
+    「是不是手填書目」，Story 6.11）。"""
+    if not paper_ids:
+        return frozenset()
+    visible = visible_papers(viewer, alias="paper")
+    rows = connection.execute(
+        text(
+            f"SELECT paper.id FROM paper WHERE {visible}"
+            " AND paper.origin = :manual AND paper.id = ANY (:ids)"
+        ),
+        {"manual": PaperOrigin.MANUAL.value, "ids": list(paper_ids)},
+    ).all()
+    return frozenset(uuid.UUID(str(paper_id)) for (paper_id,) in rows)
 
 
 def list_paper_ai_sources(

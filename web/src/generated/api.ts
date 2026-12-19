@@ -19,6 +19,7 @@ import type {
   ListLibraryParams,
   ListPapersParams,
   ListQaHistoryParams,
+  ListUploadItemsParams,
   ManualEntryDeletedResponse,
   MemberResponse,
   MemberStatus,
@@ -30,6 +31,7 @@ import type {
   QaHistoryEntry,
   QaHistoryPage,
   QaQuestionBody,
+  StorageUsageResponse,
   SummaryReportBody,
   SummaryReportResponse,
   UploadBatchBody,
@@ -39,6 +41,7 @@ import type {
   UploadDeclineBody,
   UploadDeclineResponse,
   UploadItemDecisionResponse,
+  UploadItemListResponse,
   UploadItemResponse,
   UploadManualEntryBody
 } from './model';
@@ -702,7 +705,7 @@ export const getClientConfigUrl = () => {
 }
 
 /**
- * 前端要用的設定值（時區）；沒登入 401。
+ * 前端要用的設定值（時區、兩種清單一頁的篇數、查上傳進度的間隔）；沒登入 401。
  * @summary Client Config
  */
 export const clientConfig = async ( options?: RequestInit): Promise<clientConfigResponse> => {
@@ -762,7 +765,10 @@ export const getListLibraryUrl = (params?: ListLibraryParams,) => {
 /**
  * 自己的文獻庫的一頁（一頁的篇數見 `client-config`）；`cursor` 是上一頁的 `next_cursor`，
  * 格式不對 422，沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、
- * 格式不對 400 `expected_member_invalid`。
+ * 格式不對 400 `expected_member_invalid`。篩選可以同時用（「且」，`total` 是篩選之後的）：
+ * `added_via` 只列這種加入方式（`upload` 我上傳的、`shared_list` 別人分享的、`manual` 我自己
+ * 加入的）；`has_my_pdf` 為真只列自己有還沒刪的 PDF 的（不看加入方式）；`out_of_scope` 為真
+ * 只列追蹤範圍外的。翻下一頁要帶同一組篩選；值不收 422 `request_invalid`。
  * @summary List Library
  */
 export const listLibrary = async (params?: ListLibraryParams, options?: RequestInit): Promise<listLibraryResponse> => {
@@ -2421,4 +2427,134 @@ export const deletePdfFile = async (pdfFileId: string, options?: RequestInit): P
 
   const data: deletePdfFileResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as deletePdfFileResponse
+}
+
+
+
+export type listUploadItemsResponse200 = {
+  data: UploadItemListResponse
+  status: 200
+}
+
+export type listUploadItemsResponse404 = {
+  data: ProblemDetails
+  status: 404
+}
+
+export type listUploadItemsResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type listUploadItemsResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 404 | 503>
+}
+
+export type listUploadItemsResponseSuccess = (listUploadItemsResponse200) & {
+  headers: Headers;
+};
+export type listUploadItemsResponseError = (listUploadItemsResponse404 | listUploadItemsResponse503 | listUploadItemsResponseDefault) & {
+  headers: Headers;
+};
+
+export type listUploadItemsResponse = (listUploadItemsResponseSuccess | listUploadItemsResponseError)
+
+export const getListUploadItemsUrl = (params?: ListUploadItemsParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/v1/upload-items?${stringifiedParams}` : `/api/v1/upload-items`
+}
+
+/**
+ * 上傳頁要列的自己的項目：還沒有結果的不管哪一批，加上最近幾天建立的批次的全部項目（批次
+ * 時間、批次內順序，舊到新）；最多 200 項，超過時是最新的那些、`total` 比項數大。`batch_id`
+ * 只列那一批（不存在、是別人的、不是 UUID 都回同一個 404）。論文只帶自己現在看得到的（看不到
+ * 是 null）。沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、
+ * 格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。
+ * @summary List Upload Items
+ */
+export const listUploadItems = async (params?: ListUploadItemsParams, options?: RequestInit): Promise<listUploadItemsResponse> => {
+
+  const res = await fetch(getListUploadItemsUrl(params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: listUploadItemsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as listUploadItemsResponse
+}
+
+
+
+export type storageUsageResponse200 = {
+  data: StorageUsageResponse
+  status: 200
+}
+
+export type storageUsageResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type storageUsageResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 503>
+}
+
+export type storageUsageResponseSuccess = (storageUsageResponse200) & {
+  headers: Headers;
+};
+export type storageUsageResponseError = (storageUsageResponse503 | storageUsageResponseDefault) & {
+  headers: Headers;
+};
+
+export type storageUsageResponse = (storageUsageResponseSuccess | storageUsageResponseError)
+
+export const getStorageUsageUrl = () => {
+
+
+
+
+  return `/api/v1/me/storage`
+}
+
+/**
+ * 自己的已用空間與上限（位元組；我的文獻庫右欄）。已用的和配額檢查是同一個數字（等確認取代、
+ * 還在處理的不算）。沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409
+ * `member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。
+ * @summary Storage Usage
+ */
+export const storageUsage = async ( options?: RequestInit): Promise<storageUsageResponse> => {
+
+  const res = await fetch(getStorageUsageUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: storageUsageResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as storageUsageResponse
 }

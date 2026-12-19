@@ -26,7 +26,10 @@
   論文列都複製到 `deleted_record` → 刪文獻庫那一筆 → 稽核。論文列與跟著它的資料這一輪留著（列為
   Kevin 的決定）；沒有任何人的文獻庫有它、全實驗室看不到，所以誰都讀不到。復原看到論文列的副本就
   照「沒有封存」回 None（不把刪掉的書目帶回來）。
-- 清單：`added_at DESC, id DESC` 的 keyset 分頁，一頁 `LIBRARY_PAGE_SIZE` 篇，另給總篇數。
+- 清單：`added_at DESC, id DESC` 的 keyset 分頁，一頁 `LIBRARY_PAGE_SIZE` 篇，另給總篇數。篩選
+  （Story 6.11、`LibraryFilter`）：加入方式、「有我的 PDF」（自己還沒刪的 `pdf_file`，不看加入
+  方式）、「追蹤範圍外」，可以同時用；總篇數是篩選之後的。每一筆另帶「有沒有我的 PDF」「是不是
+  手填書目」。
 - 日誌只有 id，不帶論文標題這類內容。
 """
 
@@ -43,6 +46,7 @@ from radar.domain.library import (
     DeletedSource,
     LibraryCursor,
     LibraryEntry,
+    LibraryFilter,
     LibraryItem,
     LibraryPage,
     encode_library_cursor,
@@ -69,8 +73,12 @@ from radar.repo.library import (
     list_library_items,
 )
 from radar.repo.paper_rows import find_paper_rows
-from radar.repo.papers import find_manual_entry_record, find_paper_processing_facts
-from radar.repo.uploads import find_live_pdf_file
+from radar.repo.papers import (
+    find_manual_entry_ids,
+    find_manual_entry_record,
+    find_paper_processing_facts,
+)
+from radar.repo.uploads import find_live_pdf_file, list_live_pdf_files
 
 log = structlog.get_logger(__name__)
 
@@ -103,9 +111,17 @@ PAPER_TARGET = "paper"
 def _entries(
     viewer: MemberViewer, connection: DbConnection, items: Sequence[LibraryItem]
 ) -> tuple[LibraryEntry, ...]:
-    """每一筆配上論文列，順序照 `items`。論文列讀不到的（同時被別的請求移出、私人論文就看不到了）
-    跳過，記一筆只有 id 的警告。"""
-    rows = find_paper_rows(viewer, connection, [item.paper_id for item in items])
+    """每一筆配上論文列、「有沒有我的 PDF」「是不是手填書目」，順序照 `items`。論文列讀不到的
+    （同時被別的請求移出、私人論文就看不到了）跳過，記一筆只有 id 的警告。"""
+    paper_ids = [item.paper_id for item in items]
+    rows = find_paper_rows(viewer, connection, paper_ids)
+    with_pdf = {
+        pdf.paper_id
+        for pdf in list_live_pdf_files(
+            viewer, connection, owner_id=viewer.member_id, paper_ids=paper_ids
+        )
+    }
+    manual = find_manual_entry_ids(viewer, connection, paper_ids)
     for item in items:
         if item.paper_id not in rows:
             log.warning(
@@ -114,7 +130,12 @@ def _entries(
                 paper_id=str(item.paper_id),
             )
     return tuple(
-        LibraryEntry(item=item, paper=rows[item.paper_id])
+        LibraryEntry(
+            item=item,
+            paper=rows[item.paper_id],
+            has_my_pdf=item.paper_id in with_pdf,
+            is_manual_entry=item.paper_id in manual,
+        )
         for item in items
         if item.paper_id in rows
     )
@@ -134,13 +155,39 @@ def _entry(viewer: MemberViewer, connection: DbConnection, item: LibraryItem) ->
 
 
 def list_library(
-    viewer: MemberViewer, database: Database, *, after: LibraryCursor | None
+    viewer: MemberViewer,
+    database: Database,
+    *,
+    after: LibraryCursor | None,
+    filters: LibraryFilter | None = None,
 ) -> LibraryPage:
-    """`viewer` 自己的文獻庫的一頁（從 `after` 之後；None 是第一頁），加上總篇數。"""
+    """`viewer` 自己的文獻庫的一頁（從 `after` 之後；None 是第一頁），加上總篇數。`filters`
+    （Story 6.11）沒給或都是預設值時和沒有篩選一樣；有給時總篇數是篩選之後的。"""
+    chosen = filters or LibraryFilter()
     with database.transaction() as connection:
-        items = list_library_items(viewer, connection, after=after, limit=LIBRARY_PAGE_SIZE + 1)
+        paper_ids = None
+        if chosen.has_my_pdf:
+            pdfs = list_live_pdf_files(
+                viewer, connection, owner_id=viewer.member_id, paper_ids=None
+            )
+            paper_ids = [pdf.paper_id for pdf in pdfs]
+        items = list_library_items(
+            viewer,
+            connection,
+            after=after,
+            limit=LIBRARY_PAGE_SIZE + 1,
+            added_via=chosen.added_via,
+            paper_ids=paper_ids,
+            out_of_scope=chosen.out_of_scope,
+        )
         page, more = items[:LIBRARY_PAGE_SIZE], len(items) > LIBRARY_PAGE_SIZE
-        total = count_library_items(viewer, connection)
+        total = count_library_items(
+            viewer,
+            connection,
+            added_via=chosen.added_via,
+            paper_ids=paper_ids,
+            out_of_scope=chosen.out_of_scope,
+        )
         entries = _entries(viewer, connection, page)
     next_cursor = encode_library_cursor(LibraryCursor.after(page[-1])) if more else None
     return LibraryPage(entries=entries, next_cursor=next_cursor, total=total)

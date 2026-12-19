@@ -124,6 +124,7 @@ def test_member_data_endpoints_are_never_exempt() -> None:
         Endpoint("GET", "/api/v1/pdf-files/{pdf_file_id}/content"),
         Endpoint("DELETE", "/api/v1/pdf-files/{pdf_file_id}"),
         Endpoint("DELETE", "/api/v1/manual-entries/{paper_id}"),
+        Endpoint("GET", "/api/v1/upload-items"),
     ):
         case = REGISTRY.cases[endpoint]
         assert (case.exempt_reason, case.expected_status) == (None, None), endpoint
@@ -169,6 +170,8 @@ def test_openapi_lists_the_current_endpoints() -> None:
         Endpoint("GET", "/api/v1/pdf-files/{pdf_file_id}/content"),
         Endpoint("DELETE", "/api/v1/pdf-files/{pdf_file_id}"),
         Endpoint("DELETE", "/api/v1/manual-entries/{paper_id}"),
+        Endpoint("GET", "/api/v1/upload-items"),
+        Endpoint("GET", "/api/v1/me/storage"),
     }
 
 
