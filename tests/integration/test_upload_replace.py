@@ -32,6 +32,7 @@ from radar.repo.papers import find_upload_target
 from radar.repo.uploads import count_upload_quota, update_upload_item_reading
 from radar.services import uploads as upload_service
 from radar.services.library import (
+    LibraryItemHasPdfError,
     add_library_item,
     remove_library_item,
     restore_library_item,
@@ -301,7 +302,13 @@ def test_a_private_paper_moved_out_of_the_library_is_still_replaced_and_added_ba
     assert app_sql(db, "SELECT origin, lab_visible FROM paper WHERE id = %s", paper) == [
         ("import", False)
     ]
-    assert remove_library_item(alice, database, paper) is not None
+    removed = app_sql(
+        db,
+        "DELETE FROM library_item WHERE owner_id = %s AND paper_id = %s RETURNING id",
+        alice.member_id,
+        paper,
+    )
+    assert len(removed) == 1
     with database.transaction() as connection:
         assert find_upload_target(alice, connection, paper) is None
 
@@ -673,7 +680,13 @@ def test_a_crash_after_adding_the_paper_back_rolls_back_and_a_rerun_adds_it_once
     # 開得到、文獻庫還是沒有這一篇），重做只換一次、只加一筆。
     store = FakeObjectStore()
     paper, old, new = _old_and_new(database, store, alice)
-    assert remove_library_item(alice, database, paper) is not None
+    removed = app_sql(
+        db,
+        "DELETE FROM library_item WHERE owner_id = %s AND paper_id = %s RETURNING id",
+        alice.member_id,
+        paper,
+    )
+    assert len(removed) == 1
     before = _snapshot(db)
     with monkeypatch.context() as patched:
         _crash_after(patched, "create_upload_library_item")
@@ -1346,6 +1359,17 @@ def test_through_the_api_declining_answers_declined_from_replace_confirm(
     assert _opens(db, store, alice, old)
 
 
+def _refused_removal(
+    owner: MemberViewer, database: Database, paper: uuid.UUID
+) -> LibraryItemHasPdfError | None:
+    """移出（Story 6.7：有自己的 PDF 會被拒）：回被拒的那個錯，沒被拒回 None。"""
+    try:
+        remove_library_item(owner, database, paper)
+    except LibraryItemHasPdfError as refused:
+        return refused
+    return None
+
+
 @pytest.mark.parametrize("library", ["add", "remove", "restore"])
 def test_library_changes_on_the_same_paper_during_replace_do_not_wait(
     db: TestDatabase,
@@ -1358,11 +1382,28 @@ def test_library_changes_on_the_same_paper_during_replace_do_not_wait(
     # 論文頁加入、移出、復原同一篇都不用等（等滿 30 秒就失敗），兩邊都做完；最後這一篇在文獻庫裡。
     store = FakeObjectStore()
     paper, old, new = _old_and_new(database, store, alice)
+    if library == "restore":
+        # 復原要有移出留下的封存：照移出寫的那一筆（整列 `to_jsonb`）先複製一份。
+        archived = app_sql(
+            db,
+            "INSERT INTO deleted_record (source_table, source_id, content, owner_id,"
+            " deleted_by_member_id) SELECT 'library_item', id, to_jsonb(library_item), owner_id,"
+            " owner_id FROM library_item WHERE owner_id = %s AND paper_id = %s RETURNING id",
+            alice.member_id,
+            paper,
+        )
+        assert len(archived) == 1
     if library in ("add", "restore"):
-        assert remove_library_item(alice, database, paper) is not None
+        removed = app_sql(
+            db,
+            "DELETE FROM library_item WHERE owner_id = %s AND paper_id = %s RETURNING id",
+            alice.member_id,
+            paper,
+        )
+        assert len(removed) == 1
     action = {
         "add": lambda: add_library_item(alice, database, paper),
-        "remove": lambda: remove_library_item(alice, database, paper),
+        "remove": lambda: _refused_removal(alice, database, paper),
         "restore": lambda: restore_library_item(alice, database, paper),
     }[library]
     done = _while_matching_holds_the_paper(monkeypatch, action)
@@ -1371,7 +1412,11 @@ def test_library_changes_on_the_same_paper_during_replace_do_not_wait(
 
     assert decision.status is UploadStatus.MATCHED
     assert len(done) == 1
-    assert done[0] is not None
+    if library == "remove":
+        # Story 6.7：有自己的 PDF 的移出被拒（固定的錯），一樣不用等；文獻庫仍有這一篇。
+        assert isinstance(done[0], LibraryItemHasPdfError)
+    else:
+        assert done[0] is not None
     assert [row[0] for row in _library(db, alice)] == [paper]
     assert _pdf_files(db, alice) == [(paper, new)]
     assert stored_key(alice, old) not in store.objects

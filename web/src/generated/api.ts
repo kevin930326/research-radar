@@ -19,10 +19,12 @@ import type {
   ListLibraryParams,
   ListPapersParams,
   ListQaHistoryParams,
+  ManualEntryDeletedResponse,
   MemberResponse,
   MemberStatus,
   PaperListResponse,
   PaperPageResponse,
+  PdfFileDeletedResponse,
   ProblemDetails,
   QaHistoryDeleted,
   QaHistoryEntry,
@@ -842,15 +844,20 @@ export type removeLibraryItemResponse200 = {
   status: 200
 }
 
+export type removeLibraryItemResponse409 = {
+  data: ProblemDetails
+  status: 409
+}
+
 export type removeLibraryItemResponseDefault = {
   data: ProblemDetails
-  status: Exclude<HTTPStatusCodes, 200>
+  status: Exclude<HTTPStatusCodes, 200 | 409>
 }
 
 export type removeLibraryItemResponseSuccess = (removeLibraryItemResponse200) & {
   headers: Headers;
 };
-export type removeLibraryItemResponseError = (removeLibraryItemResponseDefault) & {
+export type removeLibraryItemResponseError = (removeLibraryItemResponse409 | removeLibraryItemResponseDefault) & {
   headers: Headers;
 };
 
@@ -866,7 +873,8 @@ export const getRemoveLibraryItemUrl = (paperId: string,) => {
 
 /**
  * 把一篇移出自己的文獻庫，回移出前的那一筆（`paper.in_my_library` 是假）；不在自己的文獻庫
- * 回 404，沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；
+ * 回 404，沒登入 401；自己對這篇有還沒刪的 PDF 409 `library_item_has_pdf`、這篇是手填書目
+ * 409 `library_item_manual_entry`（都不改）；`Origin` 缺少或不是本站 403 `origin_rejected`；
  * `X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對 400
  * `expected_member_invalid`。
  * @summary Remove Library Item
@@ -941,6 +949,71 @@ export const restoreLibraryItem = async (paperId: string, options?: RequestInit)
 
   const data: restoreLibraryItemResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as restoreLibraryItemResponse
+}
+
+
+
+export type deleteManualEntryResponse200 = {
+  data: ManualEntryDeletedResponse
+  status: 200
+}
+
+export type deleteManualEntryResponse404 = {
+  data: ProblemDetails
+  status: 404
+}
+
+export type deleteManualEntryResponse409 = {
+  data: ProblemDetails
+  status: 409
+}
+
+export type deleteManualEntryResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 404 | 409>
+}
+
+export type deleteManualEntryResponseSuccess = (deleteManualEntryResponse200) & {
+  headers: Headers;
+};
+export type deleteManualEntryResponseError = (deleteManualEntryResponse404 | deleteManualEntryResponse409 | deleteManualEntryResponseDefault) & {
+  headers: Headers;
+};
+
+export type deleteManualEntryResponse = (deleteManualEntryResponseSuccess | deleteManualEntryResponseError)
+
+export const getDeleteManualEntryUrl = (paperId: string,) => {
+
+
+
+
+  return `/api/v1/manual-entries/${paperId}`
+}
+
+/**
+ * 刪掉自己的手填書目（同時移出文獻庫），回論文 ID。還有自己的 PDF 409
+ * `manual_entry_has_pdf`（什麼都不改）；不是自己的、不是手填書目、已經刪過、ID 不是 UUID 都回
+ * 同一個 404；沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；
+ * `X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對 400
+ * `expected_member_invalid`。
+ * @summary Delete Manual Entry
+ */
+export const deleteManualEntry = async (paperId: string, options?: RequestInit): Promise<deleteManualEntryResponse> => {
+
+  const res = await fetch(getDeleteManualEntryUrl(paperId),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: deleteManualEntryResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as deleteManualEntryResponse
 }
 
 
@@ -2222,4 +2295,130 @@ export const placeUploadOnPaper = async (itemId: string, options?: RequestInit):
 
   const data: placeUploadOnPaperResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as placeUploadOnPaperResponse
+}
+
+
+
+export type openPdfFileResponse200 = {
+  data: Blob
+  status: 200
+}
+
+export type openPdfFileResponse303 = {
+  data: void
+  status: 303
+}
+
+export type openPdfFileResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type openPdfFileResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 303 | 503>
+}
+
+export type openPdfFileResponseSuccess = (openPdfFileResponse200) & {
+  headers: Headers;
+};
+export type openPdfFileResponseError = (openPdfFileResponse303 | openPdfFileResponse503 | openPdfFileResponseDefault) & {
+  headers: Headers;
+};
+
+export type openPdfFileResponse = (openPdfFileResponseSuccess | openPdfFileResponseError)
+
+export const getOpenPdfFileUrl = (pdfFileId: string,) => {
+
+
+
+
+  return `/api/v1/pdf-files/${pdfFileId}/content`
+}
+
+/**
+ * 在新分頁打開自己的 PDF（一邊讀一邊送）。沒登入 303 到登入頁（登入後回到這個網址）；不是
+ * 擁有者、已刪除、不存在、ID 不是 UUID、紀錄還在但物件不見了都 303 到同一個「找不到這份 PDF」
+ * 頁；api 沒有組上傳 503。
+ * @summary Open Pdf File
+ */
+export const openPdfFile = async (pdfFileId: string, options?: RequestInit): Promise<openPdfFileResponse> => {
+
+  const res = await fetch(getOpenPdfFileUrl(pdfFileId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.blob();
+  const data: openPdfFileResponse['data'] = body as openPdfFileResponse['data']
+  return { data, status: res.status, headers: res.headers } as openPdfFileResponse
+}
+
+
+
+export type deletePdfFileResponse200 = {
+  data: PdfFileDeletedResponse
+  status: 200
+}
+
+export type deletePdfFileResponse404 = {
+  data: ProblemDetails
+  status: 404
+}
+
+export type deletePdfFileResponse503 = {
+  data: ProblemDetails
+  status: 503
+}
+
+export type deletePdfFileResponseDefault = {
+  data: ProblemDetails
+  status: Exclude<HTTPStatusCodes, 200 | 404 | 503>
+}
+
+export type deletePdfFileResponseSuccess = (deletePdfFileResponse200) & {
+  headers: Headers;
+};
+export type deletePdfFileResponseError = (deletePdfFileResponse404 | deletePdfFileResponse503 | deletePdfFileResponseDefault) & {
+  headers: Headers;
+};
+
+export type deletePdfFileResponse = (deletePdfFileResponseSuccess | deletePdfFileResponseError)
+
+export const getDeletePdfFileUrl = (pdfFileId: string,) => {
+
+
+
+
+  return `/api/v1/pdf-files/${pdfFileId}`
+}
+
+/**
+ * 刪掉自己的 PDF（論文留在文獻庫、加入方式不變；已用空間立刻少掉這一份），回刪掉的那一份；
+ * 已經刪過的回同一個。別人的、不存在、ID 不是 UUID 都回同一個 404；沒登入 401；`Origin` 缺少
+ * 或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409
+ * `member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。
+ * @summary Delete Pdf File
+ */
+export const deletePdfFile = async (pdfFileId: string, options?: RequestInit): Promise<deletePdfFileResponse> => {
+
+  const res = await fetch(getDeletePdfFileUrl(pdfFileId),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: deletePdfFileResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as deletePdfFileResponse
 }

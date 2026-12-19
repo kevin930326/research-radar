@@ -10,6 +10,7 @@
 """
 
 import json
+import re
 from functools import cache
 from importlib import resources
 from pathlib import Path
@@ -30,6 +31,9 @@ API_PREFIX = "api"
 SHELL_METHODS = frozenset({"GET", "HEAD"})
 # 頁面殼每次都要回伺服器確認：換版後才拿得到新的資源檔名。
 SHELL_HEADERS = {"Cache-Control": "no-cache"}
+# 開啟自己的 PDF（Story 6.7、ADR-0013「開啟 PDF」第 4 點）：AD-22 唯一可以不同的回應。這個路徑的回應
+# 自己固定的那一組標頭（`api/uploads.pdf_content_headers`）不被全站的覆寫；它沒有的照樣補上。
+PDF_CONTENT_PATH = re.compile(r"/api/v1/pdf-files/[^/]+/content")
 
 log = structlog.get_logger(__name__)
 
@@ -56,14 +60,16 @@ def security_headers() -> dict[str, str]:
     return headers
 
 
-def apply_security_headers(response: Response) -> None:
+def apply_security_headers(response: Response, path: str | None = None) -> None:
     """把整組安全標頭加到回應上（所有回應都加，含 404、500 與 /healthz）。
 
-    AD-24 的例外掛點：之後「開啟自己的 PDF」（`GET /api/v1/pdf-files/<id>/content`）有自己
-    固定的一組標頭（ADR-0013），寫在那個路由自己的一個地方；做那個 Story 時在這裡認得該路由、
-    不覆寫它的標頭。現在還沒有那個路由，所以不先做。
+    AD-22 的例外：`path` 是「開啟自己的 PDF」（`PDF_CONTENT_PATH`）時，回應已經有的標頭不覆寫
+    （那個路由自己固定的一組，ADR-0013），只補它沒有的。
     """
+    keep_own = path is not None and PDF_CONTENT_PATH.fullmatch(path) is not None
     for name, value in security_headers().items():
+        if keep_own and name in response.headers:
+            continue
         response.headers[name] = value
 
 

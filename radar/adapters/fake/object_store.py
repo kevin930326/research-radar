@@ -5,10 +5,12 @@ tmp_exists。
 直接改）。沒完成的分段上傳放在 `pending_uploads`（測試用 `start_pending_upload` 做出「收到一半就
 中斷」）。`list_objects`、`list_pending_uploads` 記在 `listings`，中止記在 `aborts`；
 `discard_tmp_leftover`（暫存區不合格式的物件）和 `discard_tmp` 一樣記在 `discards`。
+
+開啟 PDF（Story 6.7）：`open_stream` 記在 `opens`、關掉記在 `closes`，內容一段一段（64 KiB）給。
 """
 
 import itertools
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from io import Reader, Writer
@@ -16,6 +18,7 @@ from io import Reader, Writer
 from radar.domain.storage_keys import (
     ListedObject,
     ObjectNotFoundError,
+    OpenedObject,
     PendingUpload,
     is_upload_area,
     is_upload_tmp_area,
@@ -48,6 +51,8 @@ class FakeObjectStore:
     pending_uploads: dict[tuple[str, str], datetime] = field(default_factory=dict)
     listings: list[str] = field(default_factory=list)
     aborts: list[tuple[str, str]] = field(default_factory=list)
+    opens: list[str] = field(default_factory=list)
+    closes: list[str] = field(default_factory=list)
     clock: Callable[[], datetime] = _now
     _upload_ids: itertools.count[int] = field(default_factory=itertools.count, repr=False)
 
@@ -93,6 +98,15 @@ class FakeObjectStore:
         data = self.get(key)
         for start in range(0, len(data), 64 * 1024):
             target.write(data[start : start + 64 * 1024])
+
+    def open_stream(self, key: str) -> OpenedObject:
+        """沒有這個鍵丟 `ObjectNotFoundError`；有就記在 `opens`，回大小與一段一段（64 KiB）的
+        內容；`close` 每呼叫一次記一筆在 `closes`。"""
+        data = self.get(key)
+        self.opens.append(key)
+        return OpenedObject(
+            size=len(data), chunks=_chunks(data), close=lambda: self.closes.append(key)
+        )
 
     def discard_tmp(self, key: str) -> None:
         """只收暫存區的鍵（和真的物件儲存一樣丟 `ValueError`）；沒有這個鍵不算錯。"""
@@ -161,3 +175,8 @@ class FakeObjectStore:
         upload_id = f"upload-{next(self._upload_ids)}"
         self.pending_uploads[(key, upload_id)] = self.clock() if initiated is None else initiated
         return upload_id
+
+
+def _chunks(data: bytes) -> Generator[bytes]:
+    for start in range(0, len(data), 64 * 1024):
+        yield data[start : start + 64 * 1024]

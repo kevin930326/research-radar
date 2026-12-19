@@ -69,7 +69,7 @@ FACTS = PaperRowFacts(
 
 def test_added_via_has_exactly_three_values() -> None:
     assert {value.value for value in AddedVia} == {"upload", "shared_list", "manual"}
-    assert {value.value for value in DeletedSource} == {"library_item", "pdf_file"}
+    assert {value.value for value in DeletedSource} == {"library_item", "pdf_file", "paper"}
 
 
 def test_library_item_needs_an_aware_time_and_a_known_added_via() -> None:

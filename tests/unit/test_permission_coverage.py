@@ -12,6 +12,10 @@
 - scope 的路由物件不在 app 的路由表裡（就算樣板與方法都和登記的端點相同）算沒打到。
 - 「看不到」的 404 與空清單多帶一個欄位就失敗；空清單的 `snapshot` 只准 AD-19 的 `number` 與
   `as_of`，夾帶別的內容就失敗；金絲雀走真的日誌設定，寫進日誌就失敗。
+- PDF 端點（Story 6.7）：路由宣告回 `application/pdf` 的才走轉址的判定；B 要剛好被 303 轉到
+  「找不到」、拿不到內容與檔名，A 要拿到 PDF。洩漏的、轉去別處的、帶本文或檔名的、主人自己也開不了
+  的、登記錯（路由沒宣告 PDF、路徑打錯）的都會紅；轉址照規矩、金絲雀藏在多出來的標頭或日誌裡也會紅
+  （紅在秘密掃描那一步）。
 真的資料庫、真的兩位成員的版本在 `tests/integration/test_permissions.py`。
 """
 
@@ -27,7 +31,8 @@ import pytest
 import structlog
 import uvicorn
 from fastapi import APIRouter, FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import Response as FastApiResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from httpx2 import Response
@@ -68,10 +73,13 @@ from tests.permissions.framework import (
     Member,
     PermissionContext,
     assert_hidden_from_other_member,
+    assert_pdf_hidden_from_other_member,
+    assert_pdf_visible_to_owner,
     assert_visible_to_owner,
     coverage_problems,
     endpoint_url,
     endpoints_in_openapi,
+    is_pdf_endpoint,
     list_fields_of,
     response_texts,
     routes_missing_from_openapi,
@@ -113,6 +121,9 @@ def test_member_data_endpoints_are_never_exempt() -> None:
         Endpoint("DELETE", "/api/v1/library/{paper_id}"),
         Endpoint("POST", "/api/v1/library/{paper_id}/restore"),
         Endpoint("GET", "/api/v1/papers"),
+        Endpoint("GET", "/api/v1/pdf-files/{pdf_file_id}/content"),
+        Endpoint("DELETE", "/api/v1/pdf-files/{pdf_file_id}"),
+        Endpoint("DELETE", "/api/v1/manual-entries/{paper_id}"),
     ):
         case = REGISTRY.cases[endpoint]
         assert (case.exempt_reason, case.expected_status) == (None, None), endpoint
@@ -155,6 +166,9 @@ def test_openapi_lists_the_current_endpoints() -> None:
         Endpoint("POST", "/api/v1/upload-items/{item_id}/retry"),
         Endpoint("POST", "/api/v1/upload-items/{item_id}/confirm-replace"),
         Endpoint("POST", "/api/v1/upload-items/{item_id}/place-on-paper"),
+        Endpoint("GET", "/api/v1/pdf-files/{pdf_file_id}/content"),
+        Endpoint("DELETE", "/api/v1/pdf-files/{pdf_file_id}"),
+        Endpoint("DELETE", "/api/v1/manual-entries/{paper_id}"),
     }
 
 
@@ -982,3 +996,142 @@ def test_canary_case_with_a_context_built_in_a_fixture(
     configure_logging()
 
     run_canary_case(_diary_case(), diary_context, _log_reader(capsys))
+
+
+# --- PDF 端點的判定（Story 6.7）：轉到「找不到」、拿不到任何內容 --------------------------------
+
+PDF_PATH = "/api/v1/test-only-pdfs/{pdf_id}/content"
+PDF_ID = "pdf-1"
+PDF_BODY = b"%PDF-1.7 test-only"
+
+
+class _TestOnlyPdf(StreamingResponse):
+    media_type = "application/pdf"
+
+
+def _pdf_app(
+    *,
+    leaky: bool = False,
+    location: str = "/pdf-not-found",
+    body: bytes = b"",
+    extra_headers: dict[str, str] | None = None,
+    owner_blocked: bool = False,
+    declared_pdf: bool = True,
+    log_canary: bool = False,
+) -> FastAPI:
+    """一個只在這裡存在的「開啟 PDF」端點（只有 A 的 `PDF_ID`）。
+
+    - `leaky`：故意忘了檢查擁有者。`location`／`body`／`extra_headers`：B 的轉址故意寫錯。
+    - `owner_blocked`：主人自己也被轉走（對照要擋住）。`declared_pdf`：路由沒宣告回 PDF（登記錯）。
+    - `log_canary`：B 的轉址照規矩，但把 A 的金絲雀寫進日誌。
+    """
+    app = _notes_app()
+    router = APIRouter()
+    response_class: type[FastApiResponse] = _TestOnlyPdf if declared_pdf else JSONResponse
+
+    @router.get(PDF_PATH, response_class=response_class)
+    def pdf(pdf_id: str, request: Request) -> FastApiResponse:
+        caller = _authenticate(request.cookies.get(SESSION_COOKIE))
+        assert caller is not None
+        mine = str(caller.member_id) == OWNER.member_id
+        if pdf_id == PDF_ID and (leaky or mine) and not (owner_blocked and mine):
+            return _TestOnlyPdf(
+                iter([PDF_BODY]),
+                headers={"Content-Disposition": f'inline; filename="{CANARY}.pdf"'},
+            )
+        if log_canary:
+            diary_log.info("測試用：不小心把別人的檔名寫進日誌", text=f"{CANARY}.pdf")
+        headers = {"Location": location, "Cache-Control": "no-store", **(extra_headers or {})}
+        return FastApiResponse(status_code=303, content=body, headers=headers)
+
+    app.include_router(router)
+    return app
+
+
+def _pdf_case(path: str = PDF_PATH) -> EndpointCase:
+    registry = EndpointRegistry()
+
+    @registry.case("GET", path)
+    def _pdf(_ctx: PermissionContext) -> EndpointRequest:
+        return EndpointRequest(path_params={"pdf_id": PDF_ID})
+
+    return registry.cases[Endpoint("GET", path)]
+
+
+def test_pdf_endpoints_are_recognized_by_the_declared_response_class() -> None:
+    assert is_pdf_endpoint(_pdf_app(), Endpoint("GET", PDF_PATH))
+    assert not is_pdf_endpoint(_pdf_app(declared_pdf=False), Endpoint("GET", PDF_PATH))
+    assert not is_pdf_endpoint(_pdf_app(), Endpoint("GET", TEST_ONLY_PATH))
+    assert not is_pdf_endpoint(_pdf_app(), Endpoint("POST", PDF_PATH))
+
+
+def test_pdf_cross_member_case_passes_when_others_are_redirected() -> None:
+    run_cross_member_case(_pdf_case(), _app_context(_pdf_app()))
+
+
+@pytest.mark.parametrize(
+    ("app_options", "message"),
+    [
+        ({"leaky": True}, "303"),
+        ({"location": "/somewhere-else"}, "不是「找不到」頁"),
+        ({"body": b"private"}, "帶了本文"),
+        ({"extra_headers": {"Content-Disposition": "inline"}}, "帶了檔名"),
+        ({"extra_headers": {"Cache-Control": "private"}}, "no-store"),
+        ({"owner_blocked": True}, "對照失敗"),
+    ],
+    ids=["leaky", "elsewhere", "body", "filename", "cacheable", "owner_blocked"],
+)
+def test_pdf_cross_member_case_fails_for_a_wrong_endpoint(
+    app_options: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(AssertionError, match=message):
+        run_cross_member_case(_pdf_case(), _app_context(_pdf_app(**app_options)))
+
+
+def test_a_pdf_endpoint_registered_without_declaring_pdf_is_red() -> None:
+    # 登記錯（路由沒宣告回 PDF）：走原本的判定（跟著轉址走），落在「找不到」頁那條路由之外，
+    # 一定紅（不會因為最後是 404 就當成「看不到」）。
+    with pytest.raises(AssertionError, match="沒有打到登記的端點"):
+        run_cross_member_case(_pdf_case(), _app_context(_pdf_app(declared_pdf=False)))
+
+
+def test_a_pdf_endpoint_registered_with_a_wrong_path_is_red() -> None:
+    with pytest.raises(AssertionError, match="沒有打到登記的端點"):
+        run_cross_member_case(
+            _pdf_case("/api/v1/test-only-pdf/{pdf_id}/content"), _app_context(_pdf_app())
+        )
+
+
+def test_the_pdf_hidden_check_on_its_own() -> None:
+    ok = Response(303, headers={"location": "/pdf-not-found", "cache-control": "no-store"})
+    assert_pdf_hidden_from_other_member(ok)
+    with pytest.raises(AssertionError, match="303"):
+        assert_pdf_hidden_from_other_member(Response(404, json=NOT_FOUND_PROBLEM))
+    pdf = Response(200, content=PDF_BODY, headers={"content-type": "application/pdf"})
+    assert_pdf_visible_to_owner(pdf)
+    with pytest.raises(AssertionError, match="不是 PDF"):
+        assert_pdf_visible_to_owner(
+            Response(200, content=b"<html>", headers={"content-type": "application/pdf"})
+        )
+
+
+def test_pdf_canary_case_passes_for_a_clean_endpoint(capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging()
+
+    run_canary_case(_pdf_case(), _app_context(_pdf_app()), _log_reader(capsys))
+
+
+@pytest.mark.parametrize(
+    "app_options",
+    [{"extra_headers": {"X-Debug": CANARY}}, {"log_canary": True}],
+    ids=["header", "log"],
+)
+def test_pdf_canary_case_catches_the_canary_behind_a_proper_redirect(
+    app_options: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 轉址本身照規矩（303 到「找不到」、沒有本文、沒有檔名、`no-store`），過得了「看不到」的判定；
+    # 金絲雀藏在多出來的標頭或日誌裡，只有秘密掃描抓得到。
+    configure_logging()
+
+    with pytest.raises(AssertionError, match="出現了：金絲雀"):
+        run_canary_case(_pdf_case(), _app_context(_pdf_app(**app_options)), _log_reader(capsys))

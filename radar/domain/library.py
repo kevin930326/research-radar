@@ -46,6 +46,11 @@ class DeletedSource(StrEnum):
     # 讀）、`repo/deleted_records.create_deleted_record_copy` 寫入；不經
     # `repo/deleted_records.create_deleted_record`。
     PDF_FILE = "pdf_file"
+    # 刪除的手填書目（Story 6.7、AD-26）：`paper` 那一列的紀錄副本。和 `PDF_FILE` 一樣分兩步：
+    # `repo/papers.find_manual_entry_record` 讀出整列、`create_deleted_record_copy` 寫入。論文列本身
+    # 這一輪還留著（上傳項目與 `pdf_file` 的外鍵指著它，怎麼處理列為 Kevin 的決定，ADR-0013
+    # 「2026-12-19 補：開啟與刪除」）；這一筆副本同時讓「復原」認得這篇已經刪掉。
+    PAPER = "paper"
 
 
 def library_item_lock_key(owner_id: uuid.UUID, paper_id: uuid.UUID) -> int:

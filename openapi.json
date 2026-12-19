@@ -516,7 +516,7 @@
       },
       "delete": {
         "summary": "Remove Library Item",
-        "description": "把一篇移出自己的文獻庫，回移出前的那一筆（`paper.in_my_library` 是假）；不在自己的文獻庫\n回 404，沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；\n`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對 400\n`expected_member_invalid`。",
+        "description": "把一篇移出自己的文獻庫，回移出前的那一筆（`paper.in_my_library` 是假）；不在自己的文獻庫\n回 404，沒登入 401；自己對這篇有還沒刪的 PDF 409 `library_item_has_pdf`、這篇是手填書目\n409 `library_item_manual_entry`（都不改）；`Origin` 缺少或不是本站 403 `origin_rejected`；\n`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對 400\n`expected_member_invalid`。",
         "operationId": "remove_library_item",
         "parameters": [
           {
@@ -542,6 +542,16 @@
           },
           "default": {
             "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "自己對這篇有還沒刪的 PDF（`library_item_has_pdf`）或這篇是手填書目（`library_item_manual_entry`），什麼都不改",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -582,6 +592,66 @@
           },
           "default": {
             "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/manual-entries/{paper_id}": {
+      "delete": {
+        "summary": "Delete Manual Entry",
+        "description": "刪掉自己的手填書目（同時移出文獻庫），回論文 ID。還有自己的 PDF 409\n`manual_entry_has_pdf`（什麼都不改）；不是自己的、不是手填書目、已經刪過、ID 不是 UUID 都回\n同一個 404；沒登入 401；`Origin` 缺少或不是本站 403 `origin_rejected`；\n`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、格式不對 400\n`expected_member_invalid`。",
+        "operationId": "delete_manual_entry",
+        "parameters": [
+          {
+            "name": "paper_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Paper Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManualEntryDeletedResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "不是自己的手填書目、不存在或已經刪過（`not_found`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "還有自己的 PDF，要先刪 PDF（`manual_entry_has_pdf`）",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1804,6 +1874,120 @@
           }
         }
       }
+    },
+    "/api/v1/pdf-files/{pdf_file_id}/content": {
+      "get": {
+        "summary": "Open Pdf File",
+        "description": "在新分頁打開自己的 PDF（一邊讀一邊送）。沒登入 303 到登入頁（登入後回到這個網址）；不是\n擁有者、已刪除、不存在、ID 不是 UUID、紀錄還在但物件不見了都 303 到同一個「找不到這份 PDF」\n頁；api 沒有組上傳 503。",
+        "operationId": "open_pdf_file",
+        "parameters": [
+          {
+            "name": "pdf_file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pdf File Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "自己的 PDF（一邊讀一邊送；標頭整組固定，見 ADR-0013「開啟 PDF」第 4 點）",
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "303": {
+            "description": "沒登入轉到 `/login?next=<這個網址>`；不是擁有者、已刪除、不存在、物件不見了轉到 `/pdf-not-found`（不分原因）"
+          },
+          "503": {
+            "description": "api 沒有組上傳（`upload_not_configured`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pdf-files/{pdf_file_id}": {
+      "delete": {
+        "summary": "Delete Pdf File",
+        "description": "刪掉自己的 PDF（論文留在文獻庫、加入方式不變；已用空間立刻少掉這一份），回刪掉的那一份；\n已經刪過的回同一個。別人的、不存在、ID 不是 UUID 都回同一個 404；沒登入 401；`Origin` 缺少\n或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409\n`member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。",
+        "operationId": "delete_pdf_file",
+        "parameters": [
+          {
+            "name": "pdf_file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pdf File Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PdfFileDeletedResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "錯誤（RFC 9457）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "不存在或是別人的（`not_found`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "api 沒有組上傳（`upload_not_configured`）",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2666,6 +2850,22 @@
         "title": "LibraryPageResponse",
         "description": "文獻庫的一頁（照加入時間新到舊）：這一頁的筆、下一頁的位置（沒有下一頁是 null）、總篇數。"
       },
+      "ManualEntryDeletedResponse": {
+        "properties": {
+          "paper_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Paper Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "paper_id"
+        ],
+        "title": "ManualEntryDeletedResponse",
+        "description": "刪掉的手填書目：論文 ID。"
+      },
       "MatchMode": {
         "type": "string",
         "enum": [
@@ -3211,6 +3411,34 @@
         "title": "PaperRow",
         "description": "清單上的一篇論文（文獻庫、3.13 的論文清單共用）。\n\n- `authors` 只有前 3 位，`author_count` 是全部的人數。\n- `journal` 是設定檔的期刊代號（不是追蹤的期刊時是 null，這時看 `journal_issn_l`）。\n- `doi` 是正規化後的寫法（一篇有好幾個時是最早記上的那一個）；`doi_url` 由它產生，和它一起有值\n  或一起是 null。\n- `has_abstract`：有沒有目前的摘要。\n- `in_my_library`：這篇在不在**目前登入的成員自己**的文獻庫（Story 3.17、ADR-0053）；\n  別人的文獻庫不算。\n- `summary_research_question`：論文頁現在顯示的那一份中文重點的研究問題（epic-4h PR A；判定和\n  論文頁同一套，見 `repo/ai_blocks.find_summary_research_questions`）；沒有時是 null。型別\n  和 `ZhSummaryContent.research_question` 一樣，值經同一個 `ZhSummaryValue` 驗證；文字是模型\n  產生的，前端一律當純文字顯示。"
       },
+      "PdfFileDeletedResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "paper_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Paper Id"
+          },
+          "deleted_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Deleted At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "paper_id",
+          "deleted_at"
+        ],
+        "title": "PdfFileDeletedResponse",
+        "description": "刪掉的那一份 PDF：ID、哪一篇、刪除的時間（UTC）。"
+      },
       "ProblemDetails": {
         "properties": {
           "type": {
@@ -3232,7 +3460,10 @@
               "admin_member_missing",
               "expected_member_invalid",
               "internal_error",
+              "library_item_has_pdf",
+              "library_item_manual_entry",
               "login_rejected",
+              "manual_entry_has_pdf",
               "member_changed",
               "method_not_allowed",
               "not_authenticated",

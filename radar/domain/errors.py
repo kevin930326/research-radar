@@ -233,6 +233,15 @@ class ErrorCode(StrEnum):
     MEMBER_CHANGED = "member_changed"  # 和 session 的成員不同（另一個分頁換了人），不寫（409）
     EXPECTED_MEMBER_INVALID = "expected_member_invalid"  # 值不是成員 ID 或重複出現，不寫（400）
 
+    # 移出文獻庫、刪除手填書目（Story 6.7、ADR-0013「2026-12-19 補：開啟與刪除」）：api 回應的代碼
+    # （照字母順序；都是 409、什麼都不改，前端靠代碼顯示原因與下一步）
+    # 移出：這位成員對這篇有還沒刪的 PDF（要先到論文頁刪除 PDF）
+    LIBRARY_ITEM_HAS_PDF = "library_item_has_pdf"
+    # 移出：這篇是這位成員的手填書目（要到論文頁刪除這筆書目；兩種都符合時先回上一個）
+    LIBRARY_ITEM_MANUAL_ENTRY = "library_item_manual_entry"
+    # 刪除手填書目：這筆書目還有這位成員沒刪的 PDF（要先刪 PDF）
+    MANUAL_ENTRY_HAS_PDF = "manual_entry_has_pdf"
+
     # 回報中文重點錯誤帶了畫面上看到的那一筆中文重點（Story 3.12、ADR-0064）：api 回應的代碼
     # 送出前中文重點已經換成新的一筆（重新產生），不寫（409）；和換了人的 `member_changed` 分開
     SUMMARY_CHANGED = "summary_changed"
