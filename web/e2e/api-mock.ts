@@ -619,7 +619,12 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
         state.libraryClock += 1;
         library.items = insertRecord(library.items, { id: paperId, addedAt: new Date(Date.parse("2026-11-10T00:00:00.000Z") + state.libraryClock * 1000).toISOString() });
       };
-      const myPdfContext = { asker, mismatch, expected: expected ?? null, uploadItems: state.upload.items, batches: state.upload.batches, addToLibrary, problem };
+      const removeFromLibrary = (paperId: string) => {
+        if (asker === null) return;
+        const library = libraryOf(state, asker.member_id);
+        library.items = library.items.filter((record) => record.id !== paperId);
+      };
+      const myPdfContext = { asker, mismatch, expected: expected ?? null, uploadItems: state.upload.items, batches: state.upload.batches, addToLibrary, removeFromLibrary, problem };
       if ((await answerMyPdfRequest(route, state.myPdf, myPdfContext)) === true) return undefined;
       if ((await answerUploadRequest(route, state.upload, state.qa.status, asker, mismatch, problem)) === true) return undefined;
     }
@@ -820,6 +825,8 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       if (asker === null) return problem(route, 401, "not_authenticated");
       const mismatch = expectedMemberProblem(expected, asker);
       if (mismatch !== null) return problem(route, ...mismatch);
+      // 刪掉了的手填書目（Story 6.10；測試刪了才有）：那一篇不存在了。
+      if (state.myPdf.deletedEntries.includes(decodeURIComponent(path.slice("/api/v1/papers/".length)))) return problem(route, 404, "not_found");
       const own = state.paperByMember[asker.member_id];
       if (own !== undefined) return json(route, own);
       const mine = (page: PaperPageResponse) => ({

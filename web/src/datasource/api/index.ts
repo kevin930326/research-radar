@@ -236,21 +236,25 @@ const papers: PaperSource = {
   },
 };
 
-/** 移出被拒的兩個代碼（Story 6.7）→ 畫面用的原因。其他 409 照舊丟例外。 */
-const REMOVE_REFUSALS: Record<string, LibraryRemoveRefusal | undefined> = {
-  library_item_has_pdf: "hasPdf",
-  library_item_manual_entry: "manualEntry",
-};
+/**
+ * 移出被拒的兩個代碼（Story 6.7）→ 畫面用的原因。其他 409 照舊丟例外。用 Map：代碼是外部輸入，`constructor` 這類字
+ * 不能拿到物件原型上的東西（審查 PR 7 B L1）。
+ */
+const REMOVE_REFUSALS = new Map<string, LibraryRemoveRefusal>([
+  ["library_item_has_pdf", "hasPdf"],
+  ["library_item_manual_entry", "manualEntry"],
+]);
 
 /**
  * 加入、移出、復原三種寫入都從這裡送出（標頭只在這裡加）：給了 `expectedMemberId` 就帶上 `EXPECTED_MEMBER_HEADER`。
  * 200 回那一筆、404 notFound、401 signedOut、409 `member_changed` 是 memberChanged（換了人，後端什麼都沒寫），
- * 409 `library_item_has_pdf`／`library_item_manual_entry` 是 refused（移出被拒，Story 6.7），其他丟例外。
+ * 移出（`refusable`）時 409 `library_item_has_pdf`／`library_item_manual_entry` 是 refused（移出被拒，Story 6.7），其他丟例外。
  */
 async function change(
   name: string,
   expectedMemberId: string | undefined,
   call: (options: RequestInit) => Promise<{ status: number; data: unknown }>,
+  refusable = false,
 ): Promise<LibraryChangeResult> {
   const response = await call(expecting(expectedMemberId));
   if (response.status === 200) {
@@ -265,7 +269,8 @@ async function change(
   if (memberChanged(response)) {
     return { kind: "memberChanged" };
   }
-  const refusal = response.status === 409 ? REMOVE_REFUSALS[(response.data as { code?: unknown } | null)?.code as string] : undefined;
+  const code = (response.data as { code?: unknown } | null)?.code;
+  const refusal = refusable && response.status === 409 && typeof code === "string" ? REMOVE_REFUSALS.get(code) : undefined;
   if (refusal !== undefined) {
     return { kind: "refused", reason: refusal };
   }
@@ -302,7 +307,7 @@ const library: LibrarySource = {
   add: (paperId, expectedMemberId) =>
     change(`PUT ${API_BASE}/library/{id}`, expectedMemberId, (options) => addLibraryItem(encodeURIComponent(paperId), options)),
   remove: (paperId, expectedMemberId) =>
-    change(`DELETE ${API_BASE}/library/{id}`, expectedMemberId, (options) => removeLibraryItem(encodeURIComponent(paperId), options)),
+    change(`DELETE ${API_BASE}/library/{id}`, expectedMemberId, (options) => removeLibraryItem(encodeURIComponent(paperId), options), true),
   restore: (paperId, expectedMemberId) =>
     change(`POST ${API_BASE}/library/{id}/restore`, expectedMemberId, (options) =>
       restoreLibraryItem(encodeURIComponent(paperId), options),

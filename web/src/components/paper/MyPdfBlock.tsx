@@ -8,10 +8,14 @@ import { RAIL_LABEL_CLASS } from "./parts";
 
 // 論文頁成員版的「我的 PDF」（Story 6.10；EXPERIENCE.md 畫面 8 輔助欄「我的 PDF」、State Patterns「8. 論文頁」；
 // 設計稿 docs/ux/reference/screens/paper-my-pdf.html 的 .pdfb）。只有成員版有：PaperPage 經 PaperLayout 的 `member` 放進來，
-// 示範站不 import 這個檔（e2e/build-output.spec.ts）。狀態與送出在 routes/paper-my-pdf.ts，這裡只畫。
+// 示範站不 import 這個檔（e2e/build-output-my-pdf.spec.ts 檢查示範站的建置沒有這一塊的記號）。狀態與送出在 routes/paper-my-pdf.ts，這裡只畫。
 // - 900px 以上在輔助欄「引用」下面；899px 以下在書目下面那一塊的「引用」下面（設計稿兩種寬度的順序都是取得全文、我的文獻庫、引用、我的 PDF）。
 // - 上面 28px＋髮線＋28px、標題「我的 PDF」、內容離標題 14px（同我的文獻庫）。
-// - 換了樣子（按了按鈕、原本的按鈕不見了）時，焦點移到新樣子的第一個按鈕或連結，鍵盤使用者不會掉回頁面開頭。
+// - 焦點（第一輪修正 P12、P14）：這一塊裡有焦點的元素不在畫面上了（按了按鈕換了樣子、選了 PDF、「換一個」），焦點移到新樣子
+//   的第一個按鈕、連結或勾選框，鍵盤使用者不會掉回頁面開頭；再確認刪除時移到「取消」（連按 Enter 不會直接刪掉），按「取消」
+//   回到「刪除 PDF」／「刪除這筆書目」。「辨認中…」沒有按鈕：等辨認完換了樣子再移。
+// - 「已刪除 PDF」的報讀區（role=status）一直都在這一塊的最上面，刪掉之後才填字（報讀區要在字出現之前就在，報讀器才會唸；P13）。
+// - 文字按鈕可點範圍至少 44×44（ADR-0037；寬度不夠的字靠左、右邊留透明；P11）。
 
 /** 選到的 PDF：檔名與能不能傳。 */
 export interface PickedPdf {
@@ -70,12 +74,17 @@ function TextButton({
   onClick,
   disabled = false,
   action,
+  describedBy,
+  end = false,
   children,
 }: {
   tone?: "plain" | "gold" | "danger";
   onClick: () => void;
   disabled?: boolean;
   action: string;
+  describedBy?: string;
+  /** 放在一列最右邊的（「上傳中」的「取消」）：字靠右，最小寬度 44 往左撐，字的位置和設計稿一樣。 */
+  end?: boolean;
   children: ReactNode;
 }) {
   const color =
@@ -90,7 +99,8 @@ function TextButton({
       data-my-pdf-action={action}
       onClick={onClick}
       disabled={disabled}
-      className={`group -my-[6px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] text-left text-s14 tracking-004 whitespace-nowrap transition-[color] duration-200 disabled:cursor-default ${color}`}
+      aria-describedby={describedBy}
+      className={`group -my-[6px] inline-flex h-tap-target min-w-tap-target cursor-pointer items-center bg-transparent p-[0px] text-left text-s14 tracking-004 whitespace-nowrap transition-[color] duration-200 disabled:cursor-default ${end ? "justify-end" : ""} ${color}`}
     >
       <span className={tone === "gold" ? "decoration-1 underline-offset-4 group-enabled:group-hover:underline" : undefined}>{children}</span>
     </button>
@@ -104,6 +114,7 @@ function PillButton({
   disabled = false,
   busy = false,
   action,
+  describedBy,
   children,
 }: {
   tone?: "plain" | "fill" | "danger";
@@ -111,6 +122,7 @@ function PillButton({
   disabled?: boolean;
   busy?: boolean;
   action: string;
+  describedBy?: string;
   children: ReactNode;
 }) {
   const look =
@@ -126,6 +138,7 @@ function PillButton({
       onClick={onClick}
       disabled={disabled || busy}
       aria-busy={busy || undefined}
+      aria-describedby={describedBy}
       className="group -my-1 inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] disabled:cursor-default"
     >
       <span
@@ -163,7 +176,10 @@ function UploadIcon() {
   );
 }
 
-/** 「這是我自己用學校權限下載的」（設計稿 label.ckl：14px、行高 1.6、16px 的方框；同上傳頁的勾選框做法）。 */
+/**
+ * 「這是我自己用學校權限下載的」（設計稿 label.ckl：14px、行高 1.6、16px 的方框；同上傳頁的勾選框做法）。
+ * 可點範圍 44×44：方框外框 16px、絕對定位從 14px 的內框往外算，所以每邊伸 15px（14＋30＝44，同 UploadPage；P11）。
+ */
 function DeclareCheckbox({ checked, onChange }: { checked: boolean; onChange: (value: boolean) => void }) {
   const { t } = useTranslation("paper");
   return (
@@ -174,7 +190,7 @@ function DeclareCheckbox({ checked, onChange }: { checked: boolean; onChange: (v
           data-my-pdf="declare"
           checked={checked}
           onChange={(event) => onChange(event.target.checked)}
-          className="absolute -inset-[14px] m-[0px] cursor-pointer appearance-none bg-transparent"
+          className="absolute -inset-[15px] m-[0px] cursor-pointer appearance-none bg-transparent"
         />
         {checked ? (
           <svg width="10" height="8" viewBox="0 0 10 8" fill="none" aria-hidden="true" className="pointer-events-none text-on-button">
@@ -263,6 +279,30 @@ function FormView({ control, view }: { control: MyPdfControl; view: Extract<MyPd
   );
 }
 
+/** 「是另一篇」：兩顆按鈕用 aria-describedby 指到那兩句（報讀器聽得出在問什麼；不加新字，P16）。 */
+function MismatchView({ control, view }: { control: MyPdfControl; view: Extract<MyPdfView, { kind: "mismatch" }> }) {
+  const { t } = useTranslation("paper");
+  const askId = useId();
+  return (
+    <div data-my-pdf-state="mismatch">
+      <div className={FILENAME_CLASS}>{view.filename}</div>
+      {/* 設計稿在兩句中間引用 PDF 讀到的標題；API 沒有給那個標題（列給 Kevin 決定，PR 7 決定紀錄）。 */}
+      <div id={askId} className="mt-3 text-s14 leading-170 text-text-primary">
+        <div>{t("paper.myPdf.mismatch")}</div>
+        <div>{t("paper.myPdf.mismatchAsk")}</div>
+      </div>
+      <div className={ROW_CLASS}>
+        <PillButton action="keep" busy={view.busy} describedBy={askId} onClick={control.onKeep}>
+          {t("paper.myPdf.keep")}
+        </PillButton>
+        <TextButton action="other" disabled={view.busy} describedBy={askId} onClick={control.onOther}>
+          {t("paper.myPdf.other")}
+        </TextButton>
+      </div>
+    </div>
+  );
+}
+
 /** 「上傳中 N%」：數字自己一個 span（同設計稿，讀報與樣式不變）；「%」放在哪裡照 i18n 的 percent 那一句。 */
 function UploadingPercent({ percent }: { percent: number }) {
   const { t } = useTranslation("paper");
@@ -284,10 +324,7 @@ function Content({ control }: { control: MyPdfControl }) {
     case "none":
       return (
         <div data-my-pdf-state="none">
-          {/* 「已刪除 PDF」：刪掉之後才有（role=status，報讀器會唸）。 */}
-          <div role="status" className={view.gone ? "mb-1 text-s13 leading-170 text-text-primary" : undefined}>
-            {view.gone ? t("paper.myPdf.deleted") : null}
-          </div>
+          {/* 「已刪除 PDF」在 MyPdfBlock 一直都在的報讀區裡（刪掉之後才填字）。 */}
           <div className={SMALL_CLASS}>{t("paper.myPdf.none")}</div>
           {control.manual ? (
             <div className="mt-[6px]">
@@ -328,7 +365,7 @@ function Content({ control }: { control: MyPdfControl }) {
               {view.identifying ? t("paper.myPdf.identifying") : <UploadingPercent percent={view.percent} />}
             </span>
             {view.identifying ? null : (
-              <TextButton action="cancel" onClick={control.onCancelUpload}>
+              <TextButton action="cancel" end onClick={control.onCancelUpload}>
                 {t("paper.myPdf.cancel")}
               </TextButton>
             )}
@@ -351,24 +388,7 @@ function Content({ control }: { control: MyPdfControl }) {
         </div>
       );
     case "mismatch":
-      return (
-        <div data-my-pdf-state="mismatch">
-          <div className={FILENAME_CLASS}>{view.filename}</div>
-          {/* 設計稿在兩句中間引用 PDF 讀到的標題；API 沒有給那個標題（列給 Kevin 決定，PR 7 決定紀錄）。 */}
-          <div className="mt-3 text-s14 leading-170 text-text-primary">
-            <div>{t("paper.myPdf.mismatch")}</div>
-            <div>{t("paper.myPdf.mismatchAsk")}</div>
-          </div>
-          <div className={ROW_CLASS}>
-            <PillButton action="keep" busy={view.busy} onClick={control.onKeep}>
-              {t("paper.myPdf.keep")}
-            </PillButton>
-            <TextButton action="other" disabled={view.busy} onClick={control.onOther}>
-              {t("paper.myPdf.other")}
-            </TextButton>
-          </div>
-        </div>
-      );
+      return <MismatchView control={control} view={view} />;
     case "has":
       return (
         <div data-my-pdf-state="has">
@@ -436,29 +456,55 @@ function Content({ control }: { control: MyPdfControl }) {
   }
 }
 
+/** 焦點掉了之後移到哪裡：再確認時「取消」；從再確認按「取消」回來時「刪除 PDF」／「刪除這筆書目」；其他是第一個能按的。 */
+function focusTarget(box: HTMLElement, from: MyPdfView["kind"], to: MyPdfView["kind"]): HTMLElement | null {
+  const preferred =
+    to === "confirmDelete" || to === "deleteEntry"
+      ? "cancel"
+      : from === "confirmDelete" && to === "has"
+        ? "delete"
+        : from === "deleteEntry" && to === "none"
+          ? "delete-entry"
+          : null;
+  const pick = preferred === null ? null : box.querySelector<HTMLElement>(`[data-my-pdf-action='${preferred}']:not([disabled])`);
+  return pick ?? box.querySelector<HTMLElement>("button:not([disabled]), a[href], input[type=checkbox]");
+}
+
 /** 輔助欄（900px 以上）與手機版（899px 以下）共用的一塊；`placement` 只決定標題的 ID 與給測試認的標記。 */
 export function MyPdfBlock({ control, placement }: { control: MyPdfControl; placement: "rail" | "mobile" }) {
   const { t } = useTranslation("paper");
   const headingId = useId();
   const box = useRef<HTMLDivElement>(null);
-  const kind = control.view.kind;
-  const previous = useRef(kind);
-  // 換了樣子：原本按的按鈕不見了，焦點會掉到頁面開頭。焦點在這一塊裡（或掉到 body）、而且這一塊看得到時，移到新樣子的第一個按鈕或連結。
+  const { view } = control;
+  const kind = view.kind;
+  // 這一塊裡最後拿到焦點的元素，和那時的樣子。
+  const focused = useRef<{ element: HTMLElement; kind: MyPdfView["kind"] } | null>(null);
+  // 每次畫完：記下的元素已經不在文件裡、焦點掉到 body（不是使用者自己移到別處），而且這一塊看得到，就移到新樣子該去的地方。
+  // 找不到能按的（「辨認中…」）就先不動，下次換了樣子再試。
   useEffect(() => {
-    if (previous.current === kind) return;
-    previous.current = kind;
+    const last = focused.current;
     const element = box.current;
-    if (element === null || element.offsetParent === null) return;
+    if (last === null || element === null || last.element.isConnected || element.offsetParent === null) return;
     const active = document.activeElement;
-    if (active !== null && active !== document.body && !element.contains(active)) return;
-    element.querySelector<HTMLElement>("button:not([disabled]), a[href], input[type=checkbox]")?.focus();
-  }, [kind]);
+    if (active !== null && active !== document.body) return;
+    focusTarget(element, last.kind, kind)?.focus();
+  });
+  const deleted = view.kind === "none" && view.gone;
   return (
     <section aria-labelledby={headingId} data-my-pdf-block={placement} className="mt-[28px] border-t border-hairline pt-[28px]">
       <h2 id={headingId} className={RAIL_LABEL_CLASS}>
         {t("paper.myPdf.heading")}
       </h2>
-      <div ref={box} className="mt-[14px]">
+      <div
+        ref={box}
+        className="mt-[14px]"
+        onFocus={(event) => {
+          focused.current = { element: event.target, kind };
+        }}
+      >
+        <div role="status" data-my-pdf-status className={deleted ? "mb-1 text-s13 leading-170 text-text-primary" : undefined}>
+          {deleted ? t("paper.myPdf.deleted") : null}
+        </div>
         <Content control={control} />
       </div>
     </section>

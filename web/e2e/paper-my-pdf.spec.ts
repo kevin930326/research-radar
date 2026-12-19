@@ -3,6 +3,9 @@
 // （我的 PDF 在 my-pdf-mock.ts、收檔在 upload-mock.ts），資料全是假的；測試用的 PDF 在這裡產生，不放進 repo。
 // State Patterns「8. 論文頁」我的 PDF 的每一列各有一個測試（AR-69）：不是 PDF／超過 50 MB、上傳中、沒有上傳成功、空間不夠、
 // 對不上時「換一個 PDF」、開啟 PDF 打不開（找不到這份 PDF 頁）、有 PDF 時按移出、手填書目時按移出。
+// 第一輪修正另外加：再確認刪除鎖定按下去時的那一份（P1）、伺服器上留著的項目在重試／取消時「不加入」（P2、P3）、刪書目之後
+// 文獻庫與論文頁都反映（P8）、每個樣子的可點範圍 44×44（P11）、焦點（P12、P14）、「已刪除 PDF」的報讀區一直都在（P13）、
+// 「是另一篇」的兩顆按鈕指到那兩句（P16）、辨認中…、換一個 PDF 沒有復原。
 import { writeFileSync } from "node:fs";
 
 import type { Locator, Page } from "@playwright/test";
@@ -22,6 +25,7 @@ const NORMAL = paperId("normal");
 const IN_LIBRARY = paperId("no-abstract");
 const MANUAL = paperId("not-applicable");
 const PDF_ID = "00000000-0000-4000-8000-0000000006aa";
+const OTHER_PDF_ID = "00000000-0000-4000-8000-0000000006bb";
 const MIB = 1024 * 1024;
 
 function text(key: string): string {
@@ -116,8 +120,8 @@ test.describe("my PDF on the paper page", () => {
     await expect(block(page)).toContainText(text("paper:paper.myPdf.storedOnly"));
     // 上傳成功後，這篇自動算在我的文獻庫裡。
     await expect(page.locator("aside [data-library='in']")).toBeVisible();
-    // 不用程式先把 PDF 抓下來（ADR-0013「開啟 PDF」第 5 點）。
-    expect(apiMock.requests.some((request) => request.path.includes("/content"))).toBe(false);
+    // 按「開啟 PDF」不用程式先把 PDF 抓下來（ADR-0013「開啟 PDF」第 5 點）：按下去之後的請求由 pdf-open.spec.ts 量
+    // （這裡還沒按，量不到；審查 C6）。
   });
 
   test("State Patterns: not a PDF, or over 50 MB — said under the picker and not uploaded", async ({ page, apiMock }) => {
@@ -197,9 +201,19 @@ test.describe("my PDF on the paper page", () => {
     await action(page, "upload").click();
     await expect(state(page, "mismatch")).toContainText(text("paper:paper.myPdf.mismatch"));
     await expect(state(page, "mismatch")).toContainText(text("paper:paper.myPdf.mismatchAsk"));
+    // 兩顆按鈕都指到那兩句（報讀器聽得出在問什麼；P16）。
+    for (const name of ["keep", "other"]) {
+      const describedBy = await action(page, name).getAttribute("aria-describedby");
+      expect(describedBy, name).not.toBeNull();
+      const described = block(page).locator(`[id="${describedBy}"]`);
+      await expect(described).toContainText(text("paper:paper.myPdf.mismatch"));
+      await expect(described).toContainText(text("paper:paper.myPdf.mismatchAsk"));
+    }
     await action(page, "other").click();
     await expect(state(page, "form")).toBeVisible();
     await expect(action(page, "pick")).toBeVisible();
+    // 沒有復原（State Patterns「對不上時按『換一個 PDF』」）。
+    await expect(block(page).getByText(text("library:library.row.restore"), { exact: true })).toHaveCount(0);
     await expect.poll(() => apiMock.upload.decisions.filter((decision) => decision.kind === "decline").map((decision) => decision.ids)).toEqual([[apiMock.upload.items[0]!.id]]);
     // 再傳一次，這次按「放在這一篇」。
     await pick(page, pdfFile("other.pdf"));
@@ -219,10 +233,118 @@ test.describe("my PDF on the paper page", () => {
     await action(page, "cancel").click();
     await expect(state(page, "has")).toBeVisible();
     await action(page, "delete").click();
+    // 報讀區在字出現之前就在（按「確定刪除」之前已經在、是空的；P13）。
+    const status = block(page).locator("[data-my-pdf-status]");
+    await expect(status).toHaveAttribute("role", "status");
+    await expect(status).toHaveText("");
     await action(page, "confirm-delete").click();
-    await expect(state(page, "none")).toContainText(text("paper:paper.myPdf.deleted"));
-    await expect(state(page, "none").getByRole("status")).toHaveText(text("paper:paper.myPdf.deleted"));
+    await expect(state(page, "none")).toBeVisible();
+    await expect(status).toHaveText(text("paper:paper.myPdf.deleted"));
     expect(apiMock.myPdf.writes).toEqual([{ kind: "deletePdf", id: PDF_ID, expected: A }]);
+  });
+
+  /** 讓論文頁重讀一次：送一筆回報錯誤、替身回 409 summary_changed（畫面照 ADR-0064 重讀這一篇）；等重讀回來。 */
+  async function rereadPaper(page: Page, apiMock: ApiMockState) {
+    apiMock.summaryReport = "changed";
+    const area = page.locator("main [data-summary-report]");
+    await area.locator("[data-report-open]").click();
+    const form = area.locator("[data-report-form]");
+    await form.locator("[data-report-pick='findings']").click();
+    await form.getByLabel(text("paper:paper.report.note")).fill("The summary misses a finding");
+    const reread = page.waitForResponse((response) => response.request().method() === "GET" && new URL(response.url()).pathname === `/api/v1/papers/${NORMAL}`);
+    await form.locator("[data-report-send]").click();
+    await reread;
+  }
+
+  test("delete PDF: the confirm is for the PDF it was opened on; if that one is gone after a reread, the confirm closes (P1)", async ({ page, apiMock }) => {
+    apiMock.myPdf.pdfs[NORMAL] = [{ id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" }];
+    await open(page, apiMock);
+    await action(page, "delete").click();
+    await expect(state(page, "confirm-delete")).toContainText("my-copy.pdf");
+    // 確認期間（例如另一個分頁換了檔）重讀到另一份：再確認關掉，回到一般的樣子、顯示新的那一份，什麼都沒刪。
+    apiMock.myPdf.pdfs[NORMAL] = [{ id: OTHER_PDF_ID, filename: "other-copy.pdf", uploaded_at: "2026-12-02T00:00:00Z" }];
+    await rereadPaper(page, apiMock);
+    await expect(state(page, "has")).toContainText("other-copy.pdf");
+    await expect(state(page, "confirm-delete")).toHaveCount(0);
+    expect(apiMock.myPdf.writes).toEqual([]);
+  });
+
+  test("delete PDF: a reread that still lists the PDF keeps the confirm on it, and deleting sends that one (P1)", async ({ page, apiMock }) => {
+    apiMock.myPdf.pdfs[NORMAL] = [{ id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" }];
+    await open(page, apiMock);
+    await action(page, "delete").click();
+    await expect(state(page, "confirm-delete")).toContainText("my-copy.pdf");
+    // 重讀回來另一份排在前面：確認的還是按下去時的那一份。
+    apiMock.myPdf.pdfs[NORMAL] = [
+      { id: OTHER_PDF_ID, filename: "other-copy.pdf", uploaded_at: "2026-12-02T00:00:00Z" },
+      { id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" },
+    ];
+    await rereadPaper(page, apiMock);
+    await expect(state(page, "confirm-delete")).toContainText("my-copy.pdf");
+    await expect(state(page, "confirm-delete")).not.toContainText("other-copy.pdf");
+    await action(page, "confirm-delete").click();
+    await expect.poll(() => apiMock.myPdf.writes).toEqual([{ kind: "deletePdf", id: PDF_ID, expected: A }]);
+  });
+
+  test("the server keeps the item (replace_confirm): not uploaded; cancel and retry decline it (P2)", async ({ page, apiMock }) => {
+    apiMock.myPdf.identifyAs = "replace_confirm";
+    await open(page, apiMock);
+    await toForm(page);
+    await pick(page, pdfFile("test-paper.pdf"));
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await action(page, "upload").click();
+    await expect(state(page, "failed").getByRole("alert")).toHaveText(text("paper:paper.myPdf.failed"));
+    await action(page, "cancel").click();
+    await expect(state(page, "form")).toBeVisible();
+    const declines = () => apiMock.upload.decisions.filter((decision) => decision.kind === "decline").map((decision) => decision.ids);
+    await expect.poll(declines).toEqual([[apiMock.upload.items[0]!.id]]);
+    await action(page, "upload").click();
+    await expect(state(page, "failed")).toBeVisible();
+    apiMock.myPdf.identifyAs = "matched";
+    await action(page, "retry").click();
+    await expect(state(page, "has")).toBeVisible();
+    await expect.poll(declines).toEqual([[apiMock.upload.items[0]!.id], [apiMock.upload.items[1]!.id]]);
+    expect(apiMock.upload.batches).toHaveLength(3);
+  });
+
+  test("reading the batch while identifying fails three times in a row: not uploaded, and cancel declines the received item (P3)", async ({ page, apiMock }) => {
+    apiMock.myPdf.batchReadFailures = 3;
+    await open(page, apiMock);
+    await toForm(page);
+    await pick(page, pdfFile("test-paper.pdf"));
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await action(page, "upload").click();
+    await expect(state(page, "failed").getByRole("alert")).toHaveText(text("paper:paper.myPdf.failed"));
+    expect(apiMock.myPdf.batchReads).toBe(3);
+    await action(page, "cancel").click();
+    await expect.poll(() => apiMock.upload.decisions.filter((decision) => decision.kind === "decline").map((decision) => decision.ids)).toEqual([[apiMock.upload.items[0]!.id]]);
+  });
+
+  test("reading the batch fails twice, then it is identified: the PDF is placed (P3)", async ({ page, apiMock }) => {
+    apiMock.myPdf.batchReadFailures = 2;
+    await open(page, apiMock);
+    await toForm(page);
+    await pick(page, pdfFile("test-paper.pdf"));
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await action(page, "upload").click();
+    await expect(state(page, "has")).toBeVisible();
+    expect(apiMock.myPdf.batchReads).toBe(3);
+    expect(apiMock.upload.decisions).toEqual([]);
+  });
+
+  test("identifying: the percentage gives way to the identifying line, with no cancel", async ({ page, apiMock }) => {
+    // 一直停在辨認中，直到測試放行：「沒有取消」是在辨認中的畫面上看的，不是辨認完、那一塊換掉之後。
+    apiMock.myPdf.identifyingReads = Number.MAX_SAFE_INTEGER;
+    await open(page, apiMock);
+    await toForm(page);
+    await pick(page, pdfFile("test-paper.pdf"));
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await action(page, "upload").click();
+    await expect(state(page, "uploading")).toContainText(text("paper:paper.myPdf.identifying"));
+    await expect(state(page, "uploading").locator("[data-my-pdf-action='cancel']")).toHaveCount(0);
+    await expect(state(page, "uploading")).toBeVisible();
+    apiMock.myPdf.identifyingReads = 0;
+    await expect(state(page, "has")).toBeVisible();
   });
 
   test("State Patterns: remove with my own PDF — not removed, the reason shows under it", async ({ page, apiMock }) => {
@@ -304,6 +426,155 @@ test.describe("my PDF: no overlapping text in any state (rail at 1280, phone blo
   });
 });
 
+/** 這一塊裡看得到的按鈕、連結、勾選框，可點範圍小於 44×44 的（同 a11y-floor.spec.ts 的量法：容許 0.5px）。 */
+async function smallTargetsIn(where: Locator): Promise<string[]> {
+  return where.evaluate((root) =>
+    [...root.querySelectorAll<HTMLElement>("a[href], button, input")]
+      .filter((element) => getComputedStyle(element).visibility !== "hidden")
+      .map((element) => ({ element, rect: element.getBoundingClientRect() }))
+      .filter(({ rect }) => rect.width > 0 && rect.height > 0)
+      .filter(({ rect }) => rect.width < 43.5 || rect.height < 43.5)
+      .map(({ element, rect }) => `${element.getAttribute("data-my-pdf-action") ?? element.getAttribute("data-my-pdf") ?? element.tagName} ${rect.width}x${rect.height}`),
+  );
+}
+
+// 第一輪修正 P11（ADR-0037）：每一個樣子都量，輔助欄（1280）與手機那一塊（390）。全站 a11y-floor 只量剛打開的頁面，量不到要先按過的樣子。
+test.describe("my PDF: every tap target is at least 44x44 in every state", () => {
+  async function expectTargets(page: Page, label: string) {
+    expect(await smallTargetsIn(block(page)), `${label} rail`).toEqual([]);
+    await page.setViewportSize(PHONE);
+    const phone = page.locator("[data-my-pdf-block='mobile']");
+    await expect(phone).toBeVisible();
+    expect(await smallTargetsIn(phone), `${label} phone`).toEqual([]);
+    await page.setViewportSize(DESKTOP);
+    await expect(block(page)).toBeVisible();
+  }
+
+  test("none, form, picked with a problem, ready, uploading, failed, no space, mismatch", async ({ page, apiMock }) => {
+    const [held, release] = gate();
+    apiMock.upload.send = "hold";
+    apiMock.upload.sendGate = held;
+    await open(page, apiMock);
+    await expectTargets(page, "none");
+    await toForm(page);
+    await expectTargets(page, "form");
+    await pick(page, { name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("not a pdf") });
+    await expect(block(page).getByRole("alert")).toBeVisible();
+    await expectTargets(page, "notpdf");
+    await pick(page, pdfFile("test-paper.pdf"));
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await expectTargets(page, "ready");
+    await action(page, "upload").click();
+    await expect(state(page, "uploading").locator("[data-my-pdf-action='cancel']")).toBeVisible();
+    await expectTargets(page, "uploading");
+    apiMock.upload.send = "network";
+    release();
+    await expect(state(page, "failed")).toBeVisible();
+    await expectTargets(page, "failed");
+    apiMock.upload.send = "upload_quota_exceeded";
+    apiMock.upload.storage = structuredClone(UPLOAD_FIXTURES.storageFull);
+    await action(page, "retry").click();
+    await expect(state(page, "form").getByRole("alert")).toBeVisible();
+    await expectTargets(page, "no space");
+    apiMock.upload.send = "ok";
+    apiMock.upload.storage = structuredClone(UPLOAD_FIXTURES.storage);
+    apiMock.myPdf.identifyAs = "mismatch_confirm";
+    await action(page, "upload").click();
+    await expect(state(page, "mismatch")).toBeVisible();
+    await expectTargets(page, "mismatch");
+  });
+
+  test("has, confirm delete, deleted; a manual entry and its confirm", async ({ page, apiMock }) => {
+    apiMock.myPdf.pdfs[NORMAL] = [{ id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" }];
+    await open(page, apiMock);
+    await expectTargets(page, "has");
+    await action(page, "delete").click();
+    await expect(state(page, "confirm-delete")).toBeVisible();
+    await expectTargets(page, "confirm delete");
+    await action(page, "confirm-delete").click();
+    await expect(block(page).locator("[data-my-pdf-status]")).toHaveText(text("paper:paper.myPdf.deleted"));
+    await expectTargets(page, "deleted");
+    apiMock.myPdf.manualEntries[MANUAL] = { venue: "Test Venue", doi: null };
+    inLibrary(apiMock, MANUAL);
+    await open(page, apiMock, MANUAL);
+    await expect(action(page, "delete-entry")).toBeVisible();
+    await expectTargets(page, "manual");
+    await action(page, "delete-entry").click();
+    await expect(state(page, "delete-entry")).toBeVisible();
+    await expectTargets(page, "manual confirm");
+  });
+});
+
+// 第一輪修正 P12、P14：用鍵盤按，每一步焦點都在該在的地方（原本那顆按鈕不見了時移到新樣子的第一個能按的；再確認時在「取消」，
+// 取消回到「刪除 PDF」／「刪除這筆書目」；移出被擋時留在「移出」）。
+test.describe("my PDF: focus after each keyboard step", () => {
+  test("open the form, choose a PDF, choose another, upload, cancel the upload", async ({ page, apiMock }) => {
+    const [held, release] = gate();
+    apiMock.upload.send = "hold";
+    apiMock.upload.sendGate = held;
+    await open(page, apiMock);
+    await action(page, "replace").focus();
+    await page.keyboard.press("Enter");
+    await expect(action(page, "pick")).toBeFocused();
+    const choose = async () => {
+      const chooser = page.waitForEvent("filechooser");
+      await page.keyboard.press("Enter");
+      await (await chooser).setFiles(pdfFile("test-paper.pdf"));
+    };
+    await choose();
+    await expect(action(page, "repick")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(action(page, "pick")).toBeFocused();
+    await choose();
+    await expect(action(page, "repick")).toBeFocused();
+    await block(page).locator("[data-my-pdf='declare']").focus();
+    await page.keyboard.press("Space");
+    await expect(block(page).locator("[data-my-pdf='declare']")).toBeChecked();
+    await action(page, "upload").focus();
+    await page.keyboard.press("Enter");
+    await expect(state(page, "uploading").locator("[data-my-pdf-action='cancel']")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(state(page, "form")).toBeVisible();
+    await expect(action(page, "repick")).toBeFocused();
+    release();
+  });
+
+  test("delete PDF: confirm puts focus on cancel, cancel returns to delete, deleting lands on the replace button", async ({ page, apiMock }) => {
+    apiMock.myPdf.pdfs[NORMAL] = [{ id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" }];
+    await open(page, apiMock);
+    await action(page, "delete").focus();
+    await page.keyboard.press("Enter");
+    await expect(state(page, "confirm-delete").locator("[data-my-pdf-action='cancel']")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(action(page, "delete")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await action(page, "confirm-delete").focus();
+    await page.keyboard.press("Enter");
+    await expect(state(page, "none")).toBeVisible();
+    await expect(action(page, "replace")).toBeFocused();
+  });
+
+  test("remove blocked by my PDF keeps focus on remove; a manual entry's delete confirm and cancel", async ({ page, apiMock }) => {
+    inLibrary(apiMock, NORMAL);
+    apiMock.myPdf.pdfs[NORMAL] = [{ id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" }];
+    await open(page, apiMock);
+    const remove = page.locator("aside [data-library='remove']");
+    await remove.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("aside [data-library='why']")).toHaveText(text("paper:paper.library.hasPdf"));
+    await expect(remove).toBeFocused();
+    apiMock.myPdf.manualEntries[MANUAL] = { venue: "Test Venue", doi: null };
+    inLibrary(apiMock, MANUAL);
+    await open(page, apiMock, MANUAL);
+    await action(page, "delete-entry").focus();
+    await page.keyboard.press("Enter");
+    await expect(state(page, "delete-entry").locator("[data-my-pdf-action='cancel']")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(action(page, "delete-entry")).toBeFocused();
+    expect(apiMock.myPdf.writes).toEqual([]);
+  });
+});
+
 test.describe("manual entry on the paper page", () => {
   test("badges, venue and DOI as text, the manual message; remove says why; delete goes to my library with no undo", async ({ page, apiMock }) => {
     inLibrary(apiMock, MANUAL);
@@ -321,7 +592,13 @@ test.describe("manual entry on the paper page", () => {
       my_pdfs: [],
     };
     apiMock.myPdf.manualEntries[MANUAL] = { venue: "Test Venue", doi: "10.5555/test.manual" };
-    await open(page, apiMock, MANUAL);
+    // 先到我的文獻庫（清單讀完），再從那一列進論文頁（站內換頁，不重新載入；審查 C1）。
+    await page.setViewportSize(DESKTOP);
+    await page.goto(`${member.baseURL}/library`);
+    const row = page.locator(`[data-library-row="${MANUAL}"]`);
+    await row.getByRole("link", { name: base.paper.title }).click();
+    await expect(page).toHaveURL(`${member.baseURL}/papers/${MANUAL}`);
+    await expect(page.locator("main h1")).toBeVisible();
     const badges = page.locator("[data-paper-badges]");
     await expect(badges).toHaveText([text("paper:paper.badge.manual"), text("paper:paper.badge.unverified"), text("paper:paper.badge.onlyYou")].join(""));
     await expect(page.locator("[data-block='biblio']")).toContainText("Test Venue");
@@ -329,6 +606,9 @@ test.describe("manual entry on the paper page", () => {
     await expect(page.locator("[data-manual-doi] a")).toHaveCount(0);
     await expect(page.locator("[data-data-date]")).toHaveCount(0);
     await expect(page.locator("[data-block='no-abstract']")).toContainText(text("paper:paper.manualEntry.noAbstract"));
+    // 沒有分類與研究模型（State Patterns「空的：手動輸入書目的論文」；審查 C9）。
+    await expect(page.locator("[data-block='classification']")).toHaveCount(0);
+    await expect(page.locator("[data-block='research_model']")).toHaveCount(0);
     // 移出：不送出，寫原因。
     await page.locator("aside [data-library='remove']").click();
     await expect(page.locator("aside [data-library='why']")).toHaveText(text("paper:paper.library.manualEntry"));
@@ -338,8 +618,14 @@ test.describe("manual entry on the paper page", () => {
     await action(page, "confirm-delete-entry").click();
     await expect(page).toHaveURL(`${member.baseURL}/library`);
     await expect(page.getByRole("heading", { level: 1, name: text("library:library.page.title") })).toBeVisible();
+    // 清單讀完（另一篇的列出來了）才斷言：那一篇不在、沒有「復原」（第一輪修正 P8）。
+    await expect(page.locator(`[data-library-row]:not([data-library-row="${MANUAL}"])`).first()).toBeVisible();
     await expect(page.getByText(text("library:library.row.restore"), { exact: true })).toHaveCount(0);
+    await expect(row).toHaveCount(0);
     expect(apiMock.myPdf.writes).toEqual([{ kind: "deleteEntry", id: MANUAL, expected: A }]);
+    // 重開原本的網址：那一篇不存在了。
+    await page.goto(`${member.baseURL}/papers/${MANUAL}`);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(text("common:states.notFound.message"));
   });
 
   test("a manual entry in Chinese: the title is zh-Hant in the Chinese face; on the phone venue and year share a line", async ({ page, apiMock }) => {

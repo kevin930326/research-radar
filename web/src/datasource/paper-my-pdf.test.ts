@@ -95,4 +95,16 @@ describe("library remove refused (Story 6.7)", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(json(409, { code: "something_else" })));
     await expect(library.remove(PAPER, MEMBER)).rejects.toThrow();
   });
+
+  // 第一輪修正（審查 B L1、Haiku L4）：代碼是外部輸入，物件原型上的名字不算；加入、復原不會是「移出被拒」。
+  it.each(["constructor", "toString", "__proto__"])("409 %s still throws", async (code) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(json(409, { code })));
+    await expect(library.remove(PAPER, MEMBER)).rejects.toThrow();
+  });
+
+  it("adding or restoring is never a refused remove", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(409, { code: "library_item_has_pdf" })));
+    await expect(library.add(PAPER, MEMBER)).rejects.toThrow();
+    await expect(library.restore(PAPER, MEMBER)).rejects.toThrow();
+  });
 });

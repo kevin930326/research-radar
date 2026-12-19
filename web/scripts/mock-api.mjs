@@ -25,6 +25,8 @@
 //   --papers-file   論文頁的假資料，預設 e2e/fixtures/papers.json（格式同那一份）
 //   --list-file     找論文的假清單，預設 e2e/fixtures/paper-list.json（格式同那一份；可以多一個 displayNames，
 //                   換掉論文頁假資料裡的顯示名稱）
+//   --manual-entry  論文頁假資料多一篇照設計稿 paper-my-pdf.html「手填的書目」的手填書目（ID 結尾 907；Story 6.10，
+//                   design-compare 與看畫面用；沒給就沒有這一篇）
 //
 // Story 3.15 加上計數方塊（/api/v1/cube，資料涵蓋範圍）：資料來自 --cube-file（預設 e2e/fixtures/cube.json；
 // 那一份可以多一個 displayNames，換掉顯示名稱，給設計稿比對用 14 本期刊）。
@@ -185,6 +187,7 @@ function parseArgs(argv) {
     dist: "dist",
     memberName: "Test Member A",
     signedIn: false,
+    manualEntry: false,
     papersFile: "e2e/fixtures/papers.json",
     listFile: "e2e/fixtures/paper-list.json",
     cubeFile: "e2e/fixtures/cube.json",
@@ -196,6 +199,10 @@ function parseArgs(argv) {
     const key = argv[i];
     if (key === "--signed-in") {
       args.signedIn = true;
+      continue;
+    }
+    if (key === "--manual-entry") {
+      args.manualEntry = true;
       continue;
     }
     const value = argv[i + 1];
@@ -219,6 +226,46 @@ const MEMBERS = [
   { member_id: "00000000-0000-4000-8000-00000000000b", display_name: "Test Member B" },
 ];
 const PAPERS = JSON.parse(readFileSync(resolve(WEB_ROOT, args.papersFile), "utf-8"));
+/** --manual-entry：照設計稿 paper-my-pdf.html「手填的書目」的一篇（中文照百分比編碼寫；作者、標題、出處是設計稿上的假資料）。 */
+const DESIGN_MANUAL_ENTRY_ID = "38000000-0000-4000-8000-000000000907";
+if (args.manualEntry && PAPERS.papers[DESIGN_MANUAL_ENTRY_ID] === undefined) {
+  const notApplicable = { state: "not_applicable", value: null, provenance: null };
+  PAPERS.papers[DESIGN_MANUAL_ENTRY_ID] = {
+    label: "design-manual",
+    note: "design: manual entry (paper-my-pdf.html)",
+    page: {
+      paper: {
+        id: DESIGN_MANUAL_ENTRY_ID,
+        title: decodeURIComponent(
+          "%E5%B9%B3%E5%8F%B0%E4%BF%A1%E4%BB%BB%E6%A9%9F%E5%88%B6%E5%B0%8D%E6%8C%81%E7%BA%8C%E4%BD%BF%E7%94%A8%E6%84%8F%E5%9C%96%E4%B9%8B%E5%BD%B1%E9%9F%BF%EF%BC%9A%E4%BB%A5%E5%85%B1%E4%BA%AB%E7%B6%93%E6%BF%9F%E7%82%BA%E4%BE%8B",
+        ),
+        authors: [decodeURIComponent("%E9%99%B3%E5%B0%8F%E5%AE%89")],
+        publication_year: 2023,
+        journal: null,
+        journal_issn_l: null,
+        volume: null,
+        issue: null,
+        first_page: null,
+        last_page: null,
+        doi: null,
+        doi_url: null,
+        openalex_id: null,
+        openalex_url: null,
+        cited_by_count: null,
+        in_scope: false,
+        origin: "manual",
+        is_retracted: false,
+      },
+      abstract: null,
+      zh_summary: notApplicable,
+      classification: notApplicable,
+      research_model: notApplicable,
+      full_text_links: { doi_url: null, open_access_url: null },
+      snapshot: { number: 12, as_of: "2026-11-11T17:30:00Z" },
+    },
+    manualEntry: { venue: decodeURIComponent("%E7%A2%A9%E5%A3%AB%E8%AB%96%E6%96%87"), doi: null },
+  };
+}
 const LIST = JSON.parse(readFileSync(resolve(WEB_ROOT, args.listFile), "utf-8"));
 if (LIST.displayNames !== undefined) PAPERS.displayNames = LIST.displayNames;
 const CUBE = JSON.parse(readFileSync(resolve(WEB_ROOT, args.cubeFile), "utf-8"));
@@ -1217,6 +1264,18 @@ async function myPdfDelete(req, res, kind, id) {
   library.items = library.items.filter((record) => record.id !== id);
   return json(res, 200, { paper_id: id });
 }
+/** 後端 ascii_filename() 的備用檔名規則（英數字、`.`、`_`、`-` 以外換成 `_`；主檔名沒有英數字時換成 document；審查 C7）。 */
+function asciiFilename(filename) {
+  const dot = filename.lastIndexOf(".");
+  const stem = dot < 0 ? filename : filename.slice(0, dot);
+  const extension = dot < 0 ? "" : filename.slice(dot);
+  const safe = stem.replace(/[^A-Za-z0-9._-]/g, "_");
+  return `${/[A-Za-z0-9]/.test(safe) ? safe : "document"}${extension.replace(/[^A-Za-z0-9._-]/g, "_")}`;
+}
+/** 後端 quote(filename, safe='') 的百分比編碼（encodeURIComponent 另外補編 !'()*）。 */
+function quoteFilename(filename) {
+  return encodeURIComponent(filename).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+}
 /** 測試用的小 PDF（這支產生，不放進 repo）。 */
 const PDF_BYTES = Buffer.from("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n");
 /** 開啟 PDF：標頭照後端 radar/entrypoints/api/uploads.py 的 pdf_content_headers()（加上全站安全標頭）。 */
@@ -1230,11 +1289,10 @@ function pdfContent(req, res, id) {
   for (const paperId of Object.keys(PAPERS.papers)) myPdfsOf(paperId);
   const found = [...myPdfs.values()].flat().find((pdf) => pdf.id === id);
   if (found === undefined) return send(res, 303, "", { Location: "/pdf-not-found", "Cache-Control": "no-store" });
-  const ascii = found.filename.replace(/[^A-Za-z0-9._-]/g, "_");
   res.writeHead(200, {
     ...SECURITY_HEADERS,
     "Content-Type": "application/pdf",
-    "Content-Disposition": `inline; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(found.filename)}`,
+    "Content-Disposition": `inline; filename="${asciiFilename(found.filename)}"; filename*=UTF-8''${quoteFilename(found.filename)}`,
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "private, no-store",
     "Content-Length": String(PDF_BYTES.length),

@@ -12,6 +12,11 @@ export interface MyPdfMockState {
   pdfs: Record<string, MyPdfResponse[]>;
   /** 自己手填的書目（論文 ID → 填的出處與 DOI）：論文頁回 is_my_manual_entry、manual_entry；移出回 409。 */
   manualEntries: Record<string, ManualEntryResponse>;
+  /**
+   * 刪掉了的手填書目（同後端 AD-26：那一篇不存在了）：論文頁回 404（測試用 paperByMember 給的那一份也一樣），
+   * 也已經從刪的那一位的文獻庫拿掉（第一輪修正 P8）。
+   */
+  deletedEntries: string[];
   /** 刪 PDF、刪手填書目、放在這一篇的結果。 */
   writeResult: "ok" | "failed";
   /** 設了就等它 resolve 才回寫入（看送出中）。 */
@@ -28,12 +33,15 @@ export interface MyPdfMockState {
   writes: { kind: "deletePdf" | "deleteEntry" | "place"; id: string; expected: string | null }[];
   /** 讀那一批的次數。 */
   batchReads: number;
+  /** 接下來讀那一批時有幾次回 503（第一輪修正 P3：辨認中讀取失敗不馬上放棄）。 */
+  batchReadFailures: number;
 }
 
 export function createMyPdfState(): MyPdfMockState {
   return {
     pdfs: {},
     manualEntries: {},
+    deletedEntries: [],
     writeResult: "ok",
     writeGate: null,
     identifyAs: "matched",
@@ -42,6 +50,7 @@ export function createMyPdfState(): MyPdfMockState {
     refuseRemove: {},
     writes: [],
     batchReads: 0,
+    batchReadFailures: 0,
   };
 }
 
@@ -76,6 +85,8 @@ interface Context {
   batches: unknown[];
   /** 放上去之後把那一篇算進這位成員的文獻庫。 */
   addToLibrary: (paperId: string) => void;
+  /** 刪掉手填書目之後把那一篇從這位成員的文獻庫拿掉（同後端：刪書目同時移出）。 */
+  removeFromLibrary: (paperId: string) => void;
   problem: Problem;
 }
 
@@ -126,6 +137,11 @@ export async function answerMyPdfRequest(route: Route, state: MyPdfMockState, co
   }
   if (batchRead) {
     state.batchReads += 1;
+    if (state.batchReadFailures > 0) {
+      state.batchReadFailures -= 1;
+      await context.problem(route, 503, "internal_error");
+      return true;
+    }
     const batchId = url.searchParams.get("batch_id");
     const target = targetOf(context.batches);
     const items = context.uploadItems.filter((item) => item.batch_id === batchId);
@@ -165,6 +181,8 @@ export async function answerMyPdfRequest(route: Route, state: MyPdfMockState, co
       return true;
     }
     delete state.manualEntries[write!.id];
+    state.deletedEntries.push(write!.id);
+    context.removeFromLibrary(write!.id);
     await ok(route, { paper_id: write!.id });
     return true;
   }

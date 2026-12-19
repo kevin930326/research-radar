@@ -9,8 +9,10 @@
 // 不送 Accept-Ranges（v1 不支援分段讀取）。
 //
 // 無頭瀏覽器沒有內建的 PDF 檢視器，inline 的 PDF 會變成下載：所以這裡量的是「瀏覽器拿到的標頭」「存下來的檔名與每個位元組」
-// 「下載不改掉目前的頁面、上一頁再下一頁回得來」；PDF 在分頁裡顯示、在檢視器裡上一頁再下一頁，留給正式主機上手動確認
-// （寫在 pr7-decisions.md 的 AR-43 表）。
+// 「下載不改掉目前的頁面、上一頁再下一頁回得來」；PDF 在分頁裡顯示、在檢視器裡上一頁再下一頁（歷史要經過開 PDF 的那一頁：
+// 下載不留歷史，無頭瀏覽器做不到），留給正式主機上手動確認（寫在 pr7-decisions.md 的 AR-43 表）。
+// 測試用的 PDF 是合法的（第一輪修正 P9）：交叉引用表寫的是每個物件真的位置、填充放在頁面引用的內容串流裡、總長正好是標示的大小；
+// 「產生的 PDF 結構正確」那一條自己檢查一次（檢視器打不打得開，一樣留給手動確認）。
 import type { Download, Page, Request, Response } from "@playwright/test";
 
 import { paperId } from "./api-mock.ts";
@@ -23,17 +25,80 @@ const NORMAL = paperId("normal");
 const PDF_ID = "00000000-0000-4000-8000-0000000006aa";
 const CONTENT = `/api/v1/pdf-files/${PDF_ID}/content`;
 const MIB = 1024 * 1024;
-const SIZES = [{ name: "small", pad: 4 * 1024 }, { name: "50 MB", pad: 50 * MIB }];
+const SIZES = [{ name: "small", total: 4 * 1024 }, { name: "50 MB", total: 50 * MIB }];
 
-/** 測試時產生的 PDF（不放進 repo）：可以打開的最小 PDF，中間塞一段指定大小的資料流。 */
-function pdfBytes(pad: number): Buffer {
-  const head = Buffer.from(
-    "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n" +
-      "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\n",
-  );
-  const stream = Buffer.concat([Buffer.from(`4 0 obj<</Length ${pad}>>stream\n`), Buffer.alloc(pad, 0x30), Buffer.from("\nendstream endobj\n")]);
-  const tail = Buffer.from(`xref\n0 1\n0000000000 65535 f \ntrailer<</Size 5/Root 1 0 R>>\nstartxref\n${head.length + stream.length}\n%%EOF\n`);
-  return Buffer.concat([head, stream, tail]);
+/** 頁面的三個物件（目錄、頁樹、一頁；那一頁的內容是第 4 個物件）。 */
+const PDF_OBJECTS = [
+  "<</Type/Catalog/Pages 2 0 R>>",
+  "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+  "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Resources<<>>/Contents 4 0 R>>",
+];
+/** 內容串流：畫一個方塊；後面接空白（空白在內容串流裡是合法的分隔），用來把檔案撐到要的大小。 */
+const PDF_DRAWING = "q 0.2 0.4 0.8 rg 20 20 160 160 re f Q\n";
+
+/** 照填充的長度組一份 PDF：每個物件的位置記進交叉引用表，startxref 指到 xref。 */
+function buildPdf(pad: number): Buffer {
+  const parts: Buffer[] = [];
+  let at = 0;
+  const add = (chunk: Buffer) => {
+    parts.push(chunk);
+    at += chunk.length;
+  };
+  add(Buffer.from("%PDF-1.4\n"));
+  const offsets: number[] = [];
+  PDF_OBJECTS.forEach((body, index) => {
+    offsets.push(at);
+    add(Buffer.from(`${index + 1} 0 obj\n${body}\nendobj\n`));
+  });
+  const content = Buffer.concat([Buffer.from(PDF_DRAWING), Buffer.alloc(pad, 0x20)]);
+  offsets.push(at);
+  add(Buffer.concat([Buffer.from(`4 0 obj\n<</Length ${content.length}>>\nstream\n`), content, Buffer.from("\nendstream\nendobj\n")]));
+  const xref = at;
+  const entries = offsets.map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`).join("");
+  add(Buffer.from(`xref\n0 ${offsets.length + 1}\n0000000000 65535 f \n${entries}trailer\n<</Size ${offsets.length + 1}/Root 1 0 R>>\nstartxref\n${xref}\n%%EOF\n`));
+  return Buffer.concat(parts);
+}
+
+/** 測試時產生的 PDF（不放進 repo）：總長正好是 `total` 個位元組（填充的長度改變數字的位數時再調一次）。 */
+function pdfBytes(total: number): Buffer {
+  let pad = 0;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const size = buildPdf(pad).length;
+    if (size === total) break;
+    pad += total - size;
+  }
+  const bytes = buildPdf(pad);
+  if (bytes.length !== total) throw new Error(`test PDF is ${bytes.length} bytes, not ${total}`);
+  return bytes;
+}
+
+/** 產生的 PDF 結構對不對：startxref 指到 xref；每一筆的位置正好是那個物件的開頭；內容串流的長度和標示的一樣、被頁面引用、後面直接是 xref。 */
+function pdfProblems(bytes: Buffer): string[] {
+  const problems: string[] = [];
+  const tail = bytes.subarray(Math.max(0, bytes.length - 64)).toString("latin1");
+  const start = Number(/startxref\n(\d+)\n%%EOF\n$/.exec(tail)?.[1] ?? -1);
+  if (bytes.subarray(start, start + 5).toString("latin1") !== "xref\n") problems.push(`startxref ${start} is not the xref`);
+  const table = bytes.subarray(start, start + 200).toString("latin1");
+  const count = Number(/^xref\n0 (\d+)\n/.exec(table)?.[1] ?? 0);
+  const rows = table.split("\n").slice(2, 2 + count);
+  // 物件一個接一個：第一個緊接在檔頭後面，下一個緊接在上一個的 endobj 後面（中間沒有沒被引用的位元組）。
+  let expected = "%PDF-1.4\n".length;
+  rows.slice(1).forEach((row, index) => {
+    const offset = Number(row.slice(0, 10));
+    const head = bytes.subarray(offset, offset + 12).toString("latin1");
+    if (!head.startsWith(`${index + 1} 0 obj\n`)) problems.push(`object ${index + 1} is not at ${offset}`);
+    if (offset !== expected) problems.push(`object ${index + 1} starts at ${offset}, not right after the previous one (${expected})`);
+    if (index < rows.length - 2) expected = bytes.indexOf("endobj\n", offset) + "endobj\n".length;
+  });
+  const contentAt = Number(rows[4]?.slice(0, 10) ?? -1);
+  const header = bytes.subarray(contentAt, contentAt + 64).toString("latin1");
+  const length = Number(/<<\/Length (\d+)>>\nstream\n/.exec(header)?.[1] ?? -1);
+  const body = contentAt + header.indexOf("stream\n") + "stream\n".length;
+  if (bytes.subarray(body + length, body + length + 10).toString("latin1") !== "\nendstream") problems.push(`stream length ${length} is wrong`);
+  // 內容串流之後緊接著 xref：填充都在串流裡（被頁面引用），不是夾在物件外面。
+  if (bytes.subarray(body + length, start).toString("latin1") !== "\nendstream\nendobj\n") problems.push("bytes outside the content stream");
+  if (!bytes.subarray(0, 400).toString("latin1").includes("/Contents 4 0 R")) problems.push("the page does not use the content stream");
+  return problems;
 }
 
 /** 後端 ascii_filename() 的備用檔名規則（英數字、`.`、`_`、`-` 以外換成 `_`；主檔名沒有英數字時換成 document）。 */
@@ -45,12 +110,20 @@ function asciiFilename(filename: string): string {
   return `${/[A-Za-z0-9]/.test(safe) ? safe : "document"}${extension.replace(/[^A-Za-z0-9._-]/g, "_")}`;
 }
 
+/**
+ * 後端 `quote(filename, safe='')` 的百分比編碼：英數字與 `_.-~` 以外都編碼。`encodeURIComponent` 另外留著 `!'()*`，
+ * 補編那五個，兩邊對任何檔名都一樣（審查 B L6、C7）。
+ */
+function quoteFilename(filename: string): string {
+  return encodeURIComponent(filename).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
 /** pdf_content_headers(filename, size) 加上全站安全標頭：瀏覽器拿到的整組。 */
 function backendHeaders(filename: string, size: number): Record<string, string> {
   return {
     ...SECURITY_HEADERS,
     "Content-Type": "application/pdf",
-    "Content-Disposition": `inline; filename="${asciiFilename(filename)}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+    "Content-Disposition": `inline; filename="${asciiFilename(filename)}"; filename*=UTF-8''${quoteFilename(filename)}`,
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "private, no-store",
     "Content-Length": String(size),
@@ -121,24 +194,46 @@ async function expectReceived(received: { response: Response; download: Download
 // 中文檔名（「論文 第二版」）：照 filename* 的百分比編碼寫，程式裡不寫死中文。
 const CHINESE = `${decodeURIComponent("%E8%AB%96%E6%96%87%20%E7%AC%AC%E4%BA%8C%E7%89%88")}.pdf`;
 
+// 中間有 `!'()` 的檔名：filename* 照後端的 quote() 編（`*` 瀏覽器另存時會換掉，只在下面那一條比編碼）。
+const PUNCTUATED = "test (copy)!'.pdf";
+
+test("filename* is encoded like the backend's quote(filename, safe='')", () => {
+  expect(quoteFilename("a!b'c(d)e*f~g_h.i-j k")).toBe("a%21b%27c%28d%29e%2Af~g_h.i-j%20k");
+});
+
+// 這份檔失敗時不留 trace：trace 會把 50 MB 的回應本文整份存進去，CI 上傳失敗產物時很大（審查 C11）。
+// Playwright 不准在 describe 裡關 trace（會換一個 worker），只能整份檔一起關；4 KiB 那幾條失敗時看錯誤訊息與截圖。
+test.use({ trace: "off" });
+
 for (const size of SIZES) {
   test.describe(`open a PDF (${size.name})`, () => {
-    const bytes = pdfBytes(size.pad);
+    const bytes = pdfBytes(size.total);
+
+    test("the generated PDF is well formed and exactly the stated size", () => {
+      expect(bytes.length).toBe(size.total);
+      expect(pdfProblems(bytes)).toEqual([]);
+    });
 
     test("the open link starts a top-level request in a new tab, not a fetch from the paper page", async ({ page, apiMock }) => {
       apiMock.myPdf.pdfs[NORMAL] = [{ id: PDF_ID, filename: "test-paper.pdf", uploaded_at: "2026-12-01T00:00:00Z" }];
       const served = await servePdf(page, "test-paper.pdf", bytes);
       const paper = `${member.baseURL}/papers/${NORMAL}`;
       await page.goto(paper);
+      // 論文頁自己發出的 PDF 請求（請求一發出就記下，不經過替身；審查 C5）。
+      const fromPaper: Request[] = [];
+      page.on("request", (request) => {
+        if (request.url().endsWith(CONTENT)) fromPaper.push(request);
+      });
       const [tab] = await Promise.all([page.waitForEvent("popup"), page.locator("[data-my-pdf-block='rail'] [data-my-pdf-action='open']").click()]);
       // 新分頁裡的 PDF 怎麼顯示看引擎（Chromium 無頭模式的新分頁不回報下載）：這裡只看請求，存下來的檔案在下面直接開的測試量。
-      await expect.poll(() => served.requests.length).toBe(1);
-      const request = served.requests[0]!;
+      await expect.poll(() => served.requests.filter((request) => request.frame().page() === tab).length).toBe(1);
+      const request = served.requests.find((entry) => entry.frame().page() === tab)!;
       expect(request.method()).toBe("GET");
       expect(request.isNavigationRequest()).toBe(true);
       expect(request.resourceType()).toBe("document");
-      expect(request.frame().page()).toBe(tab);
-      // 論文頁沒有被換掉，自己也沒有去讀 PDF。
+      // 論文頁沒有被換掉，自己也沒有去讀 PDF（論文頁的請求在按下去的當下就會發出，比新分頁的導覽早）。
+      expect(fromPaper).toEqual([]);
+      expect(served.requests.every((entry) => entry.frame().page() === tab)).toBe(true);
       expect(page.url()).toBe(paper);
       await expect(page.locator("main h1")).toBeVisible();
     });
@@ -157,6 +252,14 @@ for (const size of SIZES) {
       expectHeaders(received.response, CHINESE, bytes.length);
       expect(received.response.headers()["content-disposition"]).toContain('filename="document.pdf"');
       await expectReceived(received, CHINESE, bytes);
+    });
+
+    test("a filename with !'() is encoded the way the backend's quote() does", async ({ page, browserName }) => {
+      await servePdf(page, PUNCTUATED, bytes);
+      const received = await navigateToPdf(page, browserName);
+      expectHeaders(received.response, PUNCTUATED, bytes.length);
+      expect(received.response.headers()["content-disposition"]).toContain("filename*=UTF-8''test%20%28copy%29%21%27.pdf");
+      await expectReceived(received, PUNCTUATED, bytes);
     });
 
     test("back then forward after opening in the same tab returns to a working paper page", async ({ page, apiMock, browserName }) => {

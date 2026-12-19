@@ -5,7 +5,15 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { LibraryChangeResult, LibrarySource, PaperPage, UploadSource } from "../datasource/types";
 import { sendLibraryChange } from "./library-change";
-import { forgetDeletedEntry, pickProblem, removeBlockedBy, sendPaperUpload } from "./paper-my-pdf";
+import {
+  BATCH_READ_ATTEMPTS,
+  confirmTargetListed,
+  forgetDeletedEntry,
+  formDeclaration,
+  pickProblem,
+  removeBlockedBy,
+  sendPaperUpload,
+} from "./paper-my-pdf";
 import { declarationFromCheckbox, type Declaration } from "./upload-session";
 
 const MEMBER = "00000000-0000-4000-8000-00000000000a";
@@ -13,15 +21,18 @@ const PAPER = "00000000-0000-4000-8000-0000000000a1";
 
 type Status = "received" | "identifying" | "matched" | "duplicate" | "mismatch_confirm" | "over_quota" | "needs_manual" | "failed" | "replace_confirm";
 
-/** 假的上傳來源：建一批、收檔回 `sent`，之後每讀一次那一批回 `later` 的下一個狀態。 */
+/**
+ * 假的上傳來源：建一批、收檔回 `sent`，之後每讀一次那一批回 `later` 的下一個狀態；`"throw"` 是那一次讀取失敗（網路、伺服器錯誤：
+ * 資料來源層丟例外）。
+ */
 function fakeSource({
   batch = { kind: "done", data: { id: "b-1" } },
   sent = { kind: "done", item: { id: "i-1", batch_id: "b-1", status: "received", size_bytes: 10 } },
-  later = [] as Status[],
+  later = [] as (Status | "throw")[],
 }: {
   batch?: unknown;
   sent?: unknown;
-  later?: Status[];
+  later?: (Status | "throw")[];
 } = {}) {
   const queue = [...later];
   const source = {
@@ -29,6 +40,7 @@ function fakeSource({
     sendFile: vi.fn<(...args: unknown[]) => Promise<typeof sent>>(async () => sent),
     batchItems: vi.fn(async () => {
       const status = queue.shift() ?? "identifying";
+      if (status === "throw") throw new Error("GET upload-items: HTTP 503");
       return { kind: "found", data: { items: [{ id: "i-1", status }], total: 1 } };
     }),
   };
@@ -84,7 +96,8 @@ describe("sendPaperUpload: outcomes", () => {
     [["over_quota"], { kind: "noSpace" }],
     [["needs_manual"], { kind: "failed", itemId: "i-1" }],
     [["failed"], { kind: "failed", itemId: "i-1" }],
-    [["replace_confirm"], { kind: "failed", itemId: null }],
+    // 第一輪修正 P2：後端的 DECLINABLE_STATUSES 有 replace_confirm，帶著那一項（重試、取消時「不加入」）。
+    [["replace_confirm"], { kind: "failed", itemId: "i-1" }],
   ] as [Status[], unknown][])("waits through processing, then %j → %j", async (later, outcome) => {
     const source = fakeSource({ later });
     expect(await run(source, ticked())).toEqual({ kind: "done", outcome });
@@ -109,6 +122,20 @@ describe("sendPaperUpload: outcomes", () => {
     expect(await run(fakeSource({ sent: { kind: "memberChanged" } }), ticked())).toEqual({ kind: "memberChanged" });
   });
 
+  // 第一輪修正 P3：辨認中讀那一批失敗一次不放棄，照設定的間隔再讀；連續 3 次失敗才「沒有上傳成功」，而且帶著收下的那一項。
+  it("a failed read while identifying is read again, and the result still comes through", async () => {
+    const source = fakeSource({ later: ["throw", "identifying", "throw", "throw", "matched"] });
+    expect(await run(source, ticked())).toEqual({ kind: "done", outcome: { kind: "placed" } });
+    expect(source.batchItems).toHaveBeenCalledTimes(5);
+  });
+
+  it("three failed reads in a row: not uploaded, keeping the received item so retry or cancel declines it", async () => {
+    expect(BATCH_READ_ATTEMPTS).toBe(3);
+    const source = fakeSource({ later: ["throw", "throw", "throw", "matched"] });
+    expect(await run(source, ticked())).toEqual({ kind: "done", outcome: { kind: "failed", itemId: "i-1" } });
+    expect(source.batchItems).toHaveBeenCalledTimes(3);
+  });
+
   it("cancelled while sending: aborted, nothing more is read", async () => {
     const controller = new AbortController();
     const source = fakeSource({ sent: { kind: "aborted" } });
@@ -130,11 +157,33 @@ describe("pickProblem", () => {
 
 describe("removeBlockedBy", () => {
   const page = (manual: boolean) => ({ is_my_manual_entry: manual }) as unknown as PaperPage;
-  it("a manual entry is always blocked; a PDF blocks; otherwise not", () => {
+  // 第一輪修正 P4：兩種都符合時先說 PDF（EXPERIENCE.md「我的文獻庫」第 3 點；有 PDF 時沒有「刪除這筆書目」）。
+  it("a PDF blocks first; a manual entry without a PDF is blocked; otherwise not", () => {
     expect(removeBlockedBy(page(true), false)).toBe("manualEntry");
-    expect(removeBlockedBy(page(true), true)).toBe("manualEntry");
+    expect(removeBlockedBy(page(true), true)).toBe("hasPdf");
     expect(removeBlockedBy(page(false), true)).toBe("hasPdf");
     expect(removeBlockedBy(page(false), false)).toBeNull();
+  });
+});
+
+// 第一輪修正 P6：「上傳」「重試」送的聲明照勾選框的狀態做。處理函式那一層的擋萬一漏了，沒勾的聲明到送出函式還是會被擋下來。
+describe("formDeclaration", () => {
+  it("is the checkbox's choice, so an unticked form is still refused by sendPaperUpload", async () => {
+    const source = fakeSource({ later: ["matched"] });
+    await expect(run(source, formDeclaration({ declared: false }))).rejects.toThrow();
+    expect(source.createBatch).not.toHaveBeenCalled();
+    expect(await run(source, formDeclaration({ declared: true }))).toEqual({ kind: "done", outcome: { kind: "placed" } });
+  });
+});
+
+// 第一輪修正 P1：再確認刪除的是按下去時記下的那一份；重讀之後不在了就關掉。
+describe("confirmTargetListed", () => {
+  it("is true only while the remembered PDF is still listed", () => {
+    expect(confirmTargetListed([{ id: "pdf-a" }], "pdf-a")).toBe(true);
+    expect(confirmTargetListed([{ id: "pdf-b" }, { id: "pdf-a" }], "pdf-a")).toBe(true);
+    expect(confirmTargetListed([{ id: "pdf-b" }], "pdf-a")).toBe(false);
+    expect(confirmTargetListed([], "pdf-a")).toBe(false);
+    expect(confirmTargetListed(undefined, "pdf-a")).toBe(false);
   });
 });
 
