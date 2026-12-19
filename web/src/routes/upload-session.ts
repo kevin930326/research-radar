@@ -6,6 +6,7 @@
 // 不接受、已取消、空間不夠的列沒有進系統，只在當下這一頁列出來（EXPERIENCE.md 畫面 14）：上傳頁進出時拿掉（dropPageOnlyRows）。
 // 只放在記憶體裡（這個模組的變數），不寫 localStorage、sessionStorage、IndexedDB（決定 7）。只有成員版的路由 import 它。
 import { datasource } from "../datasource";
+import { declineBatches } from "../datasource/decline-batches";
 import type { SendResult, UploadSource } from "../datasource/types";
 import { MAX_FILE_BYTES } from "../pages/upload-rows";
 
@@ -360,9 +361,15 @@ function setDeclines(change: (pending: Map<string, DeclineEntry>) => void): void
   set({ pendingDeclines: pending });
 }
 
-/** 按「不加入」：不送請求，只記下來（離開上傳頁時才送）。第一次按的時候掛上 pagehide。 */
+/**
+ * 按「不加入」：不送請求，只記下來（離開上傳頁時才送）。第一次按的時候掛上 pagehide。
+ * 已經記成送到了（`sentAt`）的那一筆又按得到，表示之後讀到的伺服器資料還是要手填書目（keepalive 沒送到、或重讀比它先到）：
+ * 換成新的一筆「還沒送」，照樣能復原、離開時再送（PR 6 第一輪修正 I1）。還沒送、在送的那一筆不重記。
+ */
 export function declineLater(memberId: string, itemId: string): void {
-  if (state.memberId !== memberId || state.pendingDeclines.has(itemId)) return;
+  if (state.memberId !== memberId) return;
+  const entry = state.pendingDeclines.get(itemId);
+  if (entry !== undefined && entry.sentAt === null) return;
   listenForPageHide();
   setDeclines((pending) => pending.set(itemId, { sending: false, sentAt: null }));
 }
@@ -379,7 +386,7 @@ function declinesBlocked(memberId: string): boolean {
 }
 
 /**
- * 站內離開上傳頁（上傳頁卸下、登出之前）：用一般的請求送還沒送的「不加入」，等它回來記下送到的時間，再 `afterSent`（重讀
+ * 站內離開上傳頁（上傳頁卸下、登出之前）：用一般的請求送還沒送的「不加入」（每批最多 200 項），等它回來記下送到的時間，再 `afterSent`（重讀
  * 等確認篇數）；這段期間等確認篇數照樣扣掉它們（ADR-0013 第 3 點）。帶按的那一位的預期成員（ADR-0055），不是路由現在的人。
  * 沒有送成（斷線、伺服器錯誤、401、409）就拿掉：伺服器上那幾篇還在等確認，回來可以再按一次（第 6 點）。換人途中不送、拿掉。
  */
@@ -392,19 +399,27 @@ export async function sendPendingDeclines(afterSent: (memberId: string) => Promi
     return;
   }
   setDeclines((pending) => ids.forEach((id) => pending.set(id, { sending: true, sentAt: null })));
-  const result = await source()
-    .decline(ids, memberId)
-    .catch(() => null);
-  if (state.memberId !== memberId) return;
-  const sentAt = Date.now();
-  setDeclines((pending) =>
-    ids.forEach((id) => {
-      if (!pending.get(id)?.sending) return;
-      if (result?.kind === "done") pending.set(id, { sending: false, sentAt });
-      else pending.delete(id);
+  // 一次最多 200 項（後端的上限；關頁時同一個分批）：每一批各自記結果，送到的記時間、沒送成的拿掉。
+  const sent = await Promise.all(
+    declineBatches(ids).map(async (batch) => {
+      const result = await source()
+        .decline(batch, memberId)
+        .catch(() => null);
+      if (state.memberId !== memberId) return false;
+      const done = result?.kind === "done";
+      const sentAt = Date.now();
+      setDeclines((pending) =>
+        batch.forEach((id) => {
+          if (!pending.get(id)?.sending) return;
+          if (done) pending.set(id, { sending: false, sentAt });
+          else pending.delete(id);
+        }),
+      );
+      return done;
     }),
   );
-  if (result?.kind === "done") await afterSent(memberId).catch(() => undefined);
+  // 全部批次都回來之後，有任何一批送到才重讀等確認篇數（只重讀一次）。
+  if (state.memberId === memberId && sent.some(Boolean)) await afterSent(memberId).catch(() => undefined);
 }
 
 /**

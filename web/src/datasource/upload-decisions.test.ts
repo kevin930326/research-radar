@@ -35,17 +35,20 @@ describe("decisions", () => {
     expect(JSON.parse(call(fetchMock, 0).init.body as string)).toEqual({ paper_id: PAPER });
     expect(call(fetchMock, 1)).toMatchObject({ url: `/api/v1/upload-items/${ITEM}/reject-candidate`, header: MEMBER });
     expect(call(fetchMock, 2)).toMatchObject({ url: `/api/v1/upload-items/${ITEM}/confirm-replace`, header: MEMBER });
+    // 「不是」「換成新的」沒有本文。
+    expect(call(fetchMock, 1).init.body).toBeUndefined();
+    expect(call(fetchMock, 2).init.body).toBeUndefined();
     for (const index of [0, 1, 2]) expect(call(fetchMock, index).init.method).toBe("POST");
   });
 
   it("the manual entry goes only to our own API, as typed", async () => {
     const fetchMock = vi.fn().mockResolvedValue(json(200, decided));
     vi.stubGlobal("fetch", fetchMock);
-    await uploads.saveManual(ITEM, { title: "Platform trust", authors: ["Wang Xiaoming"], year: 2024, venue: null, doi: null }, MEMBER);
+    await uploads.saveManual(ITEM, { title: "Platform trust", authors: ["Author A"], year: 2024, venue: null, doi: null }, MEMBER);
     const { url, init, header } = call(fetchMock);
     expect(url).toBe(`/api/v1/upload-items/${ITEM}/manual-entry`);
     expect(header).toBe(MEMBER);
-    expect(JSON.parse(init.body as string)).toEqual({ title: "Platform trust", authors: ["Wang Xiaoming"], year: 2024, venue: null, doi: null });
+    expect(JSON.parse(init.body as string)).toEqual({ title: "Platform trust", authors: ["Author A"], year: 2024, venue: null, doi: null });
   });
 
   it("not enough space, status changed, 401 and member_changed", async () => {
@@ -81,8 +84,12 @@ describe("declineOnLeave (pagehide)", () => {
   });
 
   it("a failed keepalive request is swallowed (nothing to show on a closing page)", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("network")));
+    const fetchMock = vi.fn().mockRejectedValue(new TypeError("network"));
+    vi.stubGlobal("fetch", fetchMock);
     expect(() => uploads.declineOnLeave([ITEM], MEMBER)).not.toThrow();
+    // 真的送了（keepalive），只是失敗被吞掉。
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(call(fetchMock).init.keepalive).toBe(true);
     await Promise.resolve();
   });
 });

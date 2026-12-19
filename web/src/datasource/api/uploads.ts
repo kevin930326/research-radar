@@ -25,6 +25,7 @@ import type {
   UploadItemResponse,
   UploadManualEntryBody,
 } from "../../generated/model";
+import { declineBatches } from "../decline-batches";
 import { qa } from "./qa";
 import { API_BASE, EXPECTED_MEMBER_HEADER, expecting, memberChanged } from "./request";
 
@@ -155,17 +156,13 @@ async function decline(itemIds: string[], expectedMemberId: string): Promise<Upl
   return write(200, await declineUploadItems({ item_ids: itemIds }, expecting(expectedMemberId)));
 }
 
-/** 一次「不加入」最多幾項（後端 `UploadDeclineBody` 的 maxItems）。 */
-const DECLINE_LIMIT = 200;
-
 /**
  * 關掉分頁、重新整理、連到站外時送還沒送出的「不加入」（ADR-0013「不加入」決定 B 第 3 點）：`pagehide` 裡叫，`fetch` 加
- * `keepalive`（頁面關了也送得出去），讀不到回應（不等、不處理結果；沒送到時那一篇回來還在等確認，第 6 點）。
+ * `keepalive`（頁面關了也送得出去），一次最多 200 項分批（decline-batches.ts，站內送出同一個分批），讀不到回應（不等、不處理結果；沒送到時那一篇回來還在等確認，第 6 點）。
  * 帶按「不加入」的那一位的預期成員（ADR-0055）：伺服器上已經是別人時回 409、什麼都不改。
  */
 function declineOnLeave(itemIds: readonly string[], expectedMemberId: string): void {
-  for (let start = 0; start < itemIds.length; start += DECLINE_LIMIT) {
-    const ids = itemIds.slice(start, start + DECLINE_LIMIT);
+  for (const ids of declineBatches(itemIds)) {
     void declineUploadItems({ item_ids: ids }, { ...expecting(expectedMemberId), keepalive: true }).catch(() => undefined);
   }
 }

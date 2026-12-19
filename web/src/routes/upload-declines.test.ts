@@ -82,6 +82,39 @@ describe("leaving the upload page inside the site", () => {
     expect(afterSent).not.toHaveBeenCalled();
   });
 
+  it("more than 200: sent 200 at a time; each batch keeps its own result, the re-read waits for all and runs once", async () => {
+    const ids = Array.from({ length: 201 }, (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`);
+    // 第一批（200 項）伺服器拒絕，第二批（1 項）送到。
+    const decline = vi
+      .spyOn(uploads, "decline")
+      .mockImplementation((batch) => Promise.resolve(batch.length === 200 ? { kind: "failed", status: 500, code: null } : { kind: "done", data: { items: [] } }));
+    const afterSent = vi.fn().mockResolvedValue(undefined);
+    for (const id of ids) declineLater(A, id);
+    await sendPendingDeclines(afterSent);
+    expect(decline.mock.calls.map(([batch, member]) => [batch.length, member])).toEqual([
+      [200, A],
+      [1, A],
+    ]);
+    expect(decline.mock.calls.flatMap(([batch]) => batch)).toEqual(ids);
+    const pending = uploadSnapshot().pendingDeclines;
+    // 沒送成的那一批拿掉（伺服器上還在等確認，回來可以再按）；送到的那一筆記了時間。
+    expect([...pending.keys()]).toEqual([ids[200]]);
+    expect(pending.get(ids[200]!)?.sentAt).not.toBeNull();
+    expect(afterSent).toHaveBeenCalledTimes(1);
+    expect(afterSent).toHaveBeenCalledWith(A);
+  });
+
+  it("every batch failed: nothing kept and no re-read", async () => {
+    const ids = Array.from({ length: 201 }, (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`);
+    const decline = vi.spyOn(uploads, "decline").mockResolvedValue({ kind: "failed", status: 422, code: null });
+    const afterSent = vi.fn();
+    for (const id of ids) declineLater(A, id);
+    await sendPendingDeclines(afterSent);
+    expect(decline).toHaveBeenCalledTimes(2);
+    expect(uploadSnapshot().pendingDeclines.size).toBe(0);
+    expect(afterSent).not.toHaveBeenCalled();
+  });
+
   it("during a member swap nothing is sent and the declines are dropped", async () => {
     const decline = vi.spyOn(uploads, "decline");
     declineLater(A, ITEM_1);
@@ -131,6 +164,32 @@ describe("closing the tab, reloading, leaving the site (pagehide)", () => {
     leave.mockClear();
     sendDeclinesOnPageHide();
     expect(leave).not.toHaveBeenCalled();
+  });
+
+  it("sent on pagehide but the server read afterwards still asks for it: pressing 'not added' again works, undo works, leaving sends it", async () => {
+    const leave = vi.spyOn(uploads, "declineOnLeave").mockImplementation(() => {});
+    const decline = vi.spyOn(uploads, "decline").mockResolvedValue({ kind: "done", data: { items: [] } });
+    declineLater(A, ITEM_1);
+    sendDeclinesOnPageHide();
+    expect(leave).toHaveBeenCalledWith([ITEM_1], A);
+    const sentAt = uploadSnapshot().pendingDeclines.get(ITEM_1)?.sentAt;
+    expect(sentAt).not.toBeNull();
+    // 從上一頁快取還原、重讀之後伺服器那一篇還是要手填書目（keepalive 沒送到）：卡片畫回手填書目，再按「不加入」。
+    declineLater(A, ITEM_1);
+    expect(uploadSnapshot().pendingDeclines.get(ITEM_1)).toEqual({ sending: false, sentAt: null });
+    undoDecline(A, ITEM_1);
+    expect(uploadSnapshot().pendingDeclines.size).toBe(0);
+    declineLater(A, ITEM_1);
+    await sendPendingDeclines(() => Promise.resolve());
+    expect(decline).toHaveBeenCalledWith([ITEM_1], A);
+  });
+
+  it("pressing again while it is still unsent or being sent does not reset it", () => {
+    vi.spyOn(uploads, "decline").mockReturnValue(new Promise(() => {}));
+    declineLater(A, ITEM_1);
+    void sendPendingDeclines(() => Promise.resolve());
+    declineLater(A, ITEM_1);
+    expect(uploadSnapshot().pendingDeclines.get(ITEM_1)).toEqual({ sending: true, sentAt: null });
   });
 
   it("during a member swap nothing is sent", () => {
