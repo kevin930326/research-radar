@@ -123,6 +123,7 @@
 // Story 6.8 加上上傳頁（/upload）：上傳項目清單、已用空間、建一批、收一份 PDF、記成看過了、重試、刪除（假資料 e2e/fixtures/uploads.json）。
 // 每位成員各自一份清單；收下的 PDF 先是「辨認中」，6 秒後照假資料裡同名的那一份變成結果（沒有同名的是「查不到」）。
 //   http://127.0.0.1:4180/__mock?uploads=done            清單換成這一份：empty（沒有）／done（全部完成）／processing（辨認中）／overQuota（辨認完空間不夠）
+//                                                        ／many（一次 25 個）／replace（要換 PDF 嗎；已用空間 full 時按「換成新的」回 409 空間不夠）
 //   http://127.0.0.1:4180/__mock?uploadStorage=full      已用空間：normal（212 MB／1.5 GB）／full（1.46 GB／1.5 GB）
 //   http://127.0.0.1:4180/__mock?uploadsUnseen=1         我的狀態的「做完還沒看」（導覽列的小圓點）：算在假清單的第一批；記成看過了只扣那一批的，
 //                                                         這一次收下的 PDF 那一批做完了也算（還有在辨認的批次不算、記看過了回 409；
@@ -136,7 +137,9 @@
 //                                                         別批的不停、取消的不送（-1 是不斷）
 //   http://127.0.0.1:4180/__mock?uploadQuota=0           第幾份（從 0 數）起收檔時回 409 空間不夠（upload_quota_exceeded；-1 是不回）
 //   http://127.0.0.1:4180/__mock?uploadDeclare=1         自動選完先勾「這是我自己用學校權限下載的」（再按「開始」）
-//   uploadPick、uploadStart、uploadHang、uploadCut 也是在頁面殼裡多載入 /__mock/inject.js。
+//   http://127.0.0.1:4180/__mock?uploadFill=平台信任…      第三段的手填書目一出現就把標題填成這段（比對工具不能打字；空字串是不填）
+//   uploadPick、uploadStart、uploadHang、uploadCut、uploadFill 也是在頁面殼裡多載入 /__mock/inject.js。
+// Story 6.9 加上第三段「要你確認的」：是這一篇、不是、存手填書目、換成新的（換成新的照已用空間算放不放得下，放不下回 409）。
 // 上傳頁：http://127.0.0.1:4180/__mock/upload 列出每一種狀態怎麼看（啟動時也印出來）。
 // 參數可以一起給；回傳目前的情境（JSON）。
 /* global process, URL, URLSearchParams, setTimeout, Buffer, structuredClone */
@@ -270,6 +273,7 @@ const scenario = {
   uploadCut: -1,
   uploadQuota: -1,
   uploadDeclare: 0,
+  uploadFill: "",
   alwaysSignedIn: args.signedIn,
 };
 /** 每一篇的修正歷史（新的在前）與修正後的分類區塊（論文 ID → 那一篇的）。 */
@@ -1053,8 +1057,34 @@ async function upload(req, res, path) {
   }
   if (req.method === "POST" && path === "/api/v1/upload-items/decline") {
     const ids = (await readJson(req)).item_ids ?? [];
-    for (const item of items.filter((candidate) => ids.includes(candidate.id))) Object.assign(item, { prior_status: item.status, status: "declined" });
-    return json(res, 200, {});
+    for (const item of items.filter((candidate) => ids.includes(candidate.id) && candidate.status !== "declined")) Object.assign(item, { prior_status: item.status, status: "declined" });
+    return json(res, 200, { items: items.filter((item) => ids.includes(item.id)).map(({ id, status, prior_status }) => ({ id, status, prior_status })) });
+  }
+  // 第三段的決定（Story 6.9）：狀態不對回 409 upload_item_status_changed（另一個分頁先處理掉）。
+  const decision = /^\/api\/v1\/upload-items\/([^/]+)\/(confirm-candidate|reject-candidate|manual-entry|confirm-replace)$/.exec(path);
+  if (req.method === "POST" && decision !== null) {
+    const item = items.find((candidate) => candidate.id === decodeURIComponent(decision[1]));
+    if (item === undefined) return problem(res, 404, "not_found");
+    const body = decision[2] === "manual-entry" ? await readJson(req) : null;
+    const expected = { "confirm-candidate": "needs_confirm", "reject-candidate": "needs_confirm", "manual-entry": "needs_manual", "confirm-replace": "replace_confirm" }[decision[2]];
+    if (item.status !== expected) return problem(res, 409, "upload_item_status_changed");
+    if (decision[2] === "manual-entry" && (typeof body?.title !== "string" || body.title.trim() === "")) return problem(res, 422, "upload_manual_title_invalid");
+    if (decision[2] === "confirm-replace") {
+      // 換成新的：新的比原本的多的放不放得下（照這個替身的已用空間）。放不下兩份都不動。
+      const storage = scenario.uploadStorage === "full" ? UPLOADS.storageFull : UPLOADS.storage;
+      const more = item.replace.incoming.size_bytes - (item.replace.current?.size_bytes ?? 0);
+      if (more > storage.limit_bytes - storage.used_bytes) return problem(res, 409, "upload_quota_exceeded");
+    }
+    const next =
+      decision[2] === "confirm-candidate"
+        ? { status: "matched", paper: item.candidate, candidate: null }
+        : decision[2] === "reject-candidate"
+          ? { status: "needs_manual", candidate: null, manual_reason: "not_found" }
+          : decision[2] === "manual-entry"
+            ? { status: "matched", paper: { id: randomUUID(), title: body.title.trim(), journal: null, journal_issn_l: null, publication_year: body.year ?? null } }
+            : { status: "matched", replace: null };
+    Object.assign(item, { prior_status: item.status, ...next });
+    return json(res, 200, { id: item.id, status: item.status, prior_status: item.prior_status });
   }
   return problem(res, 404, "not_found");
 }
@@ -1062,7 +1092,7 @@ async function upload(req, res, path) {
 /** 上傳頁每一種狀態怎麼看（給人看的清單）：先打開 url，再開 /upload（手機一樣）。 */
 function uploadIndex() {
   const base = `http://127.0.0.1:${args.port}`;
-  const reset = "uploads=empty&uploadStorage=normal&uploadsUnseen=0&uploadIdentified=-1&uploadPick=0&uploadPickKb=64&uploadStart=0&uploadHang=-1&uploadCut=-1&uploadQuota=-1&uploadDeclare=0";
+  const reset = "uploads=empty&uploadStorage=normal&uploadsUnseen=0&uploadIdentified=-1&uploadPick=0&uploadPickKb=64&uploadStart=0&uploadHang=-1&uploadCut=-1&uploadQuota=-1&uploadDeclare=0&uploadFill=";
   const rows = [
     ["empty", "", "可以操作（只有第一段）"],
     ["chosen", "uploadPick=12", "選好 PDF：已選 12 個（勾了聲明：再點「這是我自己用學校權限下載的」）"],
@@ -1073,6 +1103,12 @@ function uploadIndex() {
     ["cut", "uploadPick=12&uploadStart=1&uploadIdentified=4&uploadCut=7", "網路中斷（按「繼續上傳」會把停住的再傳一次）"],
     ["done", "uploads=done", "全部完成"],
     ["overquota", "uploads=overQuota&uploadStorage=full", "辨認完空間不夠"],
+    ["formerror", "uploads=done", "沒填標題：在第三段的手填書目按「儲存」"],
+    ["resolved", "uploads=done&uploadFill=平台信任機制對持續使用意圖之影響：以共享經濟為例", "確認完：按「是這一篇」，再按手填書目的「儲存」（標題自動填好）"],
+    ["skipped", "uploads=done", "不加入：按手填書目的「不加入」（再按「復原」回來）"],
+    ["many", "uploads=many", "一次 25 個：第三段 6 張、「全部儲存（4 篇）」"],
+    ["replace", "uploads=replace", "要換 PDF 嗎（按「換成新的」會換掉；按「不換」直接送）"],
+    ["replacenospace", "uploads=replace&uploadStorage=full", "換的時候空間不夠：按「換成新的」"],
     ["dot", "uploads=done&uploadsUnseen=1", "導覽列的小圓點：開 /notice 或首頁；進到上傳頁後消失"],
     ["real", "uploadIdentified=-1", "自己選 PDF 上傳：6 秒後照檔名變成結果（沒有同名的是查不到）"],
     ["reset", "", "上傳每個情境都回到預設"],
@@ -1110,6 +1146,7 @@ function injectScript() {
   };
   autofill("[data-fix-form] input[type=text]", ${JSON.stringify(String(scenario.fixReason))});
   autofill("[data-report-form] input[type=text]", ${JSON.stringify(String(scenario.reportNote))});
+  autofill("[data-confirm-field=title]", ${JSON.stringify(String(scenario.uploadFill))});
   if (${Number(scenario.qaHang) > 0}) {
     const send = window.fetch.bind(window);
     const started = ${JSON.stringify(QA.answers.answer.events.slice(0, 2).map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join(""))};
@@ -1330,7 +1367,7 @@ function paperIndex() {
 }
 
 function control(res, query) {
-  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope", "qaHistory", "uploads", "uploadStorage"]) {
+  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope", "qaHistory", "uploads", "uploadStorage", "uploadFill"]) {
     if (query.has(key)) scenario[key] = query.get(key);
   }
   for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay", "qaHang", "qaRetrieval", "qaRemaining", "qaHistoryFail", "qaDeleteFail", "qaOpen", "qaConfirm", "qaDeleteAll", "uploadsUnseen", "uploadIdentified", "uploadPick", "uploadPickKb", "uploadStart", "uploadHang", "uploadCut", "uploadQuota", "uploadDeclare"]) {
@@ -1377,7 +1414,7 @@ function staticFile(res, path) {
   const type = TYPES[extname(target)] ?? "application/octet-stream";
   let body = readFileSync(target);
   // select、blockPopups：頁面殼多載入 /__mock/inject.js（同源的檔案，安全標頭的 CSP 照樣放行），放在最前面。
-  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0 || scenario.qaOpen >= 0 || scenario.qaConfirm >= 0 || scenario.qaDeleteAll > 0 || scenario.uploadPick > 0 || scenario.uploadHang >= 0 || scenario.uploadCut >= 0)) {
+  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0 || scenario.qaOpen >= 0 || scenario.qaConfirm >= 0 || scenario.qaDeleteAll > 0 || scenario.uploadPick > 0 || scenario.uploadHang >= 0 || scenario.uploadCut >= 0 || scenario.uploadFill !== "")) {
     body = Buffer.from(String(body).replace("<head>", '<head><script src="/__mock/inject.js"></script>'));
   }
   send(res, 200, body, { ...SECURITY_HEADERS, "Content-Type": type });
