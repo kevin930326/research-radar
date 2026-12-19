@@ -110,8 +110,8 @@ test.describe("my library page", () => {
     const journal = LIST_FIXTURES.rows.find((entry) => entry.row.id === apiMock.libraryIds[0])!.row.journal!;
     expect(journal).toMatch(/^[a-z]+$/);
     await expect(rows(page).first()).not.toContainText(journal.toUpperCase());
-    await expect(page.locator("aside")).toHaveCount(0);
-    await expect(page.locator("[data-page='library'] [role='radio'], [data-page='library'] [aria-pressed]")).toHaveCount(0);
+    await expect(page.locator("aside [data-library-upload]")).toHaveAttribute("href", "/upload");
+    await expect(page.locator("[data-library-filters] [aria-pressed='true']:visible")).toHaveText([text("library:library.filters.all")]);
     await expect(page.locator("[data-ai-badge]")).toHaveCount(0);
     // 導覽列的「我的文獻庫」標成目前這一頁。
     await expect(page.locator("header").getByRole("link", { name: text("nav:nav.links.library") })).toHaveAttribute("aria-current", "page");
@@ -420,17 +420,23 @@ test.describe("my library page", () => {
     expect(await rows(page).evaluateAll((elements) => elements.map((element) => element.getAttribute("data-library-row")))).toEqual(ids);
   });
 
-  test("empty: the message and one line (AR-67 interim: no upload or import)", async ({ page, apiMock }) => {
+  test("empty: the message, the three ways to add papers and the main button to upload or import (Story 6.11)", async ({ page, apiMock }) => {
     apiMock.libraryIds = [];
     await openLibrary(page);
     const empty = page.locator("[data-state='empty']");
     await expect(empty.getByRole("status")).toHaveText(text("library:library.empty.message"));
-    await expect(empty).toContainText(text("library:library.empty.fromPaper"));
-    await expect(empty.locator("p")).toHaveCount(2);
+    await expect(empty.locator("p")).toHaveText([
+      text("library:library.empty.message"),
+      text("library:library.empty.upload"),
+      text("library:library.empty.import"),
+      text("library:library.empty.fromPaper"),
+    ]);
+    // 主要按鈕「上傳或匯入」是到上傳頁的連結；這一頁沒有別的按鈕、篩選、寫篇數那一行，右欄不放「看有 PDF 的論文」。
+    await expect(empty.getByRole("link")).toHaveText([text("library:library.rail.upload")]);
+    await expect(empty.getByRole("link")).toHaveAttribute("href", "/upload");
     await expect(page.locator("[data-page='library']").getByRole("button")).toHaveCount(0);
-    // 不加連結（驗收條件；審查 F15）。
-    await expect(empty.getByRole("link")).toHaveCount(0);
-    await expect(page.locator("[data-page='library']").getByRole("link")).toHaveCount(0);
+    await expect(page.locator("[data-library-filters]")).toHaveCount(0);
+    await expect(page.locator("[data-library-with-pdf]")).toHaveCount(0);
     await expect(page.locator("[data-library-count]")).toHaveCount(0);
   });
 

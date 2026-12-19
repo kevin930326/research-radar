@@ -40,6 +40,7 @@
 import type { Page, Route } from "@playwright/test";
 
 import type {
+  AddedVia,
   ClassificationBlock,
   ClassificationFixEntryResponse,
   DisplayNames,
@@ -198,26 +199,49 @@ function rowFromPage(page: PaperPageResponse): PaperRow {
 }
 
 /** 文獻庫的一筆：先找假清單，再找論文頁假資料；都沒有是 undefined（後端回 404）。 */
-export function libraryItem(rows: readonly ListFixtureRow[], id: string, addedAt = INITIAL_ADDED_AT): LibraryItemResponse | undefined {
+export function libraryItem(rows: readonly ListFixtureRow[], id: string, addedAt = INITIAL_ADDED_AT, via: AddedVia = "manual"): LibraryItemResponse | undefined {
   const fromList = rows.find((entry) => entry.row.id === id)?.row;
   const fromPage = PAPER_FIXTURES.papers[id]?.page;
   const row = fromList ?? (fromPage === undefined ? undefined : rowFromPage(fromPage));
   if (row === undefined) return undefined;
-  return { paper: { ...row, in_my_library: true }, added_via: "manual", added_at: addedAt };
+  return { paper: { ...row, in_my_library: true }, added_via: via, added_at: addedAt };
 }
 
 /** 文獻庫的一頁（依加入時間新到舊）：cursor 是位移（「o50」）。 */
 export function libraryPage(rows: readonly ListFixtureRow[], records: readonly LibraryRecord[], cursor: string | null, pageSize: number): LibraryPageResponse {
   const offset = cursor !== null && /^o\d+$/.test(cursor) ? Number(cursor.slice(1)) : 0;
-  const items = records.slice(offset, offset + pageSize).flatMap((record) => libraryItem(rows, record.id, record.addedAt) ?? []);
+  const items = records.slice(offset, offset + pageSize).flatMap((record) => libraryItem(rows, record.id, record.addedAt, record.via) ?? []);
   const next = offset + pageSize < records.length ? `o${offset + pageSize}` : null;
   return { items, next_cursor: next, total: records.length };
+}
+
+/**
+ * GET /api/v1/library 的回應（Story 6.11）：照網址的篩選（`added_via`、`has_my_pdf`、`out_of_scope`，同後端：先篩再分頁、
+ * total 是符合的篇數），每一筆帶這位成員自己的 `has_my_pdf`、`is_manual_entry`（照 state.myPdf；同後端一律有值）。
+ */
+function libraryAnswer(state: ApiMockState, records: readonly LibraryRecord[], params: URLSearchParams): LibraryPageResponse {
+  const hasPdf = (id: string) => (state.myPdf.pdfs[id] ?? []).length > 0;
+  const via = params.get("added_via");
+  const rowOf = (id: string) => libraryItem(state.listRows, id)?.paper;
+  const matching = records.filter(
+    (record) =>
+      (via === null || (record.via ?? "manual") === via) &&
+      (params.get("has_my_pdf") !== "true" || hasPdf(record.id)) &&
+      (params.get("out_of_scope") !== "true" || rowOf(record.id)?.in_scope === false),
+  );
+  const page = libraryPage(state.listRows, matching, params.get("cursor"), state.clientConfig.library_page_size);
+  return {
+    ...page,
+    items: page.items.map((item) => ({ ...item, has_my_pdf: hasPdf(item.paper.id), is_manual_entry: state.myPdf.manualEntries[item.paper.id] !== undefined })),
+  };
 }
 
 /** 文獻庫的一筆（論文 ID＋加入時間）；封存裡的也是這個形狀（復原時寫回原本的加入時間）。 */
 export interface LibraryRecord {
   id: string;
   addedAt: string;
+  /** 第一次是怎麼加入的（Story 6.11 的篩選）；沒寫是 manual（6.11 之前的替身都是這個）。 */
+  via?: AddedVia;
 }
 
 /** 一位成員的文獻庫（依加入時間新到舊）與封存（依移出的先後，最新的在最後）。 */
@@ -706,7 +730,7 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       const answer =
         asker === null
           ? null
-          : libraryPage(state.listRows, libraryOf(state, asker.member_id).items, url.searchParams.get("cursor"), state.clientConfig.library_page_size);
+          : libraryAnswer(state, libraryOf(state, asker.member_id).items, url.searchParams);
       const expected = (await request.allHeaders())[EXPECTED_MEMBER_HEADER];
       await state.libraryGate;
       if (asker === null || answer === null || state.library === "expired") return problem(route, 401, "not_authenticated");

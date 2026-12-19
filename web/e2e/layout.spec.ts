@@ -41,8 +41,8 @@ for (const [widthText, expected] of Object.entries(LAYOUTS)) {
     expect(title?.x).toBeCloseTo(expected.gutter, 0);
 
     const sections = page.locator("main section");
-    await expect(sections).toHaveCount(3);
-    for (let index = 0; index < 3; index += 1) {
+    await expect(sections).toHaveCount(4);
+    for (let index = 0; index < 4; index += 1) {
       const heading = await sections.nth(index).locator("h2").boundingBox();
       const body = await sections.nth(index).locator(":scope > div").boundingBox();
       if (heading === null || body === null) {

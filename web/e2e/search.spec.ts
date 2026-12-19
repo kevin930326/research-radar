@@ -225,14 +225,14 @@ test.describe("search: states", () => {
 
   test("an empty library without conditions has nothing to clear", async ({ page, apiMock }) => {
     // 審查 S1-8：沒有條件時「清除篩選」按了沒反應，所以不放。Story 3.17：文獻庫是空的時，訊息條是
-    // 「還沒有論文」＋「改找所有追蹤期刊」（State Patterns「12. 找論文」；「上傳或匯入」是 Epic 6）。
+    // 「還沒有論文」＋「上傳或匯入」（Story 6.11：到上傳頁、長得像按鈕的連結，決定第 189 項）＋「改找所有追蹤期刊」。
     // F11（Kevin 2026-11-20 准改準備方式）：文獻庫真的是空的（替身的文獻庫設成空），清單的假資料保持完整。
     apiMock.libraryIds = [];
     await openSearch(page, "?scope=personal");
     const empty = page.locator("[data-state='library-empty']");
     await expect(empty).toContainText(text("search:search.empty.library"));
-    await expect(empty.getByRole("link")).toHaveCount(1);
-    await expect(empty.getByRole("link")).toHaveText(text("search:search.empty.toTracked"));
+    await expect(empty.getByRole("link")).toHaveText([text("search:search.empty.upload"), text("search:search.empty.toTracked")]);
+    await expect(empty.getByRole("link").first()).toHaveAttribute("href", "/upload");
     await expect(page.locator("[data-state='zero']")).toHaveCount(0);
     await expect(page.locator("[data-clear-all]")).toHaveCount(0);
   });
@@ -260,8 +260,8 @@ test.describe("search: states", () => {
     await openSearch(page, "?scope=personal");
     const empty = page.locator("[data-state='library-empty']");
     await expect(empty).toContainText(text("search:search.empty.library"));
-    await expect(empty.getByRole("link")).toHaveCount(1);
-    await expect(empty.getByRole("link")).toHaveText(text("search:search.empty.toTracked"));
+    await expect(empty.getByRole("link")).toHaveText([text("search:search.empty.upload"), text("search:search.empty.toTracked")]);
+    await expect(empty.getByRole("link").first()).toHaveAttribute("href", "/upload");
     await expect(page.locator("[data-state='zero']")).toHaveCount(0);
     await expect(page.locator("[data-clear-all]")).toHaveCount(0);
     await expect(rows(page)).toHaveCount(0);

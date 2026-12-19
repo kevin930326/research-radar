@@ -122,6 +122,11 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
       }
     }
   });
+  // 從別頁連到這一段（我的文獻庫的「有 N 篇等你確認」，網址 #upload-confirm；Story 6.11）：這一段要等清單讀到才畫出來，
+  // 換頁時瀏覽器找不到它、不會自己捲，所以畫出來的那一次捲到這一段的標題（只這一次，之後不搶捲動）。
+  useEffect(() => {
+    if (window.location.hash === "#upload-confirm") document.getElementById("upload-confirm")?.scrollIntoView();
+  }, []);
   const focus = (...selectors: string[]) => focusAfter(undefined, ...selectors);
   const focusAfter = (origin: Element | null | undefined, ...selectors: string[]) => {
     focusNext.current = { selectors, origin };

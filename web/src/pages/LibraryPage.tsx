@@ -129,6 +129,11 @@ export function LibraryPage({
   });
   const storage = useQuery({ ...uploadStorageQuery(memberId), enabled: !paused });
   const awaiting = useAwaitingConfirmation(memberId);
+  // 讀到過清單（這一頁掛上之後）：換篩選重讀的期間篩選列與右欄留著（手機的滿版篩選也不會被關掉），只有清單是骨架。
+  // 第一次載入照設計稿「載入中」：沒有篩選列、右欄是骨架。
+  const [hadList, setHadList] = useState(false);
+  // 畫面算的當下就記（React 的「渲染時調整狀態」寫法），不另外用 effect 多畫一次。
+  if (list.data?.kind === "found" && !hadList) setHadList(true);
   // 移出被拒的原因（那一列下面那一句；Story 6.11）：論文 ID → 原因。再按一次「移出」收起來。
   const [refusals, setRefusals] = useState<ReadonlyMap<string, LibraryRemoveRefusal>>(new Map());
   const onRefused = useCallback((reason: LibraryRemoveRefusal, paperId: string) => {
@@ -278,6 +283,8 @@ export function LibraryPage({
   let bottom: ReactNode = null;
   const storageFound = storage.data?.kind === "found" ? storage.data.data : null;
   const filtered = hasLibraryFilters(filters);
+  // 「看有 PDF 的論文」連到的篩選：目前的篩選再打開「有我的 PDF」。
+  const withPdf: LibraryFilters = { ...filters, has_my_pdf: true };
   if (failed) {
     body = (
       <ErrorBar
@@ -292,20 +299,25 @@ export function LibraryPage({
     );
   } else if (found === null || limit === null || namesData === null) {
     body = <LibrarySkeleton label={t("library.list.loading")} />;
-    rail = <RailSkeleton />;
+    if (hadList) {
+      top = <TopBar awaiting={awaiting} filters={filters} onFilters={onFilters} total={null} />;
+      rail = <Rail usage={storageFound} withPdf={withPdf} />;
+    } else {
+      rail = <RailSkeleton />;
+    }
   } else if (found.total === 0 && found.items.length === 0 && !filtered) {
     body = <EmptyLibrary />;
     rail = (
       <aside data-library-rail className={RAIL_CLASS}>
-        {storageFound === null ? null : <Storage usage={storageFound} withPdfLink={null} />}
+        {storageFound === null ? null : <Storage usage={storageFound} withPdf={null} />}
       </aside>
     );
-    bottom = storageFound === null ? null : <Storage usage={storageFound} withPdfLink={null} mobile />;
+    bottom = storageFound === null ? null : <Storage usage={storageFound} withPdf={null} mobile />;
   } else if (found.total === 0 && found.items.length === 0) {
     top = <TopBar awaiting={awaiting} filters={filters} onFilters={onFilters} total={0} />;
     body = <NoMatch onClear={() => onFilters({})} />;
-    rail = <Rail usage={storageFound} onWithPdf={() => onFilters({ has_my_pdf: true })} />;
-    bottom = storageFound === null ? null : <Storage usage={storageFound} withPdfLink={() => onFilters({ has_my_pdf: true })} mobile />;
+    rail = <Rail usage={storageFound} withPdf={withPdf} />;
+    bottom = storageFound === null ? null : <Storage usage={storageFound} withPdf={withPdf} mobile />;
   } else {
     const items = found.items.slice(0, limit);
     const count = found.total + changes.filter((entry) => entry.at > list.dataUpdatedAt).reduce((sum, entry) => sum + entry.delta, 0);
@@ -351,8 +363,8 @@ export function LibraryPage({
     const notesBlock = <Notes notes={notes} mobile={!desktop} />;
     if (picked.length > 0 && !desktop) dock = <Dock {...actions} notes={notesBlock} />;
     top = <TopBar awaiting={awaiting} filters={filters} onFilters={onFilters} total={count} />;
-    rail = <Rail usage={storageFound} onWithPdf={() => onFilters({ has_my_pdf: true })} />;
-    bottom = storageFound === null ? null : <Storage usage={storageFound} withPdfLink={() => onFilters({ has_my_pdf: true })} mobile />;
+    rail = <Rail usage={storageFound} withPdf={withPdf} />;
+    bottom = storageFound === null ? null : <Storage usage={storageFound} withPdf={withPdf} mobile />;
 
     body = (
       <>
@@ -834,13 +846,13 @@ function UploadButton({ size }: { size: "rail" | "main" }) {
 const RAIL_CLASS = "sticky top-8 mt-2 ml-[40px] hidden box-content w-rail-width shrink-0 self-start border-l border-hairline pl-8 split:block";
 
 /** 有論文時的右欄：「上傳或匯入」＋儲存空間（上面一條髮線、上下各 28）。讀不到已用空間時只有按鈕。 */
-function Rail({ usage, onWithPdf }: { usage: StorageUsageResponse | null; onWithPdf: () => void }) {
+function Rail({ usage, withPdf }: { usage: StorageUsageResponse | null; withPdf: LibraryFilters }) {
   return (
     <aside data-library-rail className={RAIL_CLASS}>
       <UploadButton size="rail" />
       {usage === null ? null : (
         <div className="mt-[28px] border-t border-hairline pt-[28px]">
-          <Storage usage={usage} withPdfLink={onWithPdf} />
+          <Storage usage={usage} withPdf={withPdf} />
         </div>
       )}
     </aside>
@@ -854,10 +866,10 @@ function nearlyFull(usage: StorageUsageResponse): boolean {
 
 /**
  * 儲存空間（設計稿 .stor）：小標「儲存空間」、「已用 N MB，上限 1.5 GB」（數字只用 /me/storage，寫法同上傳頁）、用量條、
- * 快滿時的那一句、「看有 PDF 的論文」（打開「有我的 PDF」；`withPdfLink` 是 null 或已用空間是 0 時不放）。
+ * 快滿時的那一句、「看有 PDF 的論文」（連到打開「有我的 PDF」的這一頁，其他篩選不動；`withPdf` 是 null 或已用空間是 0 時不放）。
  * `mobile`：899px 以下放在頁面下方（上 40）。
  */
-function Storage({ usage, withPdfLink, mobile = false }: { usage: StorageUsageResponse; withPdfLink: (() => void) | null; mobile?: boolean }) {
+function Storage({ usage, withPdf, mobile = false }: { usage: StorageUsageResponse; withPdf: LibraryFilters | null; mobile?: boolean }) {
   const { t } = useTranslation("library");
   const full = nearlyFull(usage);
   const ratio = usage.limit_bytes > 0 ? Math.min(1, usage.used_bytes / usage.limit_bytes) : 1;
@@ -873,17 +885,19 @@ function Storage({ usage, withPdfLink, mobile = false }: { usage: StorageUsageRe
         <div className={`h-[2px] ${full ? "bg-accent-gold" : "bg-text-secondary"}`} style={{ width: `${String(Math.round(ratio * 100))}%` }} />
       </div>
       {full ? <p className="mt-[10px] text-s14 leading-170 text-text-reading">{t("library.rail.full")}</p> : null}
-      {withPdfLink === null || usage.used_bytes === 0 ? null : (
+      {withPdf === null || usage.used_bytes === 0 ? null : (
         <div className="mt-[14px]">
-          {/* 打開「有我的 PDF」（不是套用「我上傳的」）。看得到的 28px，按鈕本身 44px（ADR-0037），負外距抵掉。 */}
-          <button
-            type="button"
+          {/* 打開「有我的 PDF」（不是套用「我上傳的」）；換篩選和篩選列一樣不留歷史紀錄。看得到的 28px，連結本身 44px（ADR-0037），負外距抵掉。 */}
+          <Link
+            to="/library"
+            search={withPdf}
+            replace
+            resetScroll={false}
             data-library-with-pdf
-            onClick={withPdfLink}
-            className={`-my-2 inline-flex min-h-tap-target cursor-pointer items-center bg-transparent p-[0px] text-s14 tracking-004 ${GOLD_LINK_CLASS}`}
+            className={`-my-2 inline-flex min-h-tap-target items-center text-s14 tracking-004 ${GOLD_LINK_CLASS}`}
           >
             {t("library.rail.withPdf")}
-          </button>
+          </Link>
         </div>
       )}
     </div>
@@ -905,7 +919,7 @@ function RailSkeleton() {
 
 /**
  * 清單上面：手機的「上傳或匯入」（標題下面 20px，設計稿 390）、「有 N 篇等你確認」（有才放）、篩選列。
- * `total`：目前條件的篇數（手機滿版篩選的「看 N 篇」）。
+ * `total`：目前條件的篇數（手機滿版篩選的「看 N 篇」；換篩選讀取中是 null，那顆按鈕寫「載入中」）。
  */
 function TopBar({
   awaiting,
@@ -916,7 +930,7 @@ function TopBar({
   awaiting: number | null;
   filters: LibraryFilters;
   onFilters: (filters: LibraryFilters) => void;
-  total: number;
+  total: number | null;
 }) {
   const { t } = useTranslation("library");
   return (
@@ -934,9 +948,8 @@ function TopBar({
             className={`-my-[6px] inline-flex min-h-tap-target items-center text-s15 tracking-002 ${GOLD_LINK_CLASS}`}
           >
             <span aria-hidden="true" className="mr-[10px] size-[5px] shrink-0 rounded-full bg-accent-gold" />
-            {splitTemplate(t("library.awaiting.count")).map((part, index) =>
-              part.slot === null ? part.text : <span key={index}>{formatCount(awaiting)}</span>,
-            )}
+            {/* 整句一段字（設計稿數字沒有自己一段；拆開放在 flex 裡，數字前後的空白會被吃掉）。 */}
+            {t("library.awaiting.count", { count: formatCount(awaiting) })}
             <svg width="16" height="8" viewBox="0 0 16 8" fill="none" aria-hidden="true" className="ml-2 shrink-0">
               <path d="M0 4h14M11 1l3 3-3 3" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
@@ -961,7 +974,17 @@ const VIA_LABELS: Record<AddedVia | "all", string> = {
  * 899px 以下：一個「篩選」按鈕，點開是滿版（找論文的外殼 FilterSheet；選了立刻套用，「看 N 篇」是目前條件的篇數）。
  * 切換與開關都是按鈕（aria-pressed）；可點範圍 44px（ADR-0037），負外距讓這一排和設計稿一樣高。
  */
-function Filters({ filters, onFilters, total, pending }: { filters: LibraryFilters; onFilters: (filters: LibraryFilters) => void; total: number; pending: boolean }) {
+function Filters({
+  filters,
+  onFilters,
+  total,
+  pending,
+}: {
+  filters: LibraryFilters;
+  onFilters: (filters: LibraryFilters) => void;
+  total: number | null;
+  pending: boolean;
+}) {
   const { t } = useTranslation("library");
   const via = filters.added_via;
   const toggles = [

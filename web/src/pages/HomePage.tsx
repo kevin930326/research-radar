@@ -14,6 +14,7 @@ import { SearchBox } from "../components/search/SearchBox";
 import { NoticeIcon } from "../components/search/parts";
 import type { CubeResult, DisplayNames, DisplayNamesResult, LibraryListResult, PaperListResult } from "../datasource/types";
 import type { PaperRow } from "../generated/model";
+import { useDesktop } from "../hooks/use-desktop";
 import { RowsReadAs } from "../routes/library-change";
 import { cubeQuery, displayNamesQuery, homeLibraryQuery, paperListQuery, thisWeekQuery } from "../routes/paper-queries";
 import { carryFiles, droppedFiles } from "../routes/upload-session";
@@ -550,12 +551,14 @@ function LibraryBlock({ query, switching, memberId }: { query: UseQueryResult<Li
  * 文獻庫是空的時的上傳區（設計稿 home-member-three-step.html「文獻庫：空的」的 .drop：上 18、滿寬、上下 34 左右 24、虛線細框、
  * 閱讀字色 16px／1.7／0.02em、置中；滑過時框與字變主要字色）。它是換頁，所以是連結（同決定 10）。
  * 拖 PDF 上去時：不在首頁上傳，帶著這幾份到上傳頁（carryFiles 綁這一位；上傳頁的勾選框照預設不勾，要按「開始」才傳）。
- * 拖著經過時和滑過同一個樣子（設計稿沒有畫拖著經過的樣子，列進決定紀錄）。
+ * 拖著經過時和滑過同一個樣子（設計稿沒有畫拖著經過的樣子，列進決定紀錄）。字直接放在連結裡（照設計稿；桌機與手機的字
+ * 用 useDesktop 換，不放兩個藏起來的 span）。
  */
 function HomeDrop({ memberId }: { memberId: string }) {
   const { t } = useTranslation("home");
   const navigate = useNavigate();
   const [over, setOver] = useState(false);
+  const desktop = useDesktop();
   const carrying = (event: DragEvent) => event.dataTransfer.types.includes("Files");
   return (
     <div className="mt-[18px]">
@@ -581,8 +584,7 @@ function HomeDrop({ memberId }: { memberId: string }) {
         }}
         className="box-border block w-full border border-dashed border-border bg-transparent px-6 py-[34px] text-center text-s16 leading-170 tracking-002 text-text-reading no-underline transition-[border-color,color] duration-200 hover:border-text-primary hover:text-text-primary data-over:border-text-primary data-over:text-text-primary"
       >
-        <span className="hidden split:inline">{t("home.library.drop")}</span>
-        <span className="split:hidden">{t("home.library.dropMobile")}</span>
+        {desktop ? t("home.library.drop") : t("home.library.dropMobile")}
       </Link>
     </div>
   );
