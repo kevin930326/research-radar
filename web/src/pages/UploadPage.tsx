@@ -161,6 +161,8 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
   if (newCards.length > 0) setCardIds(new Set([...cardIds, ...newCards.map((item) => item.id)]));
   const cards: ConfirmCard[] = listItems.filter((item) => cardIds.has(item.id) || newCards.includes(item)).map((item) => ({ key: item.id, item }));
   const awaiting = useAwaitingConfirmation(memberId);
+  // 第三段「換的時候空間不夠」寫著的時候，右欄的已用空間照設計稿變金色（同處理完才發現空間不夠）。
+  const [replaceNoSpace, setReplaceNoSpace] = useState(false);
 
   const rows = tableRows(listItems, local, declines, saved, itemsQuery.dataUpdatedAt);
   const pollNow = rows.some((row) => row.category === "processing") || rows.some((row) => row.category === "deferred");
@@ -525,10 +527,11 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
             refreshStorage={() => queryClient.invalidateQueries({ queryKey: ["upload-storage", memberId] })}
             onSignedOut={onSignedOut}
             onMemberChanged={onMemberChanged}
+            onNoSpace={setReplaceNoSpace}
           />
         )}
       </div>
-      {storage.found === null ? null : <StorageRail used={storage.found.used_bytes} limit={storage.found.limit_bytes} full={rows.some((row) => row.category === "overQuota")} />}
+      {storage.found === null ? null : <StorageRail used={storage.found.used_bytes} limit={storage.found.limit_bytes} full={replaceNoSpace || rows.some((row) => row.category === "overQuota")} />}
     </div>
   );
 }

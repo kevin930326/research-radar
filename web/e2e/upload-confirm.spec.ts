@@ -101,7 +101,7 @@ test.describe("upload page: third section", () => {
   test("error: manual entry without a title is not saved — 'fill in the title' under it and focus there", async ({ page, apiMock }) => {
     await open(page, apiMock);
     const form = card(page, MANUAL.id);
-    await form.getByLabel(text("upload:upload.confirm.authors")).fill("王小明");
+    await form.getByLabel(text("upload:upload.confirm.authors")).fill("Wang Xiaoming");
     await form.getByRole("button", { name: text("upload:upload.confirm.save"), exact: true }).click();
     await expect(form).toContainText(text("upload:upload.confirm.needTitle"));
     const title = form.getByLabel(text("upload:upload.confirm.title"), { exact: true });
@@ -110,7 +110,7 @@ test.describe("upload page: third section", () => {
     await syncPoint(page);
     expect(decisions(apiMock, "manual")).toEqual([]);
     // 填了標題就存：送出去的是填的字，存好的那一張多兩個標記。
-    await title.fill("  平台信任機制對持續使用意圖之影響  ");
+    await title.fill("  Platform trust and continued use  ");
     await expect(form).not.toContainText(text("upload:upload.confirm.needTitle"));
     await form.getByLabel(text("upload:upload.confirm.year")).fill("20x24");
     await expect(form.getByLabel(text("upload:upload.confirm.year"))).toHaveValue("2024");
@@ -119,7 +119,7 @@ test.describe("upload page: third section", () => {
     await expect(form).toContainText(text("upload:upload.confirm.unverified"));
     await expect(form).toContainText(text("upload:upload.row.outOfScope"));
     expect(decisions(apiMock, "manual")).toEqual([
-      { kind: "manual", ids: [MANUAL.id], expected: A, body: { title: "平台信任機制對持續使用意圖之影響", authors: ["王小明"], year: 2024, venue: null, doi: null } },
+      { kind: "manual", ids: [MANUAL.id], expected: A, body: { title: "Platform trust and continued use", authors: ["Wang Xiaoming"], year: 2024, venue: null, doi: null } },
     ]);
     await expect(row(page, MANUAL.id)).toContainText(text("upload:upload.confirm.manual"));
   });
@@ -131,8 +131,8 @@ test.describe("upload page: third section", () => {
     await expect(heading(page)).toHaveText("6");
     const saveAll = section(page).locator("[data-confirm=save-all]");
     await expect(saveAll).toHaveText(fill(text("upload:upload.confirm.saveAll"), { count: 4 }));
-    await card(page, manual[1]!.id).getByLabel(text("upload:upload.confirm.title"), { exact: true }).fill("直播帶貨");
-    await card(page, manual[3]!.id).getByLabel(text("upload:upload.confirm.title"), { exact: true }).fill("ERP 導入");
+    await card(page, manual[1]!.id).getByLabel(text("upload:upload.confirm.title"), { exact: true }).fill("Live commerce");
+    await card(page, manual[3]!.id).getByLabel(text("upload:upload.confirm.title"), { exact: true }).fill("ERP adoption");
     // 按了「不加入」的不存。
     await card(page, manual[2]!.id).getByRole("button", { name: text("upload:upload.confirm.decline") }).click();
     await expect(saveAll).toHaveText(fill(text("upload:upload.confirm.saveAll"), { count: 3 }));
@@ -151,7 +151,7 @@ test.describe("upload page: third section", () => {
   test("not added: nothing is sent; the card, the table, the summary and the count all take it off; undo brings back what was typed", async ({ page, apiMock }) => {
     await open(page, apiMock);
     const form = card(page, MANUAL.id);
-    await form.getByLabel(text("upload:upload.confirm.title"), { exact: true }).fill("寫了一半");
+    await form.getByLabel(text("upload:upload.confirm.title"), { exact: true }).fill("half written");
     await form.getByRole("button", { name: text("upload:upload.confirm.decline") }).click();
     await expect(form).toContainText(text("upload:upload.row.declined"));
     await expect(form.getByRole("button", { name: text("upload:upload.confirm.undo") })).toBeFocused();
@@ -162,7 +162,7 @@ test.describe("upload page: third section", () => {
     await syncPoint(page);
     expect(decisions(apiMock, "decline")).toEqual([]);
     await form.getByRole("button", { name: text("upload:upload.confirm.undo") }).click();
-    await expect(form.getByLabel(text("upload:upload.confirm.title"), { exact: true })).toHaveValue("寫了一半");
+    await expect(form.getByLabel(text("upload:upload.confirm.title"), { exact: true })).toHaveValue("half written");
     await expect(heading(page)).toHaveText("2");
     await expect(row(page, MANUAL.id)).toContainText(text("upload:upload.row.manual"));
     await syncPoint(page);

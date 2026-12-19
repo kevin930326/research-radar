@@ -12,6 +12,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { UploadListItemResponse, UploadStatus } from "../generated/model";
+import expected from "../i18n/expected/notice.zh-TW.json";
 import { declineLater, resetUploadsForTest, switchUploadsTo } from "../routes/upload-session";
 import { UploadPage } from "./UploadPage";
 
@@ -67,6 +68,12 @@ function render(items: UploadListItemResponse[], awaiting: number): string {
   );
 }
 
+const TEXT: Record<string, string> = { ...expected.strings, ...Object.fromEntries(Object.entries(expected.otherSources).map(([key, entry]) => [key, entry.text])) };
+const say = (key: string, values: Record<string, string | number> = {}) => {
+  const value = TEXT[`upload:upload.${key}`];
+  if (value === undefined) throw new Error(`no expected text ${key}`);
+  return value.replace(/\{\{(\w+)\}\}/g, (_, name: string) => String(values[name]));
+};
 const text = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 const count = (html: string) => /data-confirm-count[^>]*>(\d+)</.exec(html)?.[1];
 
@@ -85,17 +92,17 @@ describe("'not added' pressed and not sent yet", () => {
   it("before: 2 waiting everywhere", () => {
     const html = render(items, 2);
     expect(count(html)).toBe("2");
-    expect(text(html)).toContain("2 篇等你確認");
+    expect(text(html)).toContain(say("summary.awaiting", { count: 2 }));
   });
 
   it("after: the heading, the summary, the table row and the card all take it off", () => {
     declineLater(A, items[2]!.id);
     const html = render(items, 2);
     expect(count(html)).toBe("1");
-    expect(text(html)).toContain("1 篇等你確認");
-    expect(text(html)).toContain("1 個沒有加入");
+    expect(text(html)).toContain(say("summary.awaiting", { count: 1 }));
+    expect(text(html)).toContain(say("summary.declined", { count: 1 }));
     expect(html).toMatch(/data-confirm-card="declinedHere"/);
-    expect(text(html)).toContain("復原");
+    expect(text(html)).toContain(say("confirm.undo"));
   });
 });
 
@@ -103,14 +110,15 @@ describe("cards", () => {
   it("a candidate: the PDF's filename first, the database paper, 'this one' and 'not it'", () => {
     const html = render([item(7, "needs_confirm", { candidate: paper, filename: "scan0012.pdf" })], 1);
     const card = text(html.slice(html.indexOf("data-confirm-card")));
-    expect(card).toMatch(/scan0012\.pdf 資料庫裡的論文 Designing for Trust in Blockchain Platforms TEM · 2020 是這一篇 不是/);
+    expect(card).toContain(`scan0012.pdf ${say("confirm.inDatabase")} Designing for Trust in Blockchain Platforms TEM · 2020 ${say("confirm.yes")} ${say("confirm.no")}`);
   });
 
   it("manual entry: five fields, save, only you see it, not added; two or more get 'save all (N)'", () => {
     const one = text(render([item(8, "needs_manual")], 1));
-    expect(one).toMatch(/標題 作者 年份 期刊或出處 DOI（選填） 儲存 儲存後只有你看得到 不加入/);
-    expect(one).not.toContain("全部儲存");
-    expect(text(render([item(8, "needs_manual"), item(9, "needs_manual")], 2))).toContain("全部儲存（ 2 篇）");
+    expect(one).toContain(["title", "authors", "year", "venue", "doi", "save", "saveNote", "decline"].map((key) => say(`confirm.${key}`)).join(" "));
+    expect(one).not.toContain("data-confirm=\"save-all\"");
+    const two = render([item(8, "needs_manual"), item(9, "needs_manual")], 2);
+    expect(text(two.slice(two.indexOf("data-confirm=\"save-all\""))).replace(/ /g, "")).toContain(say("confirm.saveAll", { count: 2 }).replace(/ /g, ""));
   });
 
   it("replace: the paper, current and new with pages and Taipei upload dates, swap / keep and the warning", () => {
@@ -119,8 +127,20 @@ describe("cards", () => {
       incoming: { filename: "TEM-2023-social-commerce.pdf", page_count: 24, uploaded_at: "2026-11-13T02:00:00Z", size_bytes: 48 * MIB },
     };
     const html = text(render([item(9, "replace_confirm", { paper, replace })], 1));
-    expect(html).toMatch(/原本的 social-commerce-preprint\.pdf 18 頁 · 2026-09-03 上傳 新的 TEM-2023-social-commerce\.pdf 24 頁 · 2026-11-13 上傳 換成新的 不換 原本的會刪除，無法復原/);
-    expect(html).not.toContain("空間不夠");
+    expect(html).toContain(
+      [
+        say("confirm.current"),
+        "social-commerce-preprint.pdf",
+        say("confirm.version", { pages: 18, date: "2026-09-03" }),
+        say("confirm.incoming"),
+        "TEM-2023-social-commerce.pdf",
+        say("confirm.version", { pages: 24, date: "2026-11-13" }),
+        say("confirm.swap"),
+        say("confirm.keep"),
+        say("confirm.swapNote"),
+      ].join(" "),
+    );
+    expect(html).not.toContain(say("confirm.noSpace", { more: 45, left: 0 }).slice(0, 4));
   });
 });
 

@@ -43,13 +43,17 @@ interface UploadConfirmProps {
   refreshStorage: () => Promise<unknown>;
   onSignedOut: () => void;
   onMemberChanged: () => Promise<void>;
+  /** 有沒有哪一張正寫著「換的時候空間不夠」（右欄的已用空間照設計稿變金色）。 */
+  onNoSpace: (shown: boolean) => void;
 }
 
 const SM_BUTTON = "group -my-[5px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] disabled:cursor-default";
-const SM_FACE = "inline-flex items-center rounded-full border text-s13 leading-normal tracking-006 whitespace-nowrap transition-[border-color] duration-200";
+// whitespace-pre：face 是 flex，「全部儲存（4 篇）」數字後面的空白不這樣會被吃掉（字裡沒有換行）。
+const SM_FACE = "inline-flex items-center rounded-full border text-s13 leading-normal tracking-006 whitespace-pre transition-[border-color] duration-200";
 // 「不加入」「復原」字寬不到 44：可點範圍撐到 44×44、置中，負外距抵掉，看得到的字照設計稿的位置（ADR-0037）。
+// 左右的負外距是 (44 − 字寬) ÷ 2：「不加入」約 41px、「復原」約 27px。
 const TXT_BUTTON =
-  "-mx-[8.5px] -my-[8px] inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center justify-center bg-transparent p-[0px] text-s13 leading-normal tracking-004 whitespace-nowrap text-text-secondary transition-[color] duration-200 hover:text-text-primary disabled:cursor-default";
+  "-my-[8px] inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center justify-center bg-transparent p-[0px] text-s13 leading-normal tracking-004 whitespace-nowrap text-text-secondary transition-[color] duration-200 hover:text-text-primary disabled:cursor-default";
 const MONO_LABEL = "font-mono text-s12 leading-normal tracking-008 text-text-secondary";
 const MONO_NOTE = "font-mono text-s12 leading-normal tracking-006 text-text-secondary";
 
@@ -67,13 +71,15 @@ function SmButton({ fill = false, tall = false, data, disabled, onClick, childre
   );
 }
 
-export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved, onSaved, awaiting, storage, refresh, refreshStorage, onSignedOut, onMemberChanged }: UploadConfirmProps) {
+export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved, onSaved, awaiting, storage, refresh, refreshStorage, onSignedOut, onMemberChanged, onNoSpace }: UploadConfirmProps) {
   const { t } = useTranslation("upload");
   const [drafts, setDrafts] = useState<ReadonlyMap<string, ManualDraft>>(new Map());
   const [missingTitle, setMissingTitle] = useState<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [failed, setFailed] = useState<ReadonlySet<string>>(new Set());
   const [noSpace, setNoSpace] = useState<ReadonlySet<string>>(new Set());
+  const noSpaceShown = noSpace.size > 0;
+  useEffect(() => onNoSpace(noSpaceShown), [noSpaceShown, onNoSpace]);
 
   // 動作之後焦點移到哪裡（按的那一顆不見了時；ADR-0037）：下一次畫完移過去。
   const focusNext = useRef<string | null>(null);
@@ -356,7 +362,7 @@ function CardBody({
             </SmButton>
             <span className={MONO_NOTE}>{t("upload.confirm.saveNote")}</span>
             <span className="ml-auto inline-flex">
-              <button type="button" data-confirm="decline" disabled={busy} onClick={() => actions.decline(item)} className={TXT_BUTTON}>
+              <button type="button" data-confirm="decline" disabled={busy} onClick={() => actions.decline(item)} className={`-mx-[1.5px] ${TXT_BUTTON}`}>
                 {t("upload.confirm.decline")}
               </button>
             </span>
@@ -370,7 +376,7 @@ function CardBody({
         <div className="flex items-center gap-[20px] text-s15 leading-170 text-text-tertiary">
           {t("upload.row.declined")}
           {view.kind === "declinedHere" ? (
-            <button type="button" data-confirm="undo" onClick={() => actions.undo(item)} className={TXT_BUTTON}>
+            <button type="button" data-confirm="undo" onClick={() => actions.undo(item)} className={`-mx-[8.5px] ${TXT_BUTTON}`}>
               {t("upload.confirm.undo")}
             </button>
           ) : null}
@@ -444,7 +450,7 @@ function Version({ label, version }: { label: string; version: UploadPdfVersionR
             {version.filename}
           </div>
           {date === null ? null : (
-            <div className="mt-1 leading-normal">
+            <div className="mt-1 font-body text-s14 leading-normal">
               <span className={MONO_NOTE}>
                 {version.page_count === null ? t("upload.confirm.versionNoPages", { date }) : t("upload.confirm.version", { pages: version.page_count, date })}
               </span>

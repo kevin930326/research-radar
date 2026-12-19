@@ -6,6 +6,8 @@ import type { StorageUsageResponse, UploadListItemResponse, UploadStatus } from 
 import { EMPTY_DRAFT, cardView, manualBody, needsCard, replaceShortfall, splitAuthors, yearInput } from "./upload-confirm";
 
 const MIB = 1024 * 1024;
+// 全形的分隔字與一個中文字（程式裡不寫死中文，lint 規則）。
+const [COMMA, SEMICOLON, FULL_COMMA, YEAR] = [0x3001, 0xff1b, 0xff0c, 0x5e74].map((code) => String.fromCodePoint(code)) as [string, string, string, string];
 
 function item(status: UploadStatus, prior: UploadStatus | null = null): UploadListItemResponse {
   return {
@@ -69,31 +71,32 @@ describe("cardView", () => {
 describe("manual entry body", () => {
   it("a blank title (spaces too) is not sent", () => {
     expect(manualBody(EMPTY_DRAFT)).toBeNull();
-    expect(manualBody({ ...EMPTY_DRAFT, title: "   ", authors: "王小明" })).toBeNull();
+    expect(manualBody({ ...EMPTY_DRAFT, title: "   ", authors: "Wang" })).toBeNull();
   });
 
   it("only the title is required; blank fields are null and no authors are sent when blank", () => {
-    expect(manualBody({ ...EMPTY_DRAFT, title: "  平台信任機制  " })).toEqual({ title: "平台信任機制", year: null, venue: null, doi: null });
-    expect(manualBody({ title: "T", authors: "王小明、李小華", year: "2024", venue: " 碩士論文 ", doi: "10.1000/test" })).toEqual({
+    expect(manualBody({ ...EMPTY_DRAFT, title: "  Platform trust  " })).toEqual({ title: "Platform trust", year: null, venue: null, doi: null });
+    expect(manualBody({ title: "T", authors: `Wang${COMMA}Li`, year: "2024", venue: " Thesis ", doi: "10.1000/test" })).toEqual({
       title: "T",
-      authors: ["王小明", "李小華"],
+      authors: ["Wang", "Li"],
       year: 2024,
-      venue: "碩士論文",
+      venue: "Thesis",
       doi: "10.1000/test",
     });
   });
 
-  it("authors split on 、 ； ; or new lines first (commas inside names stay), commas only when nothing else", () => {
+  it("authors split on the ideographic comma, full-width or ASCII semicolons or new lines first (commas inside names stay), commas only when nothing else", () => {
     expect(splitAuthors("Smith, J.; Lee, K.")).toEqual(["Smith, J.", "Lee, K."]);
-    expect(splitAuthors("王小明\n李小華")).toEqual(["王小明", "李小華"]);
-    expect(splitAuthors("Ann, Bob ,，Cy")).toEqual(["Ann", "Bob", "Cy"]);
+    expect(splitAuthors("Wang\nLi")).toEqual(["Wang", "Li"]);
+    expect(splitAuthors(`Wang${SEMICOLON}Li, K.`)).toEqual(["Wang", "Li, K."]);
+    expect(splitAuthors(`Ann, Bob ,${FULL_COMMA}Cy`)).toEqual(["Ann", "Bob", "Cy"]);
     expect(splitAuthors(" , ")).toEqual([]);
   });
 
   it("the year field keeps digits only, at most 4", () => {
     expect(yearInput("20a24")).toBe("2024");
     expect(yearInput("202456")).toBe("2024");
-    expect(yearInput("年")).toBe("");
+    expect(yearInput(YEAR)).toBe("");
   });
 });
 

@@ -41,11 +41,11 @@ describe("decisions", () => {
   it("the manual entry goes only to our own API, as typed", async () => {
     const fetchMock = vi.fn().mockResolvedValue(json(200, decided));
     vi.stubGlobal("fetch", fetchMock);
-    await uploads.saveManual(ITEM, { title: "平台信任機制", authors: ["王小明"], year: 2024, venue: null, doi: null }, MEMBER);
+    await uploads.saveManual(ITEM, { title: "Platform trust", authors: ["Wang Xiaoming"], year: 2024, venue: null, doi: null }, MEMBER);
     const { url, init, header } = call(fetchMock);
     expect(url).toBe(`/api/v1/upload-items/${ITEM}/manual-entry`);
     expect(header).toBe(MEMBER);
-    expect(JSON.parse(init.body as string)).toEqual({ title: "平台信任機制", authors: ["王小明"], year: 2024, venue: null, doi: null });
+    expect(JSON.parse(init.body as string)).toEqual({ title: "Platform trust", authors: ["Wang Xiaoming"], year: 2024, venue: null, doi: null });
   });
 
   it("not enough space, status changed, 401 and member_changed", async () => {
