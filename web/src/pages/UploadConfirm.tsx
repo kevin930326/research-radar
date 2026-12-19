@@ -91,13 +91,17 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
 
   // 動作之後焦點移到哪裡（按的那一顆不見了時；ADR-0037）：下一次畫完移過去。依序候補，第一個找得到的拿焦點；都找不到
   // （例如重讀之後那一張不畫了）就到「要你確認的」標題（PR 5 G6 同樣的做法；PR 6 第一輪修正 I12）。
-  const focusNext = useRef<readonly string[] | null>(null);
+  // 等請求回來才移的（`origin` 是按的時候焦點在哪裡）：焦點還在那裡、或那裡不見了掉到 body 才移；使用者這段期間移到別處就不搶
+  // （PR 6 第二輪修正 J5）。
+  const focusNext = useRef<{ selectors: readonly string[]; origin?: Element | null } | null>(null);
   const [, setFocusTick] = useState(0);
   useEffect(() => {
     const wanted = focusNext.current;
     if (wanted === null) return;
     focusNext.current = null;
-    for (const selector of [...wanted, "#upload-confirm"]) {
+    const active = document.activeElement;
+    if (wanted.origin !== undefined && active !== null && active !== document.body && active !== wanted.origin) return;
+    for (const selector of [...wanted.selectors, "#upload-confirm"]) {
       const target = document.querySelector<HTMLElement>(selector);
       if (target !== null) {
         target.focus();
@@ -105,8 +109,9 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
       }
     }
   });
-  const focus = (...selectors: string[]) => {
-    focusNext.current = selectors;
+  const focus = (...selectors: string[]) => focusAfter(undefined, ...selectors);
+  const focusAfter = (origin: Element | null | undefined, ...selectors: string[]) => {
+    focusNext.current = { selectors, origin };
     setFocusTick((count) => count + 1);
   };
   const titleField = (id: string) => `#${cardAnchor(id)} [data-confirm-field=title]`;
@@ -121,15 +126,23 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
       return next;
     });
 
-  const views = cards.map((card) => ({ ...card, view: cardView(card.item, declines.get(card.item.id), saved.has(card.item.id), readAt) })).filter((card) => card.view.kind !== "gone");
+  const views = cards
+    .map((card) => {
+      const view = cardView(card.item, declines.get(card.item.id), saved.has(card.item.id), readAt);
+      // 那一張寫不寫「換的時候空間不夠」（還畫成「要不要換」、伺服器說過空間不夠、版本與已用空間都讀得到）；右欄的金色用同一份。
+      const shortfall = view.kind === "replace" && noSpace.has(card.item.id) && card.item.replace !== null && storage !== null ? replaceShortfall(card.item.replace, storage) : null;
+      return { ...card, view, shortfall };
+    })
+    .filter((card) => card.view.kind !== "gone");
   const openManual = views.filter((card) => card.view.kind === "manual");
-  // 右欄的金色只看現在還畫成「要不要換」、而且寫著空間不夠的那幾張（按了「不換」、別的分頁處理掉之後就恢復；PR 6 第一輪修正 I3）。
-  const noSpaceShown = views.some((card) => card.view.kind === "replace" && noSpace.has(card.item.id));
+  // 右欄的金色只看現在卡片上寫著空間不夠的那幾張（按了「不換」、別的分頁處理掉之後就恢復；PR 6 第一輪修正 I3、第二輪修正 J6）。
+  const noSpaceShown = views.some((card) => card.shortfall !== null);
   useEffect(() => onNoSpace(noSpaceShown), [noSpaceShown, onNoSpace]);
 
   /**
    * 送一個決定；成功之後重讀清單（那一張照新的狀態畫），焦點移到 `focusTo`。沒有送成：焦點回到按的那一顆（`from`；重讀之後
-   * 那一顆不在了就到那一張的檔名、再不在就到標題；`from` 是 null 時由呼叫的人移）。同一張卡片的請求還沒回來時，再按哪一顆都不送。
+   * 那一顆不在了就到那一張的檔名、再不在就到標題；`from` 是 null 時由呼叫的人移）。這段期間使用者把焦點移到別處，回來之後都不移。
+   * 同一張卡片的請求還沒回來時，再按哪一顆都不送。
    * 回傳送成了沒有（沒有送出去也是 false）。
    */
   const decide = (
@@ -138,11 +151,12 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
     { from, focusTo, onDone, onFailed }: { from: string | null; focusTo: string | null; onDone?: () => void; onFailed?: (code: string | null) => Promise<boolean> | boolean },
   ): Promise<boolean> => {
     if (paused || busy.has(item.id) || sending.current.has(item.id)) return Promise.resolve(false);
+    const origin = document.activeElement;
     sending.current.add(item.id);
     toggle(setBusy, item.id, true);
     toggle(setFailed, item.id, false);
     const back = () => {
-      if (from !== null) focus(from, cardFile(item.id));
+      if (from !== null) focusAfter(origin, from, cardFile(item.id));
     };
     const failedHere = () => {
       toggle(setFailed, item.id, true);
@@ -169,7 +183,7 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
         }
         onDone?.();
         await refresh();
-        if (focusTo !== null) focus(focusTo);
+        if (focusTo !== null) focusAfter(origin, focusTo);
         return true;
       })
       .catch(failedHere)
@@ -211,11 +225,14 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
     if (save(item, true) === null) focus(titleField(item.id));
   };
   // 全部儲存：沒填標題的不存、各自寫「請填標題」，焦點到第一張沒填標題的標題欄；其餘照常存。按了「不加入」的不動。
-  // 都有填標題時，等全部回來再移焦點：有沒送成的就到第一張沒送成的「儲存」（要再按的是它；「全部儲存」可能跟著不見），
-  // 都存好了到第一張的檔名。
+  // 還在送的那幾張略過（沒有送，不算送失敗；上一輪還沒回來時再按，什麼都不送、焦點不動；PR 6 第二輪修正 J4）。
+  // 都有填標題時，等全部回來再移焦點（同 decide：焦點還在按的時候的地方才移）：有沒送成的就到第一張沒送成的「儲存」
+  // （要再按的是它；「全部儲存」可能跟著不見），都存好了到第一張的檔名。
   const saveAll = () => {
     if (paused) return;
-    const sends = openManual.map((card) => ({ id: card.item.id, sent: save(card.item, false) }));
+    const origin = document.activeElement;
+    const sends = openManual.filter((card) => !sending.current.has(card.item.id)).map((card) => ({ id: card.item.id, sent: save(card.item, false) }));
+    if (sends.length === 0) return;
     const missing = sends.find((entry) => entry.sent === null);
     if (missing !== undefined) {
       focus(titleField(missing.id));
@@ -224,8 +241,8 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
     void Promise.all(sends.map((entry) => entry.sent)).then((results) => {
       const failedAt = results.findIndex((done) => done === false);
       const first = sends[0];
-      if (failedAt >= 0) focus(button(sends[failedAt]!.id, "save"), cardFile(sends[failedAt]!.id));
-      else if (first !== undefined) focus(cardFile(first.id));
+      if (failedAt >= 0) focusAfter(origin, button(sends[failedAt]!.id, "save"), cardFile(sends[failedAt]!.id));
+      else if (first !== undefined) focusAfter(origin, cardFile(first.id));
     });
   };
 
@@ -289,7 +306,7 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
         </div>
       ) : null}
       <div className="mt-[20px] border-b border-hairline">
-        {views.map(({ key, item, view }) => (
+        {views.map(({ key, item, view, shortfall }) => (
           // 每一張是一組，名稱是檔名（幾張卡片的欄位都叫「標題」，報讀器才分得出是哪一份 PDF；PR 6 第一輪修正 I13）。
           <div key={key} id={cardAnchor(item.id)} role="group" aria-labelledby={`${cardAnchor(item.id)}-file`} data-confirm-card={view.kind} className="border-t border-hairline py-6">
             <div
@@ -310,7 +327,7 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
               missingTitle={missingTitle.has(item.id)}
               busy={busy.has(item.id) || paused}
               failed={failed.has(item.id)}
-              noSpace={noSpace.has(item.id) && item.replace !== null && storage !== null ? replaceShortfall(item.replace, storage) : null}
+              noSpace={shortfall}
               actions={{ confirm, reject, save: saveOne, decline, undo, swap, keep }}
             />
           </div>
