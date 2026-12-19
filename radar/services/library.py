@@ -109,18 +109,20 @@ PAPER_TARGET = "paper"
 
 
 def _entries(
-    viewer: MemberViewer, connection: DbConnection, items: Sequence[LibraryItem]
+    viewer: MemberViewer,
+    connection: DbConnection,
+    items: Sequence[LibraryItem],
+    *,
+    with_pdf: frozenset[uuid.UUID] | None = None,
 ) -> tuple[LibraryEntry, ...]:
     """每一筆配上論文列、「有沒有我的 PDF」「是不是手填書目」，順序照 `items`。論文列讀不到的
-    （同時被別的請求移出、私人論文就看不到了）跳過，記一筆只有 id 的警告。"""
+    （同時被別的請求移出、私人論文就看不到了）跳過，記一筆只有 id 的警告。`with_pdf` 是呼叫端已經
+    讀好的「有我的 PDF」的論文 ID（「有我的 PDF」篩選用的那一份，篩選與每一筆的旗標因此一定一致）；
+    沒給就讀這幾篇的。"""
     paper_ids = [item.paper_id for item in items]
     rows = find_paper_rows(viewer, connection, paper_ids)
-    with_pdf = {
-        pdf.paper_id
-        for pdf in list_live_pdf_files(
-            viewer, connection, owner_id=viewer.member_id, paper_ids=paper_ids
-        )
-    }
+    if with_pdf is None:
+        with_pdf = _papers_with_my_pdf(viewer, connection, paper_ids)
     manual = find_manual_entry_ids(viewer, connection, paper_ids)
     for item in items:
         if item.paper_id not in rows:
@@ -139,6 +141,14 @@ def _entries(
         for item in items
         if item.paper_id in rows
     )
+
+
+def _papers_with_my_pdf(
+    viewer: MemberViewer, connection: DbConnection, paper_ids: Sequence[uuid.UUID] | None
+) -> frozenset[uuid.UUID]:
+    """`viewer` 自己還沒刪的 `pdf_file` 所在的論文 ID（`paper_ids` 有給時只看這幾篇）。"""
+    pdfs = list_live_pdf_files(viewer, connection, owner_id=viewer.member_id, paper_ids=paper_ids)
+    return frozenset(pdf.paper_id for pdf in pdfs)
 
 
 def _entry(viewer: MemberViewer, connection: DbConnection, item: LibraryItem) -> LibraryEntry:
@@ -162,15 +172,12 @@ def list_library(
     filters: LibraryFilter | None = None,
 ) -> LibraryPage:
     """`viewer` 自己的文獻庫的一頁（從 `after` 之後；None 是第一頁），加上總篇數。`filters`
-    （Story 6.11）沒給或都是預設值時和沒有篩選一樣；有給時總篇數是篩選之後的。"""
+    （Story 6.11）沒給或都是預設值時和沒有篩選一樣；有給時總篇數是篩選之後的。「有我的 PDF」的
+    篩選、總篇數與每一筆的旗標用同一次讀到的 PDF（中間有人刪 PDF 也不會列出旗標是假的那一筆）。"""
     chosen = filters or LibraryFilter()
     with database.transaction() as connection:
-        paper_ids = None
-        if chosen.has_my_pdf:
-            pdfs = list_live_pdf_files(
-                viewer, connection, owner_id=viewer.member_id, paper_ids=None
-            )
-            paper_ids = [pdf.paper_id for pdf in pdfs]
+        with_pdf = _papers_with_my_pdf(viewer, connection, None) if chosen.has_my_pdf else None
+        paper_ids = None if with_pdf is None else sorted(with_pdf)
         items = list_library_items(
             viewer,
             connection,
@@ -188,7 +195,7 @@ def list_library(
             paper_ids=paper_ids,
             out_of_scope=chosen.out_of_scope,
         )
-        entries = _entries(viewer, connection, page)
+        entries = _entries(viewer, connection, page, with_pdf=with_pdf)
     next_cursor = encode_library_cursor(LibraryCursor.after(page[-1])) if more else None
     return LibraryPage(entries=entries, next_cursor=next_cursor, total=total)
 

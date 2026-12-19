@@ -73,8 +73,9 @@
   一樣、回應帶 `Cache-Control: no-store`。
   - `GET /api/v1/upload-items`（`list_upload_items`）：上傳頁要列的項目 `{items, total}`：還沒有
     結果的不管哪一批，加上最近 `list_recent_days` 天建立的批次的全部項目（批次時間、批次內順序，
-    舊到新）；最多 `UPLOAD_LIST_LIMIT` 項，超過時回最新的、`total` 比項數大。`batch_id` 只列那一批
-    （不存在、別人的、不是 UUID → 同一個 404）。論文三欄只帶這位成員現在看得到的，看不到是 null。
+    舊到新）；最多 `UPLOAD_LIST_LIMIT` 項，超過時還沒有結果的先挑、剩下的名額給新的，`total` 比
+    項數大。`batch_id` 只列那一批（不存在、別人的、不是 UUID → 同一個 404）。論文三欄只帶這位成員
+    現在看得到的，看不到是 null。
     原始檔名只回給擁有者、不寫日誌。
   - `GET /api/v1/me/storage`（`storage_usage`）：已用空間與上限（位元組）；已用的和配額檢查讀同一個
     查詢（`repo/uploads.count_upload_quota`）。
@@ -559,8 +560,8 @@ class UploadListItemResponse(BaseModel):
 
 
 class UploadItemListResponse(BaseModel):
-    """上傳頁的清單：最多 `UPLOAD_LIST_LIMIT` 項（批次時間、批次內順序，舊到新；超過時是最新的
-    那些），`total` 是全部的數目（比 `items` 多表示還有更早的沒列）。"""
+    """上傳頁的清單：最多 `UPLOAD_LIST_LIMIT` 項（批次時間、批次內順序，舊到新；超過時還沒有
+    結果的一律先挑、剩下的名額給新的），`total` 是全部的數目（比 `items` 多表示有項目沒列出來）。"""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -1404,10 +1405,10 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         batch_id: str | None = None,
     ) -> UploadItemListResponse:
         """上傳頁要列的自己的項目：還沒有結果的不管哪一批，加上最近幾天建立的批次的全部項目（批次
-        時間、批次內順序，舊到新）；最多 200 項，超過時是最新的那些、`total` 比項數大。`batch_id`
-        只列那一批（不存在、是別人的、不是 UUID 都回同一個 404）。論文只帶自己現在看得到的（看不到
-        是 null）。沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、
-        格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。"""
+        時間、批次內順序，舊到新）；最多 200 項，超過時還沒有結果的先挑、剩下的名額給新的，`total`
+        比項數大。`batch_id` 只列那一批（不存在、是別人的、不是 UUID 都回同一個 404）。論文只帶自己
+        現在看得到的（看不到是 null）。沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409
+        `member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。"""
         _ready()
         batch_uuid = None if batch_id is None else _item_uuid(batch_id)
         try:

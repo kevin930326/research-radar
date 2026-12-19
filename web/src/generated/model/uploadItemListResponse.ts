@@ -7,8 +7,8 @@
 import type { UploadListItemResponse } from './uploadListItemResponse.ts';
 
 /**
- * 上傳頁的清單：最多 `UPLOAD_LIST_LIMIT` 項（批次時間、批次內順序，舊到新；超過時是最新的
- * 那些），`total` 是全部的數目（比 `items` 多表示還有更早的沒列）。
+ * 上傳頁的清單：最多 `UPLOAD_LIST_LIMIT` 項（批次時間、批次內順序，舊到新；超過時還沒有
+ * 結果的一律先挑、剩下的名額給新的），`total` 是全部的數目（比 `items` 多表示有項目沒列出來）。
  */
 export interface UploadItemListResponse {
   items: UploadListItemResponse[];

@@ -2028,7 +2028,7 @@
     "/api/v1/upload-items": {
       "get": {
         "summary": "List Upload Items",
-        "description": "上傳頁要列的自己的項目：還沒有結果的不管哪一批，加上最近幾天建立的批次的全部項目（批次\n時間、批次內順序，舊到新）；最多 200 項，超過時是最新的那些、`total` 比項數大。`batch_id`\n只列那一批（不存在、是別人的、不是 UUID 都回同一個 404）。論文只帶自己現在看得到的（看不到\n是 null）。沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、\n格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。",
+        "description": "上傳頁要列的自己的項目：還沒有結果的不管哪一批，加上最近幾天建立的批次的全部項目（批次\n時間、批次內順序，舊到新）；最多 200 項，超過時還沒有結果的先挑、剩下的名額給新的，`total`\n比項數大。`batch_id` 只列那一批（不存在、是別人的、不是 UUID 都回同一個 404）。論文只帶自己\n現在看得到的（看不到是 null）。沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409\n`member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。",
         "operationId": "list_upload_items",
         "parameters": [
           {
@@ -4663,7 +4663,7 @@
           "total"
         ],
         "title": "UploadItemListResponse",
-        "description": "上傳頁的清單：最多 `UPLOAD_LIST_LIMIT` 項（批次時間、批次內順序，舊到新；超過時是最新的\n那些），`total` 是全部的數目（比 `items` 多表示還有更早的沒列）。"
+        "description": "上傳頁的清單：最多 `UPLOAD_LIST_LIMIT` 項（批次時間、批次內順序，舊到新；超過時還沒有\n結果的一律先挑、剩下的名額給新的），`total` 是全部的數目（比 `items` 多表示有項目沒列出來）。"
       },
       "UploadItemResponse": {
         "properties": {

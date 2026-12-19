@@ -2477,10 +2477,10 @@ export const getListUploadItemsUrl = (params?: ListUploadItemsParams,) => {
 
 /**
  * 上傳頁要列的自己的項目：還沒有結果的不管哪一批，加上最近幾天建立的批次的全部項目（批次
- * 時間、批次內順序，舊到新）；最多 200 項，超過時是最新的那些、`total` 比項數大。`batch_id`
- * 只列那一批（不存在、是別人的、不是 UUID 都回同一個 404）。論文只帶自己現在看得到的（看不到
- * 是 null）。沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409 `member_changed`、
- * 格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。
+ * 時間、批次內順序，舊到新）；最多 200 項，超過時還沒有結果的先挑、剩下的名額給新的，`total`
+ * 比項數大。`batch_id` 只列那一批（不存在、是別人的、不是 UUID 都回同一個 404）。論文只帶自己
+ * 現在看得到的（看不到是 null）。沒登入 401；`X-Radar-Expected-Member` 和登入的成員不同 409
+ * `member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。
  * @summary List Upload Items
  */
 export const listUploadItems = async (params?: ListUploadItemsParams, options?: RequestInit): Promise<listUploadItemsResponse> => {

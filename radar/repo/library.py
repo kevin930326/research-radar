@@ -215,10 +215,13 @@ def find_library_item(
 
 
 def _filter_sql(
-    added_via: AddedVia | None, paper_ids: Sequence[uuid.UUID] | None, out_of_scope: bool
+    viewer: Viewer,
+    added_via: AddedVia | None,
+    paper_ids: Sequence[uuid.UUID] | None,
+    out_of_scope: bool,
 ) -> tuple[str, dict[str, object]]:
     """清單篩選（Story 6.11）接在 WHERE 後面的條件與參數；三個都沒給時是空字串（和沒有篩選時同一句
-    SQL）。條件之間是「且」。"""
+    SQL）。條件之間是「且」。「追蹤範圍外」讀論文表時一樣只看 `viewer` 看得到的論文。"""
     sql = ""
     params: dict[str, object] = {}
     if added_via is not None:
@@ -228,9 +231,11 @@ def _filter_sql(
         sql += " AND library_item.paper_id = ANY (:only_paper_ids)"
         params["only_paper_ids"] = list(paper_ids)
     if out_of_scope:
+        visible = visible_papers(viewer, alias="scope_paper")
         sql += (
             " AND EXISTS (SELECT 1 FROM paper AS scope_paper"
-            " WHERE scope_paper.id = library_item.paper_id AND NOT scope_paper.in_scope)"
+            f" WHERE {visible} AND scope_paper.id = library_item.paper_id"
+            " AND NOT scope_paper.in_scope)"
         )
     return sql, params
 
@@ -257,7 +262,7 @@ def list_library_items(
         raise ValueError("limit 要是正整數")
     visible = visible_library_items(viewer, alias="library_item")
     keyset = "" if after is None else " AND (added_at, id) < (:after_at, :after_id)"
-    filters, params = _filter_sql(added_via, paper_ids, out_of_scope)
+    filters, params = _filter_sql(viewer, added_via, paper_ids, out_of_scope)
     rows = (
         connection.execute(
             text(
@@ -289,7 +294,7 @@ def count_library_items(
     """`viewer` 看得到的文獻庫的筆數（只數 `library_item`，不接論文表）；篩選和
     `list_library_items` 一樣（`out_of_scope` 才看論文的範圍）。"""
     visible = visible_library_items(viewer, alias="library_item")
-    filters, params = _filter_sql(added_via, paper_ids, out_of_scope)
+    filters, params = _filter_sql(viewer, added_via, paper_ids, out_of_scope)
     value = connection.execute(
         text(f"SELECT count(*) FROM library_item WHERE {visible}{filters}"), params
     ).scalar_one()

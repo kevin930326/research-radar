@@ -1772,7 +1772,8 @@ def list_upload_items(
 ) -> UploadList:
     """上傳頁要列的項目（ADR-0013「2026-12-19 補：畫面要讀的端點」）：還沒有結果的不管哪一批，加上
     最近 `list_recent_days` 天建立的批次的全部項目；給了 `batch_id` 時是那一批的全部項目。最多
-    `UPLOAD_LIST_LIMIT` 項（舊到新、超過時回最新的）、`total` 是全部的數目。
+    `UPLOAD_LIST_LIMIT` 項（舊到新；超過時還沒有結果的先挑、剩下的名額給新的，見
+    `repo/uploads.list_upload_page_items`）、`total` 是全部的數目。
 
     一個讀的交易、只用 `viewer` 自己的身分：對到的論文、`needs_confirm` 的候選（和「是這一篇」重算
     的是同一段程式）、批次的目標論文都只帶這位成員**現在**看得到的（`repo/paper_rows.find_paper_rows`
@@ -1799,18 +1800,23 @@ def list_upload_items(
                 found = _candidate_in(connection, viewer, row.item, config, setup.journal_names)
                 if found is not None:
                     candidates[row.item.id] = found.paper_id
-        paper_ids = {row.item.paper_id for row in listed} | {row.target_paper_id for row in listed}
-        wanted = [paper_id for paper_id in paper_ids if paper_id is not None]
-        papers = find_paper_rows(viewer, connection, [*wanted, *candidates.values()])
-        replacing = [
+        paper_ids = (
+            {row.item.paper_id for row in listed}
+            | {row.target_paper_id for row in listed}
+            | set(candidates.values())
+        )
+        papers = find_paper_rows(
+            viewer, connection, [paper_id for paper_id in paper_ids if paper_id is not None]
+        )
+        replacing = {
             row.item.paper_id
             for row in listed
             if row.item.status is UploadStatus.REPLACE_CONFIRM and row.item.paper_id is not None
-        ]
+        }
         current = {
             pdf.paper_id: pdf
             for pdf in list_live_pdf_files(
-                viewer, connection, owner_id=viewer.member_id, paper_ids=replacing
+                viewer, connection, owner_id=viewer.member_id, paper_ids=sorted(replacing)
             )
         }
     return UploadList(
