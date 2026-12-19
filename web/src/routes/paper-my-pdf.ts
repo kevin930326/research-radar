@@ -43,8 +43,8 @@ interface PaperUploadOptions {
   /** 收完了、開始等辨認。 */
   onIdentifying: () => void;
   signal: AbortSignal;
-  /** 等辨認時多久讀一次（毫秒）。 */
-  pollMs: number;
+  /** 等辨認時多久讀一次（毫秒；每次等之前問一次，client-config 讀到之後就照它）。收完之後馬上先讀一次。 */
+  pollMs: () => number;
 }
 
 const PROCESSING: readonly UploadStatus[] = ["received", "identifying"];
@@ -101,9 +101,12 @@ export async function sendPaperUpload(source: UploadSource, options: PaperUpload
     if (sent.kind !== "done") return failed;
     const itemId = sent.item.id;
     let status = sent.item.status;
+    let first = true;
     while (PROCESSING.includes(status)) {
       onIdentifying();
-      if (!(await wait(pollMs, signal))) return { kind: "aborted" };
+      if (!first && !(await wait(pollMs(), signal))) return { kind: "aborted" };
+      first = false;
+      if (signal.aborted) return { kind: "aborted" };
       const read = await source.batchItems(batch.data.id, memberId);
       if (read.kind !== "found") return read;
       const item = read.data.items.find((entry) => entry.id === itemId);
@@ -231,7 +234,7 @@ export function usePaperMyPdf(page: PaperPage, readAs: ReadAs): { control: MyPdf
             file,
             declaration,
             signal: controller.signal,
-            pollMs: pollMs.current,
+            pollMs: () => pollMs.current,
             onProgress: (percent) =>
               setMode((current) => (current.kind === "uploading" && current.file === file ? { ...current, percent } : current)),
             onIdentifying: () =>
