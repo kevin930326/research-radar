@@ -37,7 +37,7 @@ import { MAX_FILES, TOGGLE_DEFAULT_LIMIT, formatBytes, inProgress, notAdded, rem
 // - 上傳中的 PDF 放在全站共用的上傳狀態（routes/upload-session.ts）：在站內換頁也繼續傳，回來還在（不接受、已取消、空間不夠的不留）。
 // - 進到這一頁就把做完的批次記成看過了（導覽列的小圓點消失）：只用這次進頁之後讀到的清單；沒有送成的隔一段時間再送。
 // - 換人途中（paused）不讀、也不送任何寫入（看過了、重試、刪除、開始、繼續上傳）。收檔時伺服器說 401／409 由成員版外框接手
-//   （routes/member.tsx 的 UploadRefusals：離開這一頁也有人處理）。
+//   （routes/member.tsx 的 useUploadRefusals：離開這一頁也有人處理）。
 // - 下載聲明（紅線）：只有勾選框做出的選擇能開始上傳（declarationFromCheckbox）；從首頁帶過來的 PDF 也停在「已選 N 個 PDF」，不自己開始。
 
 interface UploadPageProps {
@@ -136,7 +136,7 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
 
   // 做完的批次記成看過了（導覽列的小圓點）：有做完還沒看的、這一頁沒有還在傳的、清單是這次進頁之後讀到的（上一次進頁留在快取的
   // 不算）、沒有被截斷（那一批的項目都在清單上）、不在換人途中才送。每一批這一頁只送一次；沒有送成（伺服器說還在處理、斷線）的
-  // 隔 `seconds` 秒再送（不等下一次讀清單：都做完了清單不會再讀）。伺服器說 401、409 的不再送（其他讀取會發現）。
+  // 隔 `seconds` 秒再送（不等下一次讀清單：都做完了清單不會再讀）。伺服器說 401、409 的不隔時間再送（其他讀取會發現；下一次讀到清單時照舊再送）。
   const unseen = status.data?.kind === "found" ? status.data.data.unseen_uploads : 0;
   const marked = useRef(new Set<string>());
   const list = items.found;
