@@ -70,6 +70,15 @@ describe("files carried from the home page (red line: the declaration is never a
     expect(uploads.createBatch).not.toHaveBeenCalled();
   });
 
+  it("with rows already in the table the first section still opens at 'N PDFs selected'", async () => {
+    await startUpload(A, [pdf("earlier.pdf")], declarationFromCheckbox(false, false), () => {});
+    carryFiles(A, [pdf("a.pdf")]);
+    const html = render(A);
+    expect(html).toContain("earlier.pdf");
+    expect(html).toContain("data-upload-chosen");
+    expect(html).not.toContain('data-upload="again"');
+  });
+
   it("files carried by another member are not shown", () => {
     carryFiles(A, [pdf("a.pdf")]);
     expect(render(B)).not.toContain("data-upload-chosen");
