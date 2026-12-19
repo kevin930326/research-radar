@@ -249,6 +249,61 @@ test.describe("my PDF on the paper page", () => {
   });
 });
 
+/** 這一塊裡直接含字的元素，兩兩不重疊（同 a11y-floor.spec.ts 的重疊檢查，只看「我的 PDF」這一塊；容許 1px）。 */
+async function overlapsIn(where: Locator): Promise<string[]> {
+  return where.evaluate((root) => {
+    const elements = [...root.querySelectorAll<HTMLElement>("*")].filter((element) => {
+      const hasText = [...element.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && (node.textContent ?? "").trim() !== "");
+      const rect = element.getBoundingClientRect();
+      return hasText && rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility !== "hidden";
+    });
+    const found: string[] = [];
+    for (let i = 0; i < elements.length; i += 1) {
+      for (let j = i + 1; j < elements.length; j += 1) {
+        const a = elements[i]!;
+        const b = elements[j]!;
+        if (a.contains(b) || b.contains(a)) continue;
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        const width = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
+        const height = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+        if (width > 1 && height > 1) found.push(`${a.textContent?.slice(0, 30)} x ${b.textContent?.slice(0, 30)}`);
+      }
+    }
+    return found;
+  });
+}
+
+test.describe("my PDF: no overlapping text in any state (rail at 1280, phone block at 200% zoom 720x450)", () => {
+  /** 輔助欄（1280）與手機那一塊（720×450，1440 放大 200%）都沒有重疊的字；看完回到 1280 繼續按。 */
+  async function expectNoOverlap(page: Page) {
+    expect(await overlapsIn(block(page))).toEqual([]);
+    await page.setViewportSize({ width: 720, height: 450 });
+    const phone = page.locator("[data-my-pdf-block='mobile']");
+    await expect(phone).toBeVisible();
+    expect(await overlapsIn(phone)).toEqual([]);
+    await page.setViewportSize(DESKTOP);
+    await expect(block(page)).toBeVisible();
+  }
+
+  test("none, the form with an error, the form ready, has, confirm delete", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    await expectNoOverlap(page);
+    await toForm(page);
+    await pick(page, { name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("not a pdf") });
+    await expectNoOverlap(page);
+    await pick(page, pdfFile("paper.pdf"));
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await expectNoOverlap(page);
+    await action(page, "upload").click();
+    await expect(state(page, "has")).toBeVisible();
+    await expectNoOverlap(page);
+    await action(page, "delete").click();
+    await expect(state(page, "confirm-delete")).toBeVisible();
+    await expectNoOverlap(page);
+  });
+});
+
 test.describe("manual entry on the paper page", () => {
   test("badges, venue and DOI as text, the manual message; remove says why; delete goes to my library with no undo", async ({ page, apiMock }) => {
     inLibrary(apiMock, MANUAL);
@@ -285,6 +340,37 @@ test.describe("manual entry on the paper page", () => {
     await expect(page.getByRole("heading", { level: 1, name: text("library:library.page.title") })).toBeVisible();
     await expect(page.getByText(text("library:library.row.restore"), { exact: true })).toHaveCount(0);
     expect(apiMock.myPdf.writes).toEqual([{ kind: "deleteEntry", id: MANUAL, expected: A }]);
+  });
+
+  test("a manual entry in Chinese: the title is zh-Hant in the Chinese face; on the phone venue and year share a line", async ({ page, apiMock }) => {
+    const base = paperPage("not-applicable");
+    // 中文標題與出處（「平台信任」「碩士論文」）：照百分比編碼寫，程式裡不寫死中文。
+    const title = decodeURIComponent("%E5%B9%B3%E5%8F%B0%E4%BF%A1%E4%BB%BB");
+    const venue = decodeURIComponent("%E7%A2%A9%E5%A3%AB%E8%AB%96%E6%96%87");
+    const empty = { journal: null, journal_issn_l: null, volume: null, issue: null, first_page: null, last_page: null, doi: null, doi_url: null };
+    apiMock.paperByMember[A] = {
+      ...base,
+      paper: { ...base.paper, ...empty, title, publication_year: 2023, in_scope: false },
+      abstract: null,
+      full_text_links: { doi_url: null, open_access_url: null },
+      in_my_library: true,
+      is_my_manual_entry: true,
+      manual_entry: { venue, doi: null },
+      my_pdfs: [],
+    };
+    apiMock.myPdf.manualEntries[MANUAL] = { venue, doi: null };
+    await open(page, apiMock, MANUAL);
+    const h1 = page.locator("main h1");
+    await expect(h1).toHaveText(title);
+    await expect(h1).toHaveAttribute("lang", "zh-Hant");
+    await expect(h1).toHaveCSS("font-size", "30px");
+    expect(await h1.evaluate((node) => getComputedStyle(node).fontFamily)).toContain("Songti TC");
+    await page.setViewportSize(PHONE);
+    await expect(h1).toHaveCSS("font-size", "24px");
+    // 手機：一般期刊名稱自己一行；手填的出處和年份同一行、中間一個「·」。
+    const line = page.locator("[data-block='biblio'] > div").filter({ hasText: venue }).filter({ visible: true });
+    await expect(line).toHaveText(`${venue} · 2023`);
+    await expect(line.locator("br")).toHaveCount(0);
   });
 
   test("out of scope: a status tag with its explanation", async ({ page, apiMock }) => {
