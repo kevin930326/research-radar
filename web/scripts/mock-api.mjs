@@ -124,13 +124,15 @@
 // 每位成員各自一份清單；收下的 PDF 先是「辨認中」，6 秒後照假資料裡同名的那一份變成結果（沒有同名的是「查不到」）。
 //   http://127.0.0.1:4180/__mock?uploads=done            清單換成這一份：empty（沒有）／done（全部完成）／processing（辨認中）／overQuota（辨認完空間不夠）
 //   http://127.0.0.1:4180/__mock?uploadStorage=full      已用空間：normal（212 MB／1.5 GB）／full（1.46 GB／1.5 GB）
-//   http://127.0.0.1:4180/__mock?uploadsUnseen=1         我的狀態的「做完還沒看」（導覽列的小圓點；記成看過了就歸零）
+//   http://127.0.0.1:4180/__mock?uploadsUnseen=1         我的狀態的「做完還沒看」（導覽列的小圓點）：算在假清單的第一批；記成看過了只扣那一批的，
+//                                                         這一次收下的 PDF 那一批做完了也算（還有在辨認的批次不算、記看過了回 409）
 //   http://127.0.0.1:4180/__mock?uploadIdentified=4      收下的前幾份馬上有結果、其餘一直是「辨認中」（-1 是照 6 秒）
 //   http://127.0.0.1:4180/__mock?uploadPick=12           打開上傳頁時自動選這幾個假 PDF（比對工具不能選檔；0 是不選）
 //   http://127.0.0.1:4180/__mock?uploadPickKb=4096       自動選的每個 PDF 多大（KB；預設 64）
 //   http://127.0.0.1:4180/__mock?uploadStart=1           自動選完再按「開始」
 //   http://127.0.0.1:4180/__mock?uploadHang=4            第幾份起（從 0 數）一直傳不完，停在 82%、64%、31%、8%、0%…（-1 是不停）
-//   http://127.0.0.1:4180/__mock?uploadCut=7             第幾份（從 0 數）網路中斷，同時在傳的停在 0%，按「繼續上傳」後照常傳（-1 是不斷）
+//   http://127.0.0.1:4180/__mock?uploadCut=7             第幾份（從 0 數）網路中斷，同一批同時在傳的停在 0%，按「繼續上傳」（那一批再送）後照常傳；
+//                                                         別批的不停、取消的不送（-1 是不斷）
 //   http://127.0.0.1:4180/__mock?uploadQuota=0           第幾份（從 0 數）起收檔時回 409 空間不夠（upload_quota_exceeded；-1 是不回）
 //   http://127.0.0.1:4180/__mock?uploadDeclare=1         自動選完先勾「這是我自己用學校權限下載的」（再按「開始」）
 //   uploadPick、uploadStart、uploadHang、uploadCut 也是在頁面殼裡多載入 /__mock/inject.js。
@@ -460,7 +462,7 @@ async function api(req, res, path, query) {
       daily_question_limit: QA_DAILY_LIMIT,
       qa_retrieval_only: scenario.qaRetrieval > 0,
       processing_uploads: count(["received", "identifying"]),
-      unseen_uploads: scenario.uploadsUnseen,
+      unseen_uploads: unseenUploads(items),
       awaiting_confirmation: count(["needs_confirm", "needs_manual", "replace_confirm", "mismatch_confirm"]),
     });
   }
@@ -948,12 +950,39 @@ let uploadItems = new Map();
 let uploadReceived = new Map();
 /** 收到第幾份 PDF（從 0 數；uploadQuota 用）。 */
 let uploadPuts = 0;
+/** 做完還沒看的（批次 ID → 個數；後端照批次記，記成看過了只扣那一批）：假清單的第一批是 uploadsUnseen 個。 */
+let uploadUnseen = new Map();
+/** 記成看過了的批次（這一次收下的 PDF 那一批做完時不再算）。 */
+let uploadSeen = new Set();
+function resetUploadUnseen() {
+  const first = uploadItems.get(MEMBERS[0].member_id)?.[0]?.batch_id;
+  uploadUnseen = first === undefined || scenario.uploadsUnseen <= 0 ? new Map() : new Map([[first, scenario.uploadsUnseen]]);
+  uploadSeen = new Set();
+}
 function resetUploads() {
   uploadItems = new Map([[MEMBERS[0].member_id, structuredClone(UPLOADS.scenarios[scenario.uploads] ?? [])]]);
   uploadReceived = new Map();
   uploadPuts = 0;
+  resetUploadUnseen();
 }
 resetUploads();
+
+/** 批次裡還有在辨認的（後端的 received、identifying）。 */
+function busyBatches(items) {
+  return new Set(items.filter((item) => item.status === "received" || item.status === "identifying").map((item) => item.batch_id));
+}
+
+/** 我的狀態的「做完還沒看」：做完的批次才算（假清單的照 uploadUnseen，這一次收下的照個數），記成看過了的不算。 */
+function unseenUploads(items) {
+  const busy = busyBatches(items);
+  const batches = new Set(items.map((item) => item.batch_id));
+  let total = 0;
+  for (const batch of batches) {
+    if (busy.has(batch) || uploadSeen.has(batch)) continue;
+    total += uploadUnseen.get(batch) ?? items.filter((item) => item.batch_id === batch && uploadReceived.has(item.id)).length;
+  }
+  return total;
+}
 const UPLOAD_SETTLE_MS = 6000;
 
 /** 這位成員的清單：收下的 PDF 到時間（或照 uploadIdentified）就換成假資料裡同名那一份的結果。 */
@@ -1006,8 +1035,9 @@ async function upload(req, res, path) {
   if (req.method === "POST" && seen !== null) {
     // 還有項目在處理中的批次照後端回 409、不記（ADR-0013；Story 6.4）。
     const batch = decodeURIComponent(seen[1]);
-    if (items.some((item) => item.batch_id === batch && (item.status === "received" || item.status === "identifying"))) return problem(res, 409, "upload_batch_processing");
-    scenario.uploadsUnseen = 0;
+    if (busyBatches(items).has(batch)) return problem(res, 409, "upload_batch_processing");
+    uploadSeen.add(batch);
+    uploadUnseen.delete(batch);
     return json(res, 200, {});
   }
   const retry = /^\/api\/v1\/upload-items\/([^/]+)\/retry$/.exec(path);
@@ -1120,17 +1150,33 @@ function injectScript() {
   const uploadHang = ${Number(scenario.uploadHang)};
   const uploadCut = ${Number(scenario.uploadCut)};
   if ((uploadHang >= 0 || uploadCut >= 0) && location.pathname === "/upload") {
-    // 收一份 PDF 的請求：第 uploadCut 份網路中斷、同時在傳的停住，按「繼續上傳」（中斷之後的下一份）時停住的接著送；
-    // 第 uploadHang 份起停在固定的百分比（不真的送出：網路是安靜的）。
+    // 收一份 PDF 的請求：第 uploadCut 份網路中斷，同一批同時在傳的停住（別批的照常送），按「繼續上傳」（那一批再送一份）時
+    // 停住的接著送；停住期間取消的不送。第 uploadHang 份起停在固定的百分比（不真的送出：網路是安靜的）。
     const HANG = [82, 64, 31, 8];
     const open = XMLHttpRequest.prototype.open;
     const sendXhr = XMLHttpRequest.prototype.send;
+    const abortXhr = XMLHttpRequest.prototype.abort;
     let sent = 0;
-    let cut = false;
+    let cutBatch = null;
     const held = [];
+    const release = (batch) => {
+      for (const entry of held.filter(([xhr]) => batch === null || xhr.__mockBatch === batch)) {
+        held.splice(held.indexOf(entry), 1);
+        sendXhr.call(entry[0], entry[1]);
+      }
+    };
     XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-      this.__mockPut = method === "PUT" && String(url).endsWith("/items");
+      const put = method === "PUT" ? new RegExp("/uploads/([^/]+)/items$").exec(String(url)) : null;
+      this.__mockPut = put !== null;
+      this.__mockBatch = put?.[1] ?? null;
       return open.call(this, method, url, ...rest);
+    };
+    XMLHttpRequest.prototype.abort = function () {
+      const index = held.findIndex(([xhr]) => xhr === this);
+      if (index < 0) return abortXhr.call(this);
+      // 停住的還沒真的送出：拿掉、照瀏覽器中止的樣子通知。
+      held.splice(index, 1);
+      setTimeout(() => this.onabort?.(), 0);
     };
     XMLHttpRequest.prototype.send = function (body) {
       if (!this.__mockPut) return sendXhr.call(this, body);
@@ -1138,12 +1184,14 @@ function injectScript() {
       sent += 1;
       if (uploadCut >= 0 && index === uploadCut) {
         return void setTimeout(() => {
-          cut = true;
+          cutBatch = this.__mockBatch;
+          // 別批的不跟著停。
+          for (const entry of held.filter(([xhr]) => xhr.__mockBatch !== cutBatch)) release(entry[0].__mockBatch);
           this.onerror?.();
         }, 0);
       }
-      if (uploadCut >= 0 && index > uploadCut && !cut) return void held.push([this, body]);
-      if (cut) for (const [xhr, heldBody] of held.splice(0)) sendXhr.call(xhr, heldBody);
+      if (uploadCut >= 0 && index > uploadCut && cutBatch === null) return void held.push([this, body]);
+      if (cutBatch !== null && this.__mockBatch === cutBatch) release(cutBatch);
       if (uploadHang >= 0 && index >= uploadHang) {
         const percent = HANG[index - uploadHang] ?? 0;
         return void setTimeout(() => this.upload.onprogress?.({ lengthComputable: true, loaded: percent, total: 100 }), 0);
@@ -1287,6 +1335,7 @@ function control(res, query) {
   }
   if (query.has("qaHistory")) qaRecords.clear();
   if (query.has("uploads") || query.has("uploadQuota")) resetUploads();
+  else if (query.has("uploadsUnseen")) resetUploadUnseen();
   if (query.has("listDelayAfter") || query.has("listFailAfter")) listRequests = 0;
   if (query.has("libraryEmpty")) {
     // 每位成員的文獻庫都回到一開始的樣子（第一位假成員是空的或一開始那幾篇，其他人是空的）。
