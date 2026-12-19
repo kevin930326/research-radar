@@ -563,13 +563,38 @@
     "paper:paper.myPdf.confirmDelete": "確定刪除",
     "upload:upload.pdfNotFound.title": "找不到這份 PDF",
     "upload:upload.pdfNotFound.message": "可能已經刪除，或不是你上傳的。",
-    "upload:upload.pdfNotFound.toLibrary": "到我的文獻庫"
+    "upload:upload.pdfNotFound.toLibrary": "到我的文獻庫",
+    "upload:upload.form.declareOff": "當作別人分享的，只用來辨認是哪幾篇論文，辨認完就刪除。",
+    "search:search.empty.upload": "上傳或匯入",
+    "qa:qa.library.upload": "上傳或匯入",
+    "notice:notice.upload.heading": "上傳的 PDF 怎麼處理",
+    "notice:notice.upload.kept": "勾選「這是我自己用學校權限下載的」的 PDF 會保存、只有你看得到；沒勾的只用來辨認論文，辨認完就刪除。",
+    "notice:notice.upload.noDownload": "系統不會自動下載付費全文。",
+    "library:library.filters.all": "全部",
+    "library:library.filters.upload": "我上傳的",
+    "library:library.filters.shared": "別人分享的",
+    "library:library.filters.manual": "我自己加入的",
+    "library:library.filters.hasPdf": "有我的 PDF",
+    "library:library.filters.outOfScope": "追蹤範圍外",
+    "library:library.filters.clear": "清除篩選",
+    "library:library.filters.noMatch": "沒有符合的論文",
+    "library:library.awaiting.count": "有 {{count}} 篇等你確認",
+    "library:library.row.hasPdf": "有我的 PDF",
+    "library:library.row.manual": "使用者輸入",
+    "library:library.why.hasPdf": "這篇有你上傳的 PDF。要移出，請先到論文頁刪除 PDF",
+    "library:library.why.hasPdfLink": "到論文頁刪除 PDF",
+    "library:library.why.manualEntry": "這篇是你手動輸入的。要移出，請到論文頁刪除這筆書目",
+    "library:library.why.manualEntryLink": "到論文頁刪除這筆書目",
+    "library:library.empty.upload": "上傳自己下載的 PDF",
+    "library:library.empty.import": "匯入別人分享的資料夾",
+    "library:library.rail.upload": "上傳或匯入",
+    "library:library.rail.storage": "儲存空間",
+    "library:library.rail.full": "快滿了，可以到論文頁刪除不需要的 PDF",
+    "library:library.rail.withPdf": "看有 PDF 的論文",
+    "home:home.library.drop": "把 PDF 或整個資料夾拖進來",
+    "home:home.library.dropMobile": "選 PDF"
   },
-  "absent": [
-    "上傳的 PDF 怎麼處理",
-    "辨認完就刪除",
-    "系統不會自動下載付費全文"
-  ],
+  "absent": [],
   "otherSources": {
     "paper:paper.model.constructs": {
       "text": "構面　{{constructs}} 個",
@@ -839,6 +864,10 @@
     "paper:paper.myPdf.mismatchAsk": {
       "text": "還是要放在這一篇嗎？",
       "source": "docs/ux/reference/screens/paper-my-pdf.html"
+    },
+    "library:library.rail.used": {
+      "text": "已用 {{used}} {{usedUnit}}，上限 {{limit}} {{limitUnit}}",
+      "source": "docs/ux/reference/screens/library.html"
     }
   }
 }

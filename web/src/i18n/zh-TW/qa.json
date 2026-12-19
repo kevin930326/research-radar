@@ -70,6 +70,7 @@
     },
     "library": {
       "empty": "還沒有論文",
+      "upload": "上傳或匯入",
       "tracked": "改問所有追蹤期刊"
     },
     "history": {

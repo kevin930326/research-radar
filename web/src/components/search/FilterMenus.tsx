@@ -31,7 +31,7 @@ const CHIP_HEIGHT = 32;
 
 /** 「清除」連到哪裡：路徑與網址參數。 */
 export interface ClearTarget {
-  to: "/search" | "/papers";
+  to: "/search" | "/papers" | "/library";
   search: object;
 }
 

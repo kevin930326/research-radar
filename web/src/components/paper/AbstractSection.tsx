@@ -15,7 +15,8 @@ const SOURCE_KEYS = {
 
 export function AbstractSection({ abstract }: { abstract: PaperAbstractData }) {
   const { t } = useTranslation("paper");
-  // 上傳 PDF 抽出的摘要屬於 Epic 6，那時再加來源名稱；現在不寫來源。
+  // 上傳 PDF 抽出的摘要：Epic 6 勾了聲明也只保存 PDF、不做全文擷取（EXPERIENCE.md 畫面 14），API 目前不會回這種來源；
+  // 真的有了要寫什麼來源名稱，規格沒寫（INVENTORY F20，列給 Kevin），現在不寫來源。
   const sourceKey = abstract.source === "uploaded_pdf" ? null : SOURCE_KEYS[abstract.source];
   return (
     <section data-block="abstract" aria-labelledby="paper-abstract" className={SECTION_CLASS}>

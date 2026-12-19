@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { useTranslation } from "react-i18next";
 
+import { UploadEntry } from "../components/UploadEntry";
 import { DataDateBar } from "../components/DataDateBar";
 import { NewTabNote } from "../components/ExternalArrow";
 import { AnswerArea, FindPapersLink, runAnnouncement, type QaRun } from "../components/qa/AnswerArea";
@@ -32,7 +33,7 @@ import { START_ROWS, toApiParams } from "./search-filters";
 // - 題數與本月狀態讀 `/api/v1/me/status`；每一題答完帶回的剩餘題數寫回同一份快取。
 // - 今天用完（0 題，或送出回 429）：輸入框停用、被擋的那一句留在框裡。
 // - 本月用完（`qa_retrieval_only`，或後端回 `retrieval_only`）：不呼叫問答，改用找論文既有的查詢列前幾篇，「到找論文看全部」。
-// - 範圍是我的文獻庫：送出時先看文獻庫有沒有論文，空的就不送（「上傳或匯入」等 Story 6.4）。
+// - 範圍是我的文獻庫：送出時先看文獻庫有沒有論文，空的就不送，顯示「還沒有論文」＋「上傳或匯入」（Story 6.11）＋「改問所有追蹤期刊」。
 // - 出處與「可能相關、但沒有摘要」的標題、期刊、年份：一篇一次讀論文頁的資料（paperQuery，同一篇不重複讀）。
 // - 任何一個讀取或問答回 401／409 member_changed：照登入過期／發現換人處理（同找論文）。
 // 網址的 `entry`（Kevin 2026-12-16 決定）：回答區現在畫的那一筆紀錄的編號；問題與回答的文字不進網址，編號也不寫進瀏覽器的儲存空間。
@@ -867,7 +868,7 @@ function Examples({ onPick }: { onPick: (question: string) => void }) {
   );
 }
 
-/** 範圍是我的文獻庫、但文獻庫是空的：「還沒有論文」＋「改問所有追蹤期刊」（「上傳或匯入」等 Story 6.4）。 */
+/** 範圍是我的文獻庫、但文獻庫是空的：「還沒有論文」＋「上傳或匯入」（到上傳頁，Story 6.11；決定第 189 項）＋「改問所有追蹤期刊」。 */
 function LibraryEmpty({ noticeRef, onAskAll }: { noticeRef: Ref<HTMLDivElement>; onAskAll: () => void }) {
   const { t } = useTranslation("qa");
   return (
@@ -877,11 +878,15 @@ function LibraryEmpty({ noticeRef, onAskAll }: { noticeRef: Ref<HTMLDivElement>;
       </span>
       <div>
         <p className="text-s17 leading-170 text-text-primary">{t("qa.library.empty")}</p>
-        <button type="button" data-qa-ask-all onClick={onAskAll} className={`${GO_LINK_CLASS} mt-3`}>
-          <span className="inline-flex min-h-[36px] items-center text-s14 tracking-004 decoration-1 underline-offset-4 group-hover:underline">
-            {t("qa.library.tracked")}
-          </span>
-        </button>
+        {/* 設計稿 qa.html .libempty：上 16、兩個一排（間距 12px 24px）。 */}
+        <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-3">
+          <UploadEntry label={t("qa.library.upload")} />
+          <button type="button" data-qa-ask-all onClick={onAskAll} className={GO_LINK_CLASS}>
+            <span className="inline-flex min-h-[36px] items-center text-s14 tracking-004 decoration-1 underline-offset-4 group-hover:underline">
+              {t("qa.library.tracked")}
+            </span>
+          </button>
+        </div>
       </div>
     </div>
   );

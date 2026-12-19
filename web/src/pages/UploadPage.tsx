@@ -16,6 +16,7 @@ import {
   continueUpload,
   declarationFromCheckbox,
   dropPageOnlyRows,
+  droppedFiles,
   peekCarriedFiles,
   declineApplies,
   pendingDeclinesOf,
@@ -31,7 +32,7 @@ import {
 import { UploadConfirm, type ConfirmCard } from "./UploadConfirm";
 import { needsCard } from "./upload-confirm";
 import { splitTemplate } from "./paper-format";
-import { MAX_FILES, TOGGLE_DEFAULT_LIMIT, formatBytes, inProgress, notAdded, remainingMb, summarize, uploadRowView } from "./upload-rows";
+import { MAX_FILES, TOGGLE_DEFAULT_LIMIT, formatBytes, inProgress, notAdded, remainingMb, storageRatio, summarize, uploadRowView } from "./upload-rows";
 
 // 上傳與匯入（Story 6.8；EXPERIENCE.md 畫面 14 第一、二段、State Patterns「14. 上傳與匯入」；設計稿 docs/ux/reference/screens/upload.html）。
 // 第三段「要你確認的」是 Story 6.9（UploadConfirm.tsx）：表格裡「可能是這一篇，請確認」這類連結跳到那一張（#upload-card-<項目 ID>）。
@@ -591,31 +592,6 @@ interface UploadFormProps {
   onStart: () => void;
 }
 
-/** 拖進來的東西裡的檔案：資料夾一層一層打開（看不到的檔，名字以 . 開頭的，不算）。 */
-async function droppedFiles(transfer: DataTransfer): Promise<File[]> {
-  const entries = [...transfer.items].flatMap((item) => {
-    const entry = item.webkitGetAsEntry();
-    return entry === null ? [] : [entry];
-  });
-  if (entries.length === 0) return [...transfer.files];
-  const files: File[] = [];
-  const walk = async (entry: FileSystemEntry): Promise<void> => {
-    if (entry.name.startsWith(".")) return;
-    if (entry.isFile) {
-      files.push(await new Promise<File>((resolve, reject) => (entry as FileSystemFileEntry).file(resolve, reject)));
-      return;
-    }
-    const reader = (entry as FileSystemDirectoryEntry).createReader();
-    for (;;) {
-      const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject));
-      if (batch.length === 0) break;
-      for (const child of batch) await walk(child);
-    }
-  };
-  for (const entry of entries) await walk(entry);
-  return files;
-}
-
 function Checkbox({
   checked,
   onChange,
@@ -772,7 +748,10 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
         <Checkbox checked={declared} onChange={onDeclared} data="declare" locked={locked}>
           {t("upload.form.declare")}
         </Checkbox>
-        {declared ? <p className="mt-[6px] ml-[28px] text-s14 leading-180 text-text-secondary">{t("upload.form.declareOn")}</p> : null}
+        {/* 勾選框下面的說明跟著勾選狀態換（EXPERIENCE.md 畫面 14；設計稿 .ex）。 */}
+        <p data-upload-declare-note className="mt-[6px] ml-[28px] text-s14 leading-180 text-text-secondary">
+          {t(declared ? "upload.form.declareOn" : "upload.form.declareOff")}
+        </p>
         {declared ? null : (
           <div className="mt-[18px]">
             <Checkbox checked={share} onChange={onShare} data="share" locked={locked}>
@@ -809,7 +788,7 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
 /** `full`：選的 PDF 放不下（第一段顯示「空間剩 N MB」時），或有辨認完空間不夠的列：字與條改成金色（設計稿「空間不夠」「辨認完空間不夠」兩張）。 */
 function StorageRail({ used, limit, full }: { used: number; limit: number; full: boolean }) {
   const { t } = useTranslation("upload");
-  const ratio = limit > 0 ? Math.min(1, used / limit) : 1;
+  const ratio = storageRatio(used, limit);
   return (
     <aside data-upload-storage className="sticky top-8 mt-[46px] ml-[40px] hidden box-content w-rail-width shrink-0 border-l border-hairline pl-8 split:block">
       <h2 className="font-mono text-s13 leading-normal tracking-008 text-text-secondary">{t("upload.storage.label")}</h2>

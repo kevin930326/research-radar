@@ -6,7 +6,7 @@ import { RAIL_LABEL_CLASS } from "./parts";
 
 // 論文頁的「我的文獻庫」（Story 3.17；EXPERIENCE.md 畫面 8 輔助欄、State Patterns「8. 論文頁」「手機：已經加入我的文獻庫」）：
 // - 900px 以上在輔助欄「取得全文」下面（設計稿 paper.html）：還沒加入是「加入我的文獻庫」按鈕；
-//   已加入是「● 已加入」＋「移出」（樣子只參考 paper-my-pdf.html 輔助欄「我的文獻庫」那一塊，「我的 PDF」是 Epic 6）。
+//   已加入是「● 已加入」＋「移出」（樣子照 paper-my-pdf.html 輔助欄「我的文獻庫」那一塊；「我的 PDF」那一塊在 MyPdfBlock.tsx，Story 6.10）。
 // - 899px 以下（paper.html 手機版）：還沒加入時「加入我的文獻庫」在底部固定列（「開啟全文」旁邊，見 FullTextBar）；
 //   已加入時底部只剩「開啟全文」，「● 已加入」＋「移出」放在書目下面的輔助區（paper-my-pdf.html 手機版的那一塊）。
 //   沒有 DOI（沒有底部固定列）時，「加入我的文獻庫」也放在這一塊（paper-my-pdf.html 手機版的按鈕；列進決定紀錄）。

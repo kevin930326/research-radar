@@ -1,3 +1,4 @@
+import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -122,6 +123,18 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
       }
     }
   });
+  // 從別頁連到這一段（我的文獻庫的「有 N 篇等你確認」，網址 #upload-confirm；Story 6.11）：這一段要等清單讀到才畫出來，
+  // 換頁時瀏覽器找不到它、不會自己捲，所以畫出來的那一次捲到這一段的標題，焦點也移過去（標題本來就能接焦點；審查 T15）。
+  // 只捲這一次：捲完就把網址的片段拿掉（不留歷史紀錄），確認完這一段不見、之後又有要確認的而重新畫出來時不再捲（審查 T16）。
+  const navigate = useNavigate();
+  useEffect(() => {
+    if (window.location.hash !== "#upload-confirm") return;
+    const heading = document.getElementById("upload-confirm");
+    if (heading === null) return;
+    heading.scrollIntoView();
+    heading.focus({ preventScroll: true });
+    void navigate({ to: "/upload", replace: true, resetScroll: false, hashScrollIntoView: false });
+  }, [navigate]);
   const focus = (...selectors: string[]) => focusAfter(undefined, ...selectors);
   const focusAfter = (origin: Element | null | undefined, ...selectors: string[]) => {
     focusNext.current = { selectors, origin };

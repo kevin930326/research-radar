@@ -1,6 +1,7 @@
 // 資料來源層的函式清單（AD-21、ADR-0010）：成員版（api）與示範站（static）兩種實作都要滿足它。
 // 頁面與元件只能 import 入口（datasource/index.ts）與這個檔。
 import type {
+  AddedVia,
   AiBlockState,
   ClassificationFixBody,
   ClassificationFixesResponse,
@@ -209,8 +210,18 @@ export interface LibraryList extends LibraryPageResponse {
   pending: LibraryItemResponse[];
 }
 
-/** 文獻庫的一筆（論文列、怎麼加入的、加入時間）。 */
+/** 文獻庫的一筆（論文列、怎麼加入的、加入時間、有沒有自己的 PDF、是不是自己手填的書目）。 */
 export type LibraryItem = LibraryItemResponse;
+
+/**
+ * 我的文獻庫的篩選（Story 6.11；名稱和網址、`GET /api/v1/library` 的參數相同）。省略的欄位是不篩：
+ * `added_via` 一次選一個（我上傳的、別人分享的、我自己加入的）；`has_my_pdf`、`out_of_scope` 是兩個獨立的開關，只有打開（true）。
+ */
+export interface LibraryFilters {
+  added_via?: AddedVia;
+  has_my_pdf?: true;
+  out_of_scope?: true;
+}
 
 /**
  * 列出我的文獻庫的結果：`found`（`items` 最多到要求的篇數；`readAs` 見 ReadAs）／`signedOut`（401）／
@@ -250,9 +261,10 @@ export type LibraryRemoveRefusal = "hasPdf" | "manualEntry";
 export interface LibrarySource {
   /**
    * 依加入時間新到舊列出，一頁一頁往下讀到有 `limit` 篇或沒有下一頁；給了 `previous` 就接著讀（「再載入」）。
-   * 每一頁都帶 `expectedMemberId`（給了的話；ADR-0055）。
+   * 每一頁都帶 `expectedMemberId`（給了的話；ADR-0055）。`filters`：篩選（Story 6.11；沒給是全部，請求和以前一樣）；
+   * `previous` 要是同一組篩選讀的。
    */
-  list(limit: number, previous?: LibraryList | null, expectedMemberId?: string): Promise<LibraryListResult>;
+  list(limit: number, previous?: LibraryList | null, expectedMemberId?: string, filters?: LibraryFilters): Promise<LibraryListResult>;
   /** 加入（冪等：已經在了回原本那一筆）。`paperId` 由呼叫端先確認是 UUID。 */
   add(paperId: string, expectedMemberId?: string): Promise<LibraryChangeResult>;
   /** 移出。 */

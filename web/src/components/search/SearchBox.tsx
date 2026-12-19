@@ -12,29 +12,12 @@
 // 系統首頁（Story 4.5；EXPERIENCE.md 畫面 11 第 1 點、設計稿 home-member-two-step.html）用同一個搜尋框（`variant="home"`）：
 // 框最寬 820px、上面沒有外距；提示字桌機是「用一句話描述想找的論文，中英文都可以」，手機縮短成「用一句話描述想找的論文」、
 // 「中英文都可以」放到框下面一行；例句一直都在。送出與按例句由首頁接到找論文（/search?q=…）。
-import { useCallback, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 
-import { DESKTOP_QUERY } from "../../hooks/use-close-across-breakpoint";
+import { useDesktop } from "../../hooks/use-desktop";
 import { SEARCH_QUERY_MAX_LENGTH } from "../../pages/search-filters";
 import { CrossIcon } from "./parts";
-
-/** 有沒有 matchMedia（單元測試的伺服器端渲染沒有 window、jsdom 沒有 matchMedia）。 */
-function canMatchMedia(): boolean {
-  return typeof window !== "undefined" && typeof window.matchMedia === "function";
-}
-
-/** 900px 以上（桌機）；不能量寬度（單元測試）時當桌機。寬度跨過斷點時重新渲染（首頁的提示字跟著換）。 */
-function useDesktop(): boolean {
-  const subscribe = useCallback((onChange: () => void) => {
-    if (!canMatchMedia()) return () => {};
-    const query = window.matchMedia(DESKTOP_QUERY);
-    query.addEventListener("change", onChange);
-    return () => query.removeEventListener("change", onChange);
-  }, []);
-  const read = () => !canMatchMedia() || window.matchMedia(DESKTOP_QUERY).matches;
-  return useSyncExternalStore(subscribe, read, () => true);
-}
 
 /** 三個例句的 i18n 鍵（EXPERIENCE.md State Patterns「12. 找論文」的順序）。 */
 const EXAMPLES = ["search.example.trust", "search.example.erp", "search.example.supplyChain"] as const;

@@ -21,9 +21,10 @@ test("member: notice shows only paragraphs 1, 3 and 4, word for word", async ({ 
   await expect(headings).toHaveText(TEXT["notice:notice.page.title"]);
 
   const sections = page.locator("main section");
-  await expect(sections).toHaveCount(3);
+  await expect(sections).toHaveCount(4);
   await expect(sections.locator("h2")).toHaveText([
     TEXT["notice:notice.qa.heading"],
+    TEXT["notice:notice.upload.heading"],
     TEXT["notice:notice.limits.heading"],
     TEXT["notice:notice.numbers.heading"],
   ]);
@@ -40,13 +41,16 @@ test("member: notice shows only paragraphs 1, 3 and 4, word for word", async ({ 
   await expect(sections.nth(0).locator("a")).toHaveCount(1);
   await expect(qa.nth(3).locator("a")).toHaveText(TEXT["nav:nav.account.history"]);
   await expect(qa.nth(3).locator("a")).toHaveAttribute("href", "/qa?tab=history");
-  await expect(sections.nth(1).locator("p")).toHaveText([
+  // 第 2 段：EXPERIENCE.md 的兩句各一行，沒有連結。
+  await expect(sections.nth(1).locator("p")).toHaveText([TEXT["notice:notice.upload.kept"], TEXT["notice:notice.upload.noDownload"]]);
+  await expect(sections.nth(1).locator("a")).toHaveCount(0);
+  await expect(sections.nth(2).locator("p")).toHaveText([
     TEXT["notice:notice.limits.noQuestions"],
     TEXT["notice:notice.limits.noPasteable"],
     TEXT["notice:notice.limits.screeningOnly"],
   ]);
 
-  const numbers = sections.nth(2).locator("p");
+  const numbers = sections.nth(3).locator("p");
   await expect(numbers).toHaveText([
     ...CAVEATS.flatMap((key) => [
       TEXT[`caveat:caveat.${key}.warning`],
@@ -62,8 +66,9 @@ test("member: notice shows only paragraphs 1, 3 and 4, word for word", async ({ 
   expect(await lastLine.evaluate((element) => element.closest("a") === null)).toBe(true);
   await expect(page.locator("main a")).toHaveCount(2);
 
+  // 不能出現在畫面上的字（`absent`）：第 2 段做出來之後清單是空的（Story 6.11；空陣列的型別是 never[]，這裡寫明是字串）。
   const bodyText = (await page.locator("body").innerText()).replace(/\s+/g, "");
-  for (const text of ABSENT) {
+  for (const text of ABSENT as readonly string[]) {
     expect(bodyText).not.toContain(text.replace(/\s+/g, ""));
   }
   // 導覽列在 3.5 接上（內容由 nav.spec.ts 檢查）；全站頁尾在 3.15 接上（內容由 footer.spec.ts 檢查）。

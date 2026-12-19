@@ -22,6 +22,7 @@ import {
   type FakeLoginBody,
   type LibraryItemResponse,
   type LibraryPageResponse,
+  type ListLibraryParams,
   type PaperListResponse,
   type PaperRow,
 } from "../../generated/model";
@@ -36,6 +37,7 @@ import type {
   DataSource,
   DisplayNamesResult,
   LibraryChangeResult,
+  LibraryFilters,
   LibraryRemoveRefusal,
   LibraryList,
   LibraryListResult,
@@ -277,16 +279,27 @@ async function change(
   throw new Error(`${name}: HTTP ${response.status}`);
 }
 
+/** 篩選換成 `GET /api/v1/library` 的參數：只放有選的（沒選的不送，後端的預設就是不篩）。 */
+function libraryParams(filters: LibraryFilters): ListLibraryParams {
+  return {
+    ...(filters.added_via === undefined ? {} : { added_via: filters.added_via }),
+    ...(filters.has_my_pdf === true ? { has_my_pdf: true } : {}),
+    ...(filters.out_of_scope === true ? { out_of_scope: true } : {}),
+  };
+}
+
 const library: LibrarySource = {
-  async list(limit: number, previous?: LibraryList | null, expectedMemberId?: string): Promise<LibraryListResult> {
+  async list(limit: number, previous?: LibraryList | null, expectedMemberId?: string, filters: LibraryFilters = {}): Promise<LibraryListResult> {
     // 同找論文的 list：先用上一次多讀到的 pending，不夠才照 next_cursor 讀下一頁。
+    // 篩選（Story 6.11）只放有打開的參數：沒有篩選時請求和以前一樣。
     let rows: LibraryItemResponse[] = previous ? [...previous.items, ...previous.pending] : [];
     let last: Omit<LibraryPageResponse, "items"> | null = previous
       ? { next_cursor: previous.next_cursor, total: previous.total }
       : null;
     while (last === null || (rows.length < limit && last.next_cursor !== null)) {
       const cursor: string | undefined = last?.next_cursor ?? undefined;
-      const response = await listLibrary(cursor === undefined ? undefined : { cursor }, expecting(expectedMemberId));
+      const params = { ...libraryParams(filters), ...(cursor === undefined ? {} : { cursor }) };
+      const response = await listLibrary(Object.keys(params).length === 0 ? undefined : params, expecting(expectedMemberId));
       if (response.status === 401) {
         return { kind: "signedOut" };
       }

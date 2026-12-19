@@ -214,7 +214,8 @@ export function FilterSheet({ count, total, sections, extra, clear, children, ro
   };
   const bodyId = useId();
   const firstSectionRef = useRef<HTMLButtonElement>(null);
-  const focusFirst = () => firstSectionRef.current?.focus();
+  // 沒有分段的（我的文獻庫只有 extra 裡的單選與勾選框；Story 6.11 審查 T4）：移到面板裡第一個選項。
+  const focusFirst = () => (firstSectionRef.current ?? popupRef.current?.querySelector<HTMLElement>("input"))?.focus();
   const footer = sections.find(({ key }) => key === section)?.footer ?? null;
   const changeOpen = (next: boolean) => {
     if (next) setSection(firstKey);

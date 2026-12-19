@@ -3,6 +3,7 @@ import { Link, useLocation } from "@tanstack/react-router";
 import { useEffect, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
+import { UploadEntry } from "../components/UploadEntry";
 import { DataDateBar } from "../components/DataDateBar";
 import { NewTabNote } from "../components/ExternalArrow";
 import { focusFilters, type FilterState } from "../components/search/filters";
@@ -627,7 +628,7 @@ function SimilarNoneBar() {
 
 /**
  * 範圍選我的文獻庫、但文獻庫是空的（State Patterns「12. 找論文」；樣子參考設計稿 search.html「文獻庫是空的」那一條）：
- * 「還沒有論文」＋「改找所有追蹤期刊」。「上傳或匯入」是 Epic 6（AR-67），不放。
+ * 「還沒有論文」＋「上傳或匯入」（到上傳頁，Story 6.11；決定第 189 項）＋「改找所有追蹤期刊」。
  */
 function LibraryEmptyBar() {
   const { t } = useTranslation("search");
@@ -639,6 +640,7 @@ function LibraryEmptyBar() {
       <div>
         <p className="text-s17 leading-170 text-text-primary">{t("search.empty.library")}</p>
         <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-3">
+          <UploadEntry label={t("search.empty.upload")} />
           {/* 看得到的 36px（設計稿），連結本身 44px（ADR-0037），負外距抵掉。 */}
           <Link
             to="/search"

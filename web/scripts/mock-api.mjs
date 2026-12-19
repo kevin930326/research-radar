@@ -77,6 +77,12 @@
 //   http://127.0.0.1:4180/__mock?select=1,3,6            打開我的文獻庫時自動勾這幾列（從 0 數；設計稿比對看「勾了 3 篇」
 //                                                        等狀態，比對工具只能點文字，點不到勾選框；select= 是不勾）
 //   http://127.0.0.1:4180/__mock?removeRow=0             打開我的文獻庫時自動按這一列的「移出」（-1 是不按）
+//   http://127.0.0.1:4180/__mock?removeRows=0,1,6        同上，一次按好幾列（從 0 數；空字串是不按；Story 6.11 設計稿「移出」那一張：
+//                                                        一列移出了、有 PDF 與手填書目的兩列寫著不能移出的原因）
+//   http://127.0.0.1:4180/__mock?awaiting=2              我的狀態的等確認篇數改成這個數字（-1 是照假清單算；Story 6.11 我的文獻庫
+//                                                        「有 N 篇等你確認」對齊設計稿的數字）
+//   --list-file 的每一列可以多三個欄位（Story 6.11）：via（upload／shared_list／manual，沒寫是 manual）、hasMyPdf、manualEntry
+//   （true／false）；我的文獻庫照它們回 added_via、has_my_pdf、is_manual_entry，並認得 added_via、has_my_pdf、out_of_scope 三個篩選
 //   http://127.0.0.1:4180/__mock?openPicked=1            自動勾完之後再按選取列的「開啟全文」（看批次開啟的結果與說明；
 //                                                        比對工具點「開啟全文」會點到每列自己的連結，所以用這個；沒有
 //                                                        blockPopups 時不真的開分頁、不連到站外，只當作開了）
@@ -126,7 +132,8 @@
 // 每位成員各自一份清單；收下的 PDF 先是「辨認中」，6 秒後照假資料裡同名的那一份變成結果（沒有同名的是「查不到」）。
 //   http://127.0.0.1:4180/__mock?uploads=done            清單換成這一份：empty（沒有）／done（全部完成）／processing（辨認中）／overQuota（辨認完空間不夠）
 //                                                        ／many（一次 25 個）／replace（要換 PDF 嗎；已用空間 full 時按「換成新的」回 409 空間不夠）
-//   http://127.0.0.1:4180/__mock?uploadStorage=full      已用空間：normal（212 MB／1.5 GB）／full（1.46 GB／1.5 GB）／left12（只剩 12 MB）
+//   http://127.0.0.1:4180/__mock?uploadStorage=full      已用空間：normal（212 MB／1.5 GB）／full（1.46 GB／1.5 GB）／left12（只剩 12 MB）／
+//                                                        nearlyFull（1.41 GB／1.5 GB）／zero（0 MB／1.5 GB）；後兩個是我的文獻庫設計稿的數字（Story 6.11）
 //   http://127.0.0.1:4180/__mock?uploadsUnseen=1         我的狀態的「做完還沒看」（導覽列的小圓點）：算在假清單的第一批；記成看過了只扣那一批的，
 //                                                         這一次收下的 PDF 那一批做完了也算（還有在辨認的批次不算、記看過了回 409；
 //                                                         只能記自己清單上的批次，別人的回 404）
@@ -301,6 +308,8 @@ const scenario = {
   libraryChangeDelay: 0,
   select: "",
   removeRow: -1,
+  removeRows: "",
+  awaiting: -1,
   openPicked: 0,
   blockPopups: 0,
   libraryHang: 0,
@@ -533,7 +542,7 @@ async function api(req, res, path, query) {
       qa_retrieval_only: scenario.qaRetrieval > 0,
       processing_uploads: count(["received", "identifying"]),
       unseen_uploads: unseenUploads(items),
-      awaiting_confirmation: count(["needs_confirm", "needs_manual", "replace_confirm", "mismatch_confirm"]),
+      awaiting_confirmation: scenario.awaiting >= 0 ? scenario.awaiting : count(["needs_confirm", "needs_manual", "replace_confirm", "mismatch_confirm"]),
     });
   }
   if (req.method === "POST" && path === "/api/v1/qa") {
@@ -770,7 +779,15 @@ function libraryItem(id, addedAt = new Date(INITIAL_ADDED_AT).toISOString()) {
     };
   }
   if (row === undefined) return undefined;
-  return { paper: { ...row, in_my_library: true }, added_via: "manual", added_at: addedAt };
+  // 清單假資料可以多寫怎麼加入的、有沒有自己的 PDF、是不是手填書目（Story 6.11；沒寫照 6.11 之前：manual、沒有、不是）。
+  const entry = LIST.rows.find((candidate) => candidate.row.id === id);
+  return {
+    paper: { ...row, in_my_library: true },
+    added_via: entry?.via ?? "manual",
+    added_at: addedAt,
+    has_my_pdf: entry?.hasMyPdf === true || (PAPERS.papers[id] !== undefined && myPdfsOf(id).length > 0),
+    is_manual_entry: entry?.manualEntry === true || PAPERS.papers[id]?.manualEntry !== undefined,
+  };
 }
 
 /** 我的文獻庫的清單：一頁 client-config 的 library_page_size 篇，cursor 是位移。 */
@@ -786,7 +803,21 @@ async function libraryList(req, res, query) {
   const size = LIST.clientConfig.library_page_size;
   const cursor = query.get("cursor");
   const offset = cursor !== null && /^o\d+$/.test(cursor) ? Number(cursor.slice(1)) : 0;
-  const records = libraryOf(member).items;
+  // 篩選（Story 6.11，同後端：先篩再分頁，total 是符合的篇數）。沒有篩選時照 6.11 之前：整份清單（找不到資料的 ID 也算進
+  // total 與分頁，回應和以前一樣）。
+  const via = query.get("added_via");
+  const filtered = via !== null || query.get("has_my_pdf") === "true" || query.get("out_of_scope") === "true";
+  const all = libraryOf(member).items;
+  const matches = (record) => {
+    const item = libraryItem(record.id, record.addedAt);
+    if (item === undefined) return false;
+    return (
+      (via === null || item.added_via === via) &&
+      (query.get("has_my_pdf") !== "true" || item.has_my_pdf) &&
+      (query.get("out_of_scope") !== "true" || !item.paper.in_scope)
+    );
+  };
+  const records = filtered ? all.filter(matches) : all;
   const items = records.slice(offset, offset + size).flatMap((record) => libraryItem(record.id, record.addedAt) ?? []);
   return json(res, 200, {
     items,
@@ -1015,9 +1046,14 @@ function libraryIndex() {
     { label: "empty", url: `${base}/__mock?libraryEmpty=1`, note: "先打開這個，再開 /library：空的；/search?scope=personal 是找論文的「文獻庫是空的」" },
     { label: "loading", url: `${base}/__mock?libraryDelay=600000`, note: "先打開這個，再開 /library：骨架" },
     { label: "error", url: `${base}/__mock?library=failed`, note: "先打開這個，再開 /library：錯誤" },
+    { label: "filters", url: `${base}/library?has_my_pdf=true`, note: "篩選寫在網址上（Story 6.11）：added_via=upload|shared_list|manual、has_my_pdf=true、out_of_scope=true；每列怎麼加入的、有沒有 PDF 照 --list-file 的 via、hasMyPdf、manualEntry" },
+    { label: "no-match", url: `${base}/library?added_via=manual&has_my_pdf=true`, note: "篩到 0 篇：「沒有符合的論文」＋「清除篩選」（看 --list-file 有沒有這種組合）" },
+    { label: "refused", url: `${base}/__mock?removeRows=0,1,6`, note: "先打開這個，再開 /library：自動按這幾列的「移出」（有 PDF、手填書目的寫原因，其他的移出了）；removeRows= 是不按" },
+    { label: "awaiting", url: `${base}/__mock?awaiting=2`, note: "先打開這個，再開 /library：清單上方「有 2 篇等你確認」；awaiting=-1 照上傳的假清單算" },
+    { label: "nearly-full", url: `${base}/__mock?uploadStorage=nearlyFull`, note: "先打開這個，再開 /library：已用 1.41 GB，超過九成（金色＋「快滿了…」）；normal 回來" },
     { label: "change-failed", url: `${base}/__mock?libraryChange=failed`, note: "加入、移出、復原都失敗（回到按之前的樣子）" },
     { label: "sending", url: `${base}/__mock?libraryChangeDelay=5000`, note: "移出、復原要等 5 秒才回（按鈕停用）" },
-    { label: "reset", url: `${base}/__mock?library=ok&libraryDelay=0&libraryTotal=0&libraryHang=0&libraryChange=ok&libraryChangeDelay=0&select=&removeRow=-1&openPicked=0&blockPopups=0&libraryEmpty=0&libraryAll=0`, note: "我的文獻庫每個情境都回到預設（文獻庫回到一開始那幾篇）" },
+    { label: "reset", url: `${base}/__mock?library=ok&libraryDelay=0&libraryTotal=0&libraryHang=0&libraryChange=ok&libraryChangeDelay=0&select=&removeRow=-1&removeRows=&awaiting=-1&uploadStorage=normal&openPicked=0&blockPopups=0&libraryEmpty=0&libraryAll=0`, note: "我的文獻庫每個情境都回到預設（文獻庫回到一開始那幾篇）" },
   ];
 }
 
@@ -1066,6 +1102,10 @@ const UPLOAD_SETTLE_MS = 6000;
 /** 已用空間：normal、full，或 left12（只剩 12 MB，論文頁「空間不夠」照設計稿的數字）。 */
 function storageNow() {
   if (scenario.uploadStorage === "left12") return { ...UPLOADS.storageFull, used_bytes: UPLOADS.storageFull.limit_bytes - 12 * 1024 * 1024 - 100 };
+  // 我的文獻庫設計稿「空的」的數字（已用 0 MB；Story 6.11）。
+  if (scenario.uploadStorage === "zero") return { ...UPLOADS.storage, used_bytes: 0 };
+  // 我的文獻庫設計稿「空間快滿」的數字（1.41 GB／1.5 GB，超過九成；Story 6.11）。
+  if (scenario.uploadStorage === "nearlyFull") return { ...UPLOADS.storageFull, used_bytes: Math.round(1.41 * 1024 * 1024 * 1024) };
   return scenario.uploadStorage === "full" ? UPLOADS.storageFull : UPLOADS.storage;
 }
 
@@ -1536,8 +1576,9 @@ function injectScript() {
   }
   const picks = ${JSON.stringify(picks)};
   const removeRow = ${Number(scenario.removeRow)};
+  const removeRows = ${JSON.stringify(String(scenario.removeRows).split(",").filter((part) => /^\d+$/.test(part)).map(Number))};
   const openPicked = ${Number(scenario.openPicked) > 0};
-  if ((picks.length === 0 && removeRow < 0) || location.pathname !== "/library") return;
+  if ((picks.length === 0 && removeRow < 0 && removeRows.length === 0) || location.pathname !== "/library") return;
   const visible = (element) => element !== null && element.offsetParent !== null;
   const timer = setInterval(() => {
     const rows = [...document.querySelectorAll("[data-library-rows] > li")];
@@ -1549,6 +1590,7 @@ function injectScript() {
       requestAnimationFrame(() => requestAnimationFrame(() => [...document.querySelectorAll("[data-library=open]")].find(visible)?.click()));
     }
     if (removeRow >= 0) [...(rows[removeRow]?.querySelectorAll("[data-library=remove]") ?? [])].find(visible)?.click();
+    removeRows.forEach((index) => [...(rows[index]?.querySelectorAll("[data-library=remove]") ?? [])].find(visible)?.click());
   }, 50);
 })();
 `;
@@ -1641,10 +1683,10 @@ function paperIndex() {
 }
 
 function control(res, query) {
-  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope", "qaHistory", "uploads", "uploadStorage", "uploadFill", "myPdf", "myPdfPick", "myPdfResult"]) {
+  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope", "qaHistory", "uploads", "uploadStorage", "uploadFill", "myPdf", "myPdfPick", "myPdfResult", "removeRows"]) {
     if (query.has(key)) scenario[key] = query.get(key);
   }
-  for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay", "qaHang", "qaRetrieval", "qaRemaining", "qaHistoryFail", "qaDeleteFail", "qaOpen", "qaConfirm", "qaDeleteAll", "uploadsUnseen", "uploadIdentified", "uploadPick", "uploadPickKb", "uploadStart", "uploadHang", "uploadCut", "uploadQuota", "uploadDeclare", "myPdfHang", "myPdfIdentifying"]) {
+  for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "awaiting", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay", "qaHang", "qaRetrieval", "qaRemaining", "qaHistoryFail", "qaDeleteFail", "qaOpen", "qaConfirm", "qaDeleteAll", "uploadsUnseen", "uploadIdentified", "uploadPick", "uploadPickKb", "uploadStart", "uploadHang", "uploadCut", "uploadQuota", "uploadDeclare", "myPdfHang", "myPdfIdentifying"]) {
     if (query.has(key)) scenario[key] = Number(query.get(key));
   }
   if (query.has("qaHistory")) qaRecords.clear();
@@ -1689,7 +1731,7 @@ function staticFile(res, path) {
   const type = TYPES[extname(target)] ?? "application/octet-stream";
   let body = readFileSync(target);
   // select、blockPopups：頁面殼多載入 /__mock/inject.js（同源的檔案，安全標頭的 CSP 照樣放行），放在最前面。
-  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0 || scenario.qaOpen >= 0 || scenario.qaConfirm >= 0 || scenario.qaDeleteAll > 0 || scenario.uploadPick > 0 || scenario.uploadHang >= 0 || scenario.uploadCut >= 0 || scenario.uploadFill !== "" || scenario.myPdfPick !== "" || scenario.myPdfHang >= 0)) {
+  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.removeRows !== "" || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0 || scenario.qaOpen >= 0 || scenario.qaConfirm >= 0 || scenario.qaDeleteAll > 0 || scenario.uploadPick > 0 || scenario.uploadHang >= 0 || scenario.uploadCut >= 0 || scenario.uploadFill !== "" || scenario.myPdfPick !== "" || scenario.myPdfHang >= 0)) {
     body = Buffer.from(String(body).replace("<head>", '<head><script src="/__mock/inject.js"></script>'));
   }
   send(res, 200, body, { ...SECURITY_HEADERS, "Content-Type": type });

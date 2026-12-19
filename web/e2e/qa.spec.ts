@@ -688,6 +688,9 @@ test.describe("scope is my library", () => {
     await expect(notice).toContainText(text("qa:qa.library.empty"));
     await expect(notice).toBeFocused();
     await expect(notice.getByRole("button")).toHaveText([text("qa:qa.library.tracked")]);
+    // 「上傳或匯入」（Story 6.11）：到上傳頁、長得像按鈕的連結（決定第 189 項）。
+    await expect(notice.getByRole("link")).toHaveText([text("qa:qa.library.upload")]);
+    await expect(notice.getByRole("link")).toHaveAttribute("href", "/upload");
     await expect(input(page)).toHaveValue(answers.answer.question);
     expect(asked(state)).toEqual([]);
     await notice.getByRole("button").click();

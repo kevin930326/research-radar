@@ -171,12 +171,13 @@ test.describe("home page", () => {
     await expect(library.locator("[data-library-row]").first().locator("p").last()).toHaveText(`I&O · ${newest.publication_year}`);
   });
 
-  test("empty: the library has no papers, so only one sentence and the steps come first (decision 3)", async ({ page, apiMock }) => {
+  test("empty: the library has no papers, so one sentence, the upload zone (Story 6.11) and the steps come first (decision 3)", async ({ page, apiMock }) => {
     apiMock.libraryIds = [];
     await openHome(page);
     const library = block(page, "library");
     await expect(library.locator("[data-library-empty]")).toHaveText(text("home:home.library.empty"));
-    await expect(library.getByRole("link")).toHaveCount(0);
+    await expect(library.getByRole("link")).toHaveCount(1);
+    await expect(library.getByRole("link", { name: text("home:home.library.drop"), exact: true })).toHaveAttribute("href", "/upload");
     await expect(library.locator("[data-library-count]")).toHaveCount(0);
     await expect(page.locator("main h2")).toHaveText([
       text("search:search.page.title"),
@@ -503,20 +504,19 @@ test.describe("home page", () => {
     }
   });
 
-  test("no way in to what AR-67 leaves out: upload, ask, relation ranking; the three steps add only the link to the trend page", async ({ page, apiMock }) => {
+  test("no way in to what AR-67 leaves out: ask, relation ranking; the empty library adds the upload page; the three steps add only the link to the trend page", async ({ page, apiMock }) => {
     apiMock.libraryIds = [];
     await openHome(page);
     await chip(page, "erp").click();
     await expect(rows(page).first()).toBeVisible();
     await expect(block(page, "data").locator("[data-reading]")).toHaveCount(3);
-    await expect(page.locator("input[type='file']")).toHaveCount(0);
     await expect(page.locator("[data-step]")).toHaveCount(3);
     await expect(block(page, "start").locator("[data-step='2']").getByRole("link", { name: text("home:home.trend.seeAll"), exact: true })).toBeVisible();
     // 首頁主要區域的每一個連結只到找論文、我的文獻庫、論文頁、全文（DOI），與選的那個領域的趨勢頁（Story 9.6；剛好一個）。
     const hrefs = await page.locator("main a[href]").evaluateAll((links) => links.map((link) => link.getAttribute("href") ?? ""));
     expect(hrefs.length).toBeGreaterThan(0);
     expect(hrefs.filter((href) => href.startsWith("/trend"))).toEqual(["/trend?topic=erp"]);
-    const allowed = /^(\/search(\?.*)?|\/library|\/papers\/[0-9a-f-]+|\/trend\?topic=erp|https:\/\/doi\.org\/.+)$/;
+    const allowed = /^(\/search(\?.*)?|\/library|\/upload|\/papers\/[0-9a-f-]+|\/trend\?topic=erp|https:\/\/doi\.org\/.+)$/;
     expect(hrefs.filter((href) => !allowed.test(href))).toEqual([]);
   });
 
