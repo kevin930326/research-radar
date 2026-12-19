@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
+import type { LibraryRemoveRefusal } from "../../datasource/types";
 import { RAIL_LABEL_CLASS } from "./parts";
 
 // 論文頁的「我的文獻庫」（Story 3.17；EXPERIENCE.md 畫面 8 輔助欄、State Patterns「8. 論文頁」「手機：已經加入我的文獻庫」）：
@@ -9,7 +10,9 @@ import { RAIL_LABEL_CLASS } from "./parts";
 // - 899px 以下（paper.html 手機版）：還沒加入時「加入我的文獻庫」在底部固定列（「開啟全文」旁邊，見 FullTextBar）；
 //   已加入時底部只剩「開啟全文」，「● 已加入」＋「移出」放在書目下面的輔助區（paper-my-pdf.html 手機版的那一塊）。
 //   沒有 DOI（沒有底部固定列）時，「加入我的文獻庫」也放在這一塊（paper-my-pdf.html 手機版的按鈕；列進決定紀錄）。
-// - 有自己的 PDF、手填書目時不能直接移出（State Patterns）是 Epic 6；這一輪的論文都可以直接移出。
+// - 有自己的 PDF、或是自己手填的書目時不能直接移出（State Patterns「8. 論文頁」最後兩列，Story 6.10）：按「移出」不送出，
+//   在下面寫原因（「這篇有你上傳的 PDF。要移出，請先刪除 PDF」「這篇是你手動輸入的。要移出，請刪除這筆書目」），再按一次收起來
+//   （設計稿 paper-my-pdf.html 的 .why，「移出」帶 aria-expanded）。畫面以為可以移出、後端卻回 409 拒絕時也寫同一句。
 // - 按下去之後按鈕停用到有結果；失敗時回到原本的樣子（State Patterns 沒有失敗的句子，列給 Kevin 決定）。
 // - 換了樣子之後焦點移到另一個按鈕（加入 → 移出、移出 → 加入），鍵盤使用者不會掉回頁面開頭。
 
@@ -22,6 +25,10 @@ export interface LibraryControl {
   focusToken: number;
   onAdd: () => void;
   onRemove: () => void;
+  /** 「移出」下面那一句（不能直接移出的原因）；沒有是 null（沒給也是）。 */
+  why?: LibraryRemoveRefusal | null;
+  /** 「移出」會先擋下（按了只是展開、收起原因，帶 aria-expanded）。 */
+  removeBlocked?: boolean;
 }
 
 export function PlusIcon() {
@@ -69,28 +76,38 @@ function AddButton({ library }: { library: LibraryControl }) {
   );
 }
 
-/** 「● 已加入」＋「移出」（設計稿 paper-my-pdf.html 的 .lib-in）。 */
+const WHY_KEYS = { hasPdf: "paper.library.hasPdf", manualEntry: "paper.library.manualEntry" } as const;
+
+/** 「● 已加入」＋「移出」（設計稿 paper-my-pdf.html 的 .lib-in）；不能直接移出時下面一句原因（.why：13px、閱讀色、離上面 8px）。 */
 function InLibraryLine({ library }: { library: LibraryControl }) {
   const { t } = useTranslation("paper");
   const ref = useFocusAfterChange(library.focusToken);
+  const why = library.why ?? null;
   return (
-    <div data-library="in" className="flex flex-wrap items-center justify-between gap-3">
-      <span className="inline-flex items-center gap-[9px] text-s14 tracking-004 text-text-primary">
-        <span aria-hidden="true" className="size-[6px] shrink-0 rounded-full bg-text-primary" />
-        {t("paper.library.added")}
-      </span>
-      {/* 看得到的高度 32px（設計稿 .txt），按鈕本身 44px（ADR-0037），負外距抵掉。 */}
-      <button
-        ref={ref}
-        type="button"
-        data-library="remove"
-        disabled={library.busy}
-        aria-busy={library.busy || undefined}
-        onClick={library.onRemove}
-        className="-my-[6px] inline-flex h-tap-target min-w-tap-target cursor-pointer items-center justify-end bg-transparent p-[0px] text-s14 tracking-004 whitespace-nowrap text-text-secondary transition-[color] duration-200 enabled:hover:text-text-primary disabled:cursor-default"
-      >
-        {t("paper.library.remove")}
-      </button>
+    <div data-library="in">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <span className="inline-flex items-center gap-[9px] text-s14 tracking-004 text-text-primary">
+          <span aria-hidden="true" className="size-[6px] shrink-0 rounded-full bg-text-primary" />
+          {t("paper.library.added")}
+        </span>
+        {/* 看得到的高度 32px（設計稿 .txt），按鈕本身 44px（ADR-0037），負外距抵掉。 */}
+        <button
+          ref={ref}
+          type="button"
+          data-library="remove"
+          disabled={library.busy}
+          aria-busy={library.busy || undefined}
+          aria-expanded={library.removeBlocked === true ? why !== null : undefined}
+          onClick={library.onRemove}
+          className="-my-[6px] inline-flex h-tap-target min-w-tap-target cursor-pointer items-center justify-end bg-transparent p-[0px] text-s14 tracking-004 whitespace-nowrap text-text-secondary transition-[color] duration-200 enabled:hover:text-text-primary disabled:cursor-default"
+        >
+          {t("paper.library.remove")}
+        </button>
+      </div>
+      {/* 一直在頁面上（role=status 要先在，換字時報讀器才會唸）；沒有原因時是空的、不佔高度。 */}
+      <div role="status" data-library="why" className={why === null ? undefined : "mt-2 text-s13 leading-170 text-text-reading"}>
+        {why === null ? null : t(WHY_KEYS[why])}
+      </div>
     </div>
   );
 }

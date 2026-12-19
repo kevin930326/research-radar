@@ -1,6 +1,8 @@
 // 上傳頁與導覽列的讀寫（Story 6.8）：上傳項目清單、已用空間、我的狀態（導覽列的小圓點與輪詢）、建一批、收一份 PDF、
 // 記「看過了」、重試、刪除（「不加入」同一個端點）。只有成員版有；示範站的資料來源是 null（e2e/build-output.spec.ts 檢查）。
 // Story 6.9 加第三段「要你確認的」：是這一篇、不是、存手填書目、換成新的，與關頁時送的「不加入」（fetch 加 keepalive）。
+// Story 6.10 加論文頁的「我的 PDF」：開啟 PDF 的網址（只產生網址，不用程式抓 PDF；ADR-0013「開啟 PDF」第 5 點）、刪 PDF、
+// 刪手填書目、論文頁上傳（建一批時帶 `target_paper_id`）、讀那一批的項目、對不上時「放在這一篇」。
 // 還沒有第二種實作，不另外寫 interface：型別由這裡的函式推出來（datasource/types.ts 只 import type）。
 // 收一份 PDF 要看上傳的進度，fetch 給不了，所以用 XMLHttpRequest（只准在資料來源層，eslint.config.js）。
 import {
@@ -8,16 +10,22 @@ import {
   confirmUploadReplace,
   createUploadBatch,
   declineUploadItems,
+  deleteManualEntry as deleteManualEntryRequest,
+  deletePdfFile,
+  getOpenPdfFileUrl,
   getUploadItemUrl,
   listUploadItems,
   markUploadBatchSeen,
+  placeUploadOnPaper,
   rejectUploadCandidate,
   retryUploadItem,
   saveUploadManualEntry,
   storageUsage,
 } from "../../generated/api";
 import type {
+  ManualEntryDeletedResponse,
   MemberStatus,
+  PdfFileDeletedResponse,
   StorageUsageResponse,
   UploadBatchResponse,
   UploadItemDecisionResponse,
@@ -66,17 +74,27 @@ async function storage(expectedMemberId: string): Promise<UploadRead<StorageUsag
   return read("me/storage", await storageUsage(expecting(expectedMemberId)));
 }
 
+/** 那一批的全部項目（`?batch_id=`；論文頁上傳之後看辨認的結果）。不存在、別人的回 404，這裡丟例外。 */
+async function batchItems(batchId: string, expectedMemberId: string): Promise<UploadRead<UploadItemListResponse>> {
+  return read("upload-items", await listUploadItems({ batch_id: batchId }, expecting(expectedMemberId)));
+}
+
 /**
  * 建一批。`declared` 一定要由呼叫端明寫（沒有預設值）：只有畫面上「這是我自己用學校權限下載的」勾了才是 true
  * （紅線：沒勾聲明的 PDF 不能被當成勾了聲明保存；兩層檢查的另一層在 routes/upload-session.ts）。
  * 勾了聲明時不能分享（後端也擋，ADR-0013「兩個旗標的關係」）。
+ * 論文頁上傳（Story 6.10，`target_paper_id`）一定要勾了聲明（`declared` 是 true；EXPERIENCE.md 畫面 8「沒勾不能上傳」，後端也回 422）、
+ * 只收一份；不是就丟例外、什麼都不送。
  */
 async function createBatch(
-  body: { declared: boolean; share_out_of_scope: boolean; file_count: number },
+  body: { declared: boolean; share_out_of_scope: boolean; file_count: number; target_paper_id?: string },
   expectedMemberId: string,
 ): Promise<UploadWrite<UploadBatchResponse>> {
   if (typeof body.declared !== "boolean" || (body.declared && body.share_out_of_scope)) {
     throw new Error("upload batch: declared must be an explicit choice and cannot be shared");
+  }
+  if (body.target_paper_id !== undefined && (body.declared !== true || body.file_count !== 1)) {
+    throw new Error("upload batch: an upload from the paper page must be declared and carry one PDF");
   }
   return write(201, await createUploadBatch(body, expecting(expectedMemberId)));
 }
@@ -187,10 +205,52 @@ async function confirmReplace(itemId: string, expectedMemberId: string): Promise
   return write(200, await confirmUploadReplace(encodeURIComponent(itemId), expecting(expectedMemberId)));
 }
 
+/**
+ * 「開啟 PDF」的網址（論文頁的一般連結用，開新分頁；登入用的 cookie 照常帶上）。只產生網址，不送請求、不先把 PDF 抓下來
+ * （ADR-0013「開啟 PDF」第 5 點）。打不開時後端轉到「找不到這份 PDF」或登入頁。
+ */
+function pdfContentUrl(pdfFileId: string): string {
+  return getOpenPdfFileUrl(encodeURIComponent(pdfFileId));
+}
+
+/** 「確定刪除」自己的 PDF（論文留在文獻庫）。別人的、不存在回 404（`failed`）。 */
+async function deletePdf(pdfFileId: string, expectedMemberId: string): Promise<UploadWrite<PdfFileDeletedResponse>> {
+  return write(200, await deletePdfFile(encodeURIComponent(pdfFileId), expecting(expectedMemberId)));
+}
+
+/** 「確定刪除」自己的手填書目（同時移出文獻庫）。還有 PDF 409 `manual_entry_has_pdf`（`failed`）。 */
+async function deleteManualEntry(paperId: string, expectedMemberId: string): Promise<UploadWrite<ManualEntryDeletedResponse>> {
+  return write(200, await deleteManualEntryRequest(encodeURIComponent(paperId), expecting(expectedMemberId)));
+}
+
+/** 論文頁上傳、讀出來像是另一篇時的「放在這一篇」（論文取自批次，不送論文 ID）。「換一個 PDF」走 decline。 */
+async function placeOnPaper(itemId: string, expectedMemberId: string): Promise<UploadWrite<UploadItemDecisionResponse>> {
+  return write(200, await placeUploadOnPaper(encodeURIComponent(itemId), expecting(expectedMemberId)));
+}
+
 /** 我的狀態（和問答頁同一個端點，結果換成這裡的形狀）：處理中、做完還沒看、等你確認的數目。 */
 async function status(expectedMemberId: string): Promise<UploadRead<MemberStatus>> {
   const result = await qa.status(expectedMemberId);
   return result.kind === "found" ? { kind: "found", data: result.status } : result;
 }
 
-export const uploads = { items, storage, status, createBatch, sendFile, markSeen, retry, decline, declineOnLeave, confirmCandidate, rejectCandidate, saveManual, confirmReplace };
+export const uploads = {
+  items,
+  batchItems,
+  storage,
+  status,
+  createBatch,
+  sendFile,
+  markSeen,
+  retry,
+  decline,
+  declineOnLeave,
+  confirmCandidate,
+  rejectCandidate,
+  saveManual,
+  confirmReplace,
+  pdfContentUrl,
+  deletePdf,
+  deleteManualEntry,
+  placeOnPaper,
+};

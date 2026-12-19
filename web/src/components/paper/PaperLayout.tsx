@@ -20,7 +20,9 @@ import { externalUrl } from "../../pages/paper-format";
 // 「取得全文」在書目與分類下方，「開啟全文」在底部固定列。
 // 順序：書目（分類接最後一行）→ 中文重點 → 研究模型 → 原文摘要；沒有摘要時中文重點與原文摘要合成一塊，放在研究模型前面。
 // 三個 AI 區塊各自照自己的狀態顯示（同一頁可以各是不同狀態）。
-// 「引用」（Story 3.10）在「取得全文」與成員版的「我的文獻庫」後面；手機版在書目下方那一塊的最後。兩站一樣。
+// 「引用」（Story 3.10）在「取得全文」與成員版的「我的文獻庫」後面；手機版在書目下方那一塊的「我的文獻庫」後面。兩站一樣。
+// 成員版的「我的 PDF」（Story 6.10）在「引用」後面（輔助欄與手機版都是；設計稿 paper-my-pdf.html）。
+// 手填書目（paper.origin 是 manual，只有成員版有）：沒有摘要的那一塊換成手填書目的說法（NoAbstractSection 的 manual）。
 // 期刊的顯示名稱還沒讀到時引用先不能按（citationWaiting）。
 // 示範站沒有完整內容的論文（`limited`）：書目與分類之後只有一段說明（或什麼都沒有），沒有中文重點、研究模型、原文摘要；
 // 說明在手機版放在「取得全文」上面（設計稿 paper-demo.html「只有書目」的手機版）。
@@ -79,6 +81,11 @@ export interface MemberSlots {
   summaryReport?: SummaryReportRender;
   /** 找相似論文（Story 4.3）：主要欄最後（原文摘要之後；沒有摘要時在研究模型之後）；沒給就沒有。 */
   similar?: ReactNode;
+  /** 書目最上面的狀態標記（Story 6.10：使用者輸入、未經 OpenAlex 驗證、只有你看得到、追蹤範圍外）；沒給就沒有。 */
+  badges?: ReactNode;
+  /** 我的 PDF（Story 6.10）：輔助欄「引用」後面、手機版書目下方那一塊的「引用」後面；沒給就沒有。 */
+  pdfRail?: ReactNode;
+  pdfMobile?: ReactNode;
 }
 
 /** 示範站沒有完整內容的論文（Story 3.9）。 */
@@ -122,6 +129,7 @@ export function PaperLayout({ page, names, onRetryNames, member, limited }: Pape
           firstBadge={first === "classification"}
           abstractMark={limited?.abstractMark}
           classificationFix={member?.classificationFix}
+          badges={member?.badges}
         />
         {limited === undefined ? (
           <>
@@ -129,8 +137,9 @@ export function PaperLayout({ page, names, onRetryNames, member, limited }: Pape
               {fullTextMobile}
               {member?.mobile}
               <CiteBlock source={citation} waiting={citationWait} mobile />
+              {member?.pdfMobile}
             </div>
-            {page.abstract === null ? <NoAbstractSection doiUrl={links.doi_url} /> : null}
+            {page.abstract === null ? <NoAbstractSection doiUrl={links.doi_url} manual={page.paper.origin === "manual"} /> : null}
             <ZhSummarySection block={page.zh_summary} firstBadge={first === "zh_summary"} report={member?.summaryReport} />
             <ResearchModelSection block={page.research_model} firstBadge={first === "research_model"} />
             {page.abstract === null ? null : <AbstractSection abstract={page.abstract} />}
@@ -152,6 +161,7 @@ export function PaperLayout({ page, names, onRetryNames, member, limited }: Pape
         <FullTextRail links={links} />
         {member?.rail}
         <CiteBlock source={citation} waiting={citationWait} />
+        {member?.pdfRail}
       </aside>
       <NewTabNote />
     </article>

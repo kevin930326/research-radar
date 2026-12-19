@@ -165,6 +165,28 @@ export function safeNextPath(value: unknown): string | undefined {
   return value;
 }
 
+// 「開啟 PDF」的網址（後端 GET /api/v1/pdf-files/{id}/content，ADR-0013 Story 6.7 補記）：沒登入時後端把人送到
+// /login?next=<這個網址>。只收這一種 /api 路徑，id 一定是小寫的 UUID（後端寫出來的樣子），後面不能接查詢字串或 #。
+const PDF_CONTENT_NEXT = /^\/api\/v1\/pdf-files\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/content$/;
+
+/**
+ * 登入成功之後要去哪裡（Story 6.10）：先過 `safeNextPath`；站內畫面在網頁裡換頁（`fullPage: false`）。
+ * `/api/…` 不是畫面：只有「開啟 PDF」的網址整頁換過去（`fullPage: true`，讓瀏覽器自己開 PDF），其他 `/api/…`
+ * （比對方式和 `safeNextPath` 一樣：不分大小寫、會解開 %xx）一律回第一頁。
+ */
+export function loginDestination(value: unknown): { href: string; fullPage: boolean } {
+  const next = safeNextPath(value);
+  if (next === undefined) {
+    return { href: FIRST_PAGE, fullPage: false };
+  }
+  // safeNextPath 收下的值一定解得開。
+  const pathname = decodeURIComponent(new URL(next, "https://site.invalid").pathname).toLowerCase();
+  if (pathname === "/api" || pathname.startsWith("/api/")) {
+    return PDF_CONTENT_NEXT.test(next) ? { href: next, fullPage: true } : { href: FIRST_PAGE, fullPage: false };
+  }
+  return { href: next, fullPage: false };
+}
+
 /** 登入頁的網址參數。 */
 export interface LoginSearch {
   /** 登入後要回去的站內路徑。 */

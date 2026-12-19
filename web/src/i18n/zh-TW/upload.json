@@ -111,6 +111,11 @@
       "keep": "不換",
       "swapNote": "原本的會刪除，無法復原",
       "noSpace": "空間不夠：新的比原本的多 {{more}} MB，你剩 {{left}} MB"
+    },
+    "pdfNotFound": {
+      "title": "找不到這份 PDF",
+      "message": "可能已經刪除，或不是你上傳的。",
+      "toLibrary": "到我的文獻庫"
     }
   }
 }

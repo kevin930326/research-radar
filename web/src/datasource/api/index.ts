@@ -36,6 +36,7 @@ import type {
   DataSource,
   DisplayNamesResult,
   LibraryChangeResult,
+  LibraryRemoveRefusal,
   LibraryList,
   LibraryListResult,
   LibrarySource,
@@ -235,9 +236,16 @@ const papers: PaperSource = {
   },
 };
 
+/** 移出被拒的兩個代碼（Story 6.7）→ 畫面用的原因。其他 409 照舊丟例外。 */
+const REMOVE_REFUSALS: Record<string, LibraryRemoveRefusal | undefined> = {
+  library_item_has_pdf: "hasPdf",
+  library_item_manual_entry: "manualEntry",
+};
+
 /**
  * 加入、移出、復原三種寫入都從這裡送出（標頭只在這裡加）：給了 `expectedMemberId` 就帶上 `EXPECTED_MEMBER_HEADER`。
- * 200 回那一筆、404 notFound、401 signedOut、409 `member_changed` 是 memberChanged（換了人，後端什麼都沒寫），其他丟例外。
+ * 200 回那一筆、404 notFound、401 signedOut、409 `member_changed` 是 memberChanged（換了人，後端什麼都沒寫），
+ * 409 `library_item_has_pdf`／`library_item_manual_entry` 是 refused（移出被拒，Story 6.7），其他丟例外。
  */
 async function change(
   name: string,
@@ -256,6 +264,10 @@ async function change(
   }
   if (memberChanged(response)) {
     return { kind: "memberChanged" };
+  }
+  const refusal = response.status === 409 ? REMOVE_REFUSALS[(response.data as { code?: unknown } | null)?.code as string] : undefined;
+  if (refusal !== undefined) {
+    return { kind: "refused", reason: refusal };
   }
   throw new Error(`${name}: HTTP ${response.status}`);
 }

@@ -1,0 +1,400 @@
+// 論文頁成員版的「我的 PDF」（Story 6.10；EXPERIENCE.md 畫面 8 輔助欄、State Patterns「8. 論文頁」；設計稿
+// docs/ux/reference/screens/paper-my-pdf.html）：狀態與送出。畫面在 components/paper/MyPdfBlock.tsx。
+// - 有自己的 PDF：檔名、「開啟 PDF」（一般連結、開新分頁；網址由資料來源層產生，不用程式抓 PDF，ADR-0013「開啟 PDF」第 5 點）、
+//   「刪除 PDF」→ 原地再確認一次 →「確定刪除」：刪掉之後回到還沒上傳的樣子，上面多一行「已刪除 PDF」。
+// - 自己手填的書目、沒有 PDF：「刪除這筆書目」→ 原地再確認一次 →「確定刪除」：刪掉之後回到我的文獻庫（不顯示「復原」：
+//   那一篇已經不存在，快取裡的清單整份丟掉重讀，沒有本頁移出暫留的列）。
+// - 其他：「換成我自己下載的版本」→ 原地展開選 PDF、勾聲明、「上傳」。送出只收勾選框做出來的聲明（upload-session 的
+//   declarationFromCheckbox；`sendPaperUpload` 再檢查一次，不是就丟例外、什麼都不送）。
+//   上傳之後等辨認（帶 `target_paper_id` 的批次只和這一篇比，ADR-0013「2026-12-18 補」第 4 點）：
+//   matched／duplicate → 重讀這一篇（變成有 PDF、算在我的文獻庫裡）；mismatch_confirm →「這個 PDF 看起來是另一篇」；
+//   over_quota 或收檔時 409 `upload_quota_exceeded` →「空間剩 N MB，這個 PDF 放不下」；其他 →「沒有上傳成功」＋「重試」。
+// - 寫入一律經 paper-write.ts（帶畫面那份資料的 `readAs`、409 換人、401 回登入頁；ADR-0055）。
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useNavigate, useRouter } from "@tanstack/react-router";
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import type { MyPdfControl, MyPdfView, PickedPdf } from "../components/paper/MyPdfBlock";
+import type { LibraryRemoveRefusal, PaperPage, ReadAs, UploadSource } from "../datasource/types";
+import type { UploadStatus } from "../generated/model";
+import { MAX_FILE_BYTES, remainingMb } from "../pages/upload-rows";
+import { usePaperWrite, type PaperWriteResult } from "./paper-write";
+import { uploadSource, uploadStorageQuery, usePollSeconds } from "./upload-queries";
+import { declarationFromCheckbox, isCheckboxDeclaration, looksLikePdf, type Declaration } from "./upload-session";
+
+/** 論文頁上傳的結果（`sendPaperUpload`）。 */
+export type PaperUploadOutcome =
+  | { kind: "placed" }
+  | { kind: "mismatch"; itemId: string }
+  | { kind: "noSpace" }
+  /** `itemId`：伺服器上留著、可以「不加入」的那一項（failed、needs_manual）；沒有是 null。 */
+  | { kind: "failed"; itemId: string | null };
+
+export type PaperUploadResult =
+  { kind: "done"; outcome: PaperUploadOutcome } | { kind: "signedOut" } | { kind: "memberChanged" } | { kind: "aborted" };
+
+interface PaperUploadOptions {
+  memberId: string;
+  paperId: string;
+  file: File;
+  /** 一定要是勾選框做出來、而且勾了的聲明。 */
+  declaration: Declaration;
+  onProgress: (percent: number) => void;
+  /** 收完了、開始等辨認。 */
+  onIdentifying: () => void;
+  signal: AbortSignal;
+  /** 等辨認時多久讀一次（毫秒）。 */
+  pollMs: number;
+}
+
+const PROCESSING: readonly UploadStatus[] = ["received", "identifying"];
+/** 伺服器上留著、可以「不加入」的狀態（decline 端點收的，ADR-0013「不加入」）。 */
+const DECLINABLE: readonly UploadStatus[] = ["failed", "needs_manual"];
+
+function outcomeOf(status: UploadStatus, itemId: string): PaperUploadOutcome {
+  if (status === "matched" || status === "duplicate") return { kind: "placed" };
+  if (status === "mismatch_confirm") return { kind: "mismatch", itemId };
+  if (status === "over_quota") return { kind: "noSpace" };
+  return { kind: "failed", itemId: DECLINABLE.includes(status) ? itemId : null };
+}
+
+/** 等 `ms` 毫秒；中途取消回 false。 */
+function wait(ms: number, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve(false);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * 從論文頁上傳一份 PDF 並等到辨認完（建一批、收檔、讀那一批的項目）。`declaration` 不是勾選框做的、或沒有勾：丟例外、
+ * 什麼都不送（紅線：沒勾聲明不能上傳；EXPERIENCE.md 畫面 8「沒勾不能上傳」）。網路或伺服器錯誤都算「沒有上傳成功」，不丟例外。
+ */
+export async function sendPaperUpload(source: UploadSource, options: PaperUploadOptions): Promise<PaperUploadResult> {
+  const { memberId, paperId, file, declaration, onProgress, onIdentifying, signal, pollMs } = options;
+  if (!isCheckboxDeclaration(declaration) || !declaration.declared || declaration.share) {
+    throw new Error("upload: an upload from the paper page needs the declaration checkbox ticked");
+  }
+  const failed: PaperUploadResult = { kind: "done", outcome: { kind: "failed", itemId: null } };
+  try {
+    const batch = await source.createBatch(
+      { declared: true, share_out_of_scope: false, file_count: 1, target_paper_id: paperId },
+      memberId,
+    );
+    if (batch.kind === "signedOut" || batch.kind === "memberChanged") return batch;
+    if (signal.aborted) return { kind: "aborted" };
+    if (batch.kind !== "done") return failed;
+    const sent = await source.sendFile(batch.data.id, file, file.name, { expectedMemberId: memberId, onProgress, signal });
+    if (sent.kind === "aborted" || sent.kind === "signedOut" || sent.kind === "memberChanged") return sent;
+    if (sent.kind === "failed" && sent.code === "upload_quota_exceeded") return { kind: "done", outcome: { kind: "noSpace" } };
+    if (sent.kind !== "done") return failed;
+    const itemId = sent.item.id;
+    let status = sent.item.status;
+    while (PROCESSING.includes(status)) {
+      onIdentifying();
+      if (!(await wait(pollMs, signal))) return { kind: "aborted" };
+      const read = await source.batchItems(batch.data.id, memberId);
+      if (read.kind !== "found") return read;
+      const item = read.data.items.find((entry) => entry.id === itemId);
+      if (item === undefined) return failed;
+      status = item.status;
+    }
+    return { kind: "done", outcome: outcomeOf(status, itemId) };
+  } catch {
+    return signal.aborted ? { kind: "aborted" } : failed;
+  }
+}
+
+/** 選的 PDF 能不能傳（設計稿：選檔的地方下面寫「不是 PDF」或「超過 50 MB，壓縮後再上傳」，不上傳）。 */
+export function pickProblem(file: { name: string; type: string; size: number }): PickedPdf["problem"] {
+  if (!looksLikePdf(file)) return "notPdf";
+  if (file.size > MAX_FILE_BYTES) return "tooLarge";
+  return null;
+}
+
+/** 移出文獻庫要先擋下的原因（State Patterns「8. 論文頁」最後兩列）：有自己的 PDF、或是自己手填的書目。 */
+export function removeBlockedBy(page: PaperPage, pdfShown: boolean): LibraryRemoveRefusal | null {
+  if (page.is_my_manual_entry === true) return "manualEntry";
+  return pdfShown ? "hasPdf" : null;
+}
+
+type Mode =
+  | { kind: "idle" }
+  | { kind: "form"; file: File | null; picked: PickedPdf | null; declared: boolean; noSpaceMb: number | null }
+  | { kind: "uploading"; file: File; declared: boolean; percent: number; identifying: boolean }
+  | { kind: "failed"; file: File; declared: boolean; itemId: string | null }
+  | { kind: "mismatch"; file: File; declared: boolean; itemId: string; busy: boolean }
+  | { kind: "confirmDelete"; busy: boolean }
+  | { kind: "deleteEntry"; busy: boolean };
+
+type UploadWriteResult = { kind: "done"; data: unknown } | { kind: "signedOut" } | { kind: "memberChanged" } | { kind: "failed" };
+
+/** 資料來源的寫入結果換成 paper-write.ts 的形狀（其他狀態都是「沒有成功」）。 */
+function toWrite(result: UploadWriteResult): PaperWriteResult<{ data: unknown }> {
+  if (result.kind === "done") return { kind: "done", data: result.data };
+  if (result.kind === "failed") return { kind: "rejected" };
+  return result;
+}
+
+/** 手填書目刪掉之後：這一篇與每一份清單的快取都丟掉（回到我的文獻庫時照伺服器重讀，沒有本頁暫留的列、沒有「復原」）。 */
+export function forgetDeletedEntry(queryClient: QueryClient, paperId: string): void {
+  queryClient.removeQueries({ queryKey: ["papers", paperId] });
+  queryClient.removeQueries({ queryKey: ["paper-list"] });
+  void queryClient.invalidateQueries({ queryKey: ["library-count"] });
+  void queryClient.invalidateQueries({ queryKey: ["home-library"] });
+  void queryClient.invalidateQueries({ queryKey: ["upload-storage"] });
+}
+
+/**
+ * 論文頁「我的 PDF」的狀態與動作。`page`、`readAs` 同 PaperWithNames（寫入帶 `readAs`）。
+ * 回 `control`（畫面）與 `pdfShown`（畫面上是不是有 PDF：我的文獻庫的「移出」看它決定要不要先擋下）。
+ */
+export function usePaperMyPdf(page: PaperPage, readAs: ReadAs): { control: MyPdfControl; pdfShown: boolean } {
+  const queryClient = useQueryClient();
+  const router = useRouter();
+  const navigate = useNavigate();
+  const write = usePaperWrite(readAs);
+  const [mode, setMode] = useState<Mode>({ kind: "idle" });
+  const [gone, setGone] = useState(false);
+  // 刪掉的那一份（重讀回來之前畫面上的資料還有它；重讀沒成功也不再顯示）。
+  const [deletedId, setDeletedId] = useState<string | null>(null);
+  const abort = useRef<AbortController | null>(null);
+  const pollSeconds = usePollSeconds(mode.kind === "uploading");
+  const pollMs = useRef(pollSeconds * 1000);
+  useEffect(() => {
+    pollMs.current = pollSeconds * 1000;
+  }, [pollSeconds]);
+  useEffect(() => () => abort.current?.abort(), []);
+
+  const pdf = page.my_pdfs?.find((entry) => entry.id !== deletedId) ?? null;
+  const manual = page.is_my_manual_entry === true;
+  const paperId = page.paper.id;
+
+  const reload = useCallback(async () => {
+    await queryClient.invalidateQueries({ queryKey: ["papers", paperId], refetchType: "none" });
+    await router.invalidate();
+  }, [queryClient, router, paperId]);
+
+  const decline = useCallback(
+    (itemId: string | null) => {
+      if (itemId === null || readAs === undefined) return;
+      void uploadSource()
+        .decline([itemId], readAs)
+        .catch(() => undefined);
+    },
+    [readAs],
+  );
+
+  const showNoSpace = useCallback(
+    async (file: File, declared: boolean) => {
+      if (readAs === undefined) return;
+      let mb: number | null = null;
+      try {
+        const storage = await queryClient.fetchQuery({ ...uploadStorageQuery(readAs), staleTime: 0 });
+        if (storage.kind === "found") mb = remainingMb(storage.data.used_bytes, storage.data.limit_bytes);
+      } catch {
+        mb = null;
+      }
+      // 讀不到剩多少：沒有數字的那一句不能寫，照「沒有上傳成功」。
+      setMode(
+        mb === null
+          ? { kind: "failed", file, declared, itemId: null }
+          : { kind: "form", file, picked: { name: file.name, problem: null }, declared, noSpaceMb: mb },
+      );
+    },
+    [queryClient, readAs],
+  );
+
+  const upload = useCallback(
+    async (file: File, declaration: Declaration) => {
+      const controller = new AbortController();
+      abort.current?.abort();
+      abort.current = controller;
+      const declared = declaration.declared;
+      setMode({ kind: "uploading", file, declared, percent: 0, identifying: false });
+      const outcome = await write<{ outcome: PaperUploadOutcome }, PaperUploadOutcome>({
+        write: async (expected) => {
+          const result = await sendPaperUpload(uploadSource(), {
+            memberId: expected,
+            paperId,
+            file,
+            declaration,
+            signal: controller.signal,
+            pollMs: pollMs.current,
+            onProgress: (percent) =>
+              setMode((current) => (current.kind === "uploading" && current.file === file ? { ...current, percent } : current)),
+            onIdentifying: () =>
+              setMode((current) =>
+                current.kind === "uploading" && current.file === file ? { ...current, percent: 100, identifying: true } : current,
+              ),
+          });
+          if (result.kind === "aborted") return { kind: "rejected" };
+          if (result.kind === "done") return { kind: "done", outcome: result.outcome };
+          return result;
+        },
+        apply: ({ outcome: result }) => result,
+      });
+      if (controller.signal.aborted) return;
+      abort.current = null;
+      if (outcome === null || outcome.kind === "failed") {
+        setMode({ kind: "failed", file, declared, itemId: outcome?.kind === "failed" ? outcome.itemId : null });
+      } else if (outcome.kind === "mismatch") {
+        setMode({ kind: "mismatch", file, declared, itemId: outcome.itemId, busy: false });
+      } else if (outcome.kind === "noSpace") {
+        await showNoSpace(file, declared);
+      } else {
+        setGone(false);
+        void queryClient.invalidateQueries({ queryKey: ["upload-storage"] });
+        await reload();
+        setMode({ kind: "idle" });
+      }
+    },
+    [write, paperId, showNoSpace, reload, queryClient],
+  );
+
+  let view: MyPdfView;
+  switch (mode.kind) {
+    case "idle":
+      view =
+        pdf !== null ? { kind: "has", pdf: { filename: pdf.filename, url: uploadSource().pdfContentUrl(pdf.id) } } : { kind: "none", gone };
+      break;
+    case "form":
+      view = { kind: "form", picked: mode.picked, declared: mode.declared, noSpaceMb: mode.noSpaceMb };
+      break;
+    case "uploading":
+      view = { kind: "uploading", filename: mode.file.name, percent: mode.percent, identifying: mode.identifying };
+      break;
+    case "failed":
+      view = { kind: "failed", filename: mode.file.name };
+      break;
+    case "mismatch":
+      view = { kind: "mismatch", filename: mode.file.name, busy: mode.busy };
+      break;
+    case "confirmDelete":
+      view = pdf === null ? { kind: "none", gone } : { kind: "confirmDelete", filename: pdf.filename, busy: mode.busy };
+      break;
+    case "deleteEntry":
+      view = { kind: "deleteEntry", busy: mode.busy };
+      break;
+  }
+
+  const control: MyPdfControl = {
+    view,
+    manual,
+    onStartReplace: () => {
+      setGone(false);
+      setMode({ kind: "form", file: null, picked: null, declared: false, noSpaceMb: null });
+    },
+    onPick: (file) => {
+      setMode((current) =>
+        current.kind === "form" ? { ...current, file, picked: { name: file.name, problem: pickProblem(file) }, noSpaceMb: null } : current,
+      );
+    },
+    onRepick: () => setMode((current) => (current.kind === "form" ? { ...current, file: null, picked: null, noSpaceMb: null } : current)),
+    onDeclared: (checked) => setMode((current) => (current.kind === "form" ? { ...current, declared: checked } : current)),
+    onUpload: () => {
+      // 「上傳」只在選了能傳的 PDF、勾了聲明時能按（畫面）；這裡再擋一次，sendPaperUpload 也擋。
+      // `mode.declared` 只由勾選框的 onChange 改（onDeclared）。
+      if (mode.kind !== "form" || mode.file === null || mode.picked?.problem !== null || !mode.declared) return;
+      void upload(mode.file, declarationFromCheckbox(true, false));
+    },
+    onCancelForm: () => setMode({ kind: "idle" }),
+    onCancelUpload: () => {
+      if (mode.kind !== "uploading" || mode.identifying) return;
+      abort.current?.abort();
+      abort.current = null;
+      setMode({ kind: "form", file: mode.file, picked: { name: mode.file.name, problem: null }, declared: mode.declared, noSpaceMb: null });
+    },
+    onRetry: () => {
+      if (mode.kind !== "failed") return;
+      decline(mode.itemId);
+      // 重試用同一份 PDF 與同一個勾選（勾選框做的選擇；畫面上那一格還是勾著的）。
+      void upload(mode.file, declarationFromCheckbox(mode.declared, false));
+    },
+    onCancelFailed: () => {
+      if (mode.kind !== "failed") return;
+      decline(mode.itemId);
+      setMode({ kind: "form", file: mode.file, picked: { name: mode.file.name, problem: null }, declared: mode.declared, noSpaceMb: null });
+    },
+    onKeep: () => {
+      if (mode.kind !== "mismatch" || mode.busy) return;
+      const { file, declared, itemId } = mode;
+      setMode({ ...mode, busy: true });
+      void (async () => {
+        const result = await write<{ data: unknown }, { status: UploadStatus }>({
+          write: async (expected) => toWrite(await uploadSource().placeOnPaper(itemId, expected)),
+          apply: ({ data }) => data as { status: UploadStatus },
+        });
+        if (result === null) {
+          setMode({ kind: "mismatch", file, declared, itemId, busy: false });
+        } else if (result.status === "over_quota") {
+          await showNoSpace(file, declared);
+        } else if (result.status === "matched" || result.status === "duplicate") {
+          void queryClient.invalidateQueries({ queryKey: ["upload-storage"] });
+          await reload();
+          setMode({ kind: "idle" });
+        } else {
+          setMode({ kind: "failed", file, declared, itemId: null });
+        }
+      })();
+    },
+    onOther: () => {
+      if (mode.kind !== "mismatch" || mode.busy) return;
+      // 「換一個 PDF」：原本傳的那一份不加入、PDF 刪掉，沒有復原；回到選 PDF 的樣子（State Patterns「8. 論文頁」）。
+      decline(mode.itemId);
+      setMode({ kind: "form", file: null, picked: null, declared: mode.declared, noSpaceMb: null });
+    },
+    onDelete: () => setMode({ kind: "confirmDelete", busy: false }),
+    onCancelDelete: () => setMode({ kind: "idle" }),
+    onConfirmDelete: () => {
+      if (mode.kind !== "confirmDelete" || mode.busy || pdf === null) return;
+      const id = pdf.id;
+      setMode({ kind: "confirmDelete", busy: true });
+      void (async () => {
+        const result = await write<{ data: unknown }, true>({
+          write: async (expected) => toWrite(await uploadSource().deletePdf(id, expected)),
+          apply: () => true,
+        });
+        if (result === null) {
+          setMode({ kind: "confirmDelete", busy: false });
+          return;
+        }
+        setDeletedId(id);
+        setGone(true);
+        setMode({ kind: "idle" });
+        void queryClient.invalidateQueries({ queryKey: ["upload-storage"] });
+        await reload();
+      })();
+    },
+    onDeleteEntry: () => setMode({ kind: "deleteEntry", busy: false }),
+    onCancelDeleteEntry: () => setMode({ kind: "idle" }),
+    onConfirmDeleteEntry: () => {
+      if (mode.kind !== "deleteEntry" || mode.busy) return;
+      setMode({ kind: "deleteEntry", busy: true });
+      void (async () => {
+        const result = await write<{ data: unknown }, true>({
+          write: async (expected) => toWrite(await uploadSource().deleteManualEntry(paperId, expected)),
+          apply: () => true,
+        });
+        if (result === null) {
+          setMode({ kind: "deleteEntry", busy: false });
+          return;
+        }
+        forgetDeletedEntry(queryClient, paperId);
+        await navigate({ to: "/library", replace: true });
+      })();
+    },
+  };
+  return { control, pdfShown: pdf !== null || mode.kind === "confirmDelete" };
+}
