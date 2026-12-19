@@ -155,12 +155,16 @@ describe("rows", () => {
     const { spy } = holdSends();
     let created: (value: Awaited<ReturnType<typeof uploads.createBatch>>) => void = () => {};
     vi.mocked(uploads.createBatch).mockReturnValueOnce(new Promise((resolve) => (created = resolve)));
-    const started = startUpload(A, [pdf("a.pdf"), pdf("b.pdf")], declarationFromCheckbox(false, false), () => {});
-    cancelUpload(uploadSnapshot().rows[0]!.key);
+    const a = pdf("a.pdf");
+    const started = startUpload(A, [a, pdf("b.pdf")], declarationFromCheckbox(false, false), () => {});
+    // 建批次期間取消的交還那一份 PDF（上傳頁從已選的拿掉，建批失敗後再按「開始」不會再送）。
+    expect(cancelUpload(uploadSnapshot().rows[0]!.key)).toBe(a);
     created({ kind: "done", data: { id: BATCH } as never });
     expect(await started).toBe("started");
     expect(spy.mock.calls.map(([, , name]) => name)).toEqual(["b.pdf"]);
     expect(uploadSnapshot().rows.map((row) => row.state)).toEqual(["cancelled", "uploading"]);
+    // 批次建好之後取消的不交還（已選的早就清掉了）。
+    expect(cancelUpload(uploadSnapshot().rows[1]!.key)).toBeNull();
   });
 
   it("this tab swapped members while the batch was being created: 'stale' (no second member-swap flow), nothing sent, B sees nothing", async () => {

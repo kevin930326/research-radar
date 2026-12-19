@@ -7,10 +7,10 @@ import { fileURLToPath } from "node:url";
 
 import type { Page } from "@playwright/test";
 
-import { MEMBERS, type ApiMockState } from "./api-mock.ts";
+import { MEMBERS, gate, type ApiMockState } from "./api-mock.ts";
 import { TEXT } from "./expected.ts";
 import { expect, test } from "./fixtures.ts";
-import { SITES } from "./pages.ts";
+import { DEV_SITE, SITES } from "./pages.ts";
 import { UPLOAD_FIXTURES, uploadItems } from "./upload-mock.ts";
 
 const member = SITES[0]!;
@@ -72,6 +72,15 @@ function countRequests(page: Page): (method: string, path: string) => number {
 /** 等瀏覽器中止一份收檔的請求（取消、換人、登出）；放行假的收檔之前先等它，假的才認得出是中止的。 */
 function putAborted(page: Page) {
   return page.waitForEvent("requestfailed", (request) => request.method() === "PUT" && /\/api\/v1\/uploads\/[^/]+\/items$/.test(new URL(request.url()).pathname));
+}
+
+/** 等某個路徑回某個狀態碼的回應整個收到（不只是請求發出）：「被拒絕之後」的斷言、離頁、快轉時鐘放在這之後。 */
+function responded(page: Page, path: string, status: number) {
+  const response = page.waitForResponse((candidate) => new URL(candidate.url()).pathname === path && candidate.status() === status);
+  return async () => {
+    await (await response).finished();
+    await syncPoint(page);
+  };
 }
 
 async function syncPoint(page: Page) {
@@ -180,6 +189,76 @@ test.describe("upload page: first section", () => {
       { declared: true, share_out_of_scope: false, file_count: 2 },
       { declared: true, share_out_of_scope: false, file_count: 2 },
     ]);
+  });
+
+  test("cancelled while the batch is being created, then the batch fails: starting again does not send the cancelled PDF", async ({ page, apiMock }) => {
+    const [batchGate, releaseBatch] = gate();
+    apiMock.upload.batchGate = batchGate;
+    apiMock.upload.batchResult = "failed";
+    await open(page);
+    await choose(page, [pdf("a.pdf"), pdf("b.pdf")]);
+    await start(page).click();
+    await expect.poll(() => apiMock.upload.batches.length).toBe(1);
+    await rows(page).filter({ hasText: "a.pdf" }).locator("[data-upload=cancel]").click();
+    // 取消的同時從已選的拿掉。
+    await expect(page.locator("[data-upload-chosen]")).toContainText(fill(text("upload:upload.chosen.count"), { count: 1 }));
+    releaseBatch();
+    await expect(page.locator("[data-upload-limit]")).toHaveText(text("upload:upload.row.sendFailed"));
+    apiMock.upload.batchGate = null;
+    apiMock.upload.batchResult = "ok";
+    await start(page).click();
+    await expect.poll(() => apiMock.upload.received).toEqual(["b.pdf"]);
+    expect(apiMock.upload.batches).toEqual([
+      { declared: false, share_out_of_scope: false, file_count: 2 },
+      { declared: false, share_out_of_scope: false, file_count: 1 },
+    ]);
+  });
+
+  test("while the batch is being created the first section is locked: choosing, clearing and the checkboxes do nothing; success clears it", async ({ page, apiMock }) => {
+    const [batchGate, releaseBatch] = gate();
+    apiMock.upload.batchGate = batchGate;
+    await open(page);
+    await choose(page, [pdf("a.pdf"), pdf("b.pdf")]);
+    await page.getByText(text("upload:upload.form.declare")).click();
+    await start(page).click();
+    await expect.poll(() => apiMock.upload.batches.length).toBe(1);
+    // 看得出不能操作（同擋著的「開始」）。
+    for (const name of ["pick", "clear", "start"]) await expect(page.locator(`[data-upload=${name}]`)).toHaveAttribute("data-blocked", "true");
+    await expect(page.locator("[data-upload=declare]").locator("xpath=ancestor::label")).toHaveAttribute("data-blocked", "true");
+    await choose(page, [pdf("c.pdf")]);
+    await page.locator("[data-upload=clear]").click();
+    await page.getByText(text("upload:upload.form.declare")).click();
+    await expect(page.locator("[data-upload-chosen]")).toContainText(fill(text("upload:upload.chosen.count"), { count: 2 }));
+    await expect(page.locator("[data-upload=declare]")).toBeChecked();
+    releaseBatch();
+    await expect(page.locator("[data-upload=again]")).toBeVisible();
+    await expect.poll(() => apiMock.upload.received.toSorted()).toEqual(["a.pdf", "b.pdf"]);
+    expect(apiMock.upload.batches).toEqual([{ declared: true, share_out_of_scope: false, file_count: 2 }]);
+    // 成功才清：再上傳一批時沒有已選的、勾選框沒勾。
+    await page.locator("[data-upload=again]").click();
+    await expect(page.locator("[data-upload-chosen]")).toHaveCount(0);
+    await expect(page.locator("[data-upload=declare]")).not.toBeChecked();
+  });
+
+  test("the batch fails after the lock: the first section unlocks with the checkboxes as the member left them before starting", async ({ page, apiMock }) => {
+    const [batchGate, releaseBatch] = gate();
+    apiMock.upload.batchGate = batchGate;
+    apiMock.upload.batchResult = "failed";
+    await open(page);
+    await choose(page, [pdf("a.pdf")]);
+    await page.getByText(text("upload:upload.form.share")).click();
+    await start(page).click();
+    await expect.poll(() => apiMock.upload.batches.length).toBe(1);
+    await page.getByText(text("upload:upload.form.share")).click();
+    await expect(page.locator("[data-upload=share]")).toBeChecked();
+    releaseBatch();
+    await expect(page.locator("[data-upload-limit]")).toHaveText(text("upload:upload.row.sendFailed"));
+    await expect(page.locator("[data-upload=clear]")).not.toHaveAttribute("data-blocked");
+    await expect(page.locator("[data-upload=share]")).toBeChecked();
+    await expect(page.locator("[data-upload=declare]")).not.toBeChecked();
+    // 解開了：使用者自己可以改。
+    await page.getByText(text("upload:upload.form.share")).click();
+    await expect(page.locator("[data-upload=share]")).not.toBeChecked();
   });
 
   test("the batch carries exactly what the checkboxes say (red line: the declaration is never assumed)", async ({ page, apiMock }) => {
@@ -355,8 +434,13 @@ test.describe("upload page: progress", () => {
       await expect(summary(page)).toBeVisible();
       const reads = count("GET", "/api/v1/upload-items");
       apiMock.upload.itemsResult = refusal;
+      const refused = responded(page, "/api/v1/upload-items", refusal === "expired" ? 401 : 409);
       await page.clock.fastForward(1000);
-      await expect.poll(() => count("GET", "/api/v1/upload-items")).toBe(reads + 1);
+      await refused();
+      expect(count("GET", "/api/v1/upload-items")).toBe(reads + 1);
+      // 拒絕已經進到快取，頁面還在、沒有被當成登出或換人。
+      await expect(page).toHaveURL(/\/upload$/);
+      await expect(page.locator("[data-upload-page]")).toBeVisible();
       await page.getByRole("main").getByRole("link", { name: text("upload:upload.page.back"), exact: true }).click();
       await expect(page).toHaveURL(/\/library$/);
       await expect(page.locator("[data-upload-page]")).toHaveCount(0);
@@ -515,8 +599,51 @@ test.describe("upload page: progress", () => {
     expect(requests(apiMock, "PUT", `/api/v1/uploads/${BATCH}/items`).length).toBeLessThanOrEqual(4);
   });
 
+  test("401 while sending after leaving the upload page: the member frame takes it over and goes to login as expired", async ({ page, apiMock }) => {
+    let release = () => {};
+    apiMock.upload.send = "hold";
+    apiMock.upload.sendGate = new Promise((resolve) => (release = resolve));
+    await open(page);
+    await choose(page, [pdf("a.pdf")]);
+    await start(page).click();
+    await expect.poll(() => apiMock.upload.putsStarted).toBe(1);
+    await page.locator("header nav").getByRole("link", { name: text("nav:nav.links.library") }).click();
+    await expect(page).toHaveURL(/\/library$/);
+    await expect(page.locator("[data-upload-page]")).toHaveCount(0);
+    apiMock.upload.send = "expired";
+    release();
+    await expect(page).toHaveURL(/\/login\?.*expired=true/);
+  });
+
+  test("409 while sending after leaving the upload page: the member frame runs the member-change flow once", async ({ page, apiMock }) => {
+    let release = () => {};
+    apiMock.upload.send = "hold";
+    apiMock.upload.sendGate = new Promise((resolve) => (release = resolve));
+    const count = countRequests(page);
+    await open(page);
+    await choose(page, [pdf("a.pdf")]);
+    await start(page).click();
+    await expect.poll(() => apiMock.upload.putsStarted).toBe(1);
+    await page.locator("header nav").getByRole("link", { name: text("nav:nav.links.library") }).click();
+    await expect(page).toHaveURL(/\/library$/);
+    await syncPoint(page);
+    const me = count("GET", "/api/v1/me");
+    apiMock.upload.send = "memberChanged";
+    const changed = responded(page, `/api/v1/uploads/${BATCH}/items`, 409);
+    release();
+    await changed();
+    // 換人流程問一次「我是誰」＋重跑路由的登入檢查 1 次（同一位：留在原頁）。
+    await expect.poll(() => count("GET", "/api/v1/me")).toBe(me + 2);
+    await syncPoint(page);
+    expect(count("GET", "/api/v1/me")).toBe(me + 2);
+    await expect(page).toHaveURL(/\/library$/);
+    expect(count("POST", "/api/v1/auth/logout")).toBe(0);
+  });
+
   test("focus after an action whose button goes away: start → 'upload another batch' → drop zone; clear → drop zone; retry and delete → that row", async ({ page, apiMock }) => {
-    apiMock.upload.items = uploadItems("done");
+    const items = uploadItems("done");
+    Object.assign(items[10]!, { status: "failed", prior_status: "identifying", paper: null });
+    apiMock.upload.items = items;
     await open(page);
     await page.locator("[data-upload=again]").press("Enter");
     await expect(page.locator("[data-upload=pick]")).toBeFocused();
@@ -526,9 +653,28 @@ test.describe("upload page: progress", () => {
     await choose(page, [pdf("a.pdf")]);
     await start(page).press("Enter");
     await expect(page.locator("[data-upload=again]")).toBeFocused();
-    const failed = UPLOAD_FIXTURES.scenarios.done[11]!;
+    const failed = items[11]!;
     await rows(page).filter({ hasText: failed.filename }).locator("[data-upload=retry]").press("Enter");
     await expect(page.locator(`[data-upload-file="${failed.id}"]`)).toBeFocused();
+    // 刪除之後那一列還在（變成「沒有加入」）：焦點在那一列的檔名。
+    await page.locator(`[data-upload-file="${items[10]!.id}"]`).locator("xpath=..").locator("[data-upload=delete]").press("Enter");
+    await expect(rows(page).filter({ has: page.locator(`[data-upload-file="${items[10]!.id}"]`) })).toContainText(text("upload:upload.row.declined"));
+    await expect(page.locator(`[data-upload-file="${items[10]!.id}"]`)).toBeFocused();
+  });
+
+  test("focus after delete when the row leaves the list: the next row, the previous row when it was the last", async ({ page, apiMock }) => {
+    const items = uploadItems("done");
+    Object.assign(items[10]!, { status: "failed", prior_status: "identifying", paper: null });
+    apiMock.upload.items = items;
+    apiMock.upload.declineDrops = true;
+    await open(page);
+    const file = (index: number) => page.locator(`[data-upload-file="${items[index]!.id}"]`);
+    await file(10).locator("xpath=..").locator("[data-upload=delete]").press("Enter");
+    await expect(file(10)).toHaveCount(0);
+    await expect(file(11)).toBeFocused();
+    await file(11).locator("xpath=..").locator("[data-upload=delete]").press("Enter");
+    await expect(file(11)).toHaveCount(0);
+    await expect(file(9)).toBeFocused();
   });
 
   test("buttons and links are at least 44×44 while choosing, uploading and when done", async ({ page, apiMock }) => {
@@ -549,6 +695,22 @@ test.describe("upload page: progress", () => {
       await page.getByRole("main").getByRole("link", { name: text("upload:upload.page.back"), exact: true }).click();
     }
     release();
+  });
+
+  test("the 409 'not enough space' note: its 'delete PDFs in my library' link is at least 44×44, folded and open", async ({ page, apiMock }) => {
+    apiMock.upload.sendByName = { "big.pdf": "upload_quota_exceeded" };
+    for (const viewport of [DESKTOP, PHONE]) {
+      await open(page, viewport);
+      await choose(page, [pdf("big.pdf")]);
+      await start(page).click();
+      const note = page.locator("[data-upload-limit]");
+      await expect(note.getByRole("link", { name: text("upload:upload.limit.toLibrary") })).toBeVisible();
+      await expect(page.locator("[data-upload-form]")).toHaveCount(0);
+      expect(await smallTargets(page)).toEqual([]);
+      await page.locator("[data-upload=again]").click();
+      await expect(page.locator("[data-upload-form] [data-upload-limit]").getByRole("link", { name: text("upload:upload.limit.toLibrary") })).toBeVisible();
+      expect(await smallTargets(page)).toEqual([]);
+    }
   });
 
   test("another member: B's upload page has none of A's rows, the checkbox is unchecked, and A's held upload is aborted", async ({ page, apiMock }) => {
@@ -577,6 +739,66 @@ test.describe("upload page: progress", () => {
     release();
     await expect.poll(() => apiMock.upload.putsHandled).toBe(1);
     expect(apiMock.upload.received).toEqual([]);
+  });
+
+  test("an old 409 from a write that comes back after the member change finished does not run the member change again", async ({ page, apiMock }) => {
+    const items = uploadItems("done");
+    Object.assign(items[10]!, { status: "failed", prior_status: "identifying", paper: null });
+    apiMock.upload.items = items;
+    const [actionGate, releaseAction] = gate();
+    apiMock.upload.actionGate = actionGate;
+    const count = countRequests(page);
+    await open(page);
+    const row = (index: number) => rows(page).filter({ has: page.locator(`[data-upload-file="${items[index]!.id}"]`) });
+    // A 按的「重試」卡在伺服器（送到的時候還是 A）。
+    await row(11).locator("[data-upload=retry]").click();
+    await expect.poll(() => requests(apiMock, "POST", `/api/v1/upload-items/${items[11]!.id}/retry`).length).toBe(1);
+    // 另一個分頁換成 B：A 的下一個寫入回 409，第一次換人流程跑完（B 的上傳頁讀到清單）。
+    apiMock.member = MEMBERS[1]!;
+    const me = count("GET", "/api/v1/me");
+    const reads = count("GET", "/api/v1/upload-items");
+    await row(10).locator("[data-upload=delete]").click();
+    await expect.poll(() => count("GET", "/api/v1/me")).toBe(me + 2);
+    await expect.poll(() => count("GET", "/api/v1/upload-items")).toBe(reads + 1);
+    await expect(summary(page)).toBeVisible();
+    await syncPoint(page);
+    const afterSwap = count("GET", "/api/v1/me");
+    // 卡住的「重試」現在才回 409：舊回應，不再跑一次換人流程（不再多問「我是誰」）。
+    apiMock.upload.actionResult = "memberChanged";
+    const old = responded(page, `/api/v1/upload-items/${items[11]!.id}/retry`, 409);
+    releaseAction();
+    await old();
+    expect(count("GET", "/api/v1/me")).toBe(afterSwap);
+    await expect(page).toHaveURL(/\/upload$/);
+  });
+
+  test("during the member swap (the route still shows the previous member) the upload page neither reads nor writes", async ({ page, apiMock }) => {
+    apiMock.upload.items = uploadItems("done");
+    const count = countRequests(page);
+    await open(page);
+    await expect(summary(page)).toBeVisible();
+    await syncPoint(page);
+    const uploadCalls = () => apiMock.requests.filter((request) => request.path.startsWith("/api/v1/upload") || request.path === "/api/v1/me/storage").length;
+    const before = uploadCalls();
+    // 換成 B；A 的「刪除」回 409，換人流程開始。重跑路由的登入檢查那一次「我是誰」卡住：這段期間路由還是 A、快取已經是 B。
+    apiMock.member = MEMBERS[1]!;
+    const [first, releaseFirst] = gate();
+    apiMock.meGate = first;
+    const me = count("GET", "/api/v1/me");
+    await rows(page).nth(11).locator("[data-upload=delete]").click();
+    await expect.poll(() => count("GET", "/api/v1/me")).toBe(me + 1);
+    const [second, releaseSecond] = gate();
+    releaseFirst();
+    apiMock.meGate = second;
+    await expect.poll(() => count("GET", "/api/v1/me")).toBe(me + 2);
+    await syncPoint(page);
+    // 「刪除」那一次之外，沒有讀清單、已用空間，也沒有寫入。
+    expect(uploadCalls()).toBe(before + 1);
+    apiMock.meGate = null;
+    releaseSecond();
+    await expect.poll(uploadCalls).toBeGreaterThan(before + 1);
+    await expect(summary(page)).toBeVisible();
+    await expect(page).toHaveURL(/\/upload$/);
   });
 
   test("logging out aborts the uploads still going", async ({ page, apiMock }) => {
@@ -666,6 +888,50 @@ test.describe("navigation dot and polling", () => {
     expect(requests(apiMock, "POST", `/api/v1/uploads/${UPLOAD_FIXTURES.scenarios.done[0]!.batch_id}/seen`)).toHaveLength(0);
   });
 
+  test("'seen' only uses the list read after this visit: the list left in the cache by the last visit is not used", async ({ page, apiMock }) => {
+    const items = uploadItems("done");
+    const batch = items[0]!.batch_id;
+    apiMock.upload.items = items;
+    const count = countRequests(page);
+    await open(page);
+    await expect(summary(page)).toBeVisible();
+    await page.getByRole("main").getByRole("link", { name: text("upload:upload.page.back"), exact: true }).click();
+    await expect(page).toHaveURL(/\/library$/);
+    // 離開的期間同一批多了一份還在辨認的，也有做完還沒看的（導覽列換頁時讀到）。
+    items.push({ ...items[0]!, id: "00000000-0000-4000-8000-0000000008ff", filename: "later.pdf", status: "identifying", prior_status: "received", paper: null });
+    apiMock.qa.status.unseen_uploads = 1;
+    const statusReads = count("GET", "/api/v1/me/status");
+    await page.locator("header nav").getByRole("link", { name: text("nav:nav.links.search") }).click();
+    await expect.poll(() => count("GET", "/api/v1/me/status")).toBe(statusReads + 1);
+    await syncPoint(page);
+    await page.goBack();
+    await page.goBack();
+    await expect(rows(page).filter({ hasText: "later.pdf" })).toBeVisible();
+    await syncPoint(page);
+    // 快取裡的舊清單說那一批都做完了；這次進頁讀到的說還在辨認：不送。
+    expect(requests(apiMock, "POST", `/api/v1/uploads/${batch}/seen`)).toHaveLength(0);
+  });
+
+  test("one batch, all done, the first 'seen' fails: it is sent again on the same page without another list read", async ({ page, apiMock }) => {
+    apiMock.upload.items = uploadItems("done");
+    const batch = UPLOAD_FIXTURES.scenarios.done[0]!.batch_id;
+    apiMock.qa.status.unseen_uploads = 12;
+    apiMock.upload.unseenByBatch = { [batch]: 12 };
+    apiMock.upload.seenQueue = ["failed"];
+    const count = countRequests(page);
+    await page.clock.install();
+    const failed = responded(page, `/api/v1/uploads/${batch}/seen`, 500);
+    await open(page);
+    await failed();
+    const listReads = count("GET", "/api/v1/upload-items");
+    // 沒有東西在處理：清單不會再讀；隔 5 秒（沒讀 client-config 時的秒數）再送一次。
+    await page.clock.fastForward(5000);
+    await expect.poll(() => apiMock.upload.seen).toEqual([batch]);
+    expect(requests(apiMock, "POST", `/api/v1/uploads/${batch}/seen`)).toHaveLength(2);
+    expect(count("GET", "/api/v1/upload-items")).toBe(listReads);
+    await expect(page.locator("[data-upload-dot]")).toHaveCount(0);
+  });
+
   test("nothing processing: my status is read once per page change, never on a timer", async ({ page }) => {
     const count = countRequests(page);
     await page.clock.install();
@@ -719,8 +985,10 @@ test.describe("navigation dot and polling", () => {
     await page.clock.fastForward(1000);
     await expect.poll(reads).toBe(2);
     apiMock.qa.statusResult = "memberChanged";
+    const changed = responded(page, "/api/v1/me/status", 409);
     await page.clock.fastForward(1000);
-    await expect.poll(reads).toBe(3);
+    await changed();
+    expect(reads()).toBe(3);
     await page.clock.fastForward(30_000);
     await syncPoint(page);
     expect(reads()).toBe(3);
@@ -734,14 +1002,61 @@ test.describe("navigation dot and polling", () => {
     await syncPoint(page);
     const meAfterSearch = meReads();
     apiMock.qa.statusResult = "expired";
+    const expired = responded(page, "/api/v1/me/status", 401);
     await page.clock.fastForward(1000);
-    await expect.poll(reads).toBe(5);
+    await expired();
+    expect(reads()).toBe(5);
     await page.clock.fastForward(30_000);
     await syncPoint(page);
     expect(reads()).toBe(5);
     expect(meReads()).toBe(meAfterSearch);
     expect(count("POST", "/api/v1/auth/logout")).toBe(0);
     await expect(page).toHaveURL(/\/search/);
+  });
+});
+
+// 從首頁帶過來的 PDF（6.11 會接上首頁）：真的掛上上傳頁（開發伺服器，StrictMode 下 effect 跑兩次），等 effect 跑完再驗。
+// 首頁還沒接線，測試從瀏覽器裡呼叫共用狀態的 carryFiles（開發伺服器的模組網址；和頁面用的是同一份模組），再在站內換到上傳頁。
+test.describe("files carried from the home page (dev server: the real page mounted, StrictMode)", () => {
+  async function carryAndOpen(page: Page, memberId: string) {
+    await page.setViewportSize(DESKTOP);
+    await page.goto(`${DEV_SITE.baseURL}/library`);
+    await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+    await page.evaluate(async (carrier) => {
+      const path = "/src/routes/upload-session.ts";
+      const session = (await import(/* @vite-ignore */ path)) as { carryFiles: (memberId: string, files: File[]) => void };
+      session.carryFiles(carrier, [new File(["%PDF-1.7"], "a.pdf", { type: "application/pdf" }), new File(["%PDF-1.7"], "b.pdf", { type: "application/pdf" })]);
+      window.history.pushState(null, "", "/upload");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    }, memberId);
+    await expect(page.getByRole("heading", { level: 1, name: text("upload:upload.page.title") })).toBeVisible();
+  }
+
+  test("stop at 'N PDFs selected' with the declaration unchecked; after the effects ran there is still no batch and nothing is left to take", async ({ page, apiMock }) => {
+    await carryAndOpen(page, MEMBERS[0]!.member_id);
+    await expect(page.locator("[data-upload-chosen]")).toContainText(fill(text("upload:upload.chosen.count"), { count: 2 }));
+    await expect(page.locator("[data-upload=declare]")).not.toBeChecked();
+    await expect(start(page)).not.toHaveAttribute("data-blocked");
+    await expect.poll(() => requests(apiMock, "GET", "/api/v1/upload-items").length).toBeGreaterThan(0);
+    await syncPoint(page);
+    expect(requests(apiMock, "POST", "/api/v1/uploads")).toEqual([]);
+    expect(requests(apiMock, "PUT", `/api/v1/uploads/${BATCH}/items`)).toEqual([]);
+    // 掛上之後拿走了（只拿一次，StrictMode 跑兩次也沒有丟掉畫面上的）。
+    const left = await page.evaluate(async (memberId) => {
+      const path = "/src/routes/upload-session.ts";
+      const session = (await import(/* @vite-ignore */ path)) as { peekCarriedFiles: (memberId: string) => readonly File[] | null };
+      return session.peekCarriedFiles(memberId);
+    }, MEMBERS[0]!.member_id);
+    expect(left).toBeNull();
+    await expect(page.locator("[data-upload-chosen]")).toContainText(fill(text("upload:upload.chosen.count"), { count: 2 }));
+  });
+
+  test("files carried by another member are not shown", async ({ page, apiMock }) => {
+    await carryAndOpen(page, MEMBERS[1]!.member_id);
+    await expect(page.locator("[data-upload-form]")).toBeVisible();
+    await expect(page.locator("[data-upload-chosen]")).toHaveCount(0);
+    await syncPoint(page);
+    expect(requests(apiMock, "POST", "/api/v1/uploads")).toEqual([]);
   });
 });
 

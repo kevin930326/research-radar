@@ -67,6 +67,8 @@ interface Job {
 const EMPTY: UploadShared = { memberId: null, rows: [], paused: new Set(), stopped: null, pendingDeclines: new Set(), carried: null };
 let state: UploadShared = EMPTY;
 let jobs: Job[] = [];
+/** 建批次期間（還沒有批次）的列：key → 那一份 PDF。這段期間按了「取消」，交還給上傳頁從已選的拿掉（建批失敗後重按「開始」不會再送）。 */
+const unbatched = new Map<string, File>();
 let nextKey = 0;
 const listeners = new Set<() => void>();
 
@@ -101,6 +103,7 @@ function source(): UploadSource {
 function clear(memberId: string | null): void {
   for (const job of jobs) job.controller?.abort();
   jobs = [];
+  unbatched.clear();
   set({ ...EMPTY, memberId, pendingDeclines: new Set() });
 }
 
@@ -157,7 +160,7 @@ export type StartResult = "started" | "nothing" | "signedOut" | "memberChanged" 
  * 開始上傳（「開始」唯一的入口）：不接受的先列出來，其餘建一批再一份一份傳。
  * `declaration` 一定要是勾選框做出來的；不是就什麼都不送、丟例外。`onSent`：每收下一份叫一次（重讀清單）。
  * 建批次的期間按了「取消」的，批次回來時跳過。批次沒有建成（斷線、伺服器錯誤、401、409）：這一次加的列都拿掉，
- * 選的 PDF 留在上傳頁的第一段，可以再按「開始」。
+ * 選的 PDF 留在上傳頁的第一段（建批次期間取消的，cancelUpload 已經交還給上傳頁拿掉），可以再按「開始」。
  */
 export async function startUpload(
   memberId: string,
@@ -175,12 +178,14 @@ export async function startUpload(
   set({ rows: [...state.rows, ...added] });
   const accepted = added.flatMap((row, index) => (row.state === "queued" ? [{ key: row.key, file: files[index] as File }] : []));
   if (accepted.length === 0) return "nothing";
+  for (const { key, file } of accepted) unbatched.set(key, file);
   let result: StartResult;
   try {
-    const batch = await source().createBatch(
-      { declared: declaration.declared, share_out_of_scope: declaration.share, file_count: accepted.length },
-      memberId,
-    );
+    const batch = await source()
+      .createBatch({ declared: declaration.declared, share_out_of_scope: declaration.share, file_count: accepted.length }, memberId)
+      .finally(() => {
+        for (const { key } of accepted) unbatched.delete(key);
+      });
     if (state.memberId !== memberId) return "stale";
     if (batch.kind === "done") {
       const keep = accepted.filter(({ key }) => rowOf(key)?.state === "queued");
@@ -208,15 +213,21 @@ export function continueUpload(memberId: string): void {
   pump();
 }
 
-/** 「取消」：只能取消還沒傳完的（建批次的期間也可以）；取消後那一列是「已取消」，空出來的名額接著傳下一份。 */
-export function cancelUpload(key: string): void {
+/**
+ * 「取消」：只能取消還沒傳完的（建批次的期間也可以）；取消後那一列是「已取消」，空出來的名額接著傳下一份。
+ * 建批次期間取消的回那一份 PDF（上傳頁從已選的拿掉）；其他時候回 null。
+ */
+export function cancelUpload(key: string): File | null {
   const row = rowOf(key);
-  if (row === undefined || !unsent(row)) return;
+  if (row === undefined || !unsent(row)) return null;
+  const file = unbatched.get(key) ?? null;
+  unbatched.delete(key);
   const job = jobs.find((candidate) => candidate.key === key);
   jobs = jobs.filter((candidate) => candidate !== job);
   job?.controller?.abort();
   updateRow(key, { state: "cancelled" });
   pump();
+  return file;
 }
 
 function pump(): void {

@@ -32,9 +32,11 @@ export interface UploadMockState {
   itemsTotal: number | null;
   storage: StorageUsageResponse;
   storageResult: Result;
-  /** 建一批的結果。 */
+  /** 建一批的結果（等 batchGate 之後才看）。 */
   batchResult: Result;
-  /** 收一份 PDF：ok（201）／network（連線斷掉）／hold（等 sendGate）／expired（401）／其他是後端的錯誤代碼。 */
+  /** 設了就等它 resolve 才回建一批（看建批次期間的樣子）。 */
+  batchGate: Promise<void> | null;
+  /** 收一份 PDF：ok（201）／network（連線斷掉）／hold（等 sendGate）／expired（401）／memberChanged（409）／其他是後端的錯誤代碼。 */
   send: Send;
   /** 照檔名指定的收檔結果（比 send 優先）。 */
   sendByName: Record<string, Send>;
@@ -45,8 +47,12 @@ export interface UploadMockState {
   putsHandled: number;
   /** 收下的項目一開始的狀態。 */
   receivedAs: UploadStatus;
-  /** 重試、刪除的結果。 */
+  /** 重試、刪除的結果（等 actionGate 之後才看）。 */
   actionResult: Result;
+  /** 設了就等它 resolve 才回重試、刪除。 */
+  actionGate: Promise<void> | null;
+  /** 刪除之後清單不再列那一項（批次超過 7 天、項目已經放掉時，ADR-0013）。 */
+  declineDrops: boolean;
   /** 收到的建批本文（依序）。 */
   batches: unknown[];
   /** 收到的 PDF 檔名（解碼後，依序）。 */
@@ -61,7 +67,7 @@ export interface UploadMockState {
   aborted: WeakSet<Request>;
 }
 
-type Send = "ok" | "network" | "hold" | "expired" | "upload_not_pdf" | "upload_too_large" | "upload_quota_exceeded";
+type Send = "ok" | "network" | "hold" | "expired" | "memberChanged" | "upload_not_pdf" | "upload_too_large" | "upload_quota_exceeded";
 
 export function createUploadState(): UploadMockState {
   return {
@@ -72,6 +78,7 @@ export function createUploadState(): UploadMockState {
     storage: structuredClone(UPLOAD_FIXTURES.storage),
     storageResult: "ok",
     batchResult: "ok",
+    batchGate: null,
     send: "ok",
     sendByName: {},
     sendGate: null,
@@ -79,6 +86,8 @@ export function createUploadState(): UploadMockState {
     putsHandled: 0,
     receivedAs: "identifying",
     actionResult: "ok",
+    actionGate: null,
+    declineDrops: false,
     batches: [],
     received: [],
     seen: [],
@@ -145,6 +154,7 @@ export async function answerUploadRequest(
   if (method === "POST" && path === "/api/v1/uploads") {
     const body = request.postDataJSON() as { declared: boolean; share_out_of_scope: boolean };
     state.batches.push(body);
+    await state.batchGate;
     if (await refused(route, state.batchResult, problem)) return true;
     await created(route, { id: BATCH_ID, declared: body.declared, share_out_of_scope: body.share_out_of_scope, created_at: "2026-12-19T02:00:00Z" });
     return true;
@@ -163,6 +173,7 @@ export async function answerUploadRequest(
     }
     if (result === "network") await route.abort("connectionreset");
     else if (result === "expired") await problem(route, 401, "not_authenticated");
+    else if (result === "memberChanged") await problem(route, 409, "member_changed");
     else if (result === "upload_not_pdf") await problem(route, 422, result);
     else if (result === "upload_too_large") await problem(route, 413, result);
     else if (result === "upload_quota_exceeded") await problem(route, 409, result);
@@ -207,6 +218,7 @@ export async function answerUploadRequest(
   }
   const retry = /^\/api\/v1\/upload-items\/([^/]+)\/retry$/.exec(path);
   if (method === "POST" && retry !== null) {
+    await state.actionGate;
     if (await refused(route, state.actionResult, problem)) return true;
     const item = state.items.find((candidate) => candidate.id === decodeURIComponent(retry[1]!));
     if (item !== undefined) Object.assign(item, { prior_status: item.status, status: "identifying" });
@@ -214,9 +226,11 @@ export async function answerUploadRequest(
     return true;
   }
   if (method === "POST" && path === "/api/v1/upload-items/decline") {
+    await state.actionGate;
     if (await refused(route, state.actionResult, problem)) return true;
     const ids = (request.postDataJSON() as { item_ids: string[] }).item_ids;
     for (const item of state.items.filter((candidate) => ids.includes(candidate.id))) Object.assign(item, { prior_status: item.status, status: "declined" });
+    if (state.declineDrops) state.items = state.items.filter((candidate) => !ids.includes(candidate.id));
     await ok(route, {});
     return true;
   }

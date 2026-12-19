@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link, Outlet, createRoute, lazyRouteComponent, redirect, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 
 import { BackButton, BackProvider } from "../components/BackButton";
@@ -33,7 +33,7 @@ import { useSendSummaryReport } from "./summary-report";
 import { alreadyFollowed, libraryShown, useFollowMemberChange, useLibraryChange } from "./library-change";
 import { useMemberChangeHints } from "./member-broadcast";
 import { useUploadsDone } from "./upload-queries";
-import { switchUploadsTo } from "./upload-session";
+import { subscribeUploads, switchUploadsTo, uploadSnapshot } from "./upload-session";
 import { isQaPath, memberToKeep, type ShownMember } from "./qa-member";
 import { cubeQuery, displayNamesQuery, hasHeldRows, paperQuery, thisWeekQuery } from "./paper-queries";
 import { PAGE_FRAME_CLASS, PlainMain, rootRoute } from "./root";
@@ -108,6 +108,7 @@ function AppLayout() {
   // （上傳頁自己也只用 memberId 相同的那一份，所以換人的那一次畫面不會先看到上一位的列。）
   useLayoutEffect(() => switchUploadsTo(member.member_id), [member.member_id]);
   const uploadsDone = useUploadsDone(member.member_id);
+  useUploadRefusals(member.member_id);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   return (
     <div className={`${PAGE_FRAME_CLASS} flex min-h-screen flex-col ${mobileMenuOpen ? "max-split:hidden" : ""}`}>
@@ -125,6 +126,42 @@ function AppLayout() {
       <SiteFooter site="member" />
     </div>
   );
+}
+
+/**
+ * 收檔時伺服器說登入過期（401）或換了人（409）、上傳佇列停下（routes/upload-session.ts 的 `stopped`）：在外框接手，
+ * 離開上傳頁之後也照全站做法處理——401 清快取、回登入頁並帶「登入過期」，409 走「發現換人」（換人流程已經做完之後才回來的
+ * 舊回應不再跑一次，alreadyFollowed）。每一次停下只處理一次。背景查詢（導覽列、清單、已用空間）的 401、409 不在這裡（安靜地停）。
+ * 只看停下的原因（字串），上傳的百分比變了外框不會重畫。
+ */
+function useUploadRefusals(memberId: string): void {
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const router = useRouter();
+  const href = useLocation({ select: (location) => location.href });
+  const follow = useFollowMemberChange();
+  const stopped = useSyncExternalStore(subscribeUploads, () => {
+    const shared = uploadSnapshot();
+    return shared.memberId === memberId ? shared.stopped : null;
+  });
+  const handled = useRef(false);
+  useEffect(() => {
+    if (stopped === null) {
+      handled.current = false;
+      return;
+    }
+    if (handled.current) return;
+    handled.current = true;
+    if (stopped === "signedOut") {
+      void (async () => {
+        await clearMemberQueries(queryClient);
+        await navigate({ to: "/login", search: { next: href, expired: true as const }, replace: true });
+      })();
+      return;
+    }
+    const routeMember = (router.state.matches.at(-1)?.context as { member?: Member } | undefined)?.member?.member_id;
+    if (!alreadyFollowed(queryClient, memberId, routeMember)) void follow();
+  }, [stopped, memberId, queryClient, navigate, router, href, follow]);
 }
 
 /**
@@ -669,7 +706,8 @@ const libraryRoute = createRoute({
 
 // 上傳與匯入（Story 6.8）：資料在頁面裡讀；第一次讀就 401 照登入過期、409 照「發現換人」處理（輪詢再讀時不處理）。
 // 換了人時整頁重新掛上（同我的文獻庫），上一位這一頁選的 PDF、勾選框都不留；換人進行中不讀（useMemberSwapPending）。
-// 寫入（建批次、收檔、重試、刪除）回 409 時，換人流程已經做完之後才回來的舊回應不再跑一次（alreadyFollowed，同 useLibraryChange）。
+// 寫入（建批次、重試、刪除）回 409 時，換人流程已經做完之後才回來的舊回應不再跑一次（alreadyFollowed，同 useLibraryChange）；
+// 收檔的 401、409 由外框（useUploadRefusals）接手。換人途中（paused）頁面不讀、不送寫入。
 const uploadRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/upload",
@@ -681,7 +719,9 @@ const uploadRoute = createRoute({
     const swaps = useMemberSwaps(queryClient);
     const { member } = uploadRoute.useRouteContext();
     const follow = useFollowMemberChange();
-    const paused = useMemberSwapPending(queryClient, member.member_id);
+    // 換人途中：快取的「我是誰」不是路由的這一位。和 useMemberSwapPending 不同，快取裡暫時沒有「我是誰」也算（換人流程清快取
+    // 之後、寫回新的人之前，畫面會先重畫一次；這時讀會用上一位的身分送出，PR 5 第二輪修正 G4 量到的）。
+    const paused = useCachedMemberId(queryClient) !== member.member_id;
     const routeMember = () => (router.state.matches.at(-1)?.context as { member?: Member } | undefined)?.member?.member_id;
     return (
       <UploadPage

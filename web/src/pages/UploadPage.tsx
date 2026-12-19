@@ -35,12 +35,14 @@ import { MAX_FILES, TOGGLE_DEFAULT_LIMIT, formatBytes, inProgress, notAdded, rem
 // - 第二段：總結（上傳中、處理中、網路中斷、全部完成）、「沒加入的 N」「全部 N」的切換、表格。後端的項目每隔 client-config
 //   的秒數重讀，只在有東西還在處理或暫時查不到時；讀到 401、409 時安靜地停（這次進頁之後第一次就讀不到才照登入過期、換人處理）。
 // - 上傳中的 PDF 放在全站共用的上傳狀態（routes/upload-session.ts）：在站內換頁也繼續傳，回來還在（不接受、已取消、空間不夠的不留）。
-// - 進到這一頁就把做完的批次記成看過了（導覽列的小圓點消失）。
+// - 進到這一頁就把做完的批次記成看過了（導覽列的小圓點消失）：只用這次進頁之後讀到的清單；沒有送成的隔一段時間再送。
+// - 換人途中（paused）不讀、也不送任何寫入（看過了、重試、刪除、開始、繼續上傳）。收檔時伺服器說 401／409 由成員版外框接手
+//   （routes/member.tsx 的 UploadRefusals：離開這一頁也有人處理）。
 // - 下載聲明（紅線）：只有勾選框做出的選擇能開始上傳（declarationFromCheckbox）；從首頁帶過來的 PDF 也停在「已選 N 個 PDF」，不自己開始。
 
 interface UploadPageProps {
   memberId: string;
-  /** 換人進行中（路由還是上一位）：不讀（同我的文獻庫）。 */
+  /** 換人進行中（路由還是上一位）：不讀（同我的文獻庫），也不送寫入。 */
   paused?: boolean;
   onSignedOut: () => void;
   onMemberChanged: () => Promise<void>;
@@ -118,8 +120,8 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
   const items = useLastFound(itemsQuery);
   const storage = useLastFound(storageQuery);
 
-  // 這次進頁之後第一次讀就 401、409，或收檔時伺服器說 401、409（佇列已經停下）：照全站做法回登入頁、走換人流程。
-  const refused = items.refused ?? storage.refused ?? (mine ? shared.stopped : null);
+  // 這次進頁之後第一次讀就 401、409：照全站做法回登入頁、走換人流程（收檔時的 401、409 由外框接手）。
+  const refused = items.refused ?? storage.refused;
   const notified = useRef(false);
   useEffect(() => {
     if (refused === null || notified.current) return;
@@ -132,13 +134,22 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
   const pollNow = rows.some((row) => row.category === "processing") || rows.some((row) => row.category === "deferred");
   if (pollNow !== pollSeen) setPollSeen(pollNow);
 
-  // 做完的批次記成看過了（導覽列的小圓點）：有做完還沒看的、這一頁沒有還在傳的、清單沒有被截斷（那一批的項目都在清單上）才送；
-  // 每一批這一頁只送一次，沒有送成（伺服器說還在處理、斷線）的下一次讀到清單時再送。
+  // 做完的批次記成看過了（導覽列的小圓點）：有做完還沒看的、這一頁沒有還在傳的、清單是這次進頁之後讀到的（上一次進頁留在快取的
+  // 不算）、沒有被截斷（那一批的項目都在清單上）、不在換人途中才送。每一批這一頁只送一次；沒有送成（伺服器說還在處理、斷線）的
+  // 隔 `seconds` 秒再送（不等下一次讀清單：都做完了清單不會再讀）。伺服器說 401、409 的不再送（其他讀取會發現）。
   const unseen = status.data?.kind === "found" ? status.data.data.unseen_uploads : 0;
   const marked = useRef(new Set<string>());
   const list = items.found;
+  const [seenRetry, setSeenRetry] = useState(0);
+  const retryTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (retryTimer.current !== null) window.clearTimeout(retryTimer.current);
+    },
+    [],
+  );
   const doneBatches = (() => {
-    if (list === null || uploading || unseen === 0 || list.total > list.items.length) return "";
+    if (list === null || !itemsQuery.isFetchedAfterMount || paused || uploading || unseen === 0 || list.total > list.items.length) return "";
     const busy = new Set(list.items.filter(processingItem).map((item) => item.batch_id));
     return [...new Set(list.items.map((item) => item.batch_id))].filter((id) => !busy.has(id)).join(" ");
   })();
@@ -150,24 +161,31 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
       void uploadSource()
         .markSeen(id, memberId)
         .then(
-          (result) => result.kind === "done",
-          () => false,
+          (result) => result.kind,
+          () => "failed" as const,
         )
-        .then((ok) => {
-          if (!ok) marked.current.delete(id);
+        .then((kind) => {
+          if (kind !== "done") marked.current.delete(id);
+          if (kind === "failed" && retryTimer.current === null) {
+            retryTimer.current = window.setTimeout(() => {
+              retryTimer.current = null;
+              setSeenRetry((count) => count + 1);
+            }, seconds * 1000);
+          }
           void queryClient.invalidateQueries({ queryKey: ["upload-status", memberId] });
         });
     }
-  }, [doneBatches, listReadAt, memberId, queryClient]);
+  }, [doneBatches, listReadAt, seenRetry, seconds, memberId, queryClient]);
 
-  const refreshItems = () => {
-    void queryClient.invalidateQueries({ queryKey: ["upload-items", memberId] });
-    void queryClient.invalidateQueries({ queryKey: ["upload-status", memberId] });
-  };
+  const refreshItems = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["upload-items", memberId] }),
+      queryClient.invalidateQueries({ queryKey: ["upload-status", memberId] }),
+    ]);
   const refreshStorage = () => void queryClient.invalidateQueries({ queryKey: ["upload-storage", memberId] });
   // 收下一份：清單、我的狀態、已用空間都重讀。
   const onSent = () => {
-    refreshItems();
+    void refreshItems();
     refreshStorage();
   };
   // 已用空間在用量可能變的時候重讀：清單上有項目從處理中變成有結果、伺服器收檔時說放不下。
@@ -184,13 +202,20 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
     }
   }, [processingKey, quotaRows, memberId, queryClient]);
 
-  // 動作之後焦點移到哪裡（按的那一顆不見了時；ADR-0037）：選擇器，畫出來就移過去。
-  const focusNext = useRef<string | null>(null);
+  // 動作之後焦點移到哪裡（按的那一顆不見了時；ADR-0037）：依序的選擇器，下一次畫完移到第一個找得到的；都找不到也清掉（不留失效的目標）。
+  const focusNext = useRef<readonly string[] | null>(null);
+  const [, setFocusTick] = useState(0);
   useEffect(() => {
-    const target = focusNext.current === null ? null : document.querySelector<HTMLElement>(focusNext.current);
-    if (target === null) return;
+    const wanted = focusNext.current;
+    if (wanted === null) return;
     focusNext.current = null;
-    target.focus();
+    for (const selector of wanted) {
+      const target = document.querySelector<HTMLElement>(selector);
+      if (target !== null) {
+        target.focus();
+        return;
+      }
+    }
   });
 
   // 第一段：選好的 PDF、兩個勾選框、展開與否（null：自己決定，沒有任何列時展開）。
@@ -209,13 +234,18 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
   const choose = (files: readonly File[]) => {
     setChosen(files);
     setStartFailed(false);
-    if (files.length === 0) focusNext.current = "[data-upload=pick]";
+    if (files.length === 0) focusNext.current = ["[data-upload=pick]"];
   };
 
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [actionFailed, setActionFailed] = useState<ReadonlySet<string>>(new Set());
+  // 「重試」「刪除」成功：清單重讀完才移焦點，到那一列的檔名；那一列因為篩選或清單不再列而不見時，到下一列、上一列，都沒有就到表格的標題。
   const act = (item: UploadListItemResponse, key: string, action: "retry" | "delete") => {
-    if (busy.has(item.id)) return;
+    if (paused || busy.has(item.id)) return;
+    const index = shownRows.findIndex((row) => row.key === key);
+    const targets = [key, shownRows[index + 1]?.key, index > 0 ? shownRows[index - 1]?.key : undefined]
+      .flatMap((candidate) => (candidate === undefined ? [] : [`[data-upload-file="${candidate}"]`]))
+      .concat("#upload-progress");
     setBusy((current) => new Set(current).add(item.id));
     const sent = action === "retry" ? uploadSource().retry(item.id, memberId) : uploadSource().decline([item.id], memberId);
     void sent
@@ -230,8 +260,10 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
           return next;
         });
         if (ok) {
-          focusNext.current = `[data-upload-file="${key}"]`;
-          refreshItems();
+          void refreshItems().finally(() => {
+            focusNext.current = targets;
+            setFocusTick((count) => count + 1);
+          });
           if (action === "delete") refreshStorage();
         }
       })
@@ -248,7 +280,7 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
   // 「開始」：批次建好之前第一段照原樣（選的 PDF、勾選框都是使用者剛才的樣子），建好才清掉、收起來。
   const start = () => {
     const files = chosen;
-    if (files.length === 0 || tooMany || starting) return;
+    if (paused || files.length === 0 || tooMany || starting) return;
     const declaration = declarationFromCheckbox(declared, share);
     setStarting(true);
     setStartFailed(false);
@@ -260,12 +292,18 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
         setDeclared(false);
         setShare(false);
         setExpanded(false);
-        focusNext.current = "[data-upload=again]";
-        refreshItems();
+        focusNext.current = ["[data-upload=again]"];
+        void refreshItems();
       } else if (result === "signedOut") onSignedOut();
       else if (result === "memberChanged") void onMemberChanged();
       else if (result === "failed") setStartFailed(true);
     });
+  };
+
+  // 「取消」：建批次期間取消的那一份也從已選的拿掉（建批失敗後再按「開始」不會再送它）。
+  const cancel = (key: string) => {
+    const file = cancelUpload(key);
+    if (file !== null) setChosen((current) => current.filter((candidate) => candidate !== file));
   };
 
   // 第二段：總結、切換、表格。
@@ -291,7 +329,7 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
           </span>
           <span>{t("upload.progress.cut", { count: local.filter((row) => row.state === "sent" && row.batchId !== null && shared.paused.has(row.batchId)).length })}</span>
         </span>
-        <SmallButton onClick={() => continueUpload(memberId)} data="resume">
+        <SmallButton onClick={() => (paused ? undefined : continueUpload(memberId))} data="resume">
           {t("upload.progress.resume")}
         </SmallButton>
       </div>
@@ -340,7 +378,7 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
         aria-labelledby="upload-progress"
         className={collapsed ? "mt-[28px]" : "mt-16 border-t border-hairline pt-[44px]"}
       >
-        <h2 id="upload-progress" className="font-title-zh text-section-title-zh text-text-primary">
+        <h2 id="upload-progress" tabIndex={-1} className="font-title-zh text-section-title-zh text-text-primary">
           {t("upload.progress.heading")}
         </h2>
         {summary}
@@ -368,7 +406,7 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
         ) : null}
         <UploadTable
           rows={shownRows}
-          actions={{ onCancel: cancelUpload, onRetry: (item, key) => act(item, key, "retry"), onDelete: (item, key) => act(item, key, "delete"), busy, failed: actionFailed }}
+          actions={{ onCancel: cancel, onRetry: (item, key) => act(item, key, "retry"), onDelete: (item, key) => act(item, key, "delete"), busy, failed: actionFailed }}
         />
       </section>
     );
@@ -391,7 +429,7 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
             <SmallButton
               onClick={() => {
                 setExpanded(true);
-                focusNext.current = "[data-upload=pick]";
+                focusNext.current = ["[data-upload=pick]"];
               }}
               data="again"
               tall
@@ -476,7 +514,7 @@ interface UploadFormProps {
   quota: ReactNode;
   /** 批次沒有建成：可以再按「開始」。 */
   failed: boolean;
-  /** 批次建立中：「開始」擋著。 */
+  /** 批次建立中：第一段整個鎖住（選檔、拖放、清除、兩個勾選框、「開始」都沒有作用，樣子同擋著的「開始」），成功才清、失敗才解開。 */
   starting: boolean;
   onStart: () => void;
 }
@@ -506,17 +544,39 @@ async function droppedFiles(transfer: DataTransfer): Promise<File[]> {
   return files;
 }
 
-function Checkbox({ checked, onChange, data, children }: { checked: boolean; onChange: (value: boolean) => void; data: string; children: string }) {
+function Checkbox({
+  checked,
+  onChange,
+  data,
+  locked,
+  children,
+}: {
+  checked: boolean;
+  onChange: (value: boolean) => void;
+  data: string;
+  locked: boolean;
+  children: string;
+}) {
   // 方框本身就是勾選框（透明、蓋在方框上）：焦點外框照全站規則畫在方框外面（同我的文獻庫的勾選框）。
+  // 鎖住（批次建立中）：按了不改（受控的勾選框，onChange 不改值就留在原樣），字與方框換成擋著的樣子。
   return (
-    <label className="group flex cursor-pointer items-start gap-3 text-s16 leading-160 text-text-primary">
-      <span className="relative mt-[5px] inline-flex size-[16px] shrink-0 items-center justify-center border border-text-secondary transition-[background-color,border-color] duration-150 group-hover:border-text-primary has-checked:border-text-primary has-checked:bg-text-primary">
+    <label
+      data-blocked={locked || undefined}
+      className={`group flex items-start gap-3 text-s16 leading-160 ${locked ? "cursor-default text-text-tertiary" : "cursor-pointer text-text-primary"}`}
+    >
+      <span
+        className={`relative mt-[5px] inline-flex size-[16px] shrink-0 items-center justify-center border transition-[background-color,border-color] duration-150 ${
+          locked ? "border-hairline has-checked:bg-text-tertiary" : "border-text-secondary group-hover:border-text-primary has-checked:border-text-primary has-checked:bg-text-primary"
+        }`}
+      >
         <input
           type="checkbox"
           data-upload={data}
           checked={checked}
-          onChange={(event) => onChange(event.target.checked)}
-          className="absolute -inset-[15px] m-[0px] cursor-pointer appearance-none bg-transparent"
+          onChange={(event) => {
+            if (!locked) onChange(event.target.checked);
+          }}
+          className={`absolute -inset-[15px] m-[0px] appearance-none bg-transparent ${locked ? "cursor-default" : "cursor-pointer"}`}
         />
         {checked ? (
           <svg width="10" height="8" viewBox="0 0 10 8" fill="none" aria-hidden="true" className="pointer-events-none text-on-button">
@@ -541,7 +601,8 @@ function Alert({ note, toLibrary = false }: { note: string; toLibrary?: boolean 
         <span>
           {note}
           {toLibrary ? (
-            <Link to="/library" className="ml-[14px] whitespace-nowrap text-accent-gold no-underline hover:underline">
+            // 看得到的字一行 25.5px 高，可點範圍撐到 44（ADR-0037），上下負外距抵掉，那一行不變高。
+            <Link to="/library" className="-my-[9.25px] ml-[14px] inline-flex min-h-tap-target items-center whitespace-nowrap text-accent-gold no-underline hover:underline">
               {t("upload.limit.toLibrary")}
             </Link>
           ) : null}
@@ -555,7 +616,8 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
   const { t } = useTranslation("upload");
   const input = useRef<HTMLInputElement>(null);
   const [over, setOver] = useState(false);
-  const blocked = chosen.length === 0 || note !== null || starting;
+  const locked = starting;
+  const blocked = chosen.length === 0 || note !== null || locked;
   return (
     <section data-upload-form className="mt-[28px] split:mt-[40px]">
       <input
@@ -569,27 +631,35 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
         onChange={(event) => {
           const files = [...(event.target.files ?? [])];
           event.target.value = "";
-          if (files.length > 0) onChoose(files);
+          if (files.length > 0 && !locked) onChoose(files);
         }}
       />
       <button
         type="button"
         data-upload="pick"
         data-over={over || undefined}
-        onClick={() => input.current?.click()}
+        data-blocked={locked || undefined}
+        onClick={() => {
+          if (!locked) input.current?.click();
+        }}
         onDragOver={(event) => {
           event.preventDefault();
-          setOver(true);
+          if (!locked) setOver(true);
         }}
         onDragLeave={() => setOver(false)}
         onDrop={(event) => {
           event.preventDefault();
           setOver(false);
+          if (locked) return;
           void droppedFiles(event.dataTransfer).then((files) => {
             if (files.length > 0) onChoose(files);
           });
         }}
-        className="block w-full cursor-pointer border border-dashed border-border bg-transparent px-4 py-[28px] text-center text-text-primary transition-[border-color,background-color] duration-200 hover:border-accent-gold hover:bg-accent-gold/5 data-over:border-accent-gold data-over:bg-accent-gold/5 split:px-6 split:py-[44px]"
+        className={`block w-full border border-dashed bg-transparent px-4 py-[28px] text-center transition-[border-color,background-color] duration-200 split:px-6 split:py-[44px] ${
+          locked
+            ? "cursor-default border-hairline text-text-tertiary"
+            : "cursor-pointer border-border text-text-primary hover:border-accent-gold hover:bg-accent-gold/5 data-over:border-accent-gold data-over:bg-accent-gold/5"
+        }`}
       >
         <span className="block leading-normal text-text-secondary">
           <svg width="22" height="22" viewBox="0 0 22 22" fill="none" aria-hidden="true" className="inline">
@@ -599,7 +669,7 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
         <span className="mt-[10px] block text-s16 leading-normal tracking-004 split:hidden">{t("upload.drop.pickMobile")}</span>
         <span className="mt-[14px] hidden text-s17 leading-170 split:block">
           {t("upload.drop.lead")}
-          <span className="text-accent-gold">{t("upload.drop.pick")}</span>
+          <span className={locked ? undefined : "text-accent-gold"}>{t("upload.drop.pick")}</span>
         </span>
       </button>
       <div className="mt-3 text-s16 leading-normal">
@@ -616,8 +686,13 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
           <button
             type="button"
             data-upload="clear"
-            onClick={() => onChoose([])}
-            className="-mx-[8.5px] -my-[8px] inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center justify-center bg-transparent p-[0px] text-s13 tracking-004 text-text-secondary transition-[color] duration-200 hover:text-text-primary"
+            data-blocked={locked || undefined}
+            onClick={() => {
+              if (!locked) onChoose([]);
+            }}
+            className={`-mx-[8.5px] -my-[8px] inline-flex min-h-tap-target min-w-tap-target items-center justify-center bg-transparent p-[0px] text-s13 tracking-004 transition-[color] duration-200 ${
+              locked ? "cursor-default text-text-tertiary" : "cursor-pointer text-text-secondary hover:text-text-primary"
+            }`}
           >
             {t("upload.chosen.clear")}
           </button>
@@ -627,13 +702,13 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
       {quota}
       {failed ? <Alert note={t("upload.row.sendFailed")} /> : null}
       <div className="mt-8">
-        <Checkbox checked={declared} onChange={onDeclared} data="declare">
+        <Checkbox checked={declared} onChange={onDeclared} data="declare" locked={locked}>
           {t("upload.form.declare")}
         </Checkbox>
         {declared ? <p className="mt-[6px] ml-[28px] text-s14 leading-180 text-text-secondary">{t("upload.form.declareOn")}</p> : null}
         {declared ? null : (
           <div className="mt-[18px]">
-            <Checkbox checked={share} onChange={onShare} data="share">
+            <Checkbox checked={share} onChange={onShare} data="share" locked={locked}>
               {t("upload.form.share")}
             </Checkbox>
           </div>
