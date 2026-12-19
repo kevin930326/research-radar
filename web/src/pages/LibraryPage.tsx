@@ -9,6 +9,7 @@ import { ErrorBar, More } from "../components/search/ListParts";
 import { Meta, OpenFullText, RemoveText, RowTitle } from "../components/search/PaperRows";
 import { FilterOption, NoticeIcon } from "../components/search/parts";
 import { DESKTOP_QUERY } from "../hooks/use-close-across-breakpoint";
+import { useDesktop } from "../hooks/use-desktop";
 import type { LibraryFilters, LibraryItem, LibraryRemoveRefusal } from "../datasource/types";
 import type { AddedVia, StorageUsageResponse } from "../generated/model";
 import { useLibraryChange, type LibraryAction } from "../routes/library-change";
@@ -447,9 +448,10 @@ export function LibraryPage({
           {top}
           {body}
           <NewTabNote />
-          {bottom}
+          {/* 寬度只畫其中一邊（不是只用 CSS 藏起來）：藏起來的站內連結還在頁面上，鍵盤與自動檢查會碰到看不到的連結。 */}
+          {desktop ? null : bottom}
         </div>
-        {rail}
+        {desktop ? rail : null}
       </div>
       {dock === null ? null : (
         <>
@@ -933,11 +935,15 @@ function TopBar({
   total: number | null;
 }) {
   const { t } = useTranslation("library");
+  const desktop = useDesktop();
   return (
     <>
-      <div className="mt-[20px] split:hidden">
-        <UploadButton size="rail" />
-      </div>
+      {/* 手機才畫（900px 以上在右欄）；只畫一邊，理由同 LibraryPage 的右欄與頁面下方。 */}
+      {desktop ? null : (
+        <div className="mt-[20px] split:hidden">
+          <UploadButton size="rail" />
+        </div>
+      )}
       {awaiting === null || awaiting <= 0 ? null : (
         <div className="mt-[20px] split:mt-6">
           {/* 看得到的 32px（設計稿 .pend），連結本身 44px（ADR-0037），負外距抵掉。 */}
@@ -1002,6 +1008,7 @@ function Filters({
     <div data-library-filters>
       <div className={`hidden flex-wrap items-center justify-between gap-x-8 gap-y-3 split:flex ${pending ? "mt-[28px]" : "mt-[36px]"}`}>
         <div className="flex flex-wrap gap-x-6">
+          {/* 可點範圍：高 44（上下負外距 6）；左右各多 8px、負外距抵掉，最短的「全部」也有 44 寬（ADR-0037），字的位置不變。 */}
           {LIBRARY_VIAS.map((value) => {
             const on = value === via;
             return (
@@ -1011,7 +1018,7 @@ function Filters({
                 aria-pressed={on}
                 data-library-via={value ?? "all"}
                 onClick={() => onFilters({ ...filters, added_via: value })}
-                className={`group -my-[6px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] text-s14 tracking-004 transition-[color] duration-200 hover:text-text-primary ${
+                className={`group -mx-2 -my-[6px] inline-flex h-tap-target cursor-pointer items-center bg-transparent px-2 py-[0px] text-s14 tracking-004 transition-[color] duration-200 hover:text-text-primary ${
                   on ? "text-text-primary" : "text-text-secondary"
                 }`}
               >

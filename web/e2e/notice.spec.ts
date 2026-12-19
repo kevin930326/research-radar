@@ -66,9 +66,9 @@ test("member: notice shows only paragraphs 1, 3 and 4, word for word", async ({ 
   expect(await lastLine.evaluate((element) => element.closest("a") === null)).toBe(true);
   await expect(page.locator("main a")).toHaveCount(2);
 
-  // 不能出現在畫面上的字（`absent`）：第 2 段做出來之後清單是空的（Story 6.11）。
+  // 不能出現在畫面上的字（`absent`）：第 2 段做出來之後清單是空的（Story 6.11；空陣列的型別是 never[]，這裡寫明是字串）。
   const bodyText = (await page.locator("body").innerText()).replace(/\s+/g, "");
-  for (const text of ABSENT) {
+  for (const text of ABSENT as readonly string[]) {
     expect(bodyText).not.toContain(text.replace(/\s+/g, ""));
   }
   // 導覽列在 3.5 接上（內容由 nav.spec.ts 檢查）；全站頁尾在 3.15 接上（內容由 footer.spec.ts 檢查）。
