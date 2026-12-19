@@ -21,7 +21,8 @@
     "11. 系統首頁（Story 4.5 兩步版，AR-67：只給報讀器的第一層標題、搜尋框的提示字與手機那一行、「還沒有題目？從這裡開始」與兩步、「這個領域最近沒有有摘要的論文」與連結、我的文獻庫的篇數、最近加入、看全部、資料現況的三個讀數；State Patterns「11. 系統首頁」）與 12. 找論文第 6 點的條件標籤「有摘要」（Kevin 2026-12-02 決定）。區塊標題「還沒有題目？從這裡開始」桌機在「？」後面換行，所以拆成兩個鍵；文獻庫是空的那一句是 AR-67 的過渡做法、不在 EXPERIENCE.md，出處是 epics.md Story 4.5，放 otherSources",
     "11. 系統首頁第二步（Story 9.6，2026-12-12 三步版：步驟標題「看它這幾年的變化」、讀數的小標與「198／1,083 篇」、當年度那一行的首頁三種寫法、「看完整趨勢」）",
     "16. 問答（畫面 16 與 State Patterns「16. 問答」；我的問答紀錄與刪除是 Story 5.5）、12. 找論文第 7 點的入口",
-    "14. 上傳與匯入（Story 6.8：第一段放 PDF、第二段處理進度；State Patterns「14. 上傳與匯入」）與 Interaction Primitives「背景工作」的導覽列小圓點（報讀的字「有上傳做完了」）。表格切換的報讀名稱、上傳百分比、儲存空間的「已用／上限」只在設計稿（docs/ux/reference/screens/upload.html），放 otherSources；「沒有送出成功，再試一次」沿用論文頁的句子"
+    "14. 上傳與匯入（Story 6.8：第一段放 PDF、第二段處理進度；State Patterns「14. 上傳與匯入」）與 Interaction Primitives「背景工作」的導覽列小圓點（報讀的字「有上傳做完了」）。表格切換的報讀名稱、上傳百分比、儲存空間的「已用／上限」只在設計稿（docs/ux/reference/screens/upload.html），放 otherSources；「沒有送出成功，再試一次」沿用論文頁的句子",
+    "14. 上傳與匯入第三段「要你確認的」（Story 6.9：候選比對、手填書目、不加入與復原、全部儲存、要不要換 PDF、換的時候空間不夠；State Patterns「14. 上傳與匯入」）。標題下面那一句、取代確認每一份的「N 頁 · 日期 上傳」只在設計稿（docs/ux/reference/screens/upload.html），放 otherSources；「沒有加入」「已加入」「重複」「已換成新的 PDF」「沒有換，原本的 PDF 還在」「空間不夠，沒有加入」「沒有送出成功，再試一次」沿用第二段的句子"
   ],
   "strings": {
     "notice:notice.page.title": "使用須知",
@@ -499,6 +500,29 @@
     "upload:upload.row.sendFailed": "沒有送出成功，再試一次",
     "upload:upload.storage.label": "儲存空間",
     "upload:upload.storage.note": "只有保存下來的 PDF 佔空間",
+    "upload:upload.confirm.heading": "要你確認的",
+    "upload:upload.confirm.inDatabase": "資料庫裡的論文",
+    "upload:upload.confirm.yes": "是這一篇",
+    "upload:upload.confirm.no": "不是",
+    "upload:upload.confirm.title": "標題",
+    "upload:upload.confirm.authors": "作者",
+    "upload:upload.confirm.year": "年份",
+    "upload:upload.confirm.venue": "期刊或出處",
+    "upload:upload.confirm.doi": "DOI（選填）",
+    "upload:upload.confirm.needTitle": "請填標題",
+    "upload:upload.confirm.save": "儲存",
+    "upload:upload.confirm.saveNote": "儲存後只有你看得到",
+    "upload:upload.confirm.saveAll": "全部儲存（{{count}} 篇）",
+    "upload:upload.confirm.decline": "不加入",
+    "upload:upload.confirm.undo": "復原",
+    "upload:upload.confirm.manual": "使用者輸入",
+    "upload:upload.confirm.unverified": "未經 OpenAlex 驗證",
+    "upload:upload.confirm.current": "原本的",
+    "upload:upload.confirm.incoming": "新的",
+    "upload:upload.confirm.swap": "換成新的",
+    "upload:upload.confirm.keep": "不換",
+    "upload:upload.confirm.swapNote": "原本的會刪除，無法復原",
+    "upload:upload.confirm.noSpace": "空間不夠：新的比原本的多 {{more}} MB，你剩 {{left}} MB",
     "nav:nav.uploads.done": "有上傳做完了",
     "home:home.library.empty": "你的文獻庫還沒有論文。"
   },
@@ -742,6 +766,18 @@
     },
     "upload:upload.storage.value": {
       "text": "{{used}}／{{limit}}",
+      "source": "docs/ux/reference/screens/upload.html"
+    },
+    "upload:upload.confirm.later": {
+      "text": "可以先不處理，之後從我的文獻庫回來",
+      "source": "docs/ux/reference/screens/upload.html"
+    },
+    "upload:upload.confirm.version": {
+      "text": "{{pages}} 頁 · {{date}} 上傳",
+      "source": "docs/ux/reference/screens/upload.html"
+    },
+    "upload:upload.confirm.versionNoPages": {
+      "text": "{{date}} 上傳",
       "source": "docs/ux/reference/screens/upload.html"
     }
   }

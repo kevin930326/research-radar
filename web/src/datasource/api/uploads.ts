@@ -1,17 +1,30 @@
 // 上傳頁與導覽列的讀寫（Story 6.8）：上傳項目清單、已用空間、我的狀態（導覽列的小圓點與輪詢）、建一批、收一份 PDF、
 // 記「看過了」、重試、刪除（「不加入」同一個端點）。只有成員版有；示範站的資料來源是 null（e2e/build-output.spec.ts 檢查）。
+// Story 6.9 加第三段「要你確認的」：是這一篇、不是、存手填書目、換成新的，與關頁時送的「不加入」（fetch 加 keepalive）。
 // 還沒有第二種實作，不另外寫 interface：型別由這裡的函式推出來（datasource/types.ts 只 import type）。
 // 收一份 PDF 要看上傳的進度，fetch 給不了，所以用 XMLHttpRequest（只准在資料來源層，eslint.config.js）。
 import {
+  confirmUploadCandidate,
+  confirmUploadReplace,
   createUploadBatch,
   declineUploadItems,
   getUploadItemUrl,
   listUploadItems,
   markUploadBatchSeen,
+  rejectUploadCandidate,
   retryUploadItem,
+  saveUploadManualEntry,
   storageUsage,
 } from "../../generated/api";
-import type { MemberStatus, StorageUsageResponse, UploadBatchResponse, UploadItemListResponse, UploadItemResponse } from "../../generated/model";
+import type {
+  MemberStatus,
+  StorageUsageResponse,
+  UploadBatchResponse,
+  UploadItemDecisionResponse,
+  UploadItemListResponse,
+  UploadItemResponse,
+  UploadManualEntryBody,
+} from "../../generated/model";
 import { qa } from "./qa";
 import { API_BASE, EXPECTED_MEMBER_HEADER, expecting, memberChanged } from "./request";
 
@@ -142,10 +155,45 @@ async function decline(itemIds: string[], expectedMemberId: string): Promise<Upl
   return write(200, await declineUploadItems({ item_ids: itemIds }, expecting(expectedMemberId)));
 }
 
+/** 一次「不加入」最多幾項（後端 `UploadDeclineBody` 的 maxItems）。 */
+const DECLINE_LIMIT = 200;
+
+/**
+ * 關掉分頁、重新整理、連到站外時送還沒送出的「不加入」（ADR-0013「不加入」決定 B 第 3 點）：`pagehide` 裡叫，`fetch` 加
+ * `keepalive`（頁面關了也送得出去），讀不到回應（不等、不處理結果；沒送到時那一篇回來還在等確認，第 6 點）。
+ * 帶按「不加入」的那一位的預期成員（ADR-0055）：伺服器上已經是別人時回 409、什麼都不改。
+ */
+function declineOnLeave(itemIds: readonly string[], expectedMemberId: string): void {
+  for (let start = 0; start < itemIds.length; start += DECLINE_LIMIT) {
+    const ids = itemIds.slice(start, start + DECLINE_LIMIT);
+    void declineUploadItems({ item_ids: ids }, { ...expecting(expectedMemberId), keepalive: true }).catch(() => undefined);
+  }
+}
+
+/** 「是這一篇」：要給畫面上那一篇候選的 ID（伺服器重算的候選不是它時回 409 `upload_candidate_changed`）。 */
+async function confirmCandidate(itemId: string, paperId: string, expectedMemberId: string): Promise<UploadWrite<UploadItemDecisionResponse>> {
+  return write(200, await confirmUploadCandidate(encodeURIComponent(itemId), { paper_id: paperId }, expecting(expectedMemberId)));
+}
+
+/** 「不是」：當下就送（ADR-0013「不加入」第 1 點），伺服器改成要手填書目。 */
+async function rejectCandidate(itemId: string, expectedMemberId: string): Promise<UploadWrite<UploadItemDecisionResponse>> {
+  return write(200, await rejectUploadCandidate(encodeURIComponent(itemId), expecting(expectedMemberId)));
+}
+
+/** 「儲存」手填書目：只送自己的 API（標題、作者、年份、出處、DOI 是使用者填的，後端再驗一次）。 */
+async function saveManual(itemId: string, body: UploadManualEntryBody, expectedMemberId: string): Promise<UploadWrite<UploadItemDecisionResponse>> {
+  return write(200, await saveUploadManualEntry(encodeURIComponent(itemId), body, expecting(expectedMemberId)));
+}
+
+/** 「換成新的」：空間不夠時 409 `upload_quota_exceeded`（兩份都不動）。「不換」走 decline。 */
+async function confirmReplace(itemId: string, expectedMemberId: string): Promise<UploadWrite<UploadItemDecisionResponse>> {
+  return write(200, await confirmUploadReplace(encodeURIComponent(itemId), expecting(expectedMemberId)));
+}
+
 /** 我的狀態（和問答頁同一個端點，結果換成這裡的形狀）：處理中、做完還沒看、等你確認的數目。 */
 async function status(expectedMemberId: string): Promise<UploadRead<MemberStatus>> {
   const result = await qa.status(expectedMemberId);
   return result.kind === "found" ? { kind: "found", data: result.status } : result;
 }
 
-export const uploads = { items, storage, status, createBatch, sendFile, markSeen, retry, decline };
+export const uploads = { items, storage, status, createBatch, sendFile, markSeen, retry, decline, declineOnLeave, confirmCandidate, rejectCandidate, saveManual, confirmReplace };

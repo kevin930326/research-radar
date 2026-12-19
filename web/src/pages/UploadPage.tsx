@@ -6,28 +6,37 @@ import { useTranslation } from "react-i18next";
 import { GoArrow } from "../components/qa/parts";
 import { NoticeIcon } from "../components/search/parts";
 import { ErrorBar } from "../components/search/ListParts";
+import { UploadAlert } from "../components/upload/UploadAlert";
 import { UploadTable, type TableRow } from "../components/upload/UploadTable";
 import type { UploadRead } from "../datasource/types";
 import type { UploadListItemResponse } from "../generated/model";
-import { uploadItemsQuery, uploadSource, uploadStatusQuery, uploadStorageQuery, usePollSeconds } from "../routes/upload-queries";
+import { uploadItemsQuery, uploadSource, uploadStatusQuery, uploadStorageQuery, useAwaitingConfirmation, usePollSeconds } from "../routes/upload-queries";
 import {
   cancelUpload,
   continueUpload,
   declarationFromCheckbox,
   dropPageOnlyRows,
   peekCarriedFiles,
+  declineApplies,
+  pendingDeclinesOf,
+  sendPendingDeclines,
   startUpload,
   subscribeUploads,
   takeCarriedFiles,
   uploadSnapshot,
   unsent,
+  type DeclineEntry,
   type LocalRow,
 } from "../routes/upload-session";
+import { UploadConfirm, type ConfirmCard } from "./UploadConfirm";
+import { needsCard } from "./upload-confirm";
 import { splitTemplate } from "./paper-format";
 import { MAX_FILES, TOGGLE_DEFAULT_LIMIT, formatBytes, inProgress, notAdded, remainingMb, summarize, uploadRowView } from "./upload-rows";
 
 // 上傳與匯入（Story 6.8；EXPERIENCE.md 畫面 14 第一、二段、State Patterns「14. 上傳與匯入」；設計稿 docs/ux/reference/screens/upload.html）。
-// 第三段「要你確認的」是 Story 6.9：表格裡「可能是這一篇，請確認」這類連結先連到那一張的位置（#upload-card-<項目 ID>），那一段還沒有。
+// 第三段「要你確認的」是 Story 6.9（UploadConfirm.tsx）：表格裡「可能是這一篇，請確認」這類連結跳到那一張（#upload-card-<項目 ID>）。
+// 按了「不加入」的離開這一頁時才送（卸下時 sendPendingDeclines；關頁、重新整理是 upload-session 的 pagehide）；從上一頁快取還原
+// （pageshow persisted）時重讀這一批。
 // - 第一段：上傳區（拖 PDF 或整個資料夾、按了選 PDF）、「已選 N 個 PDF」＋「清除」、超過 100 個在開始之前擋下、兩個勾選框、
 //   固定那一句、「開始」。批次建好之後收成「＋ 再上傳一批」，點了才展開；沒有建成時選的 PDF 與勾選框照原樣留著，可以再按「開始」。
 // - 空間不夠不在前端先算（/me/storage 沒有伺服器收檔用的寬限與「收進來還沒算的」，PR 5 決定紀錄）：伺服器收檔回 409
@@ -69,13 +78,23 @@ function processingItem(item: UploadListItemResponse): boolean {
 }
 
 /** 把表格要列的列排好：先是後端清單裡不是這一頁傳的，再接這一頁傳的（照選的順序；收下了就照後端的狀態畫）。 */
-export function tableRows(items: readonly UploadListItemResponse[], local: readonly LocalRow[]): TableRow[] {
+// 這一頁按了「不加入」的（還沒送出或剛送出、清單還沒重讀）照「沒有加入」畫、算進「沒有加入」（Story 6.9）；這一頁剛存的手填書目
+// 多兩個標記（清單沒有「手填的」這一欄，PR 6 決定紀錄）。
+export function tableRows(
+  items: readonly UploadListItemResponse[],
+  local: readonly LocalRow[],
+  declines: ReadonlyMap<string, DeclineEntry> = new Map(),
+  saved: ReadonlyMap<string, string> = new Map(),
+  readAt = 0,
+): TableRow[] {
   const byId = new Map(items.map((item) => [item.id, item]));
   const mine = new Set(local.flatMap((row) => (row.itemId === null ? [] : [row.itemId])));
   const fromItem = (item: UploadListItemResponse, key: string): TableRow => {
-    const { view, category } = uploadRowView(item.status, item.prior_status);
+    const declinedHere = item.status === "needs_manual" && declineApplies(declines.get(item.id), readAt);
+    const { view, category } = declinedHere ? uploadRowView("declined", "needs_manual") : uploadRowView(item.status, item.prior_status);
     const outOfScope = category === "added" && item.paper !== null && item.paper.journal === null;
-    return { key, filename: item.filename, category, outOfScope, kind: "item", item, view };
+    const manual = category === "added" && saved.has(item.id);
+    return { key, filename: item.filename, category, outOfScope, manual, kind: "item", item, view };
   };
   const earlier = items.filter((item) => !mine.has(item.id)).map((item) => fromItem(item, item.id));
   const now = local.map((row): TableRow => {
@@ -130,7 +149,20 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
     else void onMemberChanged();
   }, [refused, onSignedOut, onMemberChanged]);
 
-  const rows = tableRows(items.found?.items ?? [], local);
+  // 第三段：這次進頁看到過要確認的才有卡片（處理完的那一張留在原地；離開再回來就不列）。
+  const declines = pendingDeclinesOf(shared, memberId);
+  const [saved, setSaved] = useState<ReadonlyMap<string, string>>(new Map());
+  const listItems = items.found?.items ?? [];
+  const [cardIds, setCardIds] = useState<ReadonlySet<string>>(new Set());
+  // 已經送出「不加入」、清單還是送出之前讀的那一份（回到這一頁時快取裡的）：不算這次看到的（那一列照「沒有加入」）。
+  const newCards = listItems.filter(
+    (item) => needsCard(item) && !cardIds.has(item.id) && !(declineApplies(declines.get(item.id), itemsQuery.dataUpdatedAt) && declines.get(item.id)?.sentAt !== null),
+  );
+  if (newCards.length > 0) setCardIds(new Set([...cardIds, ...newCards.map((item) => item.id)]));
+  const cards: ConfirmCard[] = listItems.filter((item) => cardIds.has(item.id) || newCards.includes(item)).map((item) => ({ key: item.id, item }));
+  const awaiting = useAwaitingConfirmation(memberId);
+
+  const rows = tableRows(listItems, local, declines, saved, itemsQuery.dataUpdatedAt);
   const pollNow = rows.some((row) => row.category === "processing") || rows.some((row) => row.category === "deferred");
   if (pollNow !== pollSeen) setPollSeen(pollNow);
 
@@ -188,6 +220,26 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
     void refreshItems();
     refreshStorage();
   };
+  // 離開這一頁（站內換頁）：還沒送的「不加入」用一般的請求送，回來之後重讀清單與等確認篇數（導覽列那一份也跟著更新）。
+  useEffect(
+    () => () =>
+      void sendPendingDeclines((id) =>
+        Promise.all([queryClient.invalidateQueries({ queryKey: ["upload-items", id] }), queryClient.invalidateQueries({ queryKey: ["upload-status", id] })]),
+      ),
+    [queryClient],
+  );
+  // 從上一頁快取還原（關頁時 pagehide 已經送了「不加入」）：重讀這一批的狀態、等確認篇數、已用空間。
+  useEffect(() => {
+    const restored = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      void queryClient.invalidateQueries({ queryKey: ["upload-items", memberId] });
+      void queryClient.invalidateQueries({ queryKey: ["upload-status", memberId] });
+      void queryClient.invalidateQueries({ queryKey: ["upload-storage", memberId] });
+    };
+    window.addEventListener("pageshow", restored);
+    return () => window.removeEventListener("pageshow", restored);
+  }, [memberId, queryClient]);
+
   // 已用空間在用量可能變的時候重讀：清單上有項目從處理中變成有結果、伺服器收檔時說放不下。
   const processingIds = (list?.items ?? []).filter(processingItem).map((item) => item.id);
   const processingKey = processingIds.join(" ");
@@ -367,7 +419,7 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
 
   // 收檔時伺服器說放不下（409 upload_quota_exceeded）：「空間剩 N MB，這些 PDF 放不下」＋到我的文獻庫刪 PDF（設計稿「空間不夠」那一句）。
   // N 是重讀的 /me/storage 只在顯示時取整（照已用空間的 MB 寫法）；讀不到已用空間時只有那幾列。
-  const quotaNote = quotaRows > 0 && remaining !== null ? <Alert note={t("upload.limit.noSpace", { mb: remaining })} toLibrary /> : null;
+  const quotaNote = quotaRows > 0 && remaining !== null ? <UploadAlert note={t("upload.limit.noSpace", { mb: remaining })} toLibrary /> : null;
   const failed = items.found === null && itemsQuery.isError;
   const collapsed = !open;
   const section2 =
@@ -458,6 +510,23 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
           />
         ) : null}
         {section2}
+        {cards.length === 0 ? null : (
+          <UploadConfirm
+            memberId={memberId}
+            paused={paused}
+            cards={cards}
+            declines={declines}
+            readAt={itemsQuery.dataUpdatedAt}
+            saved={saved}
+            onSaved={(itemId, title) => setSaved((current) => new Map(current).set(itemId, title))}
+            awaiting={awaiting}
+            storage={storage.found}
+            refresh={refreshItems}
+            refreshStorage={() => queryClient.invalidateQueries({ queryKey: ["upload-storage", memberId] })}
+            onSignedOut={onSignedOut}
+            onMemberChanged={onMemberChanged}
+          />
+        )}
       </div>
       {storage.found === null ? null : <StorageRail used={storage.found.used_bytes} limit={storage.found.limit_bytes} full={rows.some((row) => row.category === "overQuota")} />}
     </div>
@@ -590,29 +659,6 @@ function Checkbox({
   );
 }
 
-/** 擋下或沒有成功的那一句（設計稿「超過 100 個」「空間不夠」的樣子）；`toLibrary`：後面接「到我的文獻庫刪 PDF」。 */
-function Alert({ note, toLibrary = false }: { note: string; toLibrary?: boolean }) {
-  const { t } = useTranslation("upload");
-  return (
-    <div className="mt-4">
-      <div role="alert" data-upload-limit className="flex items-start gap-[10px] text-s15 leading-170 text-text-primary">
-        <span className="flex text-danger">
-          <NoticeIcon className="mt-[7px]" />
-        </span>
-        <span>
-          {note}
-          {toLibrary ? (
-            // 看得到的字一行 25.5px 高，可點範圍撐到 44（ADR-0037），上下負外距抵掉，那一行不變高。
-            <Link to="/library" className="-my-[9.25px] ml-[14px] inline-flex min-h-tap-target items-center whitespace-nowrap text-accent-gold no-underline hover:underline">
-              {t("upload.limit.toLibrary")}
-            </Link>
-          ) : null}
-        </span>
-      </div>
-    </div>
-  );
-}
-
 function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, note, quota, failed, starting, onStart }: UploadFormProps) {
   const { t } = useTranslation("upload");
   const input = useRef<HTMLInputElement>(null);
@@ -716,9 +762,9 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
           </button>
         </div>
       ) : null}
-      {note === null ? null : <Alert note={note} />}
+      {note === null ? null : <UploadAlert note={note} />}
       {quota}
-      {failed ? <Alert note={t("upload.row.sendFailed")} /> : null}
+      {failed ? <UploadAlert note={t("upload.row.sendFailed")} /> : null}
       <div className="mt-8">
         <Checkbox checked={declared} onChange={onDeclared} data="declare" locked={locked}>
           {t("upload.form.declare")}

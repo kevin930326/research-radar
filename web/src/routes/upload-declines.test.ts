@@ -1,0 +1,164 @@
+// 「不加入」（Story 6.9；ADR-0013「不加入」決定 B、ADR-0055）：按了不送；站內離開才用一般的請求送、帶按的那一位；關頁時用
+// keepalive 送；換人途中、換了人不送（不能用別人的身分送）；等確認篇數全站一個算法，送到之後不扣兩次。資料全是假的。
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { datasource } from "../datasource";
+import {
+  awaitingAfterDeclines,
+  declineLater,
+  pendingDeclinesOf,
+  resetUploadsForTest,
+  sendDeclinesOnPageHide,
+  sendPendingDeclines,
+  switchUploadsTo,
+  undoDecline,
+  uploadSnapshot,
+  watchCachedMember,
+} from "./upload-session";
+
+const A = "00000000-0000-4000-8000-00000000000a";
+const B = "00000000-0000-4000-8000-00000000000b";
+const ITEM_1 = "00000000-0000-4000-8000-000000000508";
+const ITEM_2 = "00000000-0000-4000-8000-000000000512";
+const uploads = datasource.uploads!;
+
+let cached: string | undefined;
+
+beforeEach(() => {
+  resetUploadsForTest();
+  cached = A;
+  watchCachedMember(() => cached);
+  switchUploadsTo(A);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  resetUploadsForTest();
+});
+
+describe("pressing 'not added'", () => {
+  it("sends nothing; 'undo' takes it back", () => {
+    const decline = vi.spyOn(uploads, "decline");
+    const leave = vi.spyOn(uploads, "declineOnLeave");
+    declineLater(A, ITEM_1);
+    expect([...uploadSnapshot().pendingDeclines.keys()]).toEqual([ITEM_1]);
+    undoDecline(A, ITEM_1);
+    expect(uploadSnapshot().pendingDeclines.size).toBe(0);
+    expect(decline).not.toHaveBeenCalled();
+    expect(leave).not.toHaveBeenCalled();
+  });
+
+  it("only the member the shared state belongs to can press it", () => {
+    declineLater(B, ITEM_1);
+    expect(uploadSnapshot().pendingDeclines.size).toBe(0);
+    declineLater(A, ITEM_1);
+    expect(pendingDeclinesOf(uploadSnapshot(), B).size).toBe(0);
+    expect(pendingDeclinesOf(uploadSnapshot(), A).size).toBe(1);
+  });
+});
+
+describe("leaving the upload page inside the site", () => {
+  it("sends one normal request with the pressing member's header, then re-reads", async () => {
+    const decline = vi.spyOn(uploads, "decline").mockResolvedValue({ kind: "done", data: { items: [] } });
+    const afterSent = vi.fn().mockResolvedValue(undefined);
+    declineLater(A, ITEM_1);
+    declineLater(A, ITEM_2);
+    const sending = sendPendingDeclines(afterSent);
+    expect(uploadSnapshot().pendingDeclines.get(ITEM_1)).toEqual({ sending: true, sentAt: null });
+    await sending;
+    expect(decline).toHaveBeenCalledWith([ITEM_1, ITEM_2], A);
+    expect(afterSent).toHaveBeenCalledWith(A);
+    expect(uploadSnapshot().pendingDeclines.get(ITEM_1)?.sentAt).not.toBeNull();
+  });
+
+  it("nothing pending sends nothing; a failed send drops them (they are still waiting on the server)", async () => {
+    const decline = vi.spyOn(uploads, "decline").mockResolvedValue({ kind: "failed", status: 500, code: null });
+    await sendPendingDeclines(() => Promise.resolve());
+    expect(decline).not.toHaveBeenCalled();
+    declineLater(A, ITEM_1);
+    const afterSent = vi.fn();
+    await sendPendingDeclines(afterSent);
+    expect(uploadSnapshot().pendingDeclines.size).toBe(0);
+    expect(afterSent).not.toHaveBeenCalled();
+  });
+
+  it("during a member swap nothing is sent and the declines are dropped", async () => {
+    const decline = vi.spyOn(uploads, "decline");
+    declineLater(A, ITEM_1);
+    cached = B;
+    await sendPendingDeclines(() => Promise.resolve());
+    expect(decline).not.toHaveBeenCalled();
+    expect(uploadSnapshot().pendingDeclines.size).toBe(0);
+  });
+
+  it("switching to another member drops A's declines; B's later send never carries A's items", async () => {
+    const decline = vi.spyOn(uploads, "decline").mockResolvedValue({ kind: "done", data: { items: [] } });
+    declineLater(A, ITEM_1);
+    switchUploadsTo(B);
+    cached = B;
+    expect(uploadSnapshot().pendingDeclines.size).toBe(0);
+    await sendPendingDeclines(() => Promise.resolve());
+    sendDeclinesOnPageHide();
+    expect(decline).not.toHaveBeenCalled();
+  });
+
+  it("a send that comes back after the member changed does not touch the new member's state", async () => {
+    let finish: (value: { kind: "done"; data: { items: [] } }) => void = () => {};
+    vi.spyOn(uploads, "decline").mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    const afterSent = vi.fn();
+    declineLater(A, ITEM_1);
+    const sending = sendPendingDeclines(afterSent);
+    switchUploadsTo(B);
+    finish({ kind: "done", data: { items: [] } });
+    await sending;
+    expect(uploadSnapshot()).toMatchObject({ memberId: B });
+    expect(uploadSnapshot().pendingDeclines.size).toBe(0);
+    expect(afterSent).not.toHaveBeenCalled();
+  });
+});
+
+describe("closing the tab, reloading, leaving the site (pagehide)", () => {
+  it("sends with keepalive (pressing member), including one still being sent; no undo afterwards", () => {
+    vi.spyOn(uploads, "decline").mockReturnValue(new Promise(() => {}));
+    const leave = vi.spyOn(uploads, "declineOnLeave").mockImplementation(() => {});
+    declineLater(A, ITEM_1);
+    void sendPendingDeclines(() => Promise.resolve());
+    declineLater(A, ITEM_2);
+    sendDeclinesOnPageHide();
+    expect(leave).toHaveBeenCalledWith([ITEM_1, ITEM_2], A);
+    undoDecline(A, ITEM_2);
+    expect(uploadSnapshot().pendingDeclines.get(ITEM_2)?.sentAt).not.toBeNull();
+    leave.mockClear();
+    sendDeclinesOnPageHide();
+    expect(leave).not.toHaveBeenCalled();
+  });
+
+  it("during a member swap nothing is sent", () => {
+    const leave = vi.spyOn(uploads, "declineOnLeave").mockImplementation(() => {});
+    declineLater(A, ITEM_1);
+    cached = undefined;
+    sendDeclinesOnPageHide();
+    expect(leave).not.toHaveBeenCalled();
+    expect(uploadSnapshot().pendingDeclines.size).toBe(0);
+  });
+});
+
+describe("awaitingAfterDeclines (the one count for the upload page and the library)", () => {
+  it("takes off declines not sent yet (and being sent)", () => {
+    const pending = new Map([
+      [ITEM_1, { sending: false, sentAt: null }],
+      [ITEM_2, { sending: true, sentAt: null }],
+    ]);
+    expect(awaitingAfterDeclines(6, 100, pending)).toBe(4);
+  });
+
+  it("a sent one is taken off only from a count read before it arrived (never twice)", () => {
+    const pending = new Map([[ITEM_1, { sending: false, sentAt: 200 }]]);
+    expect(awaitingAfterDeclines(2, 100, pending)).toBe(1);
+    expect(awaitingAfterDeclines(1, 300, pending)).toBe(1);
+  });
+
+  it("never below 0", () => {
+    expect(awaitingAfterDeclines(0, 100, new Map([[ITEM_1, { sending: false, sentAt: null }]]))).toBe(0);
+  });
+});

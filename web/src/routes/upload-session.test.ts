@@ -299,6 +299,9 @@ describe("member change", () => {
       "../pages/UploadPage.tsx",
       "../pages/upload-rows.ts",
       "../components/upload/UploadTable.tsx",
+      "../components/upload/UploadAlert.tsx",
+      "../pages/UploadConfirm.tsx",
+      "../pages/upload-confirm.ts",
       "../datasource/api/uploads.ts",
     ];
     for (const file of files) {
@@ -307,6 +310,6 @@ describe("member change", () => {
     }
     // components/upload/ 底下的每一個檔都要在上面的清單裡（之後加的檔不會漏掃）。
     const folder = fileURLToPath(new URL("../components/upload/", import.meta.url));
-    expect(readdirSync(folder).filter((name) => !name.includes(".test."))).toEqual(["UploadTable.tsx"]);
+    expect(readdirSync(folder).filter((name) => !name.includes(".test."))).toEqual(["UploadAlert.tsx", "UploadTable.tsx"]);
   });
 });
