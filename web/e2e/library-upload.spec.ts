@@ -421,7 +421,7 @@ test.describe("my library: rows and removing (Story 6.11)", () => {
     await expect(countLine(page)).toHaveText(countText(5));
   });
 
-  test("the reason is read out: the row's status area is there before the press, 'remove' is expanded and points at it, and Tab reaches the link right after", async ({ page, apiMock }) => {
+  test("the reason is read out: the row's status area is there before the press, 'remove' is expanded and points at it, and Tab reaches the link right after", async ({ page, apiMock, browserName }) => {
     setUpLibrary(apiMock);
     await openLibrary(page);
     const target = row(page, SHARED_WITH_PDF);
@@ -443,9 +443,11 @@ test.describe("my library: rows and removing (Story 6.11)", () => {
     await expect(remove).toHaveAttribute("aria-describedby", id!);
     await expect(remove).toBeFocused();
     // 按 Tab：同一列的「開啟全文」之後就是原因裡的連結（看的順序：「移出」在上、原因在下），不會先跳到下一列。
+    // webkit 的 Tab 預設只走表單元件，Alt+Tab 才走全部（同 a11y-floor.spec.ts）。
+    const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
     const link = region.getByRole("link");
     for (let step = 0; step < 3 && !(await isFocused(link)); step += 1) {
-      await page.keyboard.press("Tab");
+      await page.keyboard.press(tab);
       expect(await target.evaluate((element) => element.contains(document.activeElement))).toBe(true);
     }
     await expect(link).toBeFocused();
