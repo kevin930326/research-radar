@@ -20,7 +20,8 @@
     "8. 論文頁第 6 點「找相似論文」與 12. 找論文第 5 點（相似的條件標籤「相似：〈論文標題〉」）、State Patterns「12. 找論文」的「沒有依據：找相似論文沒有結果」（Story 4.3）",
     "11. 系統首頁（Story 4.5 兩步版，AR-67：只給報讀器的第一層標題、搜尋框的提示字與手機那一行、「還沒有題目？從這裡開始」與兩步、「這個領域最近沒有有摘要的論文」與連結、我的文獻庫的篇數、最近加入、看全部、資料現況的三個讀數；State Patterns「11. 系統首頁」）與 12. 找論文第 6 點的條件標籤「有摘要」（Kevin 2026-12-02 決定）。區塊標題「還沒有題目？從這裡開始」桌機在「？」後面換行，所以拆成兩個鍵；文獻庫是空的那一句是 AR-67 的過渡做法、不在 EXPERIENCE.md，出處是 epics.md Story 4.5，放 otherSources",
     "11. 系統首頁第二步（Story 9.6，2026-12-12 三步版：步驟標題「看它這幾年的變化」、讀數的小標與「198／1,083 篇」、當年度那一行的首頁三種寫法、「看完整趨勢」）",
-    "16. 問答（畫面 16 與 State Patterns「16. 問答」；我的問答紀錄與刪除是 Story 5.5）、12. 找論文第 7 點的入口"
+    "16. 問答（畫面 16 與 State Patterns「16. 問答」；我的問答紀錄與刪除是 Story 5.5）、12. 找論文第 7 點的入口",
+    "14. 上傳與匯入（Story 6.8：第一段放 PDF、第二段處理進度；State Patterns「14. 上傳與匯入」）與 Interaction Primitives「背景工作」的導覽列小圓點（報讀的字「有上傳做完了」）。表格切換的報讀名稱、上傳百分比、儲存空間的「已用／上限」只在設計稿（docs/ux/reference/screens/upload.html），放 otherSources；「沒有送出成功，再試一次」沿用論文頁的句子"
   ],
   "strings": {
     "notice:notice.page.title": "使用須知",
@@ -436,7 +437,70 @@
     "notice:notice.qa.backup": "刪除後，備份裡的副本最多再保留 30 天。",
     "notice:notice.qa.evaluation": "你的提問不會被拿去做評估或調整系統。",
     "search:search.toQa.prompt": "想看跨多篇的整理？",
-    "search:search.toQa.link": "把這句話帶到問答"
+    "search:search.toQa.link": "把這句話帶到問答",
+    "upload:upload.page.title": "上傳與匯入",
+    "upload:upload.page.back": "我的文獻庫",
+    "upload:upload.drop.lead": "把 PDF 或整個資料夾拖進來，或",
+    "upload:upload.drop.pick": "按這裡選 PDF",
+    "upload:upload.drop.pickMobile": "選 PDF",
+    "upload:upload.drop.limits": "只接受 PDF，每個 50 MB 以內，一次最多 100 個",
+    "upload:upload.drop.folderHint": "要匯入整個資料夾，請用電腦",
+    "upload:upload.chosen.count": "已選 {{count}} 個 PDF",
+    "upload:upload.chosen.clear": "清除",
+    "upload:upload.form.declare": "這是我自己用學校權限下載的",
+    "upload:upload.form.declareOn": "會保存，只有你看得到。研究模型仍然只根據摘要。",
+    "upload:upload.form.share": "把追蹤範圍外的論文也加入實驗室文獻庫（不顯示是誰加入的）",
+    "upload:upload.form.warning": "請不要上傳老師未發表的計畫書或審查中的稿件。",
+    "upload:upload.form.start": "開始",
+    "upload:upload.form.again": "再上傳一批",
+    "upload:upload.limit.tooMany": "一次最多 100 個，你選了 {{count}} 個。請分幾次上傳",
+    "upload:upload.limit.noSpace": "空間剩 {{mb}} MB，這些 PDF 放不下",
+    "upload:upload.limit.toLibrary": "到我的文獻庫刪 PDF",
+    "upload:upload.progress.heading": "處理進度",
+    "upload:upload.progress.uploading": "上傳中 {{done}}／{{total}}",
+    "upload:upload.progress.processing": "處理中 {{done}}／{{total}}，可以先離開這一頁",
+    "upload:upload.progress.cut": "上傳中斷，已傳完的 {{count}} 個會繼續處理",
+    "upload:upload.progress.resume": "繼續上傳",
+    "upload:upload.summary.total": "{{count}} 個 PDF：",
+    "upload:upload.summary.added": "{{count}} 篇已加入",
+    "upload:upload.summary.outOfScope": "（{{count}} 篇追蹤範圍外）",
+    "upload:upload.summary.duplicate": "{{count}} 篇重複",
+    "upload:upload.summary.replaced": "{{count}} 篇換了 PDF",
+    "upload:upload.summary.kept": "{{count}} 篇沒有換 PDF",
+    "upload:upload.summary.awaiting": "{{count}} 篇等你確認",
+    "upload:upload.summary.deferred": "{{count}} 篇暫時查不到",
+    "upload:upload.summary.failed": "{{count}} 個失敗",
+    "upload:upload.summary.overQuota": "{{count}} 個空間不夠",
+    "upload:upload.summary.declined": "{{count}} 個沒有加入",
+    "upload:upload.summary.separator": "、",
+    "upload:upload.summary.toLibrary": "到我的文獻庫看",
+    "upload:upload.filter.notAdded": "沒加入的 {{count}}",
+    "upload:upload.filter.all": "全部 {{count}}",
+    "upload:upload.row.identifying": "辨認中…",
+    "upload:upload.row.cancel": "取消",
+    "upload:upload.row.cancelled": "已取消",
+    "upload:upload.row.added": "已加入",
+    "upload:upload.row.outOfScope": "追蹤範圍外",
+    "upload:upload.row.duplicate": "重複",
+    "upload:upload.row.confirm": "可能是這一篇，請確認",
+    "upload:upload.row.manual": "查不到這篇，請填書目",
+    "upload:upload.row.replace": "這篇已經有 PDF，要換嗎",
+    "upload:upload.row.replaced": "已換成新的 PDF",
+    "upload:upload.row.kept": "沒有換，原本的 PDF 還在",
+    "upload:upload.row.declined": "沒有加入",
+    "upload:upload.row.failed": "處理失敗：PDF 可能損壞或太大",
+    "upload:upload.row.retry": "重試",
+    "upload:upload.row.delete": "刪除",
+    "upload:upload.row.expired": "PDF 已經刪除，請重新上傳",
+    "upload:upload.row.overQuota": "空間不夠，沒有加入",
+    "upload:upload.row.deferred": "暫時查不到，稍後會自動再試",
+    "upload:upload.row.notPdf": "不是 PDF",
+    "upload:upload.row.tooLarge": "超過 50 MB，壓縮後再上傳",
+    "upload:upload.row.sendFailed": "沒有送出成功，再試一次",
+    "upload:upload.storage.label": "儲存空間",
+    "upload:upload.storage.note": "只有保存下來的 PDF 佔空間",
+    "nav:nav.uploads.done": "有上傳做完了",
+    "home:home.library.empty": "你的文獻庫還沒有論文。"
   },
   "absent": [
     "上傳的 PDF 怎麼處理",
@@ -644,10 +708,6 @@
       "text": "搜尋中",
       "source": "docs/ux/reference/screens/search.html"
     },
-    "home:home.library.empty": {
-      "text": "你的文獻庫還沒有論文。",
-      "source": "_bmad-output/planning-artifacts/epics.md"
-    },
     "qa:qa.box.label": {
       "text": "輸入問題",
       "source": "docs/ux/reference/screens/qa.html"
@@ -671,6 +731,18 @@
     "qa:qa.history.tab": {
       "text": "紀錄",
       "source": "docs/ux/reference/screens/qa.html"
+    },
+    "upload:upload.filter.label": {
+      "text": "表格要列哪些 PDF",
+      "source": "docs/ux/reference/screens/upload.html"
+    },
+    "upload:upload.row.percent": {
+      "text": "{{percent}}%",
+      "source": "docs/ux/reference/screens/upload.html"
+    },
+    "upload:upload.storage.value": {
+      "text": "{{used}}／{{limit}}",
+      "source": "docs/ux/reference/screens/upload.html"
     }
   }
 }

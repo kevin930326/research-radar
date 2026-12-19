@@ -23,6 +23,7 @@ import { PaperPage } from "../pages/PaperPage";
 import { QaPage, type QaAddress } from "../pages/QaPage";
 import { SearchPage } from "../pages/SearchPage";
 import { TrendPage } from "../pages/TrendPage";
+import { UploadPage } from "../pages/UploadPage";
 import { isPaperId } from "../pages/paper-format";
 import { validateSearchParams, type SearchParams } from "../pages/search-filters";
 import { validateTrendParams, type TrendSearch } from "../pages/trend-params";
@@ -31,6 +32,8 @@ import { classificationFixesQuery, useSendClassificationFix } from "./classifica
 import { useSendSummaryReport } from "./summary-report";
 import { libraryShown, useFollowMemberChange, useLibraryChange } from "./library-change";
 import { useMemberChangeHints } from "./member-broadcast";
+import { useUploadsDone } from "./upload-queries";
+import { switchUploadsTo } from "./upload-session";
 import { isQaPath, memberToKeep, type ShownMember } from "./qa-member";
 import { cubeQuery, displayNamesQuery, hasHeldRows, paperQuery, thisWeekQuery } from "./paper-queries";
 import { PAGE_FRAME_CLASS, PlainMain, rootRoute } from "./root";
@@ -67,6 +70,7 @@ import {
 //   任何一個 API 回 401 時照登入過期處理。示範站沒有這一頁（9.6 再接）。
 // - /qa：問答（Story 5.4）。網址只記現在看的是哪一筆紀錄的編號（`entry`，2026-12-16），問題與回答的文字不進網址；任何一個 API（含送出的那一題）回 401 時照登入過期處理，
 //   409 時照「發現換人」處理。示範站沒有這一頁。
+// - /upload：上傳與匯入（Story 6.8）。資料在頁面裡讀；導覽列的小圓點與輪詢在外框（AppLayout）。示範站沒有這一頁。
 // - 找不到的網址由最外層顯示（routes/root.tsx），不用登入。
 
 const loginRoute = createRoute({
@@ -100,10 +104,14 @@ function AppLayout() {
     };
   }, [queryClient, member, generation, router]);
   useMemberChangeHints();
+  // 上傳（Story 6.8）：全站共用的上傳狀態換成這一位的（換了人就清掉上一位的）；導覽列的小圓點與輪詢只掛在這裡（示範站沒有）。
+  // （上傳頁自己也只用 memberId 相同的那一份，所以換人的那一次畫面不會先看到上一位的列。）
+  useLayoutEffect(() => switchUploadsTo(member.member_id), [member.member_id]);
+  const uploadsDone = useUploadsDone(member.member_id);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   return (
     <div className={`${PAGE_FRAME_CLASS} flex min-h-screen flex-col ${mobileMenuOpen ? "max-split:hidden" : ""}`}>
-      <SiteHeader member={member} mobileMenuOpen={mobileMenuOpen} onMobileMenuChange={setMobileMenuOpen} />
+      <SiteHeader member={member} mobileMenuOpen={mobileMenuOpen} onMobileMenuChange={setMobileMenuOpen} uploadsDone={uploadsDone} />
       {/* 標題離導覽列：900px 以上 72px、899px 以下 40px（設計稿）。下內距是內容到頁尾的距離：899px 以下 64px、900px 以上 96px。 */}
       {/* main 也是直排的 flex：頁面可以撐滿剩下的高度（我的文獻庫的底部選取列在清單很短時也貼在頁尾上面；審查 R9）。 */}
       <main className="flex flex-1 flex-col px-gutter-mobile pt-[40px] pb-[64px] tablet:px-gutter-tablet split:pt-[72px] split:pb-24 wide:px-gutter-desktop">
@@ -659,6 +667,34 @@ const libraryRoute = createRoute({
   },
 });
 
+// 上傳與匯入（Story 6.8）：資料在頁面裡讀；第一次讀就 401 照登入過期、409 照「發現換人」處理（輪詢再讀時不處理）。
+// 換了人時整頁重新掛上（同我的文獻庫），上一位這一頁選的 PDF、勾選框都不留。
+const uploadRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/upload",
+  component: function UploadRoute() {
+    const navigate = uploadRoute.useNavigate();
+    const queryClient = useQueryClient();
+    const href = useLocation({ select: (location) => location.href });
+    const swaps = useMemberSwaps(queryClient);
+    const { member } = uploadRoute.useRouteContext();
+    const follow = useFollowMemberChange();
+    return (
+      <UploadPage
+        key={`${member.member_id}-${swaps}`}
+        memberId={member.member_id}
+        onMemberChanged={follow}
+        onSignedOut={() =>
+          void (async () => {
+            await clearMemberQueries(queryClient);
+            await navigate({ to: "/login", search: { next: href, expired: true as const }, replace: true });
+          })()
+        }
+      />
+    );
+  },
+});
+
 /**
  * 問答頁的網址參數（Story 5.5）：`tab=history` 是手機的「紀錄」分頁（帳號選單與使用須知的「我的問答紀錄」）；`q`、`scope` 是
  * 找論文「把這句話帶到問答」帶來的（scope 的字和找論文相同，所有追蹤期刊不寫），頁面收下之後就從網址拿掉；`entry` 是回答區
@@ -1009,7 +1045,7 @@ function FollowMemberChange({ result }: { result: object }) {
   );
 }
 
-const appTree = appRoute.addChildren([indexRoute, noticeRoute, coverageRoute, trendRoute, searchRoute, libraryRoute, qaRoute, paperRoute]);
+const appTree = appRoute.addChildren([indexRoute, noticeRoute, coverageRoute, trendRoute, searchRoute, libraryRoute, uploadRoute, qaRoute, paperRoute]);
 
 export const routeTree = import.meta.env.DEV
   ? rootRoute.addChildren([loginRoute, appTree, ...devRoutes()])

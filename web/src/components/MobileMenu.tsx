@@ -10,6 +10,7 @@ import { useLogOut } from "../hooks/use-log-out";
 import { BrandLink, HEADER_CLASS } from "./Brand";
 import { MenuNavLinks } from "./MenuNavLinks";
 import { NAV_LINKS } from "./nav-links";
+import { UploadDot } from "./UploadDot";
 
 // 手機（899px 以下）的滿版選單（畫面 18、EXPERIENCE.md Responsive「導覽列」）：右上的「選單」按鈕打開，
 // 「關閉選單」或 Esc 關上。依 AR-67 放目的地已經做好的：導覽連結（nav-links.ts），以及帳號那幾項
@@ -57,9 +58,11 @@ interface MobileMenuProps {
   triggerRef: RefObject<HTMLButtonElement | null>;
   /** 選單打開時視窗變寬到桌機版：選單關上、焦點移到這裡（桌機的「帳號」；「選單」已經看不到）。 */
   desktopFocusRef: RefObject<HTMLButtonElement | null>;
+  /** 有上傳做完還沒看：「選單」按鈕右上與選單裡「我的文獻庫」後面的金色小圓點（UploadDot.tsx）。 */
+  uploadsDone: boolean;
 }
 
-export function MobileMenu({ member, open, onOpenChange, triggerRef, desktopFocusRef }: MobileMenuProps) {
+export function MobileMenu({ member, open, onOpenChange, triggerRef, desktopFocusRef, uploadsDone }: MobileMenuProps) {
   const { t } = useTranslation("nav");
   const logOut = useLogOut();
   const errorId = useId();
@@ -80,8 +83,9 @@ export function MobileMenu({ member, open, onOpenChange, triggerRef, desktopFocu
 
   return (
     <Dialog.Root open={open} onOpenChange={changeOpen}>
-      <Dialog.Trigger ref={triggerRef} aria-label={t("nav.menu.open")} className={`${ICON_BUTTON_CLASS} split:hidden`}>
+      <Dialog.Trigger ref={triggerRef} aria-label={t("nav.menu.open")} className={`${ICON_BUTTON_CLASS} relative split:hidden`}>
         <MenuIcon />
+        {uploadsDone ? <UploadDot place="menuButton" /> : null}
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Popup
@@ -109,7 +113,14 @@ export function MobileMenu({ member, open, onOpenChange, triggerRef, desktopFocu
             </Dialog.Close>
           </div>
           <nav className="flex-1 px-gutter-mobile pt-[28px] pb-[40px] leading-normal tablet:px-gutter-tablet">
-            <MenuNavLinks links={NAV_LINKS.map(({ to, label }) => ({ to, text: t(`nav.links.${label}`) }))} onClick={close} />
+            <MenuNavLinks
+              links={NAV_LINKS.map(({ to, label }) => ({
+                to,
+                text: t(`nav.links.${label}`),
+                after: uploadsDone && to === "/library" ? <UploadDot place="menu" /> : undefined,
+              }))}
+              onClick={close}
+            />
             <div className="mt-[36px] border-t border-border pt-[22px]">
               <div className="pb-[8px] text-nav text-text-secondary">{member.display_name}</div>
               <Link to="/notice" onClick={close} className={ITEM_CLASS}>

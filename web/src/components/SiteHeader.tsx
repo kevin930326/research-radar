@@ -1,4 +1,4 @@
-import { Link } from "@tanstack/react-router";
+import { Link, useRouterState } from "@tanstack/react-router";
 import { useRef } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -7,6 +7,7 @@ import { AccountMenu } from "./AccountMenu";
 import { BrandLink, HEADER_CLASS } from "./Brand";
 import { NAV_LINKS } from "./nav-links";
 import { MobileMenu } from "./MobileMenu";
+import { UploadDot } from "./UploadDot";
 
 // 成員版的導覽列（DESIGN.md Components「導覽列」、EXPERIENCE.md「導覽」、Story 3.5）。
 // 依 AR-67 放目的地已經做好的：品牌（Story 3.14 起連到找論文）、「找論文」（3.14）與帳號；
@@ -18,11 +19,15 @@ import { MobileMenu } from "./MobileMenu";
 // 左右留白和頁面內容一樣（手機 20、768–1231 是 48、1232 以上 96）。設計稿的品牌不是連結；
 // 照 epics.md Story 3.5（品牌先連到使用須知）做成連結。
 
-export function SiteHeader({ member, onMobileMenuChange, mobileMenuOpen }: SiteHeaderProps) {
+// 有上傳做完還沒看時（`uploadsDone`），「我的文獻庫」右上、手機的「選單」按鈕右上與滿版選單裡有金色小圓點（UploadDot.tsx）。
+// 上傳與匯入（/upload）是我的文獻庫底下的一頁：「我的文獻庫」照目前頁的樣子畫（設計稿 upload.html），但不標 aria-current。
+
+export function SiteHeader({ member, onMobileMenuChange, mobileMenuOpen, uploadsDone }: SiteHeaderProps) {
   const { t } = useTranslation("nav");
   // 選單打開時跨過 899px 斷點會關上，焦點移到另一邊看得到的按鈕（「帳號」⇄「選單」）。
   const accountTriggerRef = useRef<HTMLButtonElement>(null);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
+  const onUpload = useRouterState({ select: (state) => state.location.pathname }) === "/upload";
   return (
     <header className={HEADER_CLASS}>
       <BrandLink />
@@ -31,11 +36,13 @@ export function SiteHeader({ member, onMobileMenuChange, mobileMenuOpen }: SiteH
           <Link
             key={to}
             to={to}
-            className="group px-4 py-[13px] text-text-secondary no-underline transition-[color] duration-200 hover:text-text-primary data-[status=active]:text-text-primary"
+            data-under={(onUpload && to === "/library") || undefined}
+            className="group relative px-4 py-[13px] text-text-secondary no-underline transition-[color] duration-200 hover:text-text-primary data-under:text-text-primary data-[status=active]:text-text-primary"
           >
-            <span className="border-b border-transparent pb-[6px] group-data-[status=active]:border-accent-gold">
+            <span className="border-b border-transparent pb-[6px] group-data-under:border-accent-gold group-data-[status=active]:border-accent-gold">
               {t(`nav.links.${label}`)}
             </span>
+            {uploadsDone && to === "/library" ? <UploadDot place="nav" /> : null}
           </Link>
         ))}
         <AccountMenu member={member} triggerRef={accountTriggerRef} phoneFocusRef={menuTriggerRef} />
@@ -46,6 +53,7 @@ export function SiteHeader({ member, onMobileMenuChange, mobileMenuOpen }: SiteH
         onOpenChange={onMobileMenuChange}
         triggerRef={menuTriggerRef}
         desktopFocusRef={accountTriggerRef}
+        uploadsDone={uploadsDone}
       />
     </header>
   );
@@ -55,4 +63,6 @@ interface SiteHeaderProps {
   member: Member;
   mobileMenuOpen: boolean;
   onMobileMenuChange: (open: boolean) => void;
+  /** 有上傳做完還沒看（導覽列的小圓點）。 */
+  uploadsDone: boolean;
 }
