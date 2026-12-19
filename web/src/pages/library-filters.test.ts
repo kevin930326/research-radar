@@ -23,6 +23,19 @@ describe("validateLibrarySearch", () => {
     expect(validateLibrarySearch({ added_via: "other", has_my_pdf: false, out_of_scope: "yes", shown: 0 })).toEqual({});
     expect(validateLibrarySearch({ added_via: undefined, shown: 1.5 })).toEqual({});
   });
+
+  it("repeated or wrongly typed parameters are dropped (審查 T7)", () => {
+    // 網址上同一個參數寫兩次，路由解析成陣列：對不到任何一個值，當成沒寫。
+    expect(validateLibrarySearch({ added_via: ["upload", "manual"], has_my_pdf: [true, true], out_of_scope: ["true"], shown: [100, 150] })).toEqual({});
+    // 大小寫不同、數字、null、字串的篇數。
+    expect(validateLibrarySearch({ added_via: "UPLOAD", has_my_pdf: "TRUE", out_of_scope: 1, shown: "100" })).toEqual({});
+    expect(validateLibrarySearch({ added_via: 1, has_my_pdf: null, out_of_scope: {}, shown: -50 })).toEqual({});
+  });
+
+  it("a very large 'shown' is kept as it is: the page reads at most MAX_SHOWN on a fresh open and pulls the address back (審查 T7)", () => {
+    expect(validateLibrarySearch({ shown: 1_000_000 })).toEqual({ shown: 1_000_000 });
+    expect(validateLibrarySearch({ shown: Number.MAX_SAFE_INTEGER, added_via: "manual" })).toEqual({ shown: Number.MAX_SAFE_INTEGER, added_via: "manual" });
+  });
 });
 
 describe("filters and the query key", () => {

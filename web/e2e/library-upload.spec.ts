@@ -16,6 +16,8 @@ const demo = SITES.find((site) => site.name === "demo")!;
 const DESKTOP = { width: 1280, height: 900 };
 const PHONE = { width: 390, height: 844 };
 const MiB = 1024 * 1024;
+/** 金色（accent-gold）。 */
+const GOLD = "rgb(227, 180, 102)";
 const GiB = 1024 * MiB;
 const ROWS = LIST_FIXTURES.rows;
 const FIRST = MEMBERS[0]!.member_id;
@@ -63,6 +65,9 @@ const row = (page: Page, id: string) => page.locator(`[data-library-row="${id}"]
 const via = (page: Page, value: string) => page.locator(`[data-library-via="${value}"]`);
 const toggle = (page: Page, key: string) => page.locator(`[data-library-toggle="${key}"]`);
 const shownIds = (page: Page) => rows(page).evaluateAll((elements) => elements.map((element) => element.getAttribute("data-library-row")));
+const countLine = (page: Page) => page.locator("[data-library-count]");
+const countText = (count: number) => fill(text("library:library.list.count"), { count });
+const isFocused = (locator: ReturnType<Page["locator"]>) => locator.evaluate((element) => element === document.activeElement);
 
 function libraryReads(apiMock: ApiMockState): string[] {
   return apiMock.requests.filter((request) => request.method === "GET" && request.path.startsWith("/api/v1/library")).map((request) => request.path);
@@ -74,6 +79,19 @@ async function syncPoint(page: Page) {
     page.waitForRequest((request) => new URL(request.url()).pathname === "/__sync-point"),
     page.evaluate(() => void fetch("/__sync-point").catch(() => undefined)),
   ]);
+}
+
+/**
+ * 從現在起頁面發出的上傳寫入（建批次 POST /api/v1/uploads、收檔 PUT /api/v1/uploads/{batch}/items 等，GET 以外的）。
+ * 用 request 事件同步收集（照發出的順序到；審查 T6）：替身要先等標頭才記下請求，同步點之後讀替身的紀錄可能還少一筆。
+ */
+function uploadWrites(page: Page): string[] {
+  const writes: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() !== "GET" && (path === "/api/v1/uploads" || path.startsWith("/api/v1/uploads/"))) writes.push(`${request.method()} ${path}`);
+  });
+  return writes;
 }
 
 /**
@@ -103,6 +121,44 @@ async function dropFiles(page: Page, selector: string, names: string[]) {
   }, names);
 }
 
+/**
+ * 同 dropFiles，但每一份要等 `releaseDrop()`（頁面上的函式）之後才讀得到（像很大的資料夾要一層一層打開；審查 T2）。
+ * 放出去之後的讀取都立刻完成；讀完的那一串都在同一輪的微任務裡跑完，`releaseDrop` 的 evaluate 回來時已經跑完了。
+ */
+async function dropFilesLater(page: Page, selector: string, names: string[]) {
+  await page.locator(selector).evaluate((target, files) => {
+    let released = false;
+    const waiting: (() => void)[] = [];
+    (window as unknown as { releaseDrop: () => void }).releaseDrop = () => {
+      released = true;
+      for (const go of waiting.splice(0)) go();
+    };
+    const transfer = {
+      types: ["Files"],
+      files: [],
+      items: files.map((name) => ({
+        webkitGetAsEntry: () => ({
+          name,
+          isFile: true,
+          isDirectory: false,
+          file: (resolve: (file: File) => void) => {
+            const go = () => resolve(new File(["%PDF-1.7"], name, { type: "application/pdf" }));
+            if (released) go();
+            else waiting.push(go);
+          },
+        }),
+      })),
+    };
+    for (const type of ["dragover", "drop"]) {
+      const event = new DragEvent(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "dataTransfer", { value: transfer });
+      target.dispatchEvent(event);
+    }
+  }, names);
+}
+
+const releaseDrop = (page: Page) => page.evaluate(() => (window as unknown as { releaseDrop: () => void }).releaseDrop());
+
 test.describe("my library: filters (Story 6.11)", () => {
   test("one 'how it was added' at a time, two independent switches; each choice goes into the address and the request", async ({ page, apiMock }) => {
     setUpLibrary(apiMock);
@@ -121,7 +177,8 @@ test.describe("my library: filters (Story 6.11)", () => {
     await expect(page).toHaveURL(/\/library\?added_via=shared_list$/);
     await expect(via(page, "shared_list")).toHaveAttribute("aria-pressed", "true");
     await expect(via(page, "all")).toHaveAttribute("aria-pressed", "false");
-    expect(await shownIds(page)).toEqual([SHARED_WITH_PDF, OUT_OF_SCOPE]);
+    // 換篩選時清單先是骨架：等新清單的列到了再比（審查 T5）。
+    await expect.poll(() => shownIds(page)).toEqual([SHARED_WITH_PDF, OUT_OF_SCOPE]);
     await expect(page.locator("[data-library-count]")).toHaveText(fill(text("library:library.list.count"), { count: 2 }));
 
     // 開關和上面那一組同時用；兩個開關各自獨立。
@@ -129,15 +186,14 @@ test.describe("my library: filters (Story 6.11)", () => {
     await expect(toggle(page, "out_of_scope")).toHaveAttribute("aria-pressed", "true");
     await expect(page).toHaveURL(/added_via=shared_list/);
     await expect(page).toHaveURL(/out_of_scope=true/);
-    await expect(rows(page)).toHaveCount(1);
-    expect(await shownIds(page)).toEqual([OUT_OF_SCOPE]);
+    await expect.poll(() => shownIds(page)).toEqual([OUT_OF_SCOPE]);
     expect(libraryReads(apiMock).at(-1)).toBe("/api/v1/library?added_via=shared_list&out_of_scope=true");
 
     // 重新整理：篩選從網址回來。
     await page.reload();
     await expect(toggle(page, "out_of_scope")).toHaveAttribute("aria-pressed", "true");
     await expect(via(page, "shared_list")).toHaveAttribute("aria-pressed", "true");
-    expect(await shownIds(page)).toEqual([OUT_OF_SCOPE]);
+    await expect.poll(() => shownIds(page)).toEqual([OUT_OF_SCOPE]);
 
     // 寫篇數那一行後面的「清除篩選」：全部回來、網址沒有篩選。
     await page.locator("[data-library-count] + [data-library-clear]").click();
@@ -149,12 +205,26 @@ test.describe("my library: filters (Story 6.11)", () => {
   test("'uploaded by me' looks at how it was added, 'has my PDF' at the PDF (not the same thing)", async ({ page, apiMock }) => {
     setUpLibrary(apiMock);
     await openLibrary(page, DESKTOP, "?added_via=upload");
-    expect(await shownIds(page)).toEqual([UPLOADED_NO_PDF]);
+    await expect.poll(() => shownIds(page)).toEqual([UPLOADED_NO_PDF]);
     await openLibrary(page, DESKTOP, "?has_my_pdf=true");
-    expect(await shownIds(page)).toEqual([SHARED_WITH_PDF]);
+    await expect.poll(() => shownIds(page)).toEqual([SHARED_WITH_PDF]);
     await expect(toggle(page, "has_my_pdf")).toHaveAttribute("aria-pressed", "true");
     await openLibrary(page, DESKTOP, "?added_via=manual");
-    expect(await shownIds(page)).toEqual([MANUAL, PLAIN]);
+    await expect.poll(() => shownIds(page)).toEqual([MANUAL, PLAIN]);
+  });
+
+  test("added by myself first, its PDF uploaded later: not under 'uploaded by me', found with 'has my PDF' (Story 6.11)", async ({ page, apiMock }) => {
+    setUpLibrary(apiMock);
+    await openLibrary(page);
+    await expect(rows(page)).toHaveCount(5);
+    await expect(row(page, PLAIN).locator("[data-library-mark]")).toHaveCount(0);
+    // PLAIN 是自己加入的（manual）；之後才上傳了它的 PDF。
+    apiMock.myPdf.pdfs[PLAIN] = [PDF];
+    await openLibrary(page, DESKTOP, "?added_via=upload");
+    await expect.poll(() => shownIds(page)).toEqual([UPLOADED_NO_PDF]);
+    await openLibrary(page, DESKTOP, "?has_my_pdf=true");
+    await expect.poll(() => shownIds(page)).toEqual([SHARED_WITH_PDF, PLAIN]);
+    await expect(row(page, PLAIN).locator("[data-library-mark]")).toHaveText([text("library:library.row.hasPdf")]);
   });
 
   test("filtered to nothing: 'no matching papers' + clear right under the filters; the count line is not shown", async ({ page, apiMock }) => {
@@ -178,6 +248,8 @@ test.describe("my library: filters (Story 6.11)", () => {
   test("phone: the filters fold into one button with a full-screen sheet; choosing applies at once", async ({ page, apiMock }) => {
     setUpLibrary(apiMock);
     await openLibrary(page, PHONE);
+    // 篩選列畫出來之後（「篩選」按鈕看得到）才看桌機那一排是不是藏著（審查 T5）。
+    await expect(page.locator("[data-mobile-filter]")).toBeVisible();
     await expect(page.locator("[data-library-via]:visible")).toHaveCount(0);
     await page.locator("[data-mobile-filter]").click();
     const sheet = page.getByRole("dialog");
@@ -195,7 +267,93 @@ test.describe("my library: filters (Story 6.11)", () => {
     await expect(hasPdf).not.toBeChecked();
     await expect(sheet).toBeVisible();
     await page.keyboard.press("Escape");
-    expect(await shownIds(page)).toEqual([UPLOADED_NO_PDF]);
+    await expect.poll(() => shownIds(page)).toEqual([UPLOADED_NO_PDF]);
+  });
+
+  test("clearing the filters moves the focus to where it stays: 'all' on desktop, the filter button on a phone, the first choice in the sheet", async ({ page, apiMock }) => {
+    setUpLibrary(apiMock);
+    // 寫篇數那一行後面的「清除篩選」。
+    await openLibrary(page, DESKTOP, "?added_via=manual");
+    await expect.poll(() => shownIds(page)).toEqual([MANUAL, PLAIN]);
+    await page.locator("[data-library-count] + [data-library-clear]").focus();
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(/\/library$/);
+    await expect(via(page, "all")).toBeFocused();
+    // 篩到 0 篇的「清除篩選」。
+    await openLibrary(page, DESKTOP, "?added_via=upload&has_my_pdf=true");
+    await page.locator("[data-state='no-match'] [data-library-clear]").focus();
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(/\/library$/);
+    await expect(via(page, "all")).toBeFocused();
+    // 手機：寫篇數那一行後面的「清除篩選」→「篩選」按鈕。
+    await openLibrary(page, PHONE, "?added_via=manual");
+    await expect.poll(() => shownIds(page)).toEqual([MANUAL, PLAIN]);
+    await page.locator("[data-library-count] + [data-library-clear]").focus();
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(/\/library$/);
+    await expect(page.locator("[data-mobile-filter]")).toBeFocused();
+    // 手機滿版篩選底部的「清除篩選」→ 面板裡第一個選項（「全部」）。
+    await openLibrary(page, PHONE, "?added_via=manual");
+    await page.locator("[data-mobile-filter]").click();
+    const sheet = page.getByRole("dialog");
+    await sheet.locator("[data-sheet-clear]").focus();
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(/\/library$/);
+    await expect(sheet.getByRole("radio", { name: text("library:library.filters.all") })).toBeFocused();
+    await expect(sheet).toBeVisible();
+  });
+
+  test("a paper removed under 'all': going back to a filter read earlier, its count and rows are right (in that filter or not)", async ({ page, apiMock }) => {
+    setUpLibrary(apiMock);
+    // 先讀過「我上傳的」「我自己加入的」兩組（各有一份快取）。
+    await openLibrary(page, DESKTOP, "?added_via=upload");
+    await expect.poll(() => shownIds(page)).toEqual([UPLOADED_NO_PDF]);
+    await expect(countLine(page)).toHaveText(countText(1));
+    await via(page, "manual").click();
+    await expect.poll(() => shownIds(page)).toEqual([MANUAL, PLAIN]);
+    await expect(countLine(page)).toHaveText(countText(2));
+    // 到「全部」移出 PLAIN（我自己加入的，不在「我上傳的」）。
+    await via(page, "all").click();
+    await expect(rows(page)).toHaveCount(5);
+    await row(page, PLAIN).locator("[data-library='remove']:visible").click();
+    await expect(row(page, PLAIN).locator("[data-library='restore']")).toBeVisible();
+    await expect(countLine(page)).toHaveText(countText(4));
+    // 不在那一組：篇數不跟著扣。
+    await via(page, "upload").click();
+    await expect.poll(() => shownIds(page)).toEqual([UPLOADED_NO_PDF]);
+    await expect(countLine(page)).toHaveText(countText(1));
+    // 在那一組：重讀，已經不在。
+    await via(page, "manual").click();
+    await expect.poll(() => shownIds(page)).toEqual([MANUAL]);
+    await expect(countLine(page)).toHaveText(countText(1));
+  });
+
+  test("after 'load more', a new filter goes back to one page and does not carry on from the other filter's list", async ({ page, apiMock }) => {
+    // 一頁 50 篇；假清單 30 篇＋這裡編的 98 篇，一共 128 篇，第雙數篇是「我上傳的」（64 篇，超過一頁）。
+    apiMock.clientConfig = { ...LIST_FIXTURES.clientConfig, library_page_size: 50 };
+    const extra = Array.from({ length: 98 }, (_, index) => ({
+      ...ROWS[0]!,
+      row: { ...ROWS[0]!.row, id: `38000000-0000-4000-8000-1${String(index).padStart(11, "0")}`, title: `Fake Library Paper ${index + 1}`, in_my_library: false },
+    }));
+    apiMock.listRows = [...ROWS, ...extra];
+    const ids = apiMock.listRows.map((entry) => entry.row.id);
+    const at = (index: number) => new Date(Date.parse("2026-11-01T00:00:00.000Z") - index * 60_000).toISOString();
+    libraryOf(apiMock, FIRST).items = ids.map((id, index) => ({ id, addedAt: at(index), via: index % 2 === 0 ? "upload" : "manual" }));
+    const uploaded = ids.filter((_, index) => index % 2 === 0);
+    expect(uploaded).toHaveLength(64);
+
+    await openLibrary(page);
+    await expect(rows(page)).toHaveCount(50);
+    await page.locator("[data-load-more]").click();
+    await expect(rows(page)).toHaveCount(100);
+    await expect(page).toHaveURL(/\/library\?shown=100$/);
+
+    await via(page, "upload").click();
+    await expect(page).toHaveURL(/\/library\?added_via=upload$/);
+    await expect.poll(() => shownIds(page)).toEqual(uploaded.slice(0, 50));
+    await expect(countLine(page)).toHaveText(countText(64));
+    await expect(page.locator("[data-shown]")).toHaveText(fill(text("search:search.results.shown"), { shown: 50, total: 64 }));
+    expect(libraryReads(apiMock).at(-1)).toBe("/api/v1/library?added_via=upload");
   });
 });
 
@@ -246,6 +404,56 @@ test.describe("my library: rows and removing (Story 6.11)", () => {
     await expect(row(page, PLAIN).locator("[data-library='restore']")).toHaveCount(0);
     expect(apiMock.requests.filter((request) => request.method === "DELETE")).toHaveLength(1);
     await expect(page.locator("[data-library-count]")).toHaveText(fill(text("library:library.list.count"), { count: 5 }));
+    // 伺服器擋過的那一列，再按「移出」是收起原因（帶 aria-expanded）。
+    await expect(row(page, PLAIN).locator("[data-library='remove']:visible")).toHaveAttribute("aria-expanded", "true");
+  });
+
+  test("the server refuses because it is my own entry (library_item_manual_entry): the entry sentence, the row stays", async ({ page, apiMock }) => {
+    setUpLibrary(apiMock);
+    apiMock.myPdf.refuseRemove[PLAIN] = "library_item_manual_entry";
+    await openLibrary(page);
+    await row(page, PLAIN).locator("[data-library='remove']:visible").click();
+    const why = row(page, PLAIN).locator("[data-library-why]");
+    await expect(why).toHaveText(text("library:library.why.manualEntry"));
+    await expect(why.getByRole("link")).toHaveText(text("library:library.why.manualEntryLink"));
+    await expect(why.getByRole("link")).toHaveAttribute("href", `/papers/${PLAIN}`);
+    await expect(row(page, PLAIN).locator("[data-library='restore']")).toHaveCount(0);
+    await expect(countLine(page)).toHaveText(countText(5));
+  });
+
+  test("the reason is read out: the row's status area is there before the press, 'remove' is expanded and points at it, and Tab reaches the link right after", async ({ page, apiMock }) => {
+    setUpLibrary(apiMock);
+    await openLibrary(page);
+    const target = row(page, SHARED_WITH_PDF);
+    const region = target.locator("[data-library-why-region]");
+    // 按之前：報讀區已經在（空的）。
+    await expect(region).toHaveAttribute("role", "status");
+    await expect(region).toBeEmpty();
+    const id = await region.getAttribute("id");
+    expect(id).not.toBeNull();
+    const remove = target.locator("[data-library='remove']:visible");
+    await expect(remove).toHaveAttribute("aria-expanded", "false");
+    await expect(remove).toHaveAttribute("aria-controls", id!);
+    // 可以直接移出的那一列沒有展開狀態。
+    await expect(row(page, UPLOADED_NO_PDF).locator("[data-library='remove']:visible")).not.toHaveAttribute("aria-expanded");
+    await remove.focus();
+    await page.keyboard.press("Enter");
+    await expect(region.locator("[data-library-why]")).toHaveText(text("library:library.why.hasPdf"));
+    await expect(remove).toHaveAttribute("aria-expanded", "true");
+    await expect(remove).toHaveAttribute("aria-describedby", id!);
+    await expect(remove).toBeFocused();
+    // 按 Tab：同一列的「開啟全文」之後就是原因裡的連結（看的順序：「移出」在上、原因在下），不會先跳到下一列。
+    const link = region.getByRole("link");
+    for (let step = 0; step < 3 && !(await isFocused(link)); step += 1) {
+      await page.keyboard.press("Tab");
+      expect(await target.evaluate((element) => element.contains(document.activeElement))).toBe(true);
+    }
+    await expect(link).toBeFocused();
+    // 收起來之後：報讀區還在、是空的。
+    await remove.focus();
+    await page.keyboard.press("Enter");
+    await expect(remove).toHaveAttribute("aria-expanded", "false");
+    await expect(region).toBeEmpty();
   });
 });
 
@@ -261,7 +469,7 @@ test.describe("my library: right rail (Story 6.11)", () => {
     await rail.locator("[data-library-with-pdf]").click();
     await expect(page).toHaveURL(/\/library\?has_my_pdf=true$/);
     await expect(via(page, "all")).toHaveAttribute("aria-pressed", "true");
-    expect(await shownIds(page)).toEqual([SHARED_WITH_PDF]);
+    await expect.poll(() => shownIds(page)).toEqual([SHARED_WITH_PDF]);
   });
 
   test("the numbers are the upload page's: same /me/storage, same writing", async ({ page, apiMock }) => {
@@ -280,9 +488,34 @@ test.describe("my library: right rail (Story 6.11)", () => {
     await openLibrary(page);
     const storage = page.locator("aside [data-library-storage]");
     await expect(storage).toHaveAttribute("data-full", "true");
-    await expect(storage.locator("[data-library-used]")).toHaveCSS("color", "rgb(227, 180, 102)");
+    await expect(storage.locator("[data-library-used]")).toHaveCSS("color", GOLD);
+    await expect(storage.locator("[data-library-bar]")).toHaveCSS("background-color", GOLD);
     await expect(storage).toContainText(text("library:library.rail.full"));
     await expect(storage.locator("[data-library-with-pdf]")).toBeVisible();
+    // 手機：頁面下方那一塊一樣變金色。
+    await page.setViewportSize(PHONE);
+    const bottom = page.locator("[data-library-storage]:visible");
+    await expect(bottom).toHaveAttribute("data-full", "true");
+    await expect(bottom.locator("[data-library-bar]")).toHaveCSS("background-color", GOLD);
+  });
+
+  test("exactly 90% is not nearly full; one byte more is", async ({ page, apiMock }) => {
+    setUpLibrary(apiMock);
+    apiMock.upload.storage = { used_bytes: 900 * MiB, limit_bytes: 1000 * MiB };
+    await openLibrary(page);
+    const storage = page.locator("aside [data-library-storage]");
+    await expect(storage.locator("[data-library-used]")).toHaveText(fill(text("library:library.rail.used"), { used: 900, usedUnit: "MB", limit: 1000, limitUnit: "MB" }));
+    await expect(storage).not.toHaveAttribute("data-full");
+    await expect(storage.locator("[data-library-used]")).not.toHaveCSS("color", GOLD);
+    await expect(storage.locator("[data-library-bar]")).not.toHaveCSS("background-color", GOLD);
+    await expect(storage).not.toContainText(text("library:library.rail.full"));
+    // 用量條的長度是 90%。
+    const [bar, track] = await Promise.all([storage.locator("[data-library-bar]").boundingBox(), storage.locator("[data-library-bar]").locator("..").boundingBox()]);
+    expect(Math.round((bar!.width / track!.width) * 100)).toBe(90);
+    apiMock.upload.storage = { used_bytes: 900 * MiB + 1, limit_bytes: 1000 * MiB };
+    await openLibrary(page);
+    await expect(storage).toHaveAttribute("data-full", "true");
+    await expect(storage.locator("[data-library-bar]")).toHaveCSS("background-color", GOLD);
   });
 
   test("no PDF yet (nothing used): no 'papers with a PDF' link", async ({ page, apiMock }) => {
@@ -313,8 +546,13 @@ test.describe("my library: right rail (Story 6.11)", () => {
   test("the storage read fails: the list still shows, the storage block is left out", async ({ page, apiMock }) => {
     setUpLibrary(apiMock);
     apiMock.upload.storageResult = "failed";
+    const storageRead = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/me/storage");
     await openLibrary(page);
     await expect(rows(page)).toHaveCount(5);
+    // 同步點（審查 T5）：已用空間的回應到了，之後再換一次篩選、等新清單畫好；那時已用空間的結果一定已經畫進畫面。
+    await storageRead;
+    await via(page, "upload").click();
+    await expect.poll(() => shownIds(page)).toEqual([UPLOADED_NO_PDF]);
     await expect(page.locator("[data-library-storage]")).toHaveCount(0);
     await expect(page.locator("aside [data-library-upload]")).toBeVisible();
   });
@@ -325,21 +563,31 @@ test.describe("my library: papers waiting for you (Story 6.11)", () => {
     setUpLibrary(apiMock);
     apiMock.qa.status.awaiting_confirmation = 2;
     apiMock.upload.items = uploadItems("done");
-    await openLibrary(page);
+    // 視窗矮一點：第三段的標題一開始在第一個畫面以外，要捲才看得到（審查 T15）。
+    const viewport = { width: 1280, height: 600 };
+    await openLibrary(page, viewport);
     const awaiting = page.locator("[data-library-awaiting]");
     await expect(awaiting).toHaveText(fill(text("library:library.awaiting.count"), { count: 2 }));
     await expect(awaiting).toHaveAttribute("href", "/upload#upload-confirm");
     await awaiting.click();
-    await expect(page).toHaveURL(/\/upload#upload-confirm$/);
-    await expect(page.locator("#upload-confirm")).toBeInViewport();
+    const heading = page.locator("#upload-confirm");
+    await expect(heading).toBeInViewport();
+    expect(await heading.evaluate((element) => element.getBoundingClientRect().top + window.scrollY)).toBeGreaterThan(viewport.height);
+    expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+    // 焦點跟著到第三段的標題。
+    await expect(heading).toBeFocused();
+    // 只捲這一次：網址的片段捲完就拿掉（審查 T16）。
+    await expect(page).toHaveURL(/\/upload$/);
   });
 
   test("none waiting: no line", async ({ page, apiMock }) => {
     setUpLibrary(apiMock);
     apiMock.qa.status.awaiting_confirmation = 0;
+    // 同步點（審查 T5）：等確認篇數和導覽列的小圓點來自同一份我的狀態；小圓點畫出來時，那一份已經讀到了。
+    apiMock.qa.status.unseen_uploads = 1;
     await openLibrary(page);
     await expect(rows(page)).toHaveCount(5);
-    await syncPoint(page);
+    await expect(page.locator("[data-upload-dot]").first()).toBeVisible();
     await expect(page.locator("[data-library-awaiting]")).toHaveCount(0);
   });
 
@@ -395,11 +643,13 @@ test.describe("home: the upload zone of an empty library (Story 6.11)", () => {
     await expect(drop).toHaveAccessibleName(text("home:home.library.dropMobile"));
     await drop.click();
     await expect(page).toHaveURL(/\/upload$/);
+    await expect(page.locator("[data-upload-form]")).toBeVisible();
     await expect(page.locator("[data-upload-chosen]")).toHaveCount(0);
   });
 
   test("dropping PDFs carries them to the upload page: N selected, declaration unchecked, no batch and no file sent", async ({ page, apiMock }) => {
     apiMock.libraryIds = [];
+    const writes = uploadWrites(page);
     await page.setViewportSize(DESKTOP);
     await page.goto(`${member.baseURL}/`);
     await expect(page.locator("[data-home-drop]")).toBeVisible();
@@ -409,8 +659,7 @@ test.describe("home: the upload zone of an empty library (Story 6.11)", () => {
     await expect(page.locator("[data-upload=declare]")).not.toBeChecked();
     await expect(page.locator("[data-upload-declare-note]")).toHaveText(text("upload:upload.form.declareOff"));
     await syncPoint(page);
-    expect(apiMock.requests.filter((request) => request.method === "POST" && request.path === "/api/v1/uploads")).toEqual([]);
-    expect(apiMock.requests.filter((request) => request.method === "PUT" && request.path.startsWith("/api/v1/uploads/"))).toEqual([]);
+    expect(writes).toEqual([]);
     // 帶過去的 PDF 不在瀏覽器的儲存空間裡。
     const stored = await page.evaluate(() => [Object.keys(localStorage).length, Object.keys(sessionStorage).length]);
     expect(stored).toEqual([0, 0]);
@@ -419,6 +668,7 @@ test.describe("home: the upload zone of an empty library (Story 6.11)", () => {
   test("someone else signed in from another tab before the drop: the upload page is theirs and shows none of the files", async ({ page, apiMock }) => {
     apiMock.libraryIds = [];
     libraryOf(apiMock, MEMBERS[1]!.member_id).items = [];
+    const writes = uploadWrites(page);
     await page.setViewportSize(DESKTOP);
     await page.goto(`${member.baseURL}/`);
     await expect(page.locator("[data-home-drop]")).toBeVisible();
@@ -430,7 +680,41 @@ test.describe("home: the upload zone of an empty library (Story 6.11)", () => {
     await page.keyboard.press("Escape");
     await expect(page.locator("[data-upload-chosen]")).toHaveCount(0);
     await syncPoint(page);
-    expect(apiMock.requests.filter((request) => request.method === "POST" && request.path === "/api/v1/uploads")).toEqual([]);
+    expect(writes).toEqual([]);
+  });
+
+  test("leaving the home page before the dropped files are read: no page change, nothing carried to the upload page", async ({ page, apiMock }) => {
+    apiMock.libraryIds = [];
+    await page.setViewportSize(DESKTOP);
+    await page.goto(`${member.baseURL}/`);
+    await expect(page.locator("[data-home-drop]")).toBeVisible();
+    await dropFilesLater(page, "[data-home-drop]", ["a.pdf", "b.pdf"]);
+    await page.locator("header nav").getByRole("link", { name: text("nav:nav.links.library") }).click();
+    await expect(page.locator("[data-state='empty']")).toBeVisible();
+    await releaseDrop(page);
+    await expect(page).toHaveURL(/\/library$/);
+    // 在站內走到上傳頁（不重新載入，記憶體裡帶過去的還在的話會出現）：沒有「已選」。
+    await page.locator("[data-state='empty'] [data-library-upload]").click();
+    await expect(page.locator("[data-upload-form]")).toBeVisible();
+    await expect(page.locator("[data-upload-chosen]")).toHaveCount(0);
+  });
+
+  test("two drops: only the last one counts, the earlier one read later is dropped", async ({ page, apiMock }) => {
+    apiMock.libraryIds = [];
+    await page.setViewportSize(DESKTOP);
+    await page.goto(`${member.baseURL}/`);
+    await expect(page.locator("[data-home-drop]")).toBeVisible();
+    await dropFilesLater(page, "[data-home-drop]", ["a.pdf", "b.pdf", "c.pdf"]);
+    await dropFiles(page, "[data-home-drop]", ["d.pdf"]);
+    await expect(page).toHaveURL(/\/upload$/);
+    await expect(page.locator("[data-upload-chosen]")).toContainText(fill(text("upload:upload.chosen.count"), { count: 1 }));
+    await releaseDrop(page);
+    // 先拖的那一次讀完了：不再帶過去。離開上傳頁、在站內再回來，沒有「已選」。
+    await page.locator("header nav").getByRole("link", { name: text("nav:nav.links.library") }).click();
+    await expect(page.locator("[data-state='empty']")).toBeVisible();
+    await page.locator("[data-state='empty'] [data-library-upload]").click();
+    await expect(page.locator("[data-upload-form]")).toBeVisible();
+    await expect(page.locator("[data-upload-chosen]")).toHaveCount(0);
   });
 
   test("a library with papers has no upload zone", async ({ page }) => {
