@@ -901,10 +901,11 @@ def list_upload_page_items(
       `recent_days` 天（照資料庫的現在時間）建立的批次的全部項目。
     - 給了：那一批的全部項目（看不到的批次就是沒有項目；要分「不存在」的由呼叫端先查批次）。
 
-    超過 `limit` 時挑哪些：還沒放掉的一律先挑（不管哪一批；和 `/me/status` 的數字對得上），剩下的
-    名額才給其他項目，兩群裡都是新的先挑。挑好的照批次的建立時間與 ID、再照項目的建立時間與 ID
-    排（舊到新），沒超過時就是全部照這個順序。總數是不設上限時的項數（同一句查詢算，大於回傳的
-    項數表示有項目沒列出來）。
+    超過 `limit` 時挑哪些（分四層，前一層挑完才輪到下一層，同一層裡新的先挑）：等確認的
+    （`AWAITING_MEMBER_STATUSES`，和 `/me/status` 的等確認數同一組；`declined` 不算）、處理中的
+    （`PROCESSING_STATUSES`）、其他還沒放掉的（暫時查不到、失敗）、最後才是其他項目。挑好的照批次
+    的建立時間與 ID、再照項目的建立時間與 ID 排（舊到新），沒超過時就是全部照這個順序。總數是不設
+    上限時的項數（同一句查詢算，大於回傳的項數表示有項目沒列出來）。
 
     Raises:
         ValueError: `recent_days`、`limit` 不是正整數。
@@ -930,13 +931,21 @@ def list_upload_page_items(
                 " upload_batch.created_at AS batch_created_at, count(*) OVER () AS total"
                 " FROM upload_item JOIN upload_batch ON upload_batch.id = upload_item.batch_id"
                 f" WHERE {item_visible} AND {batch_visible}{scope}"
-                " ORDER BY (upload_item.released_at IS NULL) DESC,"
+                " ORDER BY CASE WHEN upload_item.status = ANY (:awaiting) THEN 0"
+                " WHEN upload_item.status = ANY (:processing) THEN 1"
+                " WHEN upload_item.released_at IS NULL THEN 2 ELSE 3 END,"
                 " upload_batch.created_at DESC, upload_batch.id DESC,"
                 " upload_item.created_at DESC, upload_item.id DESC LIMIT :limit"
                 ") AS picked"
                 " ORDER BY picked.batch_created_at, picked.batch_id, picked.created_at, picked.id"
             ),
-            {"days": recent_days, "batch_id": batch_id, "limit": limit},
+            {
+                "days": recent_days,
+                "batch_id": batch_id,
+                "limit": limit,
+                "awaiting": list(_AWAITING),
+                "processing": list(_PROCESSING),
+            },
         )
         .mappings()
         .all()
