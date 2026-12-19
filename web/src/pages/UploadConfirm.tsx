@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { UploadAlert } from "../components/upload/UploadAlert";
@@ -49,6 +49,7 @@ interface UploadConfirmProps {
 
 // 鎖住（送出中、換人途中）時用 aria-disabled，不用原生 disabled：焦點留在按的那一顆（原生 disabled 會把焦點丟到頁面最上面），
 // 按了照樣叫 onClick，由 decide、saveAll 在事件裡擋掉（PR 5 同樣的做法；PR 6 第一輪修正 I9）。
+// 按下去先把焦點放到那一顆（WebKit 用滑鼠點按鈕不會給焦點）：decide、saveAll 讀到的 activeElement 就是按的那一顆（第三輪修正 K2）。
 const SM_BUTTON = "group -my-[5px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] aria-disabled:cursor-default";
 // whitespace-pre：face 是 flex，「全部儲存（4 篇）」數字後面的空白不這樣會被吃掉（字裡沒有換行）。
 const SM_FACE = "inline-flex items-center rounded-full border text-s13 leading-normal tracking-006 whitespace-pre transition-[border-color] duration-200";
@@ -65,7 +66,10 @@ function SmButton({ fill = false, tall = false, data, disabled, onClick, childre
       type="button"
       data-confirm={data}
       aria-disabled={disabled || undefined}
-      onClick={onClick}
+      onClick={(event) => {
+        if (document.activeElement !== event.currentTarget) event.currentTarget.focus({ preventScroll: true });
+        onClick();
+      }}
       className={`${SM_BUTTON} ${tall ? "-my-[3px]" : ""}`}
     >
       <span
@@ -79,28 +83,37 @@ function SmButton({ fill = false, tall = false, data, disabled, onClick, childre
   );
 }
 
+/** 送一個決定的結果：送成、送失敗（伺服器拒絕、讀不到回應、登出、換人）、沒送（換人途中、那一張還在送；PR 6 第三輪修正 K1）。 */
+type Outcome = "sent" | "failed" | "skipped";
+
+/** 等請求回來才移焦點：按的那一顆還有焦點，或它不在畫面上了、焦點因此掉到 body（PR 6 第三輪修正 K2）。點了空白處（那一顆還在）不算。 */
+function focusStillOn(control: Element | null): boolean {
+  const active = document.activeElement;
+  if (control !== null && active === control) return true;
+  return (control === null || !control.isConnected) && (active === null || active === document.body);
+}
+
 export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved, onSaved, awaiting, storage, refresh, refreshStorage, onSignedOut, onMemberChanged, onNoSpace }: UploadConfirmProps) {
   const { t } = useTranslation("upload");
   const [drafts, setDrafts] = useState<ReadonlyMap<string, ManualDraft>>(new Map());
   const [missingTitle, setMissingTitle] = useState<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
-  // 正在送的卡片（同一次畫面更新裡連按兩下，busy 還沒畫出來也擋得住）。
+  // 正在送的卡片：送不送只看這個同步的鎖（busy 只用來畫，下一次畫面才更新；PR 6 第三輪修正 K1）。
   const sending = useRef(new Set<string>());
   const [failed, setFailed] = useState<ReadonlySet<string>>(new Set());
   const [noSpace, setNoSpace] = useState<ReadonlySet<string>>(new Set());
 
   // 動作之後焦點移到哪裡（按的那一顆不見了時；ADR-0037）：下一次畫完移過去。依序候補，第一個找得到的拿焦點；都找不到
   // （例如重讀之後那一張不畫了）就到「要你確認的」標題（PR 5 G6 同樣的做法；PR 6 第一輪修正 I12）。
-  // 等請求回來才移的（`origin` 是按的時候焦點在哪裡）：焦點還在那裡、或那裡不見了掉到 body 才移；使用者這段期間移到別處就不搶
-  // （PR 6 第二輪修正 J5）。
+  // 等請求回來才移的（`origin` 是按的那一顆）照 focusStillOn；使用者這段期間移到別處就不搶（PR 6 第二輪修正 J5、第三輪 K2）。
+  // 用 layout effect：畫面上看得到結果時，焦點已經移好了。
   const focusNext = useRef<{ selectors: readonly string[]; origin?: Element | null } | null>(null);
   const [, setFocusTick] = useState(0);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const wanted = focusNext.current;
     if (wanted === null) return;
     focusNext.current = null;
-    const active = document.activeElement;
-    if (wanted.origin !== undefined && active !== null && active !== document.body && active !== wanted.origin) return;
+    if (wanted.origin !== undefined && !focusStillOn(wanted.origin)) return;
     for (const selector of [...wanted.selectors, "#upload-confirm"]) {
       const target = document.querySelector<HTMLElement>(selector);
       if (target !== null) {
@@ -129,28 +142,29 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
   const views = cards
     .map((card) => {
       const view = cardView(card.item, declines.get(card.item.id), saved.has(card.item.id), readAt);
-      // 那一張寫不寫「換的時候空間不夠」（還畫成「要不要換」、伺服器說過空間不夠、版本與已用空間都讀得到）；右欄的金色用同一份。
-      const shortfall = view.kind === "replace" && noSpace.has(card.item.id) && card.item.replace !== null && storage !== null ? replaceShortfall(card.item.replace, storage) : null;
-      return { ...card, view, shortfall };
+      // 伺服器說過空間不夠、還畫成「要不要換」（逐卡的狀態，和數字分開；右欄的金色只看這個；PR 6 第三輪修正 K3）。卡片那一句
+      // 只在版本與已用空間都讀得到時寫（沒有數字的情況沒有原句可用）。
+      const noSpaceSaid = view.kind === "replace" && noSpace.has(card.item.id);
+      const shortfall = noSpaceSaid && card.item.replace !== null && storage !== null ? replaceShortfall(card.item.replace, storage) : null;
+      return { ...card, view, noSpaceSaid, shortfall };
     })
     .filter((card) => card.view.kind !== "gone");
   const openManual = views.filter((card) => card.view.kind === "manual");
-  // 右欄的金色只看現在卡片上寫著空間不夠的那幾張（按了「不換」、別的分頁處理掉之後就恢復；PR 6 第一輪修正 I3、第二輪修正 J6）。
-  const noSpaceShown = views.some((card) => card.shortfall !== null);
+  // 右欄的金色只看說過空間不夠、還在問的那幾張（按了「不換」、別的分頁處理掉之後就恢復；PR 6 第一輪修正 I3、第三輪修正 K3）。
+  const noSpaceShown = views.some((card) => card.noSpaceSaid);
   useEffect(() => onNoSpace(noSpaceShown), [noSpaceShown, onNoSpace]);
 
   /**
    * 送一個決定；成功之後重讀清單（那一張照新的狀態畫），焦點移到 `focusTo`。沒有送成：焦點回到按的那一顆（`from`；重讀之後
    * 那一顆不在了就到那一張的檔名、再不在就到標題；`from` 是 null 時由呼叫的人移）。這段期間使用者把焦點移到別處，回來之後都不移。
-   * 同一張卡片的請求還沒回來時，再按哪一顆都不送。
-   * 回傳送成了沒有（沒有送出去也是 false）。
+   * 同一張卡片的請求還沒回來時（`sending`），再按哪一顆都不送，回 "skipped"。
    */
   const decide = (
     item: UploadListItemResponse,
     send: () => Promise<UploadWrite<unknown>>,
     { from, focusTo, onDone, onFailed }: { from: string | null; focusTo: string | null; onDone?: () => void; onFailed?: (code: string | null) => Promise<boolean> | boolean },
-  ): Promise<boolean> => {
-    if (paused || busy.has(item.id) || sending.current.has(item.id)) return Promise.resolve(false);
+  ): Promise<Outcome> => {
+    if (paused || sending.current.has(item.id)) return Promise.resolve("skipped");
     const origin = document.activeElement;
     sending.current.add(item.id);
     toggle(setBusy, item.id, true);
@@ -158,20 +172,20 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
     const back = () => {
       if (from !== null) focusAfter(origin, from, cardFile(item.id));
     };
-    const failedHere = () => {
+    const failedHere = (): Outcome => {
       toggle(setFailed, item.id, true);
       back();
-      return false;
+      return "failed";
     };
     return send()
-      .then(async (result) => {
+      .then(async (result): Promise<Outcome> => {
         if (result.kind === "signedOut") {
           onSignedOut();
-          return false;
+          return "failed";
         }
         if (result.kind === "memberChanged") {
           void onMemberChanged();
-          return false;
+          return "failed";
         }
         if (result.kind === "failed") {
           const handled = (await onFailed?.(result.code)) ?? false;
@@ -179,12 +193,12 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
           if (result.code === "upload_item_status_changed" || result.code === "upload_candidate_changed") await refresh();
           if (!handled) return failedHere();
           back();
-          return false;
+          return "failed";
         }
         onDone?.();
         await refresh();
         if (focusTo !== null) focusAfter(origin, focusTo);
-        return true;
+        return "sent";
       })
       .catch(failedHere)
       .finally(() => {
@@ -206,7 +220,7 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
    * 存一張手填書目；沒填標題的不送，回 null（畫面寫「請填標題」）。`alone`：只按了這一張的「儲存」——存好之後焦點到那一張的檔名、
    * 沒有送成時回到那一張的「儲存」；全部儲存時焦點由 saveAll 等全部回來之後再移。
    */
-  const save = (item: UploadListItemResponse, alone: boolean): Promise<boolean> | null => {
+  const save = (item: UploadListItemResponse, alone: boolean): Promise<Outcome> | null => {
     const draft = drafts.get(item.id) ?? EMPTY_DRAFT;
     const body = manualBody(draft);
     toggle(setMissingTitle, item.id, body === null);
@@ -225,9 +239,9 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
     if (save(item, true) === null) focus(titleField(item.id));
   };
   // 全部儲存：沒填標題的不存、各自寫「請填標題」，焦點到第一張沒填標題的標題欄；其餘照常存。按了「不加入」的不動。
-  // 還在送的那幾張略過（沒有送，不算送失敗；上一輪還沒回來時再按，什麼都不送、焦點不動；PR 6 第二輪修正 J4）。
-  // 都有填標題時，等全部回來再移焦點（同 decide：焦點還在按的時候的地方才移）：有沒送成的就到第一張沒送成的「儲存」
-  // （要再按的是它；「全部儲存」可能跟著不見），都存好了到第一張的檔名。
+  // 還在送的那幾張略過（和 decide 看同一個 `sending`；沒有送，不算送失敗；PR 6 第二輪修正 J4、第三輪修正 K1）。
+  // 都有填標題時，等全部回來再移焦點（同 decide，照 focusStillOn）：有送失敗的就到第一張送失敗的「儲存」
+  // （要再按的是它；「全部儲存」可能跟著不見），不然到第一張送成的檔名；沒送的不算。
   const saveAll = () => {
     if (paused) return;
     const origin = document.activeElement;
@@ -239,10 +253,10 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
       return;
     }
     void Promise.all(sends.map((entry) => entry.sent)).then((results) => {
-      const failedAt = results.findIndex((done) => done === false);
-      const first = sends[0];
+      const failedAt = results.findIndex((outcome) => outcome === "failed");
+      const sentAt = results.findIndex((outcome) => outcome === "sent");
       if (failedAt >= 0) focusAfter(origin, button(sends[failedAt]!.id, "save"), cardFile(sends[failedAt]!.id));
-      else if (first !== undefined) focusAfter(origin, cardFile(first.id));
+      else if (sentAt >= 0) focusAfter(origin, cardFile(sends[sentAt]!.id));
     });
   };
 
