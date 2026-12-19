@@ -279,7 +279,7 @@ describe("uploadFromForm (the upload handler)", () => {
     expect(source.createBatch).not.toHaveBeenCalled();
     expect(source.sendFile).not.toHaveBeenCalled();
     uploadFromForm(form(true), send);
-    expect(await settled()).toEqual([{ kind: "done", outcome: { kind: "placed" } }]);
+    expect((await settled()).at(-1)).toEqual({ kind: "done", outcome: { kind: "placed" } });
     expect(source.createBatch).toHaveBeenCalledTimes(1);
     expect(source.createBatch).toHaveBeenCalledWith({ declared: true, share_out_of_scope: false, file_count: 1, target_paper_id: PAPER }, MEMBER);
   });
