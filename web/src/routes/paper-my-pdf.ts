@@ -27,7 +27,7 @@ export type PaperUploadOutcome =
   | { kind: "placed" }
   | { kind: "mismatch"; itemId: string }
   | { kind: "noSpace" }
-  /** `itemId`：伺服器上留著、可以「不加入」的那一項（failed、needs_manual、replace_confirm，或辨認中一直讀不到）；沒有是 null。 */
+  /** `itemId`：伺服器上留著、可以「不加入」的那一項（failed、needs_manual、replace_confirm）；沒有是 null。 */
   | { kind: "failed"; itemId: string | null };
 
 export type PaperUploadResult =
@@ -53,8 +53,6 @@ const PROCESSING: readonly UploadStatus[] = ["received", "identifying"];
  * mismatch_confirm 也在後端那一組裡，但它有自己的樣子（「是另一篇」，帶 itemId），不經這裡。
  */
 const DECLINABLE: readonly UploadStatus[] = ["failed", "needs_manual", "replace_confirm"];
-/** 等辨認時讀那一批連續失敗（網路、伺服器錯誤）幾次才算「沒有上傳成功」（第一輪修正 P3：一次失敗不放棄，照設定的間隔再讀）。 */
-export const BATCH_READ_ATTEMPTS = 3;
 
 function outcomeOf(status: UploadStatus, itemId: string): PaperUploadOutcome {
   if (status === "matched" || status === "duplicate") return { kind: "placed" };
@@ -85,8 +83,9 @@ function wait(ms: number, signal: AbortSignal): Promise<boolean> {
 /**
  * 從論文頁上傳一份 PDF 並等到辨認完（建一批、收檔、讀那一批的項目）。`declaration` 不是勾選框做的、或沒有勾：丟例外、
  * 什麼都不送（紅線：沒勾聲明不能上傳；EXPERIENCE.md 畫面 8「沒勾不能上傳」）。網路或伺服器錯誤都算「沒有上傳成功」，不丟例外。
- * 收下之後等辨認時讀那一批失敗（網路、伺服器錯誤）不馬上放棄：照 `pollMs` 再讀，連續 `BATCH_READ_ATTEMPTS` 次失敗才回
- * 「沒有上傳成功」，而且帶著收下的那一項（重試、取消時「不加入」它，伺服器上不留）。401、409 照原本交給呼叫端。
+ * 收下之後等辨認時讀那一批失敗（網路、伺服器錯誤）不放棄：照 `pollMs` 一直再讀，停在「辨認中…」，直到讀到結果、401／409
+ * （交給呼叫端）或取消（離開這一頁）。那一項還在辨認中（received、identifying 不能「不加入」），放棄的話「重試」會留下
+ * 舊的那一項、之後可能自己放到這一篇（第二輪修正 Q3）。
  */
 export async function sendPaperUpload(source: UploadSource, options: PaperUploadOptions): Promise<PaperUploadResult> {
   const { memberId, paperId, file, declaration, onProgress, onIdentifying, signal, pollMs } = options;
@@ -109,7 +108,6 @@ export async function sendPaperUpload(source: UploadSource, options: PaperUpload
     const itemId = sent.item.id;
     let status = sent.item.status;
     let first = true;
-    let misses = 0;
     while (PROCESSING.includes(status)) {
       onIdentifying();
       if (!first && !(await wait(pollMs(), signal))) return { kind: "aborted" };
@@ -120,11 +118,8 @@ export async function sendPaperUpload(source: UploadSource, options: PaperUpload
         read = await source.batchItems(batch.data.id, memberId);
       } catch {
         if (signal.aborted) return { kind: "aborted" };
-        misses += 1;
-        if (misses >= BATCH_READ_ATTEMPTS) return { kind: "done", outcome: { kind: "failed", itemId } };
         continue;
       }
-      misses = 0;
       if (read.kind !== "found") return read;
       const item = read.data.items.find((entry) => entry.id === itemId);
       if (item === undefined) return failed;
@@ -225,6 +220,9 @@ export function usePaperMyPdf(page: PaperPage, readAs: ReadAs): { control: MyPdf
   // 再確認時記下的那一份重讀之後不在了（第一輪修正 P1）：當成一般的樣子（再確認關掉、「確定刪除」不送；送出中的不算，等結果）。
   // 其他按鈕（刪除 PDF、換成我自己下載的版本）照常換到新的樣子。
   const confirmStale = mode.kind === "confirmDelete" && !mode.busy && !confirmTargetListed(page.my_pdfs, mode.id);
+  // 而且那一次確認就此作廢（第二輪修正 Q1）：之後重讀又列出同一份，也不會自己回到再確認，要再按一次「刪除 PDF」。
+  // 在畫的時候改（React 的「依上一次畫的結果調整狀態」做法），這一次畫出來的已經照上面當成一般的樣子，不會閃一下。
+  if (confirmStale) setMode({ kind: "idle" });
   const manual = page.is_my_manual_entry === true;
   const paperId = page.paper.id;
 

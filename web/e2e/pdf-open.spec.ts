@@ -218,22 +218,34 @@ for (const size of SIZES) {
       apiMock.myPdf.pdfs[NORMAL] = [{ id: PDF_ID, filename: "test-paper.pdf", uploaded_at: "2026-12-01T00:00:00Z" }];
       const served = await servePdf(page, "test-paper.pdf", bytes);
       const paper = `${member.baseURL}/papers/${NORMAL}`;
-      await page.goto(paper);
-      // 論文頁自己發出的 PDF 請求（請求一發出就記下，不經過替身；審查 C5）。
+      // 論文頁自己發出的 PDF 請求（請求一發出就記下，不經過替身；審查 C5）。進論文頁之前就開始記，載入時先抓的也收得到
+      // （第二輪修正 Q6）。新分頁收到的 PDF 回應另外記（整個瀏覽器環境的，看是哪一頁）。
       const fromPaper: Request[] = [];
       page.on("request", (request) => {
         if (request.url().endsWith(CONTENT)) fromPaper.push(request);
       });
-      const [tab] = await Promise.all([page.waitForEvent("popup"), page.locator("[data-my-pdf-block='rail'] [data-my-pdf-action='open']").click()]);
-      // 新分頁裡的 PDF 怎麼顯示看引擎（Chromium 無頭模式的新分頁不回報下載）：這裡只看請求，存下來的檔案在下面直接開的測試量。
-      await expect.poll(() => served.requests.filter((request) => request.frame().page() === tab).length).toBe(1);
+      const answered: Response[] = [];
+      page.context().on("response", (response) => {
+        if (response.url().endsWith(CONTENT)) answered.push(response);
+      });
+      await page.goto(paper);
+      const link = page.locator("[data-my-pdf-block='rail'] [data-my-pdf-action='open']");
+      // 開啟連結可以按了（論文頁的資料已經畫好）：到這裡論文頁沒有讀過 PDF。
+      await expect(link).toHaveAttribute("href", CONTENT);
+      expect(fromPaper).toEqual([]);
+      expect(served.requests).toEqual([]);
+      const [tab] = await Promise.all([page.waitForEvent("popup"), link.click()]);
+      // 新分頁裡的 PDF 怎麼顯示看引擎（Chromium 無頭模式的新分頁不回報下載）：這裡看請求與回應，存下來的檔案在下面直接開的測試量。
+      await expect.poll(() => answered.filter((response) => response.frame().page() === tab).length).toBe(1);
       const request = served.requests.find((entry) => entry.frame().page() === tab)!;
       expect(request.method()).toBe("GET");
       expect(request.isNavigationRequest()).toBe(true);
       expect(request.resourceType()).toBe("document");
-      // 論文頁沒有被換掉，自己也沒有去讀 PDF（論文頁的請求在按下去的當下就會發出，比新分頁的導覽早）。
+      // 兩個頁面的請求：新分頁正好一次（導覽本身），論文頁一次都沒有；論文頁沒有被換掉。
+      expect(served.requests.filter((entry) => entry.frame().page() === tab)).toHaveLength(1);
       expect(fromPaper).toEqual([]);
       expect(served.requests.every((entry) => entry.frame().page() === tab)).toBe(true);
+      expect(answered.every((response) => response.frame().page() === tab)).toBe(true);
       expect(page.url()).toBe(paper);
       await expect(page.locator("main h1")).toBeVisible();
     });

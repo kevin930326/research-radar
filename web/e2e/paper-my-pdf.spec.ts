@@ -6,6 +6,8 @@
 // 第一輪修正另外加：再確認刪除鎖定按下去時的那一份（P1）、伺服器上留著的項目在重試／取消時「不加入」（P2、P3）、刪書目之後
 // 文獻庫與論文頁都反映（P8）、每個樣子的可點範圍 44×44（P11）、焦點（P12、P14）、「已刪除 PDF」的報讀區一直都在（P13）、
 // 「是另一篇」的兩顆按鈕指到那兩句（P16）、辨認中…、換一個 PDF 沒有復原。
+// 第二輪修正另外加：再確認的那一份消失又出現不會自己回到再確認（Q1）、重讀之後才送出（Q2）、讀那一批一直失敗也不放棄（Q3）、
+// 越過停用的按鈕直接走「上傳」的處理函式也不會建立批次（Q4）、焦點被使用者移出這一塊之後不被拉回（Q7）、報讀區是同一個節點（Q8）。
 import { writeFileSync } from "node:fs";
 
 import type { Locator, Page } from "@playwright/test";
@@ -124,6 +126,28 @@ test.describe("my PDF on the paper page", () => {
     // （這裡還沒按，量不到；審查 C6）。
   });
 
+  test("an unticked form creates no batch even when the upload handler itself is reached past the disabled button (Q4)", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    await toForm(page);
+    await pick(page, pdfFile("test-paper.pdf"));
+    const upload = action(page, "upload");
+    await expect(upload).toBeDisabled();
+    // 越過停用的按鈕，讓「上傳」真的叫到處理函式（React 看的是元件的 props：把那一份的 disabled 改成 false、拿掉屬性再按）。
+    // 處理函式那一層的擋萬一漏了，送出的聲明照勾選框做（沒勾），送出函式也會擋下來（第一輪修正 P6、第二輪修正 Q4）。
+    await upload.evaluate((button) => {
+      const holder = button as unknown as Record<string, Record<string, unknown>>;
+      const key = Object.keys(button).find((name) => name.startsWith("__reactProps$"));
+      if (key === undefined) throw new Error("no React props on the upload button");
+      holder[key] = { ...holder[key], disabled: false };
+      button.removeAttribute("disabled");
+      (button as HTMLButtonElement).click();
+    });
+    // 按下去的那一次已經畫完（React 在同一個事件裡就畫）；有送出的話會先變成上傳中，等它結束再看。
+    await expect(state(page, "uploading")).toHaveCount(0);
+    expect(apiMock.upload.batches).toEqual([]);
+    expect(apiMock.upload.received).toEqual([]);
+  });
+
   test("State Patterns: not a PDF, or over 50 MB — said under the picker and not uploaded", async ({ page, apiMock }) => {
     await open(page, apiMock);
     await toForm(page);
@@ -237,23 +261,36 @@ test.describe("my PDF on the paper page", () => {
     const status = block(page).locator("[data-my-pdf-status]");
     await expect(status).toHaveAttribute("role", "status");
     await expect(status).toHaveText("");
+    // 記住按之前的那一個節點：刪掉之後填字的要是同一個（換成另一個帶同樣標記的節點，報讀器不會唸；第二輪修正 Q8）。
+    const before = await status.elementHandle();
     await action(page, "confirm-delete").click();
     await expect(state(page, "none")).toBeVisible();
     await expect(status).toHaveText(text("paper:paper.myPdf.deleted"));
+    expect(await before!.evaluate((node) => [node.isConnected, node.textContent])).toEqual([true, text("paper:paper.myPdf.deleted")]);
     expect(apiMock.myPdf.writes).toEqual([{ kind: "deletePdf", id: PDF_ID, expected: A }]);
   });
 
-  /** 讓論文頁重讀一次：送一筆回報錯誤、替身回 409 summary_changed（畫面照 ADR-0064 重讀這一篇）；等重讀回來。 */
-  async function rereadPaper(page: Page, apiMock: ApiMockState) {
+  /**
+   * 讓論文頁重讀一次：送一筆回報錯誤、替身回 409 summary_changed（畫面照 ADR-0064 重讀這一篇）；等重讀回來。
+   * `title` 給了：重讀回來的是這個標題、這幾份 PDF，等畫面換成新標題（新資料已經套用）才回（第二輪修正 Q2）。
+   */
+  async function rereadPaper(page: Page, apiMock: ApiMockState, reread?: { title: string; pdfs: ApiMockState["myPdf"]["pdfs"][string] }) {
+    if (reread !== undefined) {
+      apiMock.myPdf.pdfs[NORMAL] = reread.pdfs;
+      const fixture = paperPage("normal");
+      apiMock.paperByMember[A] = { ...fixture, paper: { ...fixture.paper, title: reread.title }, my_pdfs: reread.pdfs };
+    }
     apiMock.summaryReport = "changed";
     const area = page.locator("main [data-summary-report]");
-    await area.locator("[data-report-open]").click();
     const form = area.locator("[data-report-form]");
+    // 上一次重讀之後回報的表單還開著（送出鍵停用、要重選）：第二次直接用。
+    if ((await form.count()) === 0) await area.locator("[data-report-open]").click();
     await form.locator("[data-report-pick='findings']").click();
     await form.getByLabel(text("paper:paper.report.note")).fill("The summary misses a finding");
-    const reread = page.waitForResponse((response) => response.request().method() === "GET" && new URL(response.url()).pathname === `/api/v1/papers/${NORMAL}`);
+    const answered = page.waitForResponse((response) => response.request().method() === "GET" && new URL(response.url()).pathname === `/api/v1/papers/${NORMAL}`);
     await form.locator("[data-report-send]").click();
-    await reread;
+    await answered;
+    if (reread !== undefined) await expect(page.locator("main h1")).toHaveText(reread.title);
   }
 
   test("delete PDF: the confirm is for the PDF it was opened on; if that one is gone after a reread, the confirm closes (P1)", async ({ page, apiMock }) => {
@@ -274,16 +311,34 @@ test.describe("my PDF on the paper page", () => {
     await open(page, apiMock);
     await action(page, "delete").click();
     await expect(state(page, "confirm-delete")).toContainText("my-copy.pdf");
-    // 重讀回來另一份排在前面：確認的還是按下去時的那一份。
-    apiMock.myPdf.pdfs[NORMAL] = [
-      { id: OTHER_PDF_ID, filename: "other-copy.pdf", uploaded_at: "2026-12-02T00:00:00Z" },
-      { id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" },
-    ];
-    await rereadPaper(page, apiMock);
+    // 重讀回來另一份排在前面：確認的還是按下去時的那一份。等畫面換成重讀回來的標題（新資料已經套用）才看、才送。
+    await rereadPaper(page, apiMock, {
+      title: "Reread: the other copy comes first",
+      pdfs: [
+        { id: OTHER_PDF_ID, filename: "other-copy.pdf", uploaded_at: "2026-12-02T00:00:00Z" },
+        { id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" },
+      ],
+    });
     await expect(state(page, "confirm-delete")).toContainText("my-copy.pdf");
     await expect(state(page, "confirm-delete")).not.toContainText("other-copy.pdf");
     await action(page, "confirm-delete").click();
     await expect.poll(() => apiMock.myPdf.writes).toEqual([{ kind: "deletePdf", id: PDF_ID, expected: A }]);
+  });
+
+  test("delete PDF: once the confirmed PDF is gone, the confirm is dropped; when it is listed again it does not come back by itself (Q1)", async ({ page, apiMock }) => {
+    const mine = { id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" };
+    apiMock.myPdf.pdfs[NORMAL] = [mine];
+    await open(page, apiMock);
+    await action(page, "delete").click();
+    await expect(state(page, "confirm-delete")).toContainText("my-copy.pdf");
+    await rereadPaper(page, apiMock, { title: "Reread: only the other copy", pdfs: [{ id: OTHER_PDF_ID, filename: "other-copy.pdf", uploaded_at: "2026-12-02T00:00:00Z" }] });
+    await expect(state(page, "has")).toContainText("other-copy.pdf");
+    // 原本那一份又列出來：一般的樣子，要再按一次「刪除 PDF」才會再確認。
+    await rereadPaper(page, apiMock, { title: "Reread: my copy is back", pdfs: [mine] });
+    await expect(state(page, "has")).toContainText("my-copy.pdf");
+    await expect(state(page, "confirm-delete")).toHaveCount(0);
+    await expect(action(page, "delete")).toBeVisible();
+    expect(apiMock.myPdf.writes).toEqual([]);
   });
 
   test("the server keeps the item (replace_confirm): not uploaded; cancel and retry decline it (P2)", async ({ page, apiMock }) => {
@@ -307,17 +362,23 @@ test.describe("my PDF on the paper page", () => {
     expect(apiMock.upload.batches).toHaveLength(3);
   });
 
-  test("reading the batch while identifying fails three times in a row: not uploaded, and cancel declines the received item (P3)", async ({ page, apiMock }) => {
-    apiMock.myPdf.batchReadFailures = 3;
+  test("reading the batch while identifying keeps failing: it stays identifying and keeps reading, then the PDF is placed (Q3)", async ({ page, apiMock }) => {
+    // 那一項還在辨認中（不能「不加入」）：讀不到不放棄，畫面停在「辨認中…」照間隔一直讀（第二輪修正 Q3）。
+    apiMock.myPdf.batchReadFailures = Number.MAX_SAFE_INTEGER;
     await open(page, apiMock);
     await toForm(page);
     await pick(page, pdfFile("test-paper.pdf"));
     await block(page).locator("[data-my-pdf='declare']").check();
     await action(page, "upload").click();
-    await expect(state(page, "failed").getByRole("alert")).toHaveText(text("paper:paper.myPdf.failed"));
-    expect(apiMock.myPdf.batchReads).toBe(3);
-    await action(page, "cancel").click();
-    await expect.poll(() => apiMock.upload.decisions.filter((decision) => decision.kind === "decline").map((decision) => decision.ids)).toEqual([[apiMock.upload.items[0]!.id]]);
+    await expect(state(page, "uploading")).toContainText(text("paper:paper.myPdf.identifying"));
+    // 第一輪修正讀 3 次就放棄；讀到第 5 次還在辨認中、沒有「沒有上傳成功」。
+    await expect.poll(() => apiMock.myPdf.batchReads).toBeGreaterThanOrEqual(5);
+    await expect(state(page, "uploading")).toContainText(text("paper:paper.myPdf.identifying"));
+    await expect(state(page, "failed")).toHaveCount(0);
+    apiMock.myPdf.batchReadFailures = 0;
+    await expect(state(page, "has")).toBeVisible();
+    expect(apiMock.upload.decisions).toEqual([]);
+    expect(apiMock.upload.batches).toHaveLength(1);
   });
 
   test("reading the batch fails twice, then it is identified: the PDF is placed (P3)", async ({ page, apiMock }) => {
@@ -537,6 +598,61 @@ test.describe("my PDF: focus after each keyboard step", () => {
     await expect(state(page, "form")).toBeVisible();
     await expect(action(page, "repick")).toBeFocused();
     release();
+  });
+
+  /**
+   * 這一次更新的 effect 已經跑過：React 在畫完之後才跑 effect，等兩個畫格（同步點：等的是畫格，不是幾秒）。
+   * 「焦點沒有被拉回」是負向的斷言，要先確定會拉焦點的那一段已經跑過。
+   */
+  async function afterEffects(page: Page) {
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  }
+
+  const onBody = (page: Page) => page.evaluate(() => document.activeElement === document.body);
+
+  test("focus moved out of the block is not pulled back when the upload finishes later, even after the outside control disappears (Q7)", async ({ page, apiMock }) => {
+    const [held, release] = gate();
+    apiMock.upload.send = "hold";
+    apiMock.upload.sendGate = held;
+    await open(page, apiMock);
+    await toForm(page);
+    await pick(page, pdfFile("test-paper.pdf"));
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await action(page, "upload").focus();
+    await page.keyboard.press("Enter");
+    const cancel = state(page, "uploading").locator("[data-my-pdf-action='cancel']");
+    await expect(cancel).toBeFocused();
+    // 使用者把焦點移到這一塊外面的控制項，那個控制項之後不見了，焦點掉到 body（測試自己放的按鈕，不是頁面的）。
+    await page.evaluate(() => {
+      const outside = document.createElement("button");
+      outside.id = "test-outside";
+      outside.textContent = "outside";
+      document.body.append(outside);
+      outside.focus();
+    });
+    await expect(page.locator("#test-outside")).toBeFocused();
+    await page.evaluate(() => document.getElementById("test-outside")!.remove());
+    expect(await onBody(page)).toBe(true);
+    // 之後上傳完、辨認完，這一塊換了樣子（原本有焦點的「取消」不見了）：焦點不被拉回這一塊。
+    release();
+    await expect(state(page, "has")).toBeVisible();
+    await afterEffects(page);
+    expect(await onBody(page)).toBe(true);
+  });
+
+  test("focus blurred to the page is not pulled back when the block changes (Q7)", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    await action(page, "replace").focus();
+    await page.keyboard.press("Enter");
+    await expect(action(page, "pick")).toBeFocused();
+    // 點了頁面空白處之類：焦點回到 body，「選擇 PDF」還在。
+    await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+    expect(await onBody(page)).toBe(true);
+    // 之後這一塊換了樣子（PDF 放進來，「選擇 PDF」不見了）：焦點不被拉回來。
+    await pick(page, pdfFile("test-paper.pdf"));
+    await expect(block(page).locator("[data-my-pdf='filename']")).toHaveText("test-paper.pdf");
+    await afterEffects(page);
+    expect(await onBody(page)).toBe(true);
   });
 
   test("delete PDF: confirm puts focus on cancel, cancel returns to delete, deleting lands on the replace button", async ({ page, apiMock }) => {

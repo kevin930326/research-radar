@@ -1,12 +1,11 @@
 // 論文頁「我的 PDF」的送出（Story 6.10）：聲明只收勾選框做出來、而且勾了的（不是就丟例外、什麼都不送）；上傳後等辨認、
 // 每一種結果對到畫面的哪一個樣子；選的 PDF 能不能傳；移出要先擋下的原因；移出被拒時把原因交給畫面；手填書目刪掉後清快取。
 import { QueryClient } from "@tanstack/react-query";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { LibraryChangeResult, LibrarySource, PaperPage, UploadSource } from "../datasource/types";
 import { sendLibraryChange } from "./library-change";
 import {
-  BATCH_READ_ATTEMPTS,
   confirmTargetListed,
   forgetDeletedEntry,
   formDeclaration,
@@ -49,14 +48,14 @@ function fakeSource({
 
 const FILE = new File(["%PDF-1.4"], "paper.pdf", { type: "application/pdf" });
 
-function run(source: UploadSource, declaration: Declaration, signal = new AbortController().signal) {
+function run(source: UploadSource, declaration: Declaration, signal = new AbortController().signal, pollMs = 1) {
   return sendPaperUpload(source, {
     memberId: MEMBER,
     paperId: PAPER,
     file: FILE,
     declaration,
     signal,
-    pollMs: () => 1,
+    pollMs: () => pollMs,
     onProgress: () => {},
     onIdentifying: () => {},
   });
@@ -122,18 +121,56 @@ describe("sendPaperUpload: outcomes", () => {
     expect(await run(fakeSource({ sent: { kind: "memberChanged" } }), ticked())).toEqual({ kind: "memberChanged" });
   });
 
-  // 第一輪修正 P3：辨認中讀那一批失敗一次不放棄，照設定的間隔再讀；連續 3 次失敗才「沒有上傳成功」，而且帶著收下的那一項。
+  // 第一輪修正 P3、第二輪修正 Q3：辨認中讀那一批失敗不放棄（那一項還在辨認中、不能「不加入」），照設定的間隔一直再讀，
+  // 讀到結果為止；不會因為連續失敗就回「沒有上傳成功」。
   it("a failed read while identifying is read again, and the result still comes through", async () => {
     const source = fakeSource({ later: ["throw", "identifying", "throw", "throw", "matched"] });
     expect(await run(source, ticked())).toEqual({ kind: "done", outcome: { kind: "placed" } });
     expect(source.batchItems).toHaveBeenCalledTimes(5);
   });
 
-  it("three failed reads in a row: not uploaded, keeping the received item so retry or cancel declines it", async () => {
-    expect(BATCH_READ_ATTEMPTS).toBe(3);
-    const source = fakeSource({ later: ["throw", "throw", "throw", "matched"] });
-    expect(await run(source, ticked())).toEqual({ kind: "done", outcome: { kind: "failed", itemId: "i-1" } });
-    expect(source.batchItems).toHaveBeenCalledTimes(3);
+  describe("with fake timers", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("many failed reads in a row do not give up: each one waits the set interval, then the result comes through", async () => {
+      vi.useFakeTimers();
+      const source = fakeSource({ later: ["throw", "throw", "throw", "throw", "throw", "throw", "mismatch_confirm"] });
+      let settled: unknown = null;
+      void run(source, ticked(), new AbortController().signal, 5000).then((result) => {
+        settled = result;
+      });
+      // 收下之後馬上先讀一次；之後每一次都等滿 5 秒才再讀。
+      await vi.advanceTimersByTimeAsync(0);
+      expect(source.batchItems).toHaveBeenCalledTimes(1);
+      for (let reads = 2; reads <= 7; reads += 1) {
+        await vi.advanceTimersByTimeAsync(4999);
+        expect(source.batchItems).toHaveBeenCalledTimes(reads - 1);
+        expect(settled).toBeNull();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(source.batchItems).toHaveBeenCalledTimes(reads);
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toEqual({ kind: "done", outcome: { kind: "mismatch", itemId: "i-1" } });
+    });
+
+    it("failing reads go on until the page is left (cancelled): aborted, nothing more is read", async () => {
+      vi.useFakeTimers();
+      const source = fakeSource({ later: Array.from({ length: 20 }, () => "throw" as const) });
+      const controller = new AbortController();
+      let settled: unknown = null;
+      void run(source, ticked(), controller.signal, 5000).then((result) => {
+        settled = result;
+      });
+      await vi.advanceTimersByTimeAsync(5000 * 10);
+      expect(source.batchItems).toHaveBeenCalledTimes(11);
+      expect(settled).toBeNull();
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(5000 * 3);
+      expect(settled).toEqual({ kind: "aborted" });
+      expect(source.batchItems).toHaveBeenCalledTimes(11);
+    });
   });
 
   it("cancelled while sending: aborted, nothing more is read", async () => {

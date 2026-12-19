@@ -14,6 +14,8 @@ import { RAIL_LABEL_CLASS } from "./parts";
 // - 焦點（第一輪修正 P12、P14）：這一塊裡有焦點的元素不在畫面上了（按了按鈕換了樣子、選了 PDF、「換一個」），焦點移到新樣子
 //   的第一個按鈕、連結或勾選框，鍵盤使用者不會掉回頁面開頭；再確認刪除時移到「取消」（連按 Enter 不會直接刪掉），按「取消」
 //   回到「刪除 PDF」／「刪除這筆書目」。「辨認中…」沒有按鈕：等辨認完換了樣子再移。
+//   焦點被使用者移出這一塊（Tab、點了別處或頁面空白處）就不再記著，之後這一塊換樣子也不把焦點拉回來；記著的元素被拿掉、
+//   或還在文件裡但看不到，都算不見了（第二輪修正 Q7）。
 // - 「已刪除 PDF」的報讀區（role=status）一直都在這一塊的最上面，刪掉之後才填字（報讀區要在字出現之前就在，報讀器才會唸；P13）。
 // - 文字按鈕可點範圍至少 44×44（ADR-0037；寬度不夠的字靠左、右邊留透明；P11）。
 
@@ -470,6 +472,14 @@ function focusTarget(box: HTMLElement, from: MyPdfView["kind"], to: MyPdfView["k
   return pick ?? box.querySelector<HTMLElement>("button:not([disabled]), a[href], input[type=checkbox]");
 }
 
+/**
+ * 還能拿著焦點：在文件裡、看得到（被藏起來的 getClientRects 是空的）、沒有停用（送出中停用的按鈕會掉焦點）。
+ * 不是的話算「原本有焦點的元素不見了」（第二輪修正 Q7）。
+ */
+function holdsFocus(element: HTMLElement): boolean {
+  return element.isConnected && element.getClientRects().length > 0 && !element.matches(":disabled");
+}
+
 /** 輔助欄（900px 以上）與手機版（899px 以下）共用的一塊；`placement` 只決定標題的 ID 與給測試認的標記。 */
 export function MyPdfBlock({ control, placement }: { control: MyPdfControl; placement: "rail" | "mobile" }) {
   const { t } = useTranslation("paper");
@@ -479,12 +489,12 @@ export function MyPdfBlock({ control, placement }: { control: MyPdfControl; plac
   const kind = view.kind;
   // 這一塊裡最後拿到焦點的元素，和那時的樣子。
   const focused = useRef<{ element: HTMLElement; kind: MyPdfView["kind"] } | null>(null);
-  // 每次畫完：記下的元素已經不在文件裡、焦點掉到 body（不是使用者自己移到別處），而且這一塊看得到，就移到新樣子該去的地方。
-  // 找不到能按的（「辨認中…」）就先不動，下次換了樣子再試。
+  // 每次畫完：記下的元素已經拿不住焦點（被拿掉、看不到或停用）、焦點掉到 body（不是使用者自己移到別處），而且這一塊看得到，
+  // 就移到新樣子該去的地方。找不到能按的（「辨認中…」）就先不動，下次換了樣子再試。
   useEffect(() => {
     const last = focused.current;
     const element = box.current;
-    if (last === null || element === null || last.element.isConnected || element.offsetParent === null) return;
+    if (last === null || element === null || holdsFocus(last.element) || element.offsetParent === null) return;
     const active = document.activeElement;
     if (active !== null && active !== document.body) return;
     focusTarget(element, last.kind, kind)?.focus();
@@ -500,6 +510,16 @@ export function MyPdfBlock({ control, placement }: { control: MyPdfControl; plac
         className="mt-[14px]"
         onFocus={(event) => {
           focused.current = { element: event.target, kind };
+        }}
+        onBlur={(event) => {
+          const next = event.relatedTarget;
+          if (next instanceof Node && box.current?.contains(next) === true) return;
+          // 焦點離開這一塊：等這一次更新做完再看離開的那一個。還能拿著焦點，是使用者自己移走（Tab、點了別處或空白處），
+          // 不再記著；被拿掉、藏起來或停用的（換了樣子、送出中；Chromium 拿掉有焦點的元素時也會發 focusout）留給上面的 effect。
+          const left = event.target;
+          queueMicrotask(() => {
+            if (focused.current?.element === left && holdsFocus(left)) focused.current = null;
+          });
         }}
       >
         <div role="status" data-my-pdf-status className={deleted ? "mb-1 text-s13 leading-170 text-text-primary" : undefined}>
