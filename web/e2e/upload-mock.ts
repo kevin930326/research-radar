@@ -68,6 +68,8 @@ export interface UploadMockState {
   decisionResult: Result;
   /** 換成新的：ok、或空間不夠（409 upload_quota_exceeded，兩份都不動）。 */
   replaceResult: "ok" | "upload_quota_exceeded";
+  /** 照項目 ID 指定下一次決定的錯誤（狀態碼、錯誤代碼；用一次就拿掉，再送一次照常處理）。比 decisionResult 優先。 */
+  decisionProblems: Record<string, [number, string]>;
   /**
    * 收到的決定（依序；含「不加入」）：哪一種、哪些項目、帶的預期成員、本文。登入、預期成員的檢查之前就記（被拒絕的也在：
    * 測試看得到「用誰的身分送了誰的項目」）。是不是 keepalive 送的這裡看不到。
@@ -106,6 +108,7 @@ export function createUploadState(): UploadMockState {
     seenQueue: [],
     decisionResult: "ok",
     replaceResult: "ok",
+    decisionProblems: {},
     decisions: [],
   };
 }
@@ -268,6 +271,12 @@ export async function answerUploadRequest(
     const kind = kinds[decision[2]!]!;
     const body = request.postData() === null ? null : (request.postDataJSON() as unknown);
     await state.actionGate;
+    const once = state.decisionProblems[id];
+    if (once !== undefined) {
+      delete state.decisionProblems[id];
+      await problem(route, ...once);
+      return true;
+    }
     if (await refused(route, state.decisionResult, problem)) return true;
     const item = state.items.find((candidate) => candidate.id === id);
     const expected = { confirm: "needs_confirm", reject: "needs_confirm", manual: "needs_manual", replace: "replace_confirm" }[kind];

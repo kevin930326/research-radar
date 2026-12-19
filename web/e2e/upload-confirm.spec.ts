@@ -2,10 +2,12 @@
 // 決定 B、ADR-0055）。後端是 e2e/upload-mock.ts 的替身，資料全是假的。
 // State Patterns 屬 6.9 的列各有一個測試（epics.md Story 6.9 的 AR-69 條件）：手填書目沒填標題、兩張以上手填書目還沒存、
 // 按了不加入、這篇已經有 PDF、按換成新的時空間不夠。另外：不加入的三種離開方式（站內換頁、重新整理、從上一頁快取還原）、
-// 換人時不用新的人的身分送、表格的連結跳到那一張、可點範圍 44×44。
+// 換人時不用新的人的身分送、表格的連結跳到那一張、可點範圍 44×44。PR 6 第一輪修正補：送出之後伺服器還是要手填書目時再按
+// 「不加入」、站內送到之後才重讀篇數（卡住替身的回應）、換人做完後 B 的上傳頁、空間不夠之後「不換」右欄恢復、「全部儲存」
+// 其中一筆被拒、候選變了重讀、送出中再按不送第二筆、送失敗後焦點、那一張不見之後焦點到標題。
 import type { Page } from "@playwright/test";
 
-import { MEMBERS, type ApiMockState } from "./api-mock.ts";
+import { MEMBERS, gate, type ApiMockState } from "./api-mock.ts";
 import { TEXT } from "./expected.ts";
 import { expect, test } from "./fixtures.ts";
 import { SITES } from "./pages.ts";
@@ -57,6 +59,26 @@ async function syncPoint(page: Page) {
   ]);
 }
 
+/** 照發生的順序記請求與回應（方法、路徑；我的狀態的回應另外記等確認篇數）。 */
+function trafficInOrder(page: Page): { kind: "request" | "response"; method: string; path: string; awaiting?: number }[] {
+  const log: { kind: "request" | "response"; method: string; path: string; awaiting?: number }[] = [];
+  page.on("request", (request) => log.push({ kind: "request", method: request.method(), path: new URL(request.url()).pathname }));
+  page.on("response", (response) => {
+    const entry: { kind: "response"; method: string; path: string; awaiting?: number } = { kind: "response", method: response.request().method(), path: new URL(response.url()).pathname };
+    log.push(entry);
+    if (entry.path === "/api/v1/me/status") {
+      void response
+        .json()
+        .then((body: { awaiting_confirmation: number }) => (entry.awaiting = body.awaiting_confirmation))
+        .catch(() => undefined);
+    }
+  });
+  return log;
+}
+
+/** 右欄的已用空間是不是金色（設計稿「空間不夠」的樣子）。 */
+const storageGold = (page: Page) => page.locator("[data-upload-storage] p").first();
+
 /** 照瀏覽器發出的順序記請求的方法與路徑。 */
 function sentInOrder(page: Page): { method: string; path: string }[] {
   const sent: { method: string; path: string }[] = [];
@@ -72,6 +94,9 @@ test.describe("upload page: third section", () => {
     await expect(section(page)).toContainText(text("upload:upload.confirm.later"));
     await expect(card(page, SCAN.id).locator("[data-confirm-file]")).toHaveText(SCAN.filename);
     await expect(card(page, MANUAL.id).locator("[data-confirm-file]")).toHaveText(MANUAL.filename);
+    // 每一張是一組，名稱是檔名（幾張卡片的欄位都叫「標題」，報讀器分得出是哪一份）。
+    await expect(page.getByRole("group", { name: SCAN.filename, exact: true })).toHaveAttribute("id", `upload-card-${SCAN.id}`);
+    await expect(page.getByRole("group", { name: MANUAL.filename, exact: true }).getByLabel(text("upload:upload.confirm.title"), { exact: true })).toBeVisible();
     await expect(card(page, SCAN.id)).toContainText(text("upload:upload.confirm.inDatabase"));
     await expect(card(page, SCAN.id).getByRole("link", { name: SCAN.candidate!.title })).toHaveAttribute("href", `/papers/${SCAN.candidate!.id}`);
   });
@@ -101,7 +126,7 @@ test.describe("upload page: third section", () => {
   test("error: manual entry without a title is not saved — 'fill in the title' under it and focus there", async ({ page, apiMock }) => {
     await open(page, apiMock);
     const form = card(page, MANUAL.id);
-    await form.getByLabel(text("upload:upload.confirm.authors")).fill("Wang Xiaoming");
+    await form.getByLabel(text("upload:upload.confirm.authors")).fill("Author A");
     await form.getByRole("button", { name: text("upload:upload.confirm.save"), exact: true }).click();
     await expect(form).toContainText(text("upload:upload.confirm.needTitle"));
     const title = form.getByLabel(text("upload:upload.confirm.title"), { exact: true });
@@ -119,7 +144,7 @@ test.describe("upload page: third section", () => {
     await expect(form).toContainText(text("upload:upload.confirm.unverified"));
     await expect(form).toContainText(text("upload:upload.row.outOfScope"));
     expect(decisions(apiMock, "manual")).toEqual([
-      { kind: "manual", ids: [MANUAL.id], expected: A, body: { title: "Platform trust and continued use", authors: ["Wang Xiaoming"], year: 2024, venue: null, doi: null } },
+      { kind: "manual", ids: [MANUAL.id], expected: A, body: { title: "Platform trust and continued use", authors: ["Author A"], year: 2024, venue: null, doi: null } },
     ]);
     await expect(row(page, MANUAL.id)).toContainText(text("upload:upload.confirm.manual"));
   });
@@ -145,6 +170,7 @@ test.describe("upload page: third section", () => {
     await expect(heading(page)).toHaveText("3");
     // 只剩一張手填書目：沒有「全部儲存」。
     await expect(saveAll).toHaveCount(0);
+    await syncPoint(page);
     expect(decisions(apiMock, "decline")).toEqual([]);
   });
 
@@ -169,25 +195,58 @@ test.describe("upload page: third section", () => {
     expect(decisions(apiMock, "decline")).toEqual([]);
   });
 
-  test("leaving inside the site sends one normal request as the pressing member, then the count is read again; back, it stays 'not added'", async ({ page, apiMock }) => {
+  test("leaving inside the site sends one normal request as the pressing member; the count is read again only after it comes back; back, it stays 'not added'", async ({ page, apiMock }) => {
     await open(page, apiMock);
-    const sent = sentInOrder(page);
+    // 替身先卡住「不加入」的回應。
+    const [held, release] = gate();
+    apiMock.upload.actionGate = held;
+    const log = trafficInOrder(page);
     await card(page, MANUAL.id).getByRole("button", { name: text("upload:upload.confirm.decline") }).click();
     await page.locator("header nav").getByRole("link", { name: text("nav:nav.links.library") }).click();
     await expect(page).toHaveURL(/\/library$/);
     await expect.poll(() => decisions(apiMock, "decline")).toEqual([{ kind: "decline", ids: [MANUAL.id], expected: A, body: { item_ids: [MANUAL.id] } }]);
-    // 送到之後再讀一次等確認篇數（導覽列那一份）。
-    await expect
-      .poll(() => {
-        const declined = sent.findIndex((request) => request.path === "/api/v1/upload-items/decline");
-        return declined >= 0 && sent.slice(declined + 1).some((request) => request.method === "GET" && request.path === "/api/v1/me/status");
-      })
-      .toBe(true);
+    // 換頁時導覽列那一次讀取回來了（還是 2 篇：伺服器還沒處理）。
+    await expect.poll(() => log.filter((entry) => entry.kind === "response" && entry.path === "/api/v1/me/status").map((entry) => entry.awaiting)).toContain(2);
+    await syncPoint(page);
+    expect(log.filter((entry) => entry.kind === "response" && entry.path === "/api/v1/me/status").map((entry) => entry.awaiting)).not.toContain(1);
+    release();
+    // 放行之後：「不加入」的回應回來，接著才再讀一次我的狀態，讀到 1 篇。
+    const readsAfterAnswer = () => {
+      const answered = log.findIndex((entry) => entry.kind === "response" && entry.path === "/api/v1/upload-items/decline");
+      if (answered < 0) return null;
+      const after = log.slice(answered + 1);
+      return {
+        requested: after.some((entry) => entry.kind === "request" && entry.method === "GET" && entry.path === "/api/v1/me/status"),
+        read: after.filter((entry) => entry.kind === "response" && entry.path === "/api/v1/me/status").map((entry) => entry.awaiting),
+      };
+    };
+    await expect.poll(readsAfterAnswer).toEqual({ requested: true, read: [1] });
     expect(apiMock.qa.status.awaiting_confirmation).toBe(1);
     await page.goBack();
     await expect(row(page, MANUAL.id)).toContainText(text("upload:upload.row.declined"));
     // 離開再回來：處理完的不列成卡片，那一張不見；不算進等確認篇數。
     await expect(card(page, MANUAL.id)).toHaveCount(0);
+    await expect(heading(page)).toHaveText("1");
+    expect(decisions(apiMock, "decline")).toHaveLength(1);
+  });
+
+  test("while that request is still out, coming back to the upload page still counts it off and offers no undo", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    const [held, release] = gate();
+    apiMock.upload.actionGate = held;
+    await card(page, MANUAL.id).getByRole("button", { name: text("upload:upload.confirm.decline") }).click();
+    await page.locator("header nav").getByRole("link", { name: text("nav:nav.links.library") }).click();
+    await expect(page).toHaveURL(/\/library$/);
+    await expect.poll(() => decisions(apiMock, "decline")).toHaveLength(1);
+    await page.goBack();
+    // 伺服器還是 2 篇（還沒處理）：送的期間照樣扣掉，那一列是「沒有加入」，不能復原（已經在送）。
+    await expect(row(page, MANUAL.id)).toContainText(text("upload:upload.row.declined"));
+    await expect(heading(page)).toHaveText("1");
+    expect(apiMock.qa.status.awaiting_confirmation).toBe(2);
+    await expect(section(page).getByRole("button", { name: text("upload:upload.confirm.undo") })).toHaveCount(0);
+    release();
+    await expect.poll(() => apiMock.qa.status.awaiting_confirmation).toBe(1);
+    await syncPoint(page);
     await expect(heading(page)).toHaveText("1");
     expect(decisions(apiMock, "decline")).toHaveLength(1);
   });
@@ -202,6 +261,40 @@ test.describe("upload page: third section", () => {
     // 進了上一頁快取又回來的樣子：送出了，沒有「復原」。
     await expect(card(page, MANUAL.id)).toContainText(text("upload:upload.row.declined"));
     await expect(card(page, MANUAL.id).getByRole("button", { name: text("upload:upload.confirm.undo") })).toHaveCount(0);
+  });
+
+  test("sent on pagehide, but the read after coming back still asks for it: 'not added' works again, undo works, leaving sends it", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    await card(page, MANUAL.id).getByRole("button", { name: text("upload:upload.confirm.decline") }).click();
+    // 關頁時送的那一次沒有送成（伺服器錯誤）：伺服器上還是要手填書目。
+    apiMock.upload.actionResult = "failed";
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+    await expect.poll(() => decisions(apiMock, "decline")).toHaveLength(1);
+    await expect(card(page, MANUAL.id)).toContainText(text("upload:upload.row.declined"));
+    // 從上一頁快取還原：重讀之後是手填書目。
+    apiMock.upload.actionResult = "ok";
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+    const form = card(page, MANUAL.id);
+    await expect(form.getByLabel(text("upload:upload.confirm.title"), { exact: true })).toBeVisible();
+    await expect(heading(page)).toHaveText("2");
+    // 再按「不加入」：有反應（「沒有加入」＋「復原」），復原也可以。
+    await form.getByRole("button", { name: text("upload:upload.confirm.decline") }).click();
+    await expect(form).toContainText(text("upload:upload.row.declined"));
+    await expect(form.getByRole("button", { name: text("upload:upload.confirm.undo") })).toBeFocused();
+    await expect(heading(page)).toHaveText("1");
+    await form.getByRole("button", { name: text("upload:upload.confirm.undo") }).click();
+    await expect(form.getByLabel(text("upload:upload.confirm.title"), { exact: true })).toBeVisible();
+    await form.getByRole("button", { name: text("upload:upload.confirm.decline") }).click();
+    await expect(form.getByRole("button", { name: text("upload:upload.confirm.undo") })).toBeVisible();
+    await syncPoint(page);
+    expect(decisions(apiMock, "decline")).toHaveLength(1);
+    // 離開這一頁：送出去，伺服器改成不加入。
+    await page.locator("header nav").getByRole("link", { name: text("nav:nav.links.library") }).click();
+    await expect.poll(() => decisions(apiMock, "decline").map((decision) => [decision.ids, decision.expected])).toEqual([
+      [[MANUAL.id], A],
+      [[MANUAL.id], A],
+    ]);
+    await expect.poll(() => apiMock.upload.items.find((item) => item.id === MANUAL.id)!.status).toBe("declined");
   });
 
   // 真的重新整理時，關頁中送的 keepalive 請求 Playwright 攔不到（替身收不到）：在頁面裡記下 fetch 被怎麼叫（只有測試寫
@@ -241,19 +334,35 @@ test.describe("upload page: third section", () => {
     expect(sent.slice(before).filter((request) => request.path === "/api/v1/upload-items")).toEqual([]);
   });
 
-  test("another member: A's pending 'not added' is never sent with B's identity, and B's page never shows A's card", async ({ page, apiMock }) => {
+  test("another member: after the swap B's upload page shows none of A's cards or 'not added', and A's pending 'not added' is never sent as A or as B", async ({ page, apiMock }) => {
     await open(page, apiMock);
     await card(page, MANUAL.id).getByRole("button", { name: text("upload:upload.confirm.decline") }).click();
-    // 另一個分頁換成 B 登入：站內換頁時「我是誰」認到 B。
+    await expect(card(page, MANUAL.id)).toContainText(text("upload:upload.row.declined"));
+    // 另一個分頁換成 B 登入：站內換頁時「我是誰」認到 B，換人做完。B 自己的清單是另一份（沒有 A 的項目）。
     apiMock.member = MEMBERS[1]!;
+    const aItems = apiMock.upload.items;
+    apiMock.upload.items = uploadItems("many");
+    apiMock.qa.status.awaiting_confirmation = 6;
     await page.locator("header nav").getByRole("link", { name: text("nav:nav.links.library") }).click();
     await expect(page).toHaveURL(/\/library$/);
-    await syncPoint(page);
+    // B 打開上傳頁：看得到 B 自己的卡片，看不到 A 的那一張、A 的檔名與「沒有加入」。
+    await page.goBack();
+    await expect(page).toHaveURL(/\/upload$/);
+    await expect(heading(page)).toHaveText("6");
+    await expect(section(page).locator("[data-confirm-card]")).toHaveCount(6);
+    await expect(card(page, MANUAL.id)).toHaveCount(0);
+    await expect(page.locator(`[data-upload-file="${MANUAL.id}"]`)).toHaveCount(0);
+    await expect(page.getByText(text("upload:upload.row.declined"), { exact: true })).toHaveCount(0);
+    // B 再離開一次、也重新整理一次：還是什麼「不加入」都沒有送。
+    await page.locator("header nav").getByRole("link", { name: text("nav:nav.links.library") }).click();
+    await expect(page).toHaveURL(/\/library$/);
     await page.reload();
+    await expect(page).toHaveURL(/\/library$/);
     await syncPoint(page);
-    for (const decision of apiMock.upload.decisions) expect(decision.expected, JSON.stringify(decision)).not.toBe(B);
-    // 送出去的（離開那一刻快取還是 A）帶 A：伺服器已經是 B，回 409、什麼都沒改。
-    expect(apiMock.upload.items.find((item) => item.id === MANUAL.id)!.status).toBe("needs_manual");
+    expect(decisions(apiMock, "decline")).toEqual([]);
+    // B 沒有按任何東西：沒有任何一筆用 B 的身分送出。
+    expect(apiMock.upload.decisions.filter((decision) => decision.expected === B)).toEqual([]);
+    expect(aItems.find((item) => item.id === MANUAL.id)!.status).toBe("needs_manual");
   });
 
   test("this PDF's paper already has one: the paper, current and new; 'keep' is sent right away without undo", async ({ page, apiMock }) => {
@@ -291,8 +400,12 @@ test.describe("upload page: third section", () => {
     await open(page, apiMock, items);
     const sent = sentInOrder(page);
     const box = card(page, replace.id);
+    // 按之前伺服器的已用空間變了（例如別的分頁刪了 PDF）：寫出來的「你剩 N MB」是重讀之後的 50，不是畫面上原本的 40。
+    await expect(page.locator("[data-upload-storage]")).toBeVisible();
+    apiMock.upload.storage = { used_bytes: UPLOAD_FIXTURES.storageFull.limit_bytes - 50 * 1024 * 1024, limit_bytes: UPLOAD_FIXTURES.storageFull.limit_bytes };
     await box.getByRole("button", { name: text("upload:upload.confirm.swap") }).click();
-    await expect(box).toContainText(fill(text("upload:upload.confirm.noSpace"), { more: 45, left: 40 }));
+    await expect(box).toContainText(fill(text("upload:upload.confirm.noSpace"), { more: 45, left: 50 }));
+    await expect(storageGold(page)).toHaveClass(/text-accent-gold/);
     await expect(box.getByRole("link", { name: text("upload:upload.limit.toLibrary") })).toHaveAttribute("href", "/library");
     await expect(box.getByRole("button", { name: text("upload:upload.confirm.swap") })).toBeEnabled();
     await expect(box.getByRole("button", { name: text("upload:upload.confirm.keep") })).toBeEnabled();
@@ -302,6 +415,111 @@ test.describe("upload page: third section", () => {
     expect(apiMock.upload.decisions.map((decision) => decision.kind)).toEqual(["replace"]);
     expect(apiMock.upload.items.find((item) => item.id === replace.id)!.status).toBe("replace_confirm");
     await expect(heading(page)).toHaveText("1");
+  });
+
+  test("not enough space, then 'keep': the card says it was kept and the storage on the right is no longer gold", async ({ page, apiMock }) => {
+    const items = uploadItems("replace");
+    const replace = items.find((item) => item.status === "replace_confirm")!;
+    apiMock.upload.storage = structuredClone(UPLOAD_FIXTURES.storageFull);
+    apiMock.upload.replaceResult = "upload_quota_exceeded";
+    await open(page, apiMock, items);
+    const box = card(page, replace.id);
+    await expect(storageGold(page)).not.toHaveClass(/text-accent-gold/);
+    await box.getByRole("button", { name: text("upload:upload.confirm.swap") }).click();
+    await expect(box).toContainText(fill(text("upload:upload.confirm.noSpace"), { more: 45, left: 40 }));
+    await expect(storageGold(page)).toHaveClass(/text-accent-gold/);
+    await box.getByRole("button", { name: text("upload:upload.confirm.keep") }).click();
+    await expect(box).toContainText(text("upload:upload.row.kept"));
+    await expect(box).not.toContainText(fill(text("upload:upload.confirm.noSpace"), { more: 45, left: 40 }));
+    await expect(storageGold(page)).not.toHaveClass(/text-accent-gold/);
+  });
+
+  test("'save all': one of them refused by the server stays to be saved again; the saved one is not sent again", async ({ page, apiMock }) => {
+    await open(page, apiMock, uploadItems("many"));
+    const manual = UPLOAD_FIXTURES.scenarios.many.filter((item) => item.status === "needs_manual");
+    expect(manual.length).toBeGreaterThanOrEqual(2);
+    for (const entry of manual) await card(page, entry.id).getByLabel(text("upload:upload.confirm.title"), { exact: true }).fill(`Title ${entry.filename}`);
+    apiMock.upload.decisionProblems[manual[1]!.id] = [500, "internal_error"];
+    await section(page).locator("[data-confirm=save-all]").click();
+    await expect.poll(() => decisions(apiMock, "manual").length).toBe(manual.length);
+    const refused = card(page, manual[1]!.id);
+    await expect(refused).toContainText(text("upload:upload.row.sendFailed"));
+    await expect(refused.getByLabel(text("upload:upload.confirm.title"), { exact: true })).toHaveValue(`Title ${manual[1]!.filename}`);
+    for (const entry of manual.filter((_, index) => index !== 1)) await expect(card(page, entry.id)).toContainText(text("upload:upload.row.added"));
+    // 只剩一張：沒有「全部儲存」；焦點到那一張的「儲存」（要再按的是它）。
+    await expect(section(page).locator("[data-confirm=save-all]")).toHaveCount(0);
+    await expect(refused.getByRole("button", { name: text("upload:upload.confirm.save"), exact: true })).toBeFocused();
+    await refused.getByRole("button", { name: text("upload:upload.confirm.save"), exact: true }).click();
+    await expect(refused).toContainText(text("upload:upload.row.added"));
+    await syncPoint(page);
+    const sentFor = decisions(apiMock, "manual").map((decision) => decision.ids[0]);
+    expect(sentFor.filter((id) => id === manual[1]!.id)).toHaveLength(2);
+    for (const entry of manual.filter((_, index) => index !== 1)) expect(sentFor.filter((id) => id === entry.id)).toHaveLength(1);
+  });
+
+  test("'this one' when the server picked another candidate (409 upload_candidate_changed): the list is read again and the card says it did not go through", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    apiMock.upload.decisionProblems[SCAN.id] = [409, "upload_candidate_changed"];
+    const sent = sentInOrder(page);
+    const yes = card(page, SCAN.id).getByRole("button", { name: text("upload:upload.confirm.yes") });
+    await yes.click();
+    await expect(card(page, SCAN.id)).toContainText(text("upload:upload.row.sendFailed"));
+    await expect.poll(() => {
+      const at = sent.findIndex((request) => request.path === `/api/v1/upload-items/${SCAN.id}/confirm-candidate`);
+      return at >= 0 && sent.slice(at + 1).some((request) => request.method === "GET" && request.path === "/api/v1/upload-items");
+    }).toBe(true);
+    // 沒有送成：焦點回到按的那一顆，可以再按。
+    await expect(yes).toBeFocused();
+    await yes.click();
+    await expect(card(page, SCAN.id)).toContainText(text("upload:upload.row.added"));
+  });
+
+  test("while one card's request is out, pressing it again or its other button sends nothing more", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    const [held, release] = gate();
+    apiMock.upload.actionGate = held;
+    const box = card(page, SCAN.id);
+    const yes = box.getByRole("button", { name: text("upload:upload.confirm.yes") });
+    await yes.click();
+    await expect.poll(() => decisions(apiMock, "confirm")).toHaveLength(1);
+    // 送出中：按鈕標成不能按（aria-disabled），焦點留在按的那一顆；再按同一顆、按另一顆都不送。
+    await expect(yes).toHaveAttribute("aria-disabled", "true");
+    await expect(yes).toBeFocused();
+    await yes.press("Enter");
+    await box.getByRole("button", { name: text("upload:upload.confirm.no") }).dispatchEvent("click");
+    await syncPoint(page);
+    expect(apiMock.upload.decisions.map((decision) => decision.kind)).toEqual(["confirm"]);
+    release();
+    await expect(box).toContainText(text("upload:upload.row.added"));
+    await syncPoint(page);
+    expect(apiMock.upload.decisions.map((decision) => decision.kind)).toEqual(["confirm"]);
+  });
+
+  test("a send that fails keeps focus on the button that was pressed (not the top of the page)", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    apiMock.upload.decisionResult = "failed";
+    const [held, release] = gate();
+    apiMock.upload.actionGate = held;
+    const no = card(page, SCAN.id).getByRole("button", { name: text("upload:upload.confirm.no") });
+    await no.focus();
+    await no.press("Enter");
+    // 送出中：焦點還在那一顆（不是原生 disabled，焦點不會掉到頁面最上面）。
+    await expect.poll(() => decisions(apiMock, "reject")).toHaveLength(1);
+    await expect(no).toHaveAttribute("aria-disabled", "true");
+    await expect(no).toBeFocused();
+    release();
+    await expect(card(page, SCAN.id)).toContainText(text("upload:upload.row.sendFailed"));
+    await expect(no).toBeFocused();
+    await expect(no).not.toHaveAttribute("aria-disabled");
+  });
+
+  test("the card is gone after the server's state changed (another tab): focus goes to the section heading", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    // 另一個分頁先處理掉：伺服器上那一項已經不是等確認（替身回 409 upload_item_status_changed），重讀之後那一張不畫。
+    Object.assign(apiMock.upload.items.find((item) => item.id === SCAN.id)!, { status: "identifying", prior_status: "needs_confirm" });
+    await card(page, SCAN.id).getByRole("button", { name: text("upload:upload.confirm.yes") }).click();
+    await expect(card(page, SCAN.id)).toHaveCount(0);
+    await expect(section(page).getByRole("heading", { level: 2 })).toBeFocused();
   });
 
   test("the table's 'please confirm' link jumps to its card and puts focus there", async ({ page, apiMock }) => {
