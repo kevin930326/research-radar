@@ -11,6 +11,9 @@
  * - `timezone`：畫面上的日期換成哪個時區（IANA 名稱）。
  * - `library_page_size`：文獻庫清單一頁幾篇（Story 3.16）。
  * - `paper_list_page_size`：找論文清單一頁幾篇（Story 3.13）。
+ * - `upload_status_poll_seconds`：有 PDF 還在處理時，導覽列與上傳頁每幾秒查一次上傳進度
+ *   （`config/uploads.yaml` 的 `status_poll_seconds`；ADR-0013「2026-12-19 補：畫面要讀的
+ *   端點」）。
  */
 export interface ClientConfig {
   /** @minLength 1 */
@@ -19,4 +22,6 @@ export interface ClientConfig {
   library_page_size: number;
   /** @minimum 1 */
   paper_list_page_size: number;
+  /** @minimum 1 */
+  upload_status_poll_seconds?: number;
 }

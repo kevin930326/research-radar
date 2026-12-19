@@ -424,7 +424,8 @@ async function api(req, res, path, query) {
     const member = currentMember(req);
     if (member === null) return problem(res, 401, "not_authenticated");
     if (rejectExpectedMember(req, res, member)) return undefined;
-    return json(res, 200, { remaining_questions: scenario.qaRemaining, daily_question_limit: QA_DAILY_LIMIT, qa_retrieval_only: scenario.qaRetrieval > 0 });
+    // 上傳的三個數字（ADR-0013「2026-12-19 補：畫面要讀的端點」）：替身一律 0，上傳頁的情境在 PR 5 加。
+    return json(res, 200, { remaining_questions: scenario.qaRemaining, daily_question_limit: QA_DAILY_LIMIT, qa_retrieval_only: scenario.qaRetrieval > 0, processing_uploads: 0, unseen_uploads: 0, awaiting_confirmation: 0 });
   }
   if (req.method === "POST" && path === "/api/v1/qa") {
     return ask(req, res);

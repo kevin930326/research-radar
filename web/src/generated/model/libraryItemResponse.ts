@@ -8,10 +8,13 @@ import type { AddedVia } from './addedVia.ts';
 import type { PaperRow } from './paperRow.ts';
 
 /**
- * 文獻庫的一筆：論文列、怎麼加入的、加入的時間（UTC）。
+ * 文獻庫的一筆：論文列、怎麼加入的、加入的時間（UTC）；`has_my_pdf`：自己對這篇有沒有還沒刪的
+ * PDF（不看加入方式）；`is_manual_entry`：這篇是不是手填書目（Story 6.11，有預設值）。
  */
 export interface LibraryItemResponse {
   paper: PaperRow;
   added_via: AddedVia;
   added_at: string;
+  has_my_pdf?: boolean;
+  is_manual_entry?: boolean;
 }

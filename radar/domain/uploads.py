@@ -35,6 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from radar.domain.fingerprints import named_lock_key
 from radar.domain.identifiers import InvalidIdentifierError, normalize_doi
 from radar.domain.member_text_characters import is_rejected_character, looks_blank
+from radar.domain.paper_rows import PaperRowFacts
 
 
 class UploadStatus(StrEnum):
@@ -375,6 +376,9 @@ class PdfFile:
 # --- 收檔與讀 PDF（Story 6.2、6.3、ADR-0078） -------------------------------------------------
 
 MIB: Final = 1024 * 1024
+# 有 PDF 還在處理時前端查上傳進度的間隔（秒；`config/uploads.yaml` 的 `status_poll_seconds`
+# 的預設）。
+DEFAULT_UPLOAD_STATUS_POLL_SECONDS: Final = 5
 
 
 class UploadsConfig(BaseModel):
@@ -416,6 +420,12 @@ class UploadsConfig(BaseModel):
     # 保留期（天）：勾了聲明、已保存的 `failed`（從最後一次失敗起算）與 `replace_confirm`
     # （從開始等確認起算）到期變成 `expired`、放掉新的那一份。
     retention_days: int = Field(default=7, ge=1, le=365, strict=True)
+    # 畫面要讀的端點（ADR-0013「2026-12-19 補：畫面要讀的端點」）：上傳頁列出最近幾天建立的批次的
+    # 全部項目（還沒有結果的不管哪一批都列）；前端查上傳進度的間隔（秒，`client-config` 給前端）。
+    list_recent_days: int = Field(default=7, ge=1, le=90, strict=True)
+    status_poll_seconds: int = Field(
+        default=DEFAULT_UPLOAD_STATUS_POLL_SECONDS, ge=1, le=300, strict=True
+    )
 
     @property
     def max_file_bytes(self) -> int:
@@ -482,6 +492,65 @@ class MemberUploadCounts:
     processing: int
     unseen: int
     awaiting: int
+
+
+# --- 畫面要讀的上傳項目與已用空間（ADR-0013「2026-12-19 補：畫面要讀的端點」） ---------------
+
+# 上傳頁的清單一次最多回幾項（超過時回最新的這麼多項、`total` 是全部的數目）。一項最多帶兩篇論文
+# （對到的或候選、批次的目標），兩百項最多四百篇，一次讀得完（`repo/paper_rows` 一次最多五百篇）。
+UPLOAD_LIST_LIMIT: Final = 200
+
+
+@dataclass(frozen=True)
+class ListedUploadItem:
+    """上傳頁清單的一項（`repo/uploads.list_upload_page_items` 回的列）：項目、它那一批有沒有勾
+    聲明、那一批的目標論文（論文頁上傳才有）。"""
+
+    item: UploadItem
+    declared: bool
+    target_paper_id: uuid.UUID | None
+
+
+@dataclass(frozen=True)
+class UploadListEntry:
+    """上傳頁清單的一項加上畫面要的資料（`services/uploads.list_upload_items`）。三篇論文只放這位
+    成員**現在**看得到的（看不到是 None）：`paper` 是項目對到的、`candidate` 是 `needs_confirm`
+    現在最像的那一篇、`target_paper` 是批次的目標。`current_pdf` 只在 `replace_confirm`、而且這位
+    成員對那一篇還有沒刪的 PDF 時才有（取代確認的「原本的」；「新的」就是 `item`）。"""
+
+    item: UploadItem
+    declared: bool
+    paper: PaperRowFacts | None = None
+    candidate: PaperRowFacts | None = None
+    target_paper: PaperRowFacts | None = None
+    current_pdf: PdfFile | None = None
+
+
+@dataclass(frozen=True)
+class UploadList:
+    """上傳頁清單：最多 `UPLOAD_LIST_LIMIT` 項（舊到新）與符合條件的總數（大於項數表示還有更早的）。
+
+    Raises:
+        ValueError: 項數超過上限、總數比項數少。
+    """
+
+    entries: tuple[UploadListEntry, ...]
+    total: int
+
+    def __post_init__(self) -> None:
+        if len(self.entries) > UPLOAD_LIST_LIMIT:
+            raise ValueError(f"一次最多 {UPLOAD_LIST_LIMIT} 項")
+        if type(self.total) is not int or self.total < len(self.entries):
+            raise ValueError("total 要是整數，而且不少於項數")
+
+
+@dataclass(frozen=True)
+class StorageUsage:
+    """已用空間（位元組）與上限：已用的是配額的「已經算進配額的」（`repo/uploads.count_upload_quota`
+    的 `counted`，收檔與認出論文的配額檢查用同一個數字），上限是 `UploadsConfig.quota_bytes`。"""
+
+    used_bytes: int
+    limit_bytes: int
 
 
 # 標題比對不用的通用標題（正規化後完全相同就不比對；ADR-0013「2026-12-17 補」）。期刊名另外由呼叫端

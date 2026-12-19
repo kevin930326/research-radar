@@ -30,6 +30,7 @@ from radar.config import (
 from radar.domain.auth_settings import AuthSettings
 from radar.domain.contracts import build_client_config, build_display_names, build_trend_params
 from radar.domain.errors import ErrorCode
+from radar.domain.paper_page import journal_key_for
 from radar.domain.settings import Settings
 from radar.domain.taxonomy import Taxonomy, TaxonomyField
 from radar.domain.trend_config import TrendConfig
@@ -343,7 +344,7 @@ def _serve(
             probes.database,
             paper_setup,
             build_display_names(paper_setup.journals, taxonomy),
-            build_client_config(),
+            build_client_config(upload_status_poll_seconds=uploads_config.status_poll_seconds),
             _utc_now,
         ),
         library_routes=build_library_routes(probes.database, paper_setup.journals),
@@ -361,7 +362,11 @@ def _serve(
             unavailable=qa.unavailable,
             history=qa.history,
         ),
-        upload_routes=build_upload_routes(probes.database, upload_setup),
+        upload_routes=build_upload_routes(
+            probes.database,
+            upload_setup,
+            journal_key=partial(journal_key_for, paper_setup.journals),
+        ),
     )
     # 頁面殼另外掛、不經 create_app 的 web_dist 參數：關機的整合測試會把 create_app 換成只收
     # readiness_check 的版本、再加自己的路由；分開掛，那些路由才排在「其餘路徑」之前。

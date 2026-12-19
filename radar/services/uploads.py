@@ -19,6 +19,8 @@
   實驗室看得到）。
 - `find_upload_candidate`、`mark_upload_batch_seen`（Story 6.4）：給畫面即時查的候選、這一批看過
   了。
+- 畫面要讀的（ADR-0013「2026-12-19 補：畫面要讀的端點」）：`list_upload_items`（上傳頁的清單）、
+  `storage_usage`（已用空間，讀配額同一個查詢）。
 - 成員的決定（Story 6.5a）：`confirm_upload_candidate`（是這一篇）、`reject_upload_candidate`
   （不是）、`save_upload_manual_entry`（存手填書目）、`decline_upload_items`（不加入）、
   `retry_upload_item`（重試）。只動成員自己的項目；鎖的順序和對論文一樣。
@@ -31,7 +33,7 @@
 """
 
 import uuid
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -49,6 +51,7 @@ from radar.domain.exclusion import exclusion_reason
 from radar.domain.fingerprints import StreamingSha256
 from radar.domain.jobs import IDENTIFY_UPLOAD, MATCH_UPLOAD, PROCESS_IMPORTED_PAPER, Enqueue
 from radar.domain.library import AddedVia, DeletedSource
+from radar.domain.paper_rows import PaperRowFacts
 from radar.domain.papers import PaperOrigin, ParsedPaper, UpsertOutcome
 from radar.domain.permissions import Action, require
 from radar.domain.scope import ScopeSettings, is_in_scope_for_dois
@@ -62,6 +65,7 @@ from radar.domain.storage_keys import (
 from radar.domain.uploads import (
     DECLINABLE_STATUSES,
     PENDING_STATUSES,
+    UPLOAD_LIST_LIMIT,
     ManualEntry,
     ManualReason,
     PdfFile,
@@ -69,10 +73,13 @@ from radar.domain.uploads import (
     PdfMemoryGuard,
     PdfReadError,
     PdfReadFailure,
+    StorageUsage,
     TitleCandidate,
     UploadBatch,
     UploadItem,
     UploadItemState,
+    UploadList,
+    UploadListEntry,
     UploadsConfig,
     UploadStatus,
     counted_quota_allows,
@@ -92,6 +99,7 @@ from radar.repo.audit import create_audit_event
 from radar.repo.db import Database, DbConnection
 from radar.repo.deleted_records import create_deleted_record_copy
 from radar.repo.library import create_upload_library_item, find_library_item
+from radar.repo.paper_rows import find_paper_rows
 from radar.repo.papers import (
     create_manual,
     find_paper_excluded_reason,
@@ -118,6 +126,8 @@ from radar.repo.uploads import (
     find_upload_item,
     find_upload_item_state,
     list_deleted_pdf_file_objects,
+    list_live_pdf_files,
+    list_upload_page_items,
     update_pdf_file_deleted,
     update_upload_batch_seen,
     update_upload_item_outcome,
@@ -1751,6 +1761,98 @@ def _candidate_in(
     return find_title_candidate(
         viewer, connection, title, min_similarity=config.title_match_min_similarity
     )
+
+
+def list_upload_items(
+    viewer: MemberViewer,
+    database: Database,
+    setup: UploadReceiveSetup,
+    *,
+    batch_id: uuid.UUID | None = None,
+) -> UploadList:
+    """上傳頁要列的項目（ADR-0013「2026-12-19 補：畫面要讀的端點」）：還沒有結果的不管哪一批，加上
+    最近 `list_recent_days` 天建立的批次的全部項目；給了 `batch_id` 時是那一批的全部項目。最多
+    `UPLOAD_LIST_LIMIT` 項（舊到新；超過時還沒有結果的先挑、剩下的名額給新的，見
+    `repo/uploads.list_upload_page_items`）、`total` 是全部的數目。
+
+    一個讀的交易、只用 `viewer` 自己的身分：對到的論文、`needs_confirm` 的候選（和「是這一篇」重算
+    的是同一段程式）、批次的目標論文都只帶這位成員**現在**看得到的（`repo/paper_rows.find_paper_rows`
+    帶可見條件；看不到的是 None，例如移出文獻庫的私人論文、刪掉的手填書目）。`replace_confirm`
+    另帶這位成員對那一篇還沒刪的 PDF（取代確認的「原本的」）。
+
+    Raises:
+        UploadBatchNotFoundError: 給了 `batch_id`，但不存在或是別人的。
+    """
+    config = setup.config
+    with database.transaction() as connection:
+        if batch_id is not None and find_upload_batch(viewer, connection, batch_id) is None:
+            raise UploadBatchNotFoundError
+        listed, total = list_upload_page_items(
+            viewer,
+            connection,
+            batch_id=batch_id,
+            recent_days=config.list_recent_days,
+            limit=UPLOAD_LIST_LIMIT,
+        )
+        candidates: dict[uuid.UUID, uuid.UUID] = {}
+        for row in listed:
+            if row.item.status is UploadStatus.NEEDS_CONFIRM:
+                found = _candidate_in(connection, viewer, row.item, config, setup.journal_names)
+                if found is not None:
+                    candidates[row.item.id] = found.paper_id
+        paper_ids = (
+            {row.item.paper_id for row in listed}
+            | {row.target_paper_id for row in listed}
+            | set(candidates.values())
+        )
+        papers = find_paper_rows(
+            viewer, connection, [paper_id for paper_id in paper_ids if paper_id is not None]
+        )
+        replacing = {
+            row.item.paper_id
+            for row in listed
+            if row.item.status is UploadStatus.REPLACE_CONFIRM and row.item.paper_id is not None
+        }
+        current = {
+            pdf.paper_id: pdf
+            for pdf in list_live_pdf_files(
+                viewer, connection, owner_id=viewer.member_id, paper_ids=sorted(replacing)
+            )
+        }
+    return UploadList(
+        entries=tuple(
+            UploadListEntry(
+                item=row.item,
+                declared=row.declared,
+                paper=_paper_of(papers, row.item.paper_id),
+                candidate=_paper_of(papers, candidates.get(row.item.id)),
+                target_paper=_paper_of(papers, row.target_paper_id),
+                current_pdf=(
+                    current.get(row.item.paper_id)
+                    if row.item.status is UploadStatus.REPLACE_CONFIRM
+                    and row.item.paper_id is not None
+                    else None
+                ),
+            )
+            for row in listed
+        ),
+        total=total,
+    )
+
+
+def _paper_of(
+    papers: Mapping[uuid.UUID, PaperRowFacts], paper_id: uuid.UUID | None
+) -> PaperRowFacts | None:
+    return None if paper_id is None else papers.get(paper_id)
+
+
+def storage_usage(viewer: MemberViewer, database: Database, config: UploadsConfig) -> StorageUsage:
+    """`viewer` 自己的已用空間與上限（我的文獻庫右欄）：已用的就是配額的「已經算進配額的」
+    （`repo/uploads.count_upload_quota` 的 `counted`），收檔與認出論文的配額檢查讀的是同一個查詢；
+    上限是 `config.quota_bytes`。等確認取代與還在處理的不算（ADR-0013「保存的 PDF」第 7 點）。"""
+    with database.transaction() as connection:
+        usage = count_upload_quota(viewer, connection, owner_id=viewer.member_id)
+    return StorageUsage(used_bytes=usage.counted, limit_bytes=config.quota_bytes)
 
 
 class UploadBatchStillProcessingError(Exception):

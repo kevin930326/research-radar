@@ -16,6 +16,7 @@ ADR-0013、ADR-0075、AD-4、AD-24）。
 """
 
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Final
 
@@ -44,6 +45,7 @@ from radar.domain.uploads import (
     INITIAL_STATUS,
     PENDING_STATUSES,
     PROCESSING_STATUSES,
+    ListedUploadItem,
     ManualReason,
     MemberUploadCounts,
     PdfAcquisition,
@@ -882,3 +884,104 @@ def count_upload_batch_items(viewer: Viewer, connection: Connection, batch_id: u
         {"batch_id": batch_id},
     ).scalar_one()
     return count
+
+
+def list_upload_page_items(
+    viewer: Viewer,
+    connection: Connection,
+    *,
+    batch_id: uuid.UUID | None,
+    recent_days: int,
+    limit: int,
+) -> tuple[list[ListedUploadItem], int]:
+    """上傳頁要列的項目與符合條件的總數（ADR-0013「2026-12-19 補：畫面要讀的端點」；`viewer` 只讀得
+    到自己的，系統身分看全部、訪客沒有）：
+
+    - 沒給 `batch_id`：還沒放掉的（處理中、等確認、暫時查不到、失敗）不管哪一批，加上最近
+      `recent_days` 天（照資料庫的現在時間）建立的批次的全部項目。
+    - 給了：那一批的全部項目（看不到的批次就是沒有項目；要分「不存在」的由呼叫端先查批次）。
+
+    超過 `limit` 時挑哪些（分四層，前一層挑完才輪到下一層，同一層裡新的先挑）：等確認的
+    （`AWAITING_MEMBER_STATUSES`，和 `/me/status` 的等確認數同一組；`declined` 不算）、處理中的
+    （`PROCESSING_STATUSES`）、其他還沒放掉的（暫時查不到、失敗）、最後才是其他項目。挑好的照批次
+    的建立時間與 ID、再照項目的建立時間與 ID 排（舊到新），沒超過時就是全部照這個順序。總數是不設
+    上限時的項數（同一句查詢算，大於回傳的項數表示有項目沒列出來）。
+
+    Raises:
+        ValueError: `recent_days`、`limit` 不是正整數。
+    """
+    for name, value in (("recent_days", recent_days), ("limit", limit)):
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{name} 要是正整數")
+    item_visible = visible_own_uploads(viewer, alias="upload_item")
+    batch_visible = visible_own_uploads(viewer, alias="upload_batch")
+    columns = ", ".join(f"upload_item.{name.strip()}" for name in _ITEM_COLUMNS.split(","))
+    if batch_id is None:
+        scope = (
+            " AND (upload_item.released_at IS NULL"
+            " OR upload_batch.created_at >= now() - make_interval(days => :days))"
+        )
+    else:
+        scope = " AND upload_batch.id = :batch_id"
+    rows = (
+        connection.execute(
+            text(
+                "SELECT * FROM ("
+                f" SELECT {columns}, upload_batch.declared, upload_batch.target_paper_id,"
+                " upload_batch.created_at AS batch_created_at, count(*) OVER () AS total"
+                " FROM upload_item JOIN upload_batch ON upload_batch.id = upload_item.batch_id"
+                f" WHERE {item_visible} AND {batch_visible}{scope}"
+                " ORDER BY CASE WHEN upload_item.status = ANY (:awaiting) THEN 0"
+                " WHEN upload_item.status = ANY (:processing) THEN 1"
+                " WHEN upload_item.released_at IS NULL THEN 2 ELSE 3 END,"
+                " upload_batch.created_at DESC, upload_batch.id DESC,"
+                " upload_item.created_at DESC, upload_item.id DESC LIMIT :limit"
+                ") AS picked"
+                " ORDER BY picked.batch_created_at, picked.batch_id, picked.created_at, picked.id"
+            ),
+            {
+                "days": recent_days,
+                "batch_id": batch_id,
+                "limit": limit,
+                "awaiting": list(_AWAITING),
+                "processing": list(_PROCESSING),
+            },
+        )
+        .mappings()
+        .all()
+    )
+    total = int(rows[0]["total"]) if rows else 0
+    listed = [
+        ListedUploadItem(
+            item=_item(row), declared=row["declared"], target_paper_id=row["target_paper_id"]
+        )
+        for row in rows
+    ]
+    return listed, total
+
+
+def list_live_pdf_files(
+    viewer: Viewer,
+    connection: Connection,
+    *,
+    owner_id: uuid.UUID,
+    paper_ids: Sequence[uuid.UUID] | None,
+) -> list[PdfFile]:
+    """`owner_id` 還沒刪的 `pdf_file`（一篇最多一份），照建立時間；`paper_ids` 有給時只看這幾篇
+    （空的就是沒有）。我的文獻庫的「有我的 PDF」、論文頁的「我的 PDF」、取代確認的「原本的」都讀這裡
+    （「有沒有 PDF」只看還沒刪的 `pdf_file`，不看加入方式與等確認的項目）。`viewer` 看不到的不算
+    （成員查別人的會得到空清單）。"""
+    visible = visible_own_uploads(viewer, alias="pdf_file")
+    only = "" if paper_ids is None else " AND paper_id = ANY (:paper_ids)"
+    rows = (
+        connection.execute(
+            text(
+                f"SELECT {_PDF_COLUMNS} FROM pdf_file WHERE {visible}"
+                f" AND owner_id = :owner_id AND deleted_at IS NULL{only} ORDER BY created_at, id"
+            ),
+            {"owner_id": owner_id, "paper_ids": None if paper_ids is None else list(paper_ids)},
+        )
+        .mappings()
+        .all()
+    )
+    return [_pdf_file(row) for row in rows]

@@ -4,7 +4,11 @@
  * Research Radar
  * OpenAPI spec version: 0.1.0
  */
+import type { AddedVia } from './addedVia.ts';
 
 export type ListLibraryParams = {
   cursor?: string | null;
+  added_via?: AddedVia | null;
+  has_my_pdf?: boolean;
+  out_of_scope?: boolean;
 };

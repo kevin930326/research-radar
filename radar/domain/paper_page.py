@@ -15,6 +15,7 @@ from radar.domain.ai_outputs import CurrentAbstract
 from radar.domain.domain_config import JournalsConfig
 from radar.domain.papers import PaperOrigin
 from radar.domain.snapshot import Snapshot, SnapshotStatus
+from radar.domain.uploads import PdfFile
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +27,8 @@ class PaperPageFacts:
     - `abstract`：目前的摘要；沒有是 None。
     - `in_my_library`：這篇在不在讀的人自己的文獻庫（Story 3.17、ADR-0053）；系統與訪客讀時一律假。
       預設假：沒有算的地方不會說成「在」。
+    - `manual_venue`、`manual_doi`：手填書目（`origin = manual`）成員自己填的出處與 DOI（DOI 是
+      文字、不是識別碼）；其他論文是 None（資料庫的 CHECK）。
 
     Raises:
         ValueError: `authors` 不是字串的 tuple、被引用次數是負的。
@@ -48,6 +51,8 @@ class PaperPageFacts:
     openalex_id: str | None
     abstract: CurrentAbstract | None
     in_my_library: bool = False
+    manual_venue: str | None = None
+    manual_doi: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.authors, tuple) or not all(
@@ -60,7 +65,8 @@ class PaperPageFacts:
 
 @dataclass(frozen=True, slots=True)
 class PaperPage:
-    """論文頁的資料（`services/paper_page.get_paper_page` 的結果）。
+    """論文頁的資料（`services/paper_page.get_paper_page` 的結果）。`my_pdfs` 是讀的人自己對這篇
+    還沒刪的 PDF（ADR-0013「同一篇的第二份 PDF」第 7 點：清單，現在最多一份；沒有是空的）。
 
     Raises:
         ValueError: 三個區塊的產出種類放錯欄位；快照不是已發佈的。
@@ -72,6 +78,14 @@ class PaperPage:
     classification: AiBlock
     research_model: AiBlock
     snapshot: Snapshot | None
+    my_pdfs: tuple[PdfFile, ...] = ()
+
+    @property
+    def is_my_manual_entry(self) -> bool:
+        """這篇是不是讀的人自己的手填書目（論文頁決定放不放「刪除這筆書目」）：手填書目只有填的人
+        看得到、只在填的人的文獻庫裡（ADR-0013「2026-12-19 補：開啟與刪除」第 4 點），所以等於「手填
+        書目而且在自己的文獻庫」，和刪除手填書目的條件一樣。"""
+        return self.facts.origin is PaperOrigin.MANUAL and self.facts.in_my_library
 
     def __post_init__(self) -> None:
         for name, product in (

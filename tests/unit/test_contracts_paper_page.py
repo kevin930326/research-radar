@@ -534,6 +534,7 @@ def test_client_config_is_the_taipei_timezone() -> None:
         "timezone": "Asia/Taipei",
         "library_page_size": 50,
         "paper_list_page_size": 20,
+        "upload_status_poll_seconds": 5,
     }
 
 
