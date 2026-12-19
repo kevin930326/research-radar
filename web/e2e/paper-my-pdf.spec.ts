@@ -1,0 +1,341 @@
+// 論文頁的「我的 PDF」、手填書目、「找不到這份 PDF」頁、登入後回到 PDF（Story 6.10；EXPERIENCE.md 畫面 8 輔助欄、
+// State Patterns「8. 論文頁」；設計稿 paper-my-pdf.html、upload.html「找不到這份 PDF」）。後端是 api-mock.ts 的替身
+// （我的 PDF 在 my-pdf-mock.ts、收檔在 upload-mock.ts），資料全是假的；測試用的 PDF 在這裡產生，不放進 repo。
+// State Patterns「8. 論文頁」我的 PDF 的每一列各有一個測試（AR-69）：不是 PDF／超過 50 MB、上傳中、沒有上傳成功、空間不夠、
+// 對不上時「換一個 PDF」、開啟 PDF 打不開（找不到這份 PDF 頁）、有 PDF 時按移出、手填書目時按移出。
+import { writeFileSync } from "node:fs";
+
+import type { Locator, Page } from "@playwright/test";
+
+import { LIST_FIXTURES, MEMBERS, gate, libraryOf, paperId, paperPage, type ApiMockState } from "./api-mock.ts";
+import { TEXT } from "./expected.ts";
+import { expect, test } from "./fixtures.ts";
+import { SITES } from "./pages.ts";
+import { UPLOAD_FIXTURES } from "./upload-mock.ts";
+
+const member = SITES[0]!;
+const demo = SITES[1]!;
+const A = MEMBERS[0]!.member_id;
+const DESKTOP = { width: 1280, height: 900 };
+const PHONE = { width: 390, height: 844 };
+const NORMAL = paperId("normal");
+const IN_LIBRARY = paperId("no-abstract");
+const MANUAL = paperId("not-applicable");
+const PDF_ID = "00000000-0000-4000-8000-0000000006aa";
+const MIB = 1024 * 1024;
+
+function text(key: string): string {
+  const value = TEXT[key];
+  if (value === undefined) throw new Error(`no expected text ${key}`);
+  return value;
+}
+
+function fill(template: string, values: Record<string, string | number>): string {
+  return template.replace(/\{\{(\w+)\}\}/g, (_, name: string) => String(values[name]));
+}
+
+/** 測試用的 PDF：開頭是 %PDF-，大小照給的（在記憶體裡產生，不放進 repo）。 */
+function pdfFile(name: string, size = 64) {
+  const head = Buffer.from("%PDF-1.4\n");
+  const buffer = Buffer.alloc(Math.max(size, head.length), 0x20);
+  head.copy(buffer);
+  return { name, mimeType: "application/pdf", buffer };
+}
+
+const block = (page: Page): Locator => page.locator("[data-my-pdf-block='rail']");
+const action = (page: Page, name: string): Locator => block(page).locator(`[data-my-pdf-action='${name}']`);
+const state = (page: Page, name: string): Locator => block(page).locator(`[data-my-pdf-state='${name}']`);
+
+async function open(page: Page, apiMock: ApiMockState, id = NORMAL, viewport = DESKTOP) {
+  // 等辨認時一秒讀一次（client-config），測試不用等預設的 5 秒。
+  apiMock.clientConfig = { ...LIST_FIXTURES.clientConfig, upload_status_poll_seconds: 1 } as ApiMockState["clientConfig"];
+  await page.setViewportSize(viewport);
+  await page.goto(`${member.baseURL}/papers/${id}`);
+  await expect(page.locator("main h1")).toBeVisible();
+}
+
+async function toForm(page: Page) {
+  await action(page, "replace").click();
+  await expect(state(page, "form")).toBeVisible();
+}
+
+async function pick(page: Page, file: ReturnType<typeof pdfFile>) {
+  await block(page).locator("[data-my-pdf='file']").setInputFiles(file);
+}
+
+function inLibrary(apiMock: ApiMockState, id: string) {
+  libraryOf(apiMock, A).items.unshift({ id, addedAt: "2026-11-09T00:00:00.000Z" });
+}
+
+function contentPath(id: string) {
+  return `/api/v1/pdf-files/${id}/content`;
+}
+
+test.describe("my PDF on the paper page", () => {
+  test("no PDF yet: the block comes after cite, in the rail and on the phone; the four paper fixtures carry no PDF (F19)", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    const labels = await page.locator("aside h2").allTextContents();
+    expect(labels).toEqual([text("paper:paper.fullText.heading"), text("paper:paper.library.heading"), text("paper:paper.cite.heading"), text("paper:paper.myPdf.heading")]);
+    await expect(state(page, "none")).toContainText(text("paper:paper.myPdf.none"));
+    await expect(action(page, "replace")).toHaveText(text("paper:paper.myPdf.replace"));
+    for (const label of ["normal", "no-abstract", "all-failed", "no-doi"]) expect(paperPage(label).my_pdfs, label).toBeUndefined();
+    await page.setViewportSize(PHONE);
+    const mobile = page.locator("[data-my-pdf-block='mobile']");
+    await expect(mobile).toBeVisible();
+    await expect(block(page)).toBeHidden();
+    // 手機版：書目下面那一塊，「引用」後面。
+    const order = await page.locator("main section h2").evaluateAll((nodes) => nodes.filter((node) => (node as HTMLElement).offsetParent !== null).map((node) => node.textContent));
+    expect(order.indexOf(text("paper:paper.myPdf.heading"))).toBe(order.indexOf(text("paper:paper.cite.heading")) + 1);
+  });
+
+  test("upload needs the declaration; then it is identified, opens as a plain link, and the paper counts as in my library", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    await toForm(page);
+    const upload = action(page, "upload");
+    await expect(upload).toBeDisabled();
+    await pick(page, pdfFile("test-paper.pdf"));
+    await expect(block(page).locator("[data-my-pdf='filename']")).toHaveText("test-paper.pdf");
+    // 沒勾聲明：「上傳」不能按，按也不送。
+    await expect(upload).toBeDisabled();
+    await upload.click({ force: true });
+    expect(apiMock.upload.batches).toEqual([]);
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await expect(block(page)).toContainText(text("paper:paper.myPdf.declareNote"));
+    await expect(upload).toBeEnabled();
+    await upload.click();
+    await expect(state(page, "has")).toBeVisible();
+    expect(apiMock.upload.batches).toEqual([{ declared: true, share_out_of_scope: false, file_count: 1, target_paper_id: NORMAL }]);
+    expect(apiMock.upload.received).toEqual(["test-paper.pdf"]);
+    const link = action(page, "open");
+    await expect(link).toHaveText(text("paper:paper.myPdf.open"));
+    const pdf = apiMock.myPdf.pdfs[NORMAL]![0]!;
+    await expect(link).toHaveAttribute("href", contentPath(pdf.id));
+    await expect(link).toHaveAttribute("target", "_blank");
+    await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    await expect(block(page)).toContainText(text("paper:paper.myPdf.onlyYou"));
+    await expect(block(page)).toContainText(text("paper:paper.myPdf.storedOnly"));
+    // 上傳成功後，這篇自動算在我的文獻庫裡。
+    await expect(page.locator("aside [data-library='in']")).toBeVisible();
+    // 不用程式先把 PDF 抓下來（ADR-0013「開啟 PDF」第 5 點）。
+    expect(apiMock.requests.some((request) => request.path.includes("/content"))).toBe(false);
+  });
+
+  test("State Patterns: not a PDF, or over 50 MB — said under the picker and not uploaded", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    await toForm(page);
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await pick(page, { name: "slides.pptx", mimeType: "application/vnd.ms-powerpoint", buffer: Buffer.from("not a pdf") });
+    await expect(block(page).getByRole("alert")).toHaveText(text("paper:paper.myPdf.notPdf"));
+    await expect(action(page, "upload")).toBeDisabled();
+    await action(page, "repick").click();
+    // 超過 50 MB：Playwright 不收這麼大的記憶體檔，先寫到這個測試自己的輸出資料夾（測試結束就清掉，不進 repo）。
+    const big = test.info().outputPath("scan.pdf");
+    writeFileSync(big, pdfFile("scan.pdf", 50 * MIB + 1).buffer);
+    await block(page).locator("[data-my-pdf='file']").setInputFiles(big);
+    await expect(block(page).getByRole("alert")).toHaveText(text("paper:paper.myPdf.tooLarge"));
+    await expect(action(page, "upload")).toBeDisabled();
+    expect(apiMock.upload.batches).toEqual([]);
+  });
+
+  test("State Patterns: uploading shows the progress bar and cancel; cancel goes back to the picked PDF", async ({ page, apiMock }) => {
+    const [held, release] = gate();
+    apiMock.upload.send = "hold";
+    apiMock.upload.sendGate = held;
+    await open(page, apiMock);
+    await toForm(page);
+    await pick(page, pdfFile("test-paper.pdf", 2 * MIB));
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await action(page, "upload").click();
+    await expect(state(page, "uploading").getByRole("progressbar", { name: text("paper:paper.myPdf.progress") })).toBeVisible();
+    await expect(state(page, "uploading")).toContainText(text("paper:paper.myPdf.uploading"));
+    await expect.poll(() => apiMock.upload.putsStarted).toBe(1);
+    const aborted = page.waitForEvent("requestfailed", (request) => request.method() === "PUT");
+    await action(page, "cancel").click();
+    await aborted;
+    await expect(state(page, "form")).toBeVisible();
+    await expect(block(page).locator("[data-my-pdf='filename']")).toHaveText("test-paper.pdf");
+    await expect(block(page).locator("[data-my-pdf='declare']")).toBeChecked();
+    release();
+    await expect.poll(() => apiMock.upload.putsHandled).toBe(1);
+    expect(apiMock.upload.received).toEqual([]);
+  });
+
+  test("State Patterns: not uploaded — retry sends the same PDF again", async ({ page, apiMock }) => {
+    apiMock.upload.send = "network";
+    await open(page, apiMock);
+    await toForm(page);
+    await pick(page, pdfFile("test-paper.pdf"));
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await action(page, "upload").click();
+    await expect(state(page, "failed").getByRole("alert")).toHaveText(text("paper:paper.myPdf.failed"));
+    apiMock.upload.send = "ok";
+    await action(page, "retry").click();
+    await expect(state(page, "has")).toBeVisible();
+    expect(apiMock.upload.batches).toHaveLength(2);
+  });
+
+  test("State Patterns: no space — the remaining MB and a link to my library", async ({ page, apiMock }) => {
+    apiMock.upload.send = "upload_quota_exceeded";
+    apiMock.upload.storage = structuredClone(UPLOAD_FIXTURES.storageFull);
+    await open(page, apiMock);
+    await toForm(page);
+    await pick(page, pdfFile("test-paper.pdf"));
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await action(page, "upload").click();
+    const left = Math.floor((UPLOAD_FIXTURES.storageFull.limit_bytes - UPLOAD_FIXTURES.storageFull.used_bytes) / MIB);
+    const alert = state(page, "form").getByRole("alert");
+    await expect(alert).toContainText(fill(text("paper:paper.myPdf.noSpace"), { mb: left }));
+    await expect(alert.getByRole("link", { name: text("paper:paper.myPdf.toLibrary") })).toHaveAttribute("href", "/library");
+  });
+
+  test("State Patterns: it reads as another paper — the other-PDF choice declines it with no undo; keep puts it here", async ({ page, apiMock }) => {
+    apiMock.myPdf.identifyAs = "mismatch_confirm";
+    await open(page, apiMock);
+    await toForm(page);
+    await pick(page, pdfFile("other.pdf"));
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await action(page, "upload").click();
+    await expect(state(page, "mismatch")).toContainText(text("paper:paper.myPdf.mismatch"));
+    await expect(state(page, "mismatch")).toContainText(text("paper:paper.myPdf.mismatchAsk"));
+    await action(page, "other").click();
+    await expect(state(page, "form")).toBeVisible();
+    await expect(action(page, "pick")).toBeVisible();
+    await expect.poll(() => apiMock.upload.decisions.filter((decision) => decision.kind === "decline").map((decision) => decision.ids)).toEqual([[apiMock.upload.items[0]!.id]]);
+    // 再傳一次，這次按「放在這一篇」。
+    await pick(page, pdfFile("other.pdf"));
+    await action(page, "upload").click();
+    await expect(state(page, "mismatch")).toBeVisible();
+    await action(page, "keep").click();
+    await expect(state(page, "has")).toBeVisible();
+    expect(apiMock.myPdf.writes.map((write) => [write.kind, write.expected])).toEqual([["place", A]]);
+  });
+
+  test("delete PDF: confirm in place; afterwards it says the PDF was deleted", async ({ page, apiMock }) => {
+    apiMock.myPdf.pdfs[NORMAL] = [{ id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" }];
+    await open(page, apiMock);
+    await expect(action(page, "open")).toHaveAttribute("href", contentPath(PDF_ID));
+    await action(page, "delete").click();
+    await expect(state(page, "confirm-delete")).toContainText(text("paper:paper.myPdf.cannotUndo"));
+    await action(page, "cancel").click();
+    await expect(state(page, "has")).toBeVisible();
+    await action(page, "delete").click();
+    await action(page, "confirm-delete").click();
+    await expect(state(page, "none")).toContainText(text("paper:paper.myPdf.deleted"));
+    await expect(state(page, "none").getByRole("status")).toHaveText(text("paper:paper.myPdf.deleted"));
+    expect(apiMock.myPdf.writes).toEqual([{ kind: "deletePdf", id: PDF_ID, expected: A }]);
+  });
+
+  test("State Patterns: remove with my own PDF — not removed, the reason shows under it", async ({ page, apiMock }) => {
+    inLibrary(apiMock, NORMAL);
+    apiMock.myPdf.pdfs[NORMAL] = [{ id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" }];
+    await open(page, apiMock);
+    const remove = page.locator("aside [data-library='remove']");
+    await expect(remove).toHaveAttribute("aria-expanded", "false");
+    await remove.click();
+    await expect(page.locator("aside [data-library='why']")).toHaveText(text("paper:paper.library.hasPdf"));
+    await expect(remove).toHaveAttribute("aria-expanded", "true");
+    await remove.click();
+    await expect(page.locator("aside [data-library='why']")).toHaveText("");
+    expect(apiMock.requests.filter((request) => request.method === "DELETE" && request.path.startsWith("/api/v1/library/"))).toEqual([]);
+  });
+
+  test("remove refused by the server (409 library_item_has_pdf): the same reason, still in my library", async ({ page, apiMock }) => {
+    inLibrary(apiMock, IN_LIBRARY);
+    apiMock.myPdf.refuseRemove[IN_LIBRARY] = "library_item_has_pdf";
+    await open(page, apiMock, IN_LIBRARY);
+    await page.locator("aside [data-library='remove']").click();
+    await expect(page.locator("aside [data-library='why']")).toHaveText(text("paper:paper.library.hasPdf"));
+    await expect(page.locator("aside [data-library='in']")).toBeVisible();
+  });
+});
+
+test.describe("manual entry on the paper page", () => {
+  test("badges, venue and DOI as text, the manual message; remove says why; delete goes to my library with no undo", async ({ page, apiMock }) => {
+    inLibrary(apiMock, MANUAL);
+    // 手填書目的論文頁（後端回的樣子）：沒有摘要、期刊、卷期、DOI 連結；填的出處與 DOI 在 manual_entry。
+    const base = paperPage("not-applicable");
+    const empty = { journal: null, journal_issn_l: null, volume: null, issue: null, first_page: null, last_page: null, doi: null, doi_url: null };
+    apiMock.paperByMember[A] = {
+      ...base,
+      paper: { ...base.paper, ...empty, in_scope: false },
+      abstract: null,
+      full_text_links: { doi_url: null, open_access_url: null },
+      in_my_library: true,
+      is_my_manual_entry: true,
+      manual_entry: { venue: "Test Venue", doi: "10.5555/test.manual" },
+      my_pdfs: [],
+    };
+    apiMock.myPdf.manualEntries[MANUAL] = { venue: "Test Venue", doi: "10.5555/test.manual" };
+    await open(page, apiMock, MANUAL);
+    const badges = page.locator("[data-paper-badges]");
+    await expect(badges).toHaveText([text("paper:paper.badge.manual"), text("paper:paper.badge.unverified"), text("paper:paper.badge.onlyYou")].join(""));
+    await expect(page.locator("[data-block='biblio']")).toContainText("Test Venue");
+    await expect(page.locator("[data-manual-doi]")).toHaveText(`${text("paper:paper.biblio.doi")}10.5555/test.manual`);
+    await expect(page.locator("[data-manual-doi] a")).toHaveCount(0);
+    await expect(page.locator("[data-data-date]")).toHaveCount(0);
+    await expect(page.locator("[data-block='no-abstract']")).toContainText(text("paper:paper.manualEntry.noAbstract"));
+    // 移出：不送出，寫原因。
+    await page.locator("aside [data-library='remove']").click();
+    await expect(page.locator("aside [data-library='why']")).toHaveText(text("paper:paper.library.manualEntry"));
+    // 刪除這筆書目：原地再確認一次，刪完回到我的文獻庫，沒有「復原」。
+    await action(page, "delete-entry").click();
+    await expect(state(page, "delete-entry")).toContainText(text("paper:paper.myPdf.cannotUndo"));
+    await action(page, "confirm-delete-entry").click();
+    await expect(page).toHaveURL(`${member.baseURL}/library`);
+    await expect(page.getByRole("heading", { level: 1, name: text("library:library.page.title") })).toBeVisible();
+    await expect(page.getByText(text("library:library.row.restore"), { exact: true })).toHaveCount(0);
+    expect(apiMock.myPdf.writes).toEqual([{ kind: "deleteEntry", id: MANUAL, expected: A }]);
+  });
+
+  test("out of scope: a status tag with its explanation", async ({ page, apiMock }) => {
+    const base = paperPage("normal");
+    apiMock.paperByMember[A] = { ...base, paper: { ...base.paper, in_scope: false } };
+    await open(page, apiMock);
+    const tag = page.locator("[data-paper-badge='out-of-scope']");
+    await expect(tag).toHaveText(text("paper:paper.badge.outOfScope"));
+    await tag.click();
+    await expect(page.locator("[data-info-popover]")).toHaveText(text("paper:paper.badge.outOfScopeInfo"));
+  });
+});
+
+test.describe("PDF not found page", () => {
+  test("member site: title, one sentence, a link to my library", async ({ page }) => {
+    await page.setViewportSize(DESKTOP);
+    await page.goto(`${member.baseURL}/pdf-not-found`);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(text("upload:upload.pdfNotFound.title"));
+    await expect(page.locator("main")).toContainText(text("upload:upload.pdfNotFound.message"));
+    await expect(page).toHaveTitle(new RegExp(text("upload:upload.pdfNotFound.title")));
+    await expect(page.locator("footer")).toBeVisible();
+    await page.getByRole("link", { name: text("upload:upload.pdfNotFound.toLibrary") }).click();
+    await expect(page).toHaveURL(`${member.baseURL}/library`);
+  });
+
+  test("demo site: there is no such page", async ({ page }) => {
+    await page.goto(`${demo.baseURL}/pdf-not-found`);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(text("common:states.notFound.message"));
+    await expect(page.getByText(text("upload:upload.pdfNotFound.title"))).toHaveCount(0);
+  });
+});
+
+test.describe("log in, then back to the PDF", () => {
+  test("next is the open-PDF address: a full-page load to it after logging in", async ({ page, apiMock }) => {
+    apiMock.member = null;
+    const target = contentPath(PDF_ID);
+    const opened: string[] = [];
+    await page.context().route(`**${target}`, async (route) => {
+      opened.push(new URL(route.request().url()).pathname);
+      await route.fulfill({ status: 200, contentType: "text/plain", body: "test-pdf-placeholder" });
+    });
+    await page.goto(`${member.baseURL}/login?next=${encodeURIComponent(target)}`);
+    await page.getByRole("button", { name: text("login:login.button.idle") }).click();
+    await expect.poll(() => opened).toEqual([target]);
+    await expect(page).toHaveURL(`${member.baseURL}${target}`);
+  });
+
+  test("any other /api path goes to the first page", async ({ page, apiMock }) => {
+    apiMock.member = null;
+    await page.goto(`${member.baseURL}/login?next=${encodeURIComponent("/api/v1/me")}`);
+    await page.getByRole("button", { name: text("login:login.button.idle") }).click();
+    await expect(page).toHaveURL(`${member.baseURL}/`);
+  });
+});

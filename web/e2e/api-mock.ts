@@ -61,6 +61,7 @@ import type {
 import cubeFixture from "./fixtures/cube.json" with { type: "json" };
 import { answerQaRequest, createQaState, qaPaperPage, type QaMockState } from "./qa-mock.ts";
 import { answerUploadRequest, createUploadState, type UploadMockState } from "./upload-mock.ts";
+import { answerMyPdfRequest, createMyPdfState, removeRefusal, withMyPdf, type MyPdfMockState } from "./my-pdf-mock.ts";
 import trendCubeFixture from "./fixtures/trend-cube.json" with { type: "json" };
 import listFixtures from "./fixtures/paper-list.json" with { type: "json" };
 import fixtures from "./fixtures/papers.json" with { type: "json" };
@@ -358,6 +359,8 @@ export interface ApiMockState {
   qa: QaMockState;
   /** 上傳（Story 6.8；upload-mock.ts）。 */
   upload: UploadMockState;
+  /** 論文頁的「我的 PDF」（Story 6.10；my-pdf-mock.ts）。 */
+  myPdf: MyPdfMockState;
   /** 收到的請求（依序）。 */
   requests: ApiRequest[];
   /** 沒帶 X-Radar-Expected-Member 的加入、移出、復原、修正分類、回報錯誤（fixtures.ts 在測試結束時要求是空的；ADR-0055）。 */
@@ -462,6 +465,7 @@ export function createApiState(): ApiMockState {
     reportedBlocks: {},
     qa: createQaState(),
     upload: createUploadState(),
+    myPdf: createMyPdfState(),
     requests: [],
     writesWithoutExpectedMember: [],
   };
@@ -602,12 +606,21 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       if (state.meFails) return problem(route, 500, "internal_error");
       return state.member === null ? problem(route, 401, "not_authenticated") : json(route, state.member);
     }
-    if (path.startsWith("/api/v1/upload") || path === "/api/v1/me/storage") {
+    if (path.startsWith("/api/v1/upload") || path === "/api/v1/me/storage" || path.startsWith("/api/v1/pdf-files/") || path.startsWith("/api/v1/manual-entries/")) {
       const asker = state.member;
       const expected = (await request.allHeaders())[EXPECTED_MEMBER_HEADER];
       state.requests.push({ method, path, body: method === "PUT" ? null : body });
       if (method !== "GET" && expected === undefined) state.writesWithoutExpectedMember.push({ method, path, body: null });
       const mismatch = asker === null ? null : expectedMemberProblem(expected, asker);
+      const addToLibrary = (paperId: string) => {
+        if (asker === null) return;
+        const library = libraryOf(state, asker.member_id);
+        if (library.items.some((record) => record.id === paperId)) return;
+        state.libraryClock += 1;
+        library.items = insertRecord(library.items, { id: paperId, addedAt: new Date(Date.parse("2026-11-10T00:00:00.000Z") + state.libraryClock * 1000).toISOString() });
+      };
+      const myPdfContext = { asker, mismatch, expected: expected ?? null, uploadItems: state.upload.items, batches: state.upload.batches, addToLibrary, problem };
+      if ((await answerMyPdfRequest(route, state.myPdf, myPdfContext)) === true) return undefined;
       if ((await answerUploadRequest(route, state.upload, state.qa.status, asker, mismatch, problem)) === true) return undefined;
     }
     if (path === "/api/v1/me/status" || path === "/api/v1/qa" || path === "/api/v1/qa/history" || path.startsWith("/api/v1/qa/history/")) {
@@ -724,6 +737,9 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       }
       if (method === "DELETE") {
         if (current === undefined) return problem(route, 404, "not_found");
+        // 有自己的 PDF、或是自己手填的書目：不移出（Story 6.7；測試設了 myPdf 才會有）。
+        const refusal = removeRefusal(state.myPdf, id);
+        if (refusal !== null) return problem(route, 409, refusal);
         library.items = library.items.filter((record) => record !== current);
         library.removed = [...library.removed, current];
         // 回移出前的那一筆，只有 in_my_library 是 false（和後端一樣，ADR-0053 更新 2026-11-21）。
@@ -807,7 +823,7 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       const own = state.paperByMember[asker.member_id];
       if (own !== undefined) return json(route, own);
       const mine = (page: PaperPageResponse) => ({
-        ...page,
+        ...withMyPdf(state.myPdf, page),
         classification: state.fixedBlocks[page.paper.id] ?? page.classification,
         zh_summary: state.reportedBlocks[page.paper.id] ?? page.zh_summary,
         in_my_library: library.some((record) => record.id === page.paper.id),
