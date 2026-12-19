@@ -76,15 +76,31 @@ async function syncPoint(page: Page) {
   ]);
 }
 
-/** 在元件上放下幾份 PDF（瀏覽器裡造一個 DataTransfer，送 dragover 再送 drop）。 */
+/**
+ * 在元件上放下幾份 PDF：送 dragover 再送 drop。dataTransfer 換成假物件，每份是一個檔案項目（真的從 Finder 拖進來也是
+ * 走項目這條路）。不用瀏覽器造的 DataTransfer：WebKit 對造出來的檔案給項目，但讀項目會失敗（NotFoundError，
+ * 背後沒有真的檔案）；chromium 不給項目、改讀 files。做法同 upload.spec.ts 的 dropSlowly。
+ */
 async function dropFiles(page: Page, selector: string, names: string[]) {
-  const transfer = await page.evaluateHandle((files) => {
-    const data = new DataTransfer();
-    for (const name of files) data.items.add(new File(["%PDF-1.7"], name, { type: "application/pdf" }));
-    return data;
+  await page.locator(selector).evaluate((target, files) => {
+    const transfer = {
+      types: ["Files"],
+      files: [],
+      items: files.map((name) => ({
+        webkitGetAsEntry: () => ({
+          name,
+          isFile: true,
+          isDirectory: false,
+          file: (resolve: (file: File) => void) => resolve(new File(["%PDF-1.7"], name, { type: "application/pdf" })),
+        }),
+      })),
+    };
+    for (const type of ["dragover", "drop"]) {
+      const event = new DragEvent(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "dataTransfer", { value: transfer });
+      target.dispatchEvent(event);
+    }
   }, names);
-  await page.locator(selector).dispatchEvent("dragover", { dataTransfer: transfer });
-  await page.locator(selector).dispatchEvent("drop", { dataTransfer: transfer });
 }
 
 test.describe("my library: filters (Story 6.11)", () => {
