@@ -164,16 +164,20 @@ describe("one count for the whole site", () => {
 
   it("leaving is caught with pagehide only, never unload / beforeunload anywhere in src (they break the back-forward cache)", () => {
     const src = fileURLToPath(new URL("..", import.meta.url));
+    const self = fileURLToPath(import.meta.url);
+    // web/src 底下每一個檔（測試、樣式、JSON 都算），只排除產生的檔（generated）與這一條守門測試自己。
     const files = (dir: string): string[] =>
       readdirSync(dir).flatMap((name) => {
         const path = join(dir, name);
         if (statSync(path).isDirectory()) return name === "generated" ? [] : files(path);
-        return /\.(ts|tsx)$/.test(name) && !name.includes(".test.") ? [path] : [];
+        return path === self ? [] : [path];
       });
     const code = (path: string) => readFileSync(path, "utf-8").replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
     const all = files(src);
     expect(all.length).toBeGreaterThan(50);
-    expect(all.filter((path) => /["'`](before)?unload["'`]/.test(code(path))).map((path) => path.slice(src.length))).toEqual([]);
+    expect(all.some((path) => path.endsWith(".test.ts"))).toBe(true);
+    expect(all.some((path) => path.endsWith(".json"))).toBe(true);
+    expect(all.filter((path) => /["'`](before)?unload["'`]|\bon(before)?unload\b/.test(code(path))).map((path) => path.slice(src.length))).toEqual([]);
     expect(code(join(src, "routes/upload-session.ts"))).toContain('addEventListener("pagehide"');
   });
 });

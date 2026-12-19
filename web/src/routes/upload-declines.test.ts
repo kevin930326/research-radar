@@ -104,6 +104,29 @@ describe("leaving the upload page inside the site", () => {
     expect(afterSent).toHaveBeenCalledWith(A);
   });
 
+  it("more than 200: the batch that comes back first is recorded at once, but the re-read waits until the other one is back too", async () => {
+    const ids = Array.from({ length: 201 }, (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`);
+    // 第二批（1 項）先送到；第一批（200 項）卡住，之後伺服器拒絕。
+    let refuse: () => void = () => undefined;
+    const held = new Promise<{ kind: "failed"; status: number; code: null }>((resolve) => {
+      refuse = () => resolve({ kind: "failed", status: 500, code: null });
+    });
+    vi.spyOn(uploads, "decline").mockImplementation((batch) => (batch.length === 200 ? held : Promise.resolve({ kind: "done", data: { items: [] } })));
+    const afterSent = vi.fn().mockResolvedValue(undefined);
+    for (const id of ids) declineLater(A, id);
+    const sending = sendPendingDeclines(afterSent);
+    await vi.waitFor(() => expect(uploadSnapshot().pendingDeclines.get(ids[200]!)?.sentAt).not.toBeNull());
+    // 送到的那一批已經記了時間；另一批還在送、還沒重讀。
+    expect(uploadSnapshot().pendingDeclines.get(ids[200]!)?.sending).toBe(false);
+    expect(uploadSnapshot().pendingDeclines.get(ids[0]!)).toEqual({ sending: true, sentAt: null });
+    expect(afterSent).not.toHaveBeenCalled();
+    refuse();
+    await sending;
+    expect([...uploadSnapshot().pendingDeclines.keys()]).toEqual([ids[200]]);
+    expect(afterSent).toHaveBeenCalledTimes(1);
+    expect(afterSent).toHaveBeenCalledWith(A);
+  });
+
   it("every batch failed: nothing kept and no re-read", async () => {
     const ids = Array.from({ length: 201 }, (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`);
     const decline = vi.spyOn(uploads, "decline").mockResolvedValue({ kind: "failed", status: 422, code: null });

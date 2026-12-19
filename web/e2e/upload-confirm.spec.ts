@@ -59,6 +59,11 @@ async function syncPoint(page: Page) {
   ]);
 }
 
+/** 等畫面畫完兩次（React 的 effect 跑完；「焦點沒被移走」「沒有變金色」的斷言放在這之後）。 */
+async function afterRender(page: Page) {
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+}
+
 /** 照發生的順序記請求與回應（方法、路徑；我的狀態的回應另外記等確認篇數）。 */
 function trafficInOrder(page: Page): { kind: "request" | "response"; method: string; path: string; awaiting?: number }[] {
   const log: { kind: "request" | "response"; method: string; path: string; awaiting?: number }[] = [];
@@ -244,10 +249,16 @@ test.describe("upload page: third section", () => {
     await expect(heading(page)).toHaveText("1");
     expect(apiMock.qa.status.awaiting_confirmation).toBe(2);
     await expect(section(page).getByRole("button", { name: text("upload:upload.confirm.undo") })).toHaveCount(0);
+    // 放行的同時，別的分頁把另一張（候選比對那一張）處理掉：伺服器處理完是 0 篇。重讀之前畫面是 1（2 扣掉在送的），重讀之後
+    // 才會是 0，看得出畫面用的是重讀的數字。
+    const other = apiMock.upload.items.find((item) => item.id === SCAN.id)!;
+    Object.assign(other, { status: "matched", prior_status: "needs_confirm", paper: other.candidate, candidate: null });
+    apiMock.qa.status.awaiting_confirmation -= 1;
     release();
-    await expect.poll(() => apiMock.qa.status.awaiting_confirmation).toBe(1);
+    await expect.poll(() => apiMock.qa.status.awaiting_confirmation).toBe(0);
+    await expect(heading(page)).toHaveText("0");
+    await expect(row(page, MANUAL.id)).toContainText(text("upload:upload.row.declined"));
     await syncPoint(page);
-    await expect(heading(page)).toHaveText("1");
     expect(decisions(apiMock, "decline")).toHaveLength(1);
   });
 
@@ -341,21 +352,38 @@ test.describe("upload page: third section", () => {
     // 另一個分頁換成 B 登入：站內換頁時「我是誰」認到 B，換人做完。B 自己的清單是另一份（沒有 A 的項目）。
     apiMock.member = MEMBERS[1]!;
     const aItems = apiMock.upload.items;
-    apiMock.upload.items = uploadItems("many");
+    // B 的清單：另一份，檔名與候選標題都換成 B 自己的（A 的檔名、候選標題在 B 的頁面上一個都不該出現）。
+    apiMock.upload.items = uploadItems("many").map((item, index) => ({
+      ...item,
+      filename: `member-b-${String(index)}.pdf`,
+      candidate: item.candidate === null ? null : { ...item.candidate, title: `Member B candidate ${String(index)}` },
+    }));
     apiMock.qa.status.awaiting_confirmation = 6;
     await page.locator("header nav").getByRole("link", { name: text("nav:nav.links.library") }).click();
     await expect(page).toHaveURL(/\/library$/);
-    // B 打開上傳頁：看得到 B 自己的卡片，看不到 A 的那一張、A 的檔名與「沒有加入」。
+    // B 打開上傳頁：登入的是 B；看得到 B 自己的卡片，看不到 A 清單上任何一項（ID、檔名、候選卡的標題）與「沒有加入」。
     await page.goBack();
     await expect(page).toHaveURL(/\/upload$/);
+    await page.getByRole("button", { name: text("nav:nav.account.trigger") }).click();
+    await expect(page.getByRole("menu").getByText(MEMBERS[1]!.display_name, { exact: true })).toBeVisible();
+    await expect(page.getByRole("menu")).not.toContainText(MEMBERS[0]!.display_name);
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toHaveCount(0);
     await expect(heading(page)).toHaveText("6");
     await expect(section(page).locator("[data-confirm-card]")).toHaveCount(6);
-    await expect(card(page, MANUAL.id)).toHaveCount(0);
-    await expect(page.locator(`[data-upload-file="${MANUAL.id}"]`)).toHaveCount(0);
+    expect(aItems.length).toBeGreaterThan(0);
+    for (const item of aItems) {
+      await expect(card(page, item.id)).toHaveCount(0);
+      await expect(page.locator(`[data-upload-file="${item.id}"]`)).toHaveCount(0);
+      await expect(page.locator("main")).not.toContainText(item.filename);
+      if (item.candidate !== null) await expect(page.locator("main")).not.toContainText(item.candidate.title);
+    }
     await expect(page.getByText(text("upload:upload.row.declined"), { exact: true })).toHaveCount(0);
-    // B 再離開一次、也重新整理一次：還是什麼「不加入」都沒有送。
+    // B 再離開一次：同步點之後沒有任何「不加入」送出；再重新整理一次，還是沒有。
     await page.locator("header nav").getByRole("link", { name: text("nav:nav.links.library") }).click();
     await expect(page).toHaveURL(/\/library$/);
+    await syncPoint(page);
+    expect(decisions(apiMock, "decline")).toEqual([]);
     await page.reload();
     await expect(page).toHaveURL(/\/library$/);
     await syncPoint(page);
@@ -459,11 +487,17 @@ test.describe("upload page: third section", () => {
 
   test("'this one' when the server picked another candidate (409 upload_candidate_changed): the list is read again and the card says it did not go through", async ({ page, apiMock }) => {
     await open(page, apiMock);
+    await expect(card(page, SCAN.id).getByRole("link", { name: SCAN.candidate!.title })).toBeVisible();
     apiMock.upload.decisionProblems[SCAN.id] = [409, "upload_candidate_changed"];
+    // 伺服器那邊換了候選：重讀之後是另一篇。
+    const changed = { ...SCAN.candidate!, id: "00000000-0000-4000-8000-0000000009c7", title: "Another candidate the server picked" };
+    apiMock.upload.items.find((item) => item.id === SCAN.id)!.candidate = changed;
     const sent = sentInOrder(page);
     const yes = card(page, SCAN.id).getByRole("button", { name: text("upload:upload.confirm.yes") });
     await yes.click();
     await expect(card(page, SCAN.id)).toContainText(text("upload:upload.row.sendFailed"));
+    await expect(card(page, SCAN.id).getByRole("link", { name: changed.title })).toHaveAttribute("href", `/papers/${changed.id}`);
+    await expect(card(page, SCAN.id).getByRole("link", { name: SCAN.candidate!.title })).toHaveCount(0);
     await expect.poll(() => {
       const at = sent.findIndex((request) => request.path === `/api/v1/upload-items/${SCAN.id}/confirm-candidate`);
       return at >= 0 && sent.slice(at + 1).some((request) => request.method === "GET" && request.path === "/api/v1/upload-items");
@@ -472,6 +506,7 @@ test.describe("upload page: third section", () => {
     await expect(yes).toBeFocused();
     await yes.click();
     await expect(card(page, SCAN.id)).toContainText(text("upload:upload.row.added"));
+    expect(decisions(apiMock, "confirm").map((decision) => decision.body)).toEqual([{ paper_id: SCAN.candidate!.id }, { paper_id: changed.id }]);
   });
 
   test("while one card's request is out, pressing it again or its other button sends nothing more", async ({ page, apiMock }) => {
@@ -488,7 +523,10 @@ test.describe("upload page: third section", () => {
     await expect(yes).toHaveAttribute("aria-disabled", "true");
     await expect(yes).toBeFocused();
     await yes.press("Enter");
-    await box.getByRole("button", { name: text("upload:upload.confirm.no") }).dispatchEvent("click");
+    // 另一顆用真的滑鼠點（照座標點；aria-disabled 的按鈕 Playwright 的 click() 會一直等它變成能按，所以用 page.mouse）。
+    const other = await box.getByRole("button", { name: text("upload:upload.confirm.no") }).boundingBox();
+    expect(other).not.toBeNull();
+    await page.mouse.click(other!.x + other!.width / 2, other!.y + other!.height / 2);
     await syncPoint(page);
     expect(apiMock.upload.decisions.map((decision) => decision.kind)).toEqual(["confirm"]);
     release();
@@ -513,6 +551,73 @@ test.describe("upload page: third section", () => {
     await expect(card(page, SCAN.id)).toContainText(text("upload:upload.row.sendFailed"));
     await expect(no).toBeFocused();
     await expect(no).not.toHaveAttribute("aria-disabled");
+  });
+
+  test("a send that fails after the user moved focus to another card leaves focus where the user put it", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    apiMock.upload.decisionResult = "failed";
+    const [held, release] = gate();
+    apiMock.upload.actionGate = held;
+    const no = card(page, SCAN.id).getByRole("button", { name: text("upload:upload.confirm.no") });
+    await no.focus();
+    await no.press("Enter");
+    await expect.poll(() => decisions(apiMock, "reject")).toHaveLength(1);
+    // 送出中：使用者移到另一張的標題欄。
+    const elsewhere = card(page, MANUAL.id).getByLabel(text("upload:upload.confirm.title"), { exact: true });
+    await elsewhere.focus();
+    release();
+    await expect(card(page, SCAN.id)).toContainText(text("upload:upload.row.sendFailed"));
+    await afterRender(page);
+    await expect(elsewhere).toBeFocused();
+  });
+
+  test("'save all' pressed again while the first round is still out: nothing more is sent and focus stays on it", async ({ page, apiMock }) => {
+    await open(page, apiMock, uploadItems("many"));
+    const manual = UPLOAD_FIXTURES.scenarios.many.filter((item) => item.status === "needs_manual");
+    expect(manual.length).toBeGreaterThanOrEqual(2);
+    for (const entry of manual) await card(page, entry.id).getByLabel(text("upload:upload.confirm.title"), { exact: true }).fill(`Title ${entry.filename}`);
+    const [held, release] = gate();
+    apiMock.upload.actionGate = held;
+    const saveAll = section(page).locator("[data-confirm=save-all]");
+    await saveAll.focus();
+    await saveAll.press("Enter");
+    await expect.poll(() => decisions(apiMock, "manual").length).toBe(manual.length);
+    await saveAll.press("Enter");
+    await syncPoint(page);
+    await afterRender(page);
+    // 第二下：還在送的那幾張略過，沒有送、也不算送失敗（焦點留在「全部儲存」，沒有任何一張寫「沒有送出成功」）。
+    expect(await page.evaluate(() => document.activeElement?.getAttribute("data-confirm") ?? null)).toBe("save-all");
+    expect(decisions(apiMock, "manual")).toHaveLength(manual.length);
+    await expect(section(page)).not.toContainText(text("upload:upload.row.sendFailed"));
+    release();
+    for (const entry of manual) await expect(card(page, entry.id)).toContainText(text("upload:upload.row.added"));
+    await expect(card(page, manual[0]!.id).locator("[data-confirm-file]")).toBeFocused();
+    await syncPoint(page);
+    expect(decisions(apiMock, "manual")).toHaveLength(manual.length);
+  });
+
+  test("not enough space but the server gave no versions to compare: no sentence on the card, and the storage on the right is not gold either", async ({ page, apiMock }) => {
+    const items = uploadItems("replace");
+    const replace = items.find((item) => item.status === "replace_confirm")!;
+    replace.replace = null;
+    apiMock.upload.storage = structuredClone(UPLOAD_FIXTURES.storageFull);
+    apiMock.upload.replaceResult = "upload_quota_exceeded";
+    await open(page, apiMock, items);
+    const sent = sentInOrder(page);
+    const box = card(page, replace.id);
+    await box.getByRole("button", { name: text("upload:upload.confirm.swap") }).click();
+    // 伺服器說空間不夠、已用空間重讀了之後：卡片沒有那一句，右欄也不變金色（兩邊用同一個判斷）。
+    await expect.poll(() => {
+      const at = sent.findIndex((request) => request.path === `/api/v1/upload-items/${replace.id}/confirm-replace`);
+      return at >= 0 && sent.slice(at + 1).some((request) => request.path === "/api/v1/me/storage");
+    }).toBe(true);
+    await syncPoint(page);
+    await afterRender(page);
+    const boxText = await box.evaluate((element) => element.textContent);
+    expect(boxText).not.toContain(text("upload:upload.confirm.noSpace").split("{{")[0]!);
+    expect(boxText).not.toContain(text("upload:upload.limit.toLibrary"));
+    expect(await storageGold(page).getAttribute("class")).not.toMatch(/text-accent-gold/);
+    await expect(box.getByRole("button", { name: text("upload:upload.confirm.swap") })).toBeVisible();
   });
 
   test("the card is gone after the server's state changed (another tab): focus goes to the section heading", async ({ page, apiMock }) => {
