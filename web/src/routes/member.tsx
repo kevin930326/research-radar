@@ -140,10 +140,12 @@ function useUploadRefusals(memberId: string): void {
   const router = useRouter();
   const href = useLocation({ select: (location) => location.href });
   const follow = useFollowMemberChange();
-  const stopped = useSyncExternalStore(subscribeUploads, () => {
+  const stoppedNow = () => {
     const shared = uploadSnapshot();
     return shared.memberId === memberId ? shared.stopped : null;
-  });
+  };
+  // 第三個參數：靜態渲染（頁面測試的 react-dom/server）也要有，同一個值。
+  const stopped = useSyncExternalStore(subscribeUploads, stoppedNow, stoppedNow);
   const handled = useRef(false);
   useEffect(() => {
     if (stopped === null) {
