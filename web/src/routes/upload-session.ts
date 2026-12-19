@@ -71,6 +71,8 @@ let jobs: Job[] = [];
 const unbatched = new Map<string, File>();
 let nextKey = 0;
 const listeners = new Set<() => void>();
+/** 讀快取的「我是誰」（成員版外框掛上時給；沒給的時候，例如單元測試，不擋）。 */
+let readCachedMember: (() => string | undefined) | null = null;
 
 function set(change: Partial<UploadShared>): void {
   state = { ...state, ...change };
@@ -230,9 +232,29 @@ export function cancelUpload(key: string): File | null {
   return file;
 }
 
+/**
+ * 換人途中：快取的「我是誰」不是這一位（暫時沒有也算；換人流程清快取之後、寫回新的人之前）。上傳頁的 `paused`
+ * （routes/member.tsx）和這裡發收檔前的檢查用同一個判斷。
+ */
+export function memberSwapInProgress(cachedMemberId: string | undefined, memberId: string): boolean {
+  return cachedMemberId !== memberId;
+}
+
+/** 成員版外框掛上時叫：之後每次發收檔前都用它看是不是換人途中。 */
+export function watchCachedMember(read: () => string | undefined): void {
+  readCachedMember = read;
+}
+
+/** 換人途中擋下的收檔：快取的「我是誰」回到這一位時接著送（外框叫；換成別人時 switchUploadsTo 會整個清掉）。 */
+export function resumeUploads(memberId: string): void {
+  if (state.memberId === memberId) pump();
+}
+
+// 共用的上傳排程（建批回來、收完一份、取消、繼續上傳都經過這裡）：每次發收檔前看換人狀態，換人途中不發新的。
 function pump(): void {
   const memberId = state.memberId;
   if (memberId === null || state.stopped !== null) return;
+  if (readCachedMember !== null && memberSwapInProgress(readCachedMember(), memberId)) return;
   const running = jobs.filter((job) => job.running).length;
   const waiting = jobs.filter((job) => !job.running && !state.paused.has(job.batchId));
   for (const job of waiting.slice(0, Math.max(0, PARALLEL - running))) void send(job, memberId);
@@ -289,7 +311,8 @@ async function send(job: Job, memberId: string): Promise<void> {
   pump();
 }
 
-/** 測試用：回到一開始（沒有人、沒有列）。 */
+/** 測試用：回到一開始（沒有人、沒有列、沒有讀快取的函式）。 */
 export function resetUploadsForTest(): void {
   clear(null);
+  readCachedMember = null;
 }

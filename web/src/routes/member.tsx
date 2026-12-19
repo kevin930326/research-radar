@@ -33,7 +33,7 @@ import { useSendSummaryReport } from "./summary-report";
 import { alreadyFollowed, libraryShown, useFollowMemberChange, useLibraryChange } from "./library-change";
 import { useMemberChangeHints } from "./member-broadcast";
 import { useUploadsDone } from "./upload-queries";
-import { subscribeUploads, switchUploadsTo, uploadSnapshot } from "./upload-session";
+import { memberSwapInProgress, resumeUploads, subscribeUploads, switchUploadsTo, uploadSnapshot, watchCachedMember } from "./upload-session";
 import { isQaPath, memberToKeep, type ShownMember } from "./qa-member";
 import { cubeQuery, displayNamesQuery, hasHeldRows, paperQuery, thisWeekQuery } from "./paper-queries";
 import { PAGE_FRAME_CLASS, PlainMain, rootRoute } from "./root";
@@ -107,6 +107,12 @@ function AppLayout() {
   // 上傳（Story 6.8）：全站共用的上傳狀態換成這一位的（換了人就清掉上一位的）；導覽列的小圓點與輪詢只掛在這裡（示範站沒有）。
   // （上傳頁自己也只用 memberId 相同的那一份，所以換人的那一次畫面不會先看到上一位的列。）
   useLayoutEffect(() => switchUploadsTo(member.member_id), [member.member_id]);
+  // 共用的上傳排程每次發收檔前看換人狀態（和上傳頁的 paused 同一個判斷）；換人途中擋下的，快取回到這一位時接著送。
+  useLayoutEffect(() => watchCachedMember(() => queryClient.getQueryData(meQuery.queryKey)?.member_id), [queryClient]);
+  const cachedMember = useCachedMemberId(queryClient);
+  useEffect(() => {
+    if (!memberSwapInProgress(cachedMember, member.member_id)) resumeUploads(member.member_id);
+  }, [cachedMember, member.member_id]);
   const uploadsDone = useUploadsDone(member.member_id);
   useUploadRefusals(member.member_id);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -723,7 +729,8 @@ const uploadRoute = createRoute({
     const follow = useFollowMemberChange();
     // 換人途中：快取的「我是誰」不是路由的這一位。和 useMemberSwapPending 不同，快取裡暫時沒有「我是誰」也算（換人流程清快取
     // 之後、寫回新的人之前，畫面會先重畫一次；這時讀會用上一位的身分送出，PR 5 第二輪修正 G4 量到的）。
-    const paused = useCachedMemberId(queryClient) !== member.member_id;
+    // 共用的上傳排程發收檔前用同一個判斷（memberSwapInProgress）。
+    const paused = memberSwapInProgress(useCachedMemberId(queryClient), member.member_id);
     const routeMember = () => (router.state.matches.at(-1)?.context as { member?: Member } | undefined)?.member?.member_id;
     return (
       <UploadPage

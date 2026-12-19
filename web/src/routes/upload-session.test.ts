@@ -14,12 +14,15 @@ import {
   continueUpload,
   declarationFromCheckbox,
   dropPageOnlyRows,
+  memberSwapInProgress,
   peekCarriedFiles,
   resetUploadsForTest,
+  resumeUploads,
   startUpload,
   switchUploadsTo,
   takeCarriedFiles,
   uploadSnapshot,
+  watchCachedMember,
 } from "./upload-session";
 
 const A = "00000000-0000-4000-8000-00000000000a";
@@ -254,6 +257,39 @@ describe("member change", () => {
     switchUploadsTo(null);
     expect(signal.aborted).toBe(true);
     expect(uploadSnapshot()).toMatchObject({ memberId: null, rows: [] });
+  });
+
+  it("the swap check is the upload page's: the cached 'who am I' is not this member, none cached counts too", () => {
+    expect(memberSwapInProgress(A, A)).toBe(false);
+    expect(memberSwapInProgress(B, A)).toBe(true);
+    expect(memberSwapInProgress(undefined, A)).toBe(true);
+  });
+
+  it("during a member swap a batch that comes back sends nothing; back to this member the rest are sent", async () => {
+    const { spy } = holdSends();
+    let cached: string | undefined = undefined;
+    watchCachedMember(() => cached);
+    expect(await startUpload(A, [pdf("a.pdf"), pdf("b.pdf")], declarationFromCheckbox(false, false), () => {})).toBe("started");
+    expect(spy).not.toHaveBeenCalled();
+    expect(uploadSnapshot().rows.map((row) => row.state)).toEqual(["queued", "queued"]);
+    cached = B;
+    resumeUploads(A);
+    expect(spy).not.toHaveBeenCalled();
+    cached = A;
+    resumeUploads(A);
+    expect(spy.mock.calls.map(([, , name]) => name)).toEqual(["a.pdf", "b.pdf"]);
+  });
+
+  it("cancel during a member swap does not start the next queued PDF", async () => {
+    const { spy } = holdSends();
+    let cached: string | undefined = A;
+    watchCachedMember(() => cached);
+    await startUpload(A, ["1", "2", "3", "4", "5"].map((name) => pdf(`${name}.pdf`)), declarationFromCheckbox(false, false), () => {});
+    expect(spy).toHaveBeenCalledTimes(4);
+    cached = undefined;
+    cancelUpload(uploadSnapshot().rows[0]!.key);
+    expect(spy).toHaveBeenCalledTimes(4);
+    expect(uploadSnapshot().rows.map((row) => row.state)).toEqual(["cancelled", "uploading", "uploading", "uploading", "queued"]);
   });
 
   it("keeps nothing in browser storage (memory only, decision 7)", () => {

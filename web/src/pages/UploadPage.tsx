@@ -573,6 +573,7 @@ function Checkbox({
           type="checkbox"
           data-upload={data}
           checked={checked}
+          aria-disabled={locked || undefined}
           onChange={(event) => {
             if (!locked) onChange(event.target.checked);
           }}
@@ -618,6 +619,13 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
   const [over, setOver] = useState(false);
   const locked = starting;
   const blocked = chosen.length === 0 || note !== null || locked;
+  // 拖放讀檔是非同步的（資料夾一層一層打開）：讀完時再看一次，鎖住了、或不是最新的一次（之後又選檔、清除、拖放、按了「開始」）
+  // 就丟掉，不改已選的、也不改送出的。
+  const picks = useRef(0);
+  const lockedNow = useRef(locked);
+  useLayoutEffect(() => {
+    lockedNow.current = locked;
+  }, [locked]);
   return (
     <section data-upload-form className="mt-[28px] split:mt-[40px]">
       <input
@@ -631,7 +639,10 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
         onChange={(event) => {
           const files = [...(event.target.files ?? [])];
           event.target.value = "";
-          if (files.length > 0 && !locked) onChoose(files);
+          if (files.length > 0 && !locked) {
+            picks.current += 1;
+            onChoose(files);
+          }
         }}
       />
       <button
@@ -639,6 +650,7 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
         data-upload="pick"
         data-over={over || undefined}
         data-blocked={locked || undefined}
+        aria-disabled={locked || undefined}
         onClick={() => {
           if (!locked) input.current?.click();
         }}
@@ -651,7 +663,10 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
           event.preventDefault();
           setOver(false);
           if (locked) return;
+          picks.current += 1;
+          const pick = picks.current;
           void droppedFiles(event.dataTransfer).then((files) => {
+            if (pick !== picks.current || lockedNow.current) return;
             if (files.length > 0) onChoose(files);
           });
         }}
@@ -687,8 +702,11 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
             type="button"
             data-upload="clear"
             data-blocked={locked || undefined}
+            aria-disabled={locked || undefined}
             onClick={() => {
-              if (!locked) onChoose([]);
+              if (locked) return;
+              picks.current += 1;
+              onChoose([]);
             }}
             className={`-mx-[8.5px] -my-[8px] inline-flex min-h-tap-target min-w-tap-target items-center justify-center bg-transparent p-[0px] text-s13 tracking-004 transition-[color] duration-200 ${
               locked ? "cursor-default text-text-tertiary" : "cursor-pointer text-text-secondary hover:text-text-primary"
@@ -720,8 +738,13 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
           type="button"
           data-upload="start"
           data-blocked={blocked || undefined}
+          // aria-disabled 只在鎖住（批次建立中）時加：沒選檔、超過 100 個擋著時也加的話，站內連結檢查（links.spec，點每個按鈕）
+          // 會一直等它能按（Playwright 把 aria-disabled 當成不能按），那條測試不在准改表上（PR 5 第三輪修正 H3，停下交 Kevin）。
+          aria-disabled={locked || undefined}
           onClick={() => {
-            if (!blocked) onStart();
+            if (blocked) return;
+            picks.current += 1;
+            onStart();
           }}
           className={`inline-flex h-[46px] w-full items-center justify-center rounded-full border px-[36px] text-button leading-normal whitespace-nowrap transition-[background-color,color,border-color,transform] duration-200 split:w-auto ${
             blocked ? "cursor-default border-hairline bg-transparent text-text-tertiary" : "cursor-pointer border-text-primary bg-text-primary text-on-button hover:-translate-y-px"
