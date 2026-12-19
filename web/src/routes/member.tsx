@@ -713,7 +713,7 @@ const libraryRoute = createRoute({
 });
 
 // 上傳與匯入（Story 6.8）：資料在頁面裡讀；第一次讀就 401 照登入過期、409 照「發現換人」處理（輪詢再讀時不處理）。
-// 換了人時整頁重新掛上（同我的文獻庫），上一位這一頁選的 PDF、勾選框都不留；換人進行中不讀（useMemberSwapPending）。
+// 換了人時整頁重新掛上（同我的文獻庫），上一位這一頁選的 PDF、勾選框都不留；換人進行中不讀（memberSwapInProgress，見下面）。
 // 寫入（建批次、重試、刪除）回 409 時，換人流程已經做完之後才回來的舊回應不再跑一次（alreadyFollowed，同 useLibraryChange）；
 // 收檔的 401、409 由外框（useUploadRefusals）接手。換人途中（paused）頁面不讀、不送寫入。
 const uploadRoute = createRoute({
