@@ -13,12 +13,15 @@ const PLACE_CLASS = {
   menu: "ml-[10px] inline-block size-[6px] align-[10px]",
 } as const;
 
-export function UploadDot({ place }: { place: keyof typeof PLACE_CLASS }) {
+/** `id`：給報讀器那一段的 id（手機「選單」按鈕的名稱是 aria-label，蓋掉裡面的字，所以用 aria-describedby 指到這一段）。 */
+export function UploadDot({ place, id }: { place: keyof typeof PLACE_CLASS; id?: string }) {
   const { t } = useTranslation("nav");
   return (
     <>
       <span data-upload-dot aria-hidden="true" className={`pointer-events-none rounded-full bg-accent-gold ${PLACE_CLASS[place]}`} />
-      <span className="sr-only">{t("nav.uploads.done")}</span>
+      <span id={id} className="sr-only">
+        {t("nav.uploads.done")}
+      </span>
     </>
   );
 }

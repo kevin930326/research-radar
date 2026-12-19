@@ -12,6 +12,9 @@ const processing = (data: { n: number }) => data.n > 0;
 afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
+  // 測試中途失敗也還原（下面的輪詢測試把環境當成瀏覽器）。
+  focusManager.setFocused(undefined);
+  environmentManager.setIsServer(() => typeof window === "undefined");
 });
 
 describe("pollInterval", () => {
@@ -29,6 +32,21 @@ describe("pollInterval", () => {
 
   it("defaults to 5 seconds", () => {
     expect(DEFAULT_POLL_SECONDS).toBe(5);
+  });
+});
+
+describe("upload list polling", () => {
+  const interval = (statuses: string[]) => {
+    const refetchInterval = uploadItemsQuery(MEMBER, 7).refetchInterval as (query: unknown) => number | false;
+    const data = { kind: "found", data: { items: statuses.map((status) => ({ status })), total: statuses.length } };
+    return refetchInterval({ state: { data, status: "success" } });
+  };
+
+  it("keeps reading while something is identifying or only looked up later (lookup_deferred)", () => {
+    expect(interval(["matched", "identifying"])).toBe(7000);
+    expect(interval(["matched", "received"])).toBe(7000);
+    expect(interval(["matched", "lookup_deferred"])).toBe(7000);
+    expect(interval(["matched", "failed", "needs_manual", "over_quota"])).toBe(false);
   });
 });
 
@@ -76,7 +94,5 @@ describe("status polling", () => {
     expect(status).toHaveBeenCalledTimes(3);
     expect(observer.getCurrentResult().data).toEqual({ kind: "memberChanged" });
     unsubscribe();
-    focusManager.setFocused(undefined);
-    environmentManager.setIsServer(() => typeof window === "undefined");
   });
 });

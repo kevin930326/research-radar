@@ -1,6 +1,7 @@
 // 全站共用的上傳狀態（Story 6.8）：下載聲明只能由上傳頁的勾選框做出來（紅線：開始上傳的那一層）；不接受的不送；
-// 取消、網路中斷與繼續上傳；換了人就清掉；只放記憶體。資料全是假的。
-import { readFileSync } from "node:fs";
+// 取消（建批次的期間也算、空出的名額接著傳）、網路中斷與繼續上傳（每一批各自停）、收檔回 401／409 整個佇列停下、
+// 建批次沒有成功時列拿掉；換了人、登出就清掉；帶過來的 PDF 記下是誰的；只放記憶體。資料全是假的。
+import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,6 +13,8 @@ import {
   carryFiles,
   continueUpload,
   declarationFromCheckbox,
+  dropPageOnlyRows,
+  peekCarriedFiles,
   resetUploadsForTest,
   startUpload,
   switchUploadsTo,
@@ -22,6 +25,7 @@ import {
 const A = "00000000-0000-4000-8000-00000000000a";
 const B = "00000000-0000-4000-8000-00000000000b";
 const BATCH = "00000000-0000-4000-8000-0000000000b1";
+const BATCH_2 = "00000000-0000-4000-8000-0000000000b2";
 const uploads = datasource.uploads!;
 
 function pdf(name: string, size = 10): File {
@@ -66,11 +70,20 @@ describe("declaration (red line: no upload as declared without the checkbox)", (
     ]);
   });
 
-  it("files carried from the home page never start by themselves", () => {
-    carryFiles([pdf("a.pdf")]);
+  it("files carried from the home page never start by themselves and are taken once", () => {
+    carryFiles(A, [pdf("a.pdf")]);
     expect(uploads.createBatch).not.toHaveBeenCalled();
-    expect(takeCarriedFiles()?.map((file) => file.name)).toEqual(["a.pdf"]);
-    expect(takeCarriedFiles()).toBeNull();
+    expect(peekCarriedFiles(A)?.map((file) => file.name)).toEqual(["a.pdf"]);
+    expect(peekCarriedFiles(A)?.map((file) => file.name)).toEqual(["a.pdf"]);
+    expect(takeCarriedFiles(A)?.map((file) => file.name)).toEqual(["a.pdf"]);
+    expect(takeCarriedFiles(A)).toBeNull();
+  });
+
+  it("files carried by another member are dropped, not handed over", () => {
+    carryFiles(A, [pdf("a.pdf")]);
+    expect(peekCarriedFiles(B)).toBeNull();
+    expect(takeCarriedFiles(B)).toBeNull();
+    expect(takeCarriedFiles(A)).toBeNull();
   });
 });
 
@@ -102,20 +115,120 @@ describe("rows", () => {
     const { spy, pending } = holdSends();
     await startUpload(A, ["1", "2", "3", "4", "5"].map((name) => pdf(`${name}.pdf`)), declarationFromCheckbox(false, false), () => {});
     pending[0]!({ kind: "network" });
-    await vi.waitFor(() => expect(uploadSnapshot().interrupted).toBe(true));
+    await vi.waitFor(() => expect(uploadSnapshot().paused).toEqual(new Set([BATCH])));
     pending[1]!({ kind: "done", item: { id: "item-2" } as never });
     await vi.waitFor(() => expect(uploadSnapshot().rows[1]!.state).toBe("sent"));
     expect(spy).toHaveBeenCalledTimes(4);
-    continueUpload(A, () => {});
+    continueUpload(A);
     // 停住的第 1 份與還沒輪到的第 5 份：還在傳的有 2 份，再開 2 份。
     expect(spy).toHaveBeenCalledTimes(6);
-    expect(uploadSnapshot().interrupted).toBe(false);
+    expect(uploadSnapshot().paused.size).toBe(0);
   });
 
-  it("a refused batch marks the rows as not sent", async () => {
+  it("another batch started after a cut does not resume the cut batch; only 'continue' does", async () => {
+    const { spy, pending } = holdSends();
+    await startUpload(A, [pdf("a.pdf")], declarationFromCheckbox(false, false), () => {});
+    pending[0]!({ kind: "network" });
+    await vi.waitFor(() => expect(uploadSnapshot().paused).toEqual(new Set([BATCH])));
+    vi.mocked(uploads.createBatch).mockResolvedValueOnce({ kind: "done", data: { id: BATCH_2 } as never });
+    await startUpload(A, [pdf("b.pdf")], declarationFromCheckbox(false, false), () => {});
+    expect(spy.mock.calls.map(([batch, , name]) => [batch, name])).toEqual([
+      [BATCH, "a.pdf"],
+      [BATCH_2, "b.pdf"],
+    ]);
+    expect(uploadSnapshot().paused).toEqual(new Set([BATCH]));
+    continueUpload(A);
+    expect(spy.mock.calls.at(-1)?.slice(0, 3)).toEqual([BATCH, expect.anything(), "a.pdf"]);
+  });
+
+  it("a refused or failed batch removes this start's rows (the PDFs stay on the page to start again)", async () => {
     vi.mocked(uploads.createBatch).mockResolvedValueOnce({ kind: "failed", status: 503, code: null });
+    const note = new File(["x"], "note.docx", { type: "application/msword" });
+    expect(await startUpload(A, [pdf("a.pdf"), note], declarationFromCheckbox(false, false), () => {})).toBe("failed");
+    expect(uploadSnapshot().rows).toEqual([]);
+    vi.mocked(uploads.createBatch).mockRejectedValueOnce(new TypeError("network"));
     expect(await startUpload(A, [pdf("a.pdf")], declarationFromCheckbox(false, false), () => {})).toBe("failed");
-    expect(uploadSnapshot().rows.map((row) => row.state)).toEqual(["failed"]);
+    expect(uploadSnapshot().rows).toEqual([]);
+  });
+
+  it("cancel while the batch is being created: that PDF is skipped when the batch comes back", async () => {
+    const { spy } = holdSends();
+    let created: (value: Awaited<ReturnType<typeof uploads.createBatch>>) => void = () => {};
+    vi.mocked(uploads.createBatch).mockReturnValueOnce(new Promise((resolve) => (created = resolve)));
+    const started = startUpload(A, [pdf("a.pdf"), pdf("b.pdf")], declarationFromCheckbox(false, false), () => {});
+    cancelUpload(uploadSnapshot().rows[0]!.key);
+    created({ kind: "done", data: { id: BATCH } as never });
+    expect(await started).toBe("started");
+    expect(spy.mock.calls.map(([, , name]) => name)).toEqual(["b.pdf"]);
+    expect(uploadSnapshot().rows.map((row) => row.state)).toEqual(["cancelled", "uploading"]);
+  });
+
+  it("this tab swapped members while the batch was being created: 'stale' (no second member-swap flow), nothing sent, B sees nothing", async () => {
+    const { spy } = holdSends();
+    let created: (value: Awaited<ReturnType<typeof uploads.createBatch>>) => void = () => {};
+    vi.mocked(uploads.createBatch).mockReturnValueOnce(new Promise((resolve) => (created = resolve)));
+    const started = startUpload(A, [pdf("a.pdf")], declarationFromCheckbox(false, false), () => {});
+    switchUploadsTo(B);
+    created({ kind: "done", data: { id: BATCH } as never });
+    expect(await started).toBe("stale");
+    expect(spy).not.toHaveBeenCalled();
+    expect(uploadSnapshot()).toMatchObject({ memberId: B, rows: [] });
+  });
+
+  it("cancelling every running upload starts the next ones", async () => {
+    const { spy } = holdSends();
+    await startUpload(A, ["1", "2", "3", "4", "5", "6"].map((name) => pdf(`${name}.pdf`)), declarationFromCheckbox(false, false), () => {});
+    expect(spy).toHaveBeenCalledTimes(4);
+    for (const row of uploadSnapshot().rows.slice(0, 4)) cancelUpload(row.key);
+    expect(spy.mock.calls.map(([, , name]) => name)).toEqual(["1.pdf", "2.pdf", "3.pdf", "4.pdf", "5.pdf", "6.pdf"]);
+    expect(uploadSnapshot().rows.map((row) => row.state)).toEqual(["cancelled", "cancelled", "cancelled", "cancelled", "uploading", "uploading"]);
+  });
+
+  it("401 or 409 while sending stops the whole queue and hands it to the page", async () => {
+    for (const kind of ["signedOut", "memberChanged"] as const) {
+      resetUploadsForTest();
+      const { spy, pending } = holdSends();
+      await startUpload(A, ["1", "2", "3", "4", "5", "6"].map((name) => pdf(`${name}.pdf`)), declarationFromCheckbox(false, false), () => {});
+      const signals = spy.mock.calls.map((call) => call[3].signal);
+      pending[0]!({ kind });
+      await vi.waitFor(() => expect(uploadSnapshot().stopped).toBe(kind));
+      // 還在傳的中止、沒有再送下一份，每一列都回到還沒傳（不是「沒有送出成功」）。
+      expect(signals.map((signal) => signal.aborted)).toEqual([false, true, true, true]);
+      await Promise.resolve();
+      expect(spy).toHaveBeenCalledTimes(4);
+      expect(uploadSnapshot().rows.map((row) => row.state)).toEqual(["queued", "queued", "queued", "queued", "queued", "queued"]);
+      // 同一位再登入時從頭來。
+      switchUploadsTo(A);
+      expect(uploadSnapshot()).toMatchObject({ rows: [], stopped: null });
+      spy.mockRestore();
+    }
+  });
+
+  it("the server's 'not enough space' marks that row; the rest are still sent (each judged on its own)", async () => {
+    const { spy, pending } = holdSends();
+    await startUpload(A, ["1", "2", "3", "4", "5"].map((name) => pdf(`${name}.pdf`)), declarationFromCheckbox(true, false), () => {});
+    pending[0]!({ kind: "failed", status: 409, code: "upload_quota_exceeded" });
+    await vi.waitFor(() => expect(uploadSnapshot().rows[0]!.state).toBe("overQuota"));
+    expect(spy).toHaveBeenCalledTimes(5);
+  });
+
+  it("upload progress goes into the row's percent", async () => {
+    const { spy } = holdSends();
+    await startUpload(A, [pdf("a.pdf")], declarationFromCheckbox(false, false), () => {});
+    spy.mock.calls[0]![3].onProgress(37);
+    expect(uploadSnapshot().rows[0]!.percent).toBe(37);
+  });
+
+  it("not accepted, cancelled and not-enough-space rows are only for the page they happened on", async () => {
+    const { pending } = holdSends();
+    const note = new File(["x"], "note.docx", { type: "application/msword" });
+    await startUpload(A, [note, pdf("a.pdf"), pdf("b.pdf"), pdf("c.pdf"), pdf("d.pdf", 50 * 1024 * 1024 + 1)], declarationFromCheckbox(true, false), () => {});
+    cancelUpload(uploadSnapshot().rows[1]!.key);
+    pending[1]!({ kind: "failed", status: 409, code: "upload_quota_exceeded" });
+    pending[2]!({ kind: "done", item: { id: "item-c" } as never });
+    await vi.waitFor(() => expect(uploadSnapshot().rows.map((row) => row.state)).toEqual(["notPdf", "cancelled", "overQuota", "sent", "tooLarge"]));
+    dropPageOnlyRows();
+    expect(uploadSnapshot().rows.map((row) => row.filename)).toEqual(["c.pdf"]);
   });
 });
 
@@ -123,15 +236,37 @@ describe("member change", () => {
   it("another member starts from nothing and the previous uploads are aborted", async () => {
     holdSends();
     await startUpload(A, [pdf("a.pdf")], declarationFromCheckbox(true, false), () => {});
-    carryFiles([pdf("b.pdf")]);
+    carryFiles(A, [pdf("b.pdf")]);
     const signal = vi.mocked(uploads.sendFile).mock.calls[0]![3].signal;
     switchUploadsTo(B);
     expect(signal.aborted).toBe(true);
-    expect(uploadSnapshot()).toMatchObject({ memberId: B, rows: [], interrupted: false, carried: null });
+    expect(uploadSnapshot()).toMatchObject({ memberId: B, rows: [], paused: new Set(), stopped: null, carried: null });
+  });
+
+  it("logging out (no member) aborts and clears everything", async () => {
+    holdSends();
+    await startUpload(A, [pdf("a.pdf")], declarationFromCheckbox(true, false), () => {});
+    const signal = vi.mocked(uploads.sendFile).mock.calls[0]![3].signal;
+    switchUploadsTo(null);
+    expect(signal.aborted).toBe(true);
+    expect(uploadSnapshot()).toMatchObject({ memberId: null, rows: [] });
   });
 
   it("keeps nothing in browser storage (memory only, decision 7)", () => {
-    const code = readFileSync(fileURLToPath(new URL("./upload-session.ts", import.meta.url)), "utf-8").replace(/^\s*\/\/.*$/gm, "");
-    expect(code).not.toMatch(/localStorage|sessionStorage|indexedDB|document\.cookie/);
+    const files = [
+      "./upload-session.ts",
+      "./upload-queries.ts",
+      "../pages/UploadPage.tsx",
+      "../pages/upload-rows.ts",
+      "../components/upload/UploadTable.tsx",
+      "../datasource/api/uploads.ts",
+    ];
+    for (const file of files) {
+      const code = readFileSync(fileURLToPath(new URL(file, import.meta.url)), "utf-8").replace(/^\s*\/\/.*$/gm, "");
+      expect(code, file).not.toMatch(/localStorage|sessionStorage|indexedDB|document\.cookie/);
+    }
+    // components/upload/ 底下的每一個檔都要在上面的清單裡（之後加的檔不會漏掃）。
+    const folder = fileURLToPath(new URL("../components/upload/", import.meta.url));
+    expect(readdirSync(folder).filter((name) => !name.includes(".test."))).toEqual(["UploadTable.tsx"]);
   });
 });

@@ -17,8 +17,9 @@ export type TableRow =
 
 interface RowActions {
   onCancel: (key: string) => void;
-  onRetry: (item: UploadListItemResponse) => void;
-  onDelete: (item: UploadListItemResponse) => void;
+  /** `key`：那一列（做完之後焦點移到那一列的檔名）。 */
+  onRetry: (item: UploadListItemResponse, key: string) => void;
+  onDelete: (item: UploadListItemResponse, key: string) => void;
   /** 「重試」「刪除」還在送的項目。 */
   busy: ReadonlySet<string>;
   /** 「重試」「刪除」沒有送出成功的項目。 */
@@ -31,7 +32,7 @@ const SM_BUTTON =
 const SM_FACE =
   "inline-flex h-[34px] items-center rounded-full border border-border px-[18px] text-s13 leading-normal tracking-006 whitespace-nowrap text-text-primary transition-[border-color] duration-200 group-hover:border-text-primary";
 const TXT_BUTTON =
-  "-my-[8px] inline-flex min-h-tap-target cursor-pointer items-center bg-transparent p-[0px] text-s13 leading-normal tracking-004 whitespace-nowrap text-text-secondary transition-[color] duration-200 hover:text-text-primary disabled:cursor-default";
+  "-my-[8px] inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center bg-transparent p-[0px] text-s13 leading-normal tracking-004 whitespace-nowrap text-text-secondary transition-[color] duration-200 hover:text-text-primary disabled:cursor-default";
 const GOLD_LINK = "-my-[8px] inline-flex min-h-tap-target items-center text-s15 leading-normal text-accent-gold no-underline hover:underline";
 
 export function UploadTable({ rows, actions }: { rows: readonly TableRow[]; actions: RowActions }) {
@@ -43,7 +44,7 @@ export function UploadTable({ rows, actions }: { rows: readonly TableRow[]; acti
           data-upload-row={row.category}
           className="grid grid-cols-[minmax(0,1fr)] items-start gap-y-[6px] border-t border-hairline py-4 first:border-t-0 split:grid-cols-[232px_minmax(0,1fr)] split:gap-x-[28px] split:gap-y-[0px]"
         >
-          <div title={row.filename} className="truncate pt-[2px] font-mono text-s13 leading-170 tracking-002 text-text-secondary">
+          <div title={row.filename} data-upload-file={row.key} tabIndex={-1} className="truncate pt-[2px] font-mono text-s13 leading-170 tracking-002 text-text-secondary">
             {row.filename}
           </div>
           {/* 多包一層同設計稿的 .st（design-compare 從字往上找五層看髮線，層數不同會誤判成「上方有髮線」）。 */}
@@ -82,9 +83,24 @@ function LocalStatus({ row, onCancel }: { row: LocalRow; onCancel: (key: string)
       return <Line tone="secondary">{t("upload.row.notPdf")}</Line>;
     case "tooLarge":
       return <Line tone="secondary">{t("upload.row.tooLarge")}</Line>;
+    case "overQuota":
+      return <OverQuota />;
     case "failed":
       return <Line tone="primary">{t("upload.row.sendFailed")}</Line>;
   }
+}
+
+/** 空間不夠，沒有加入＋到我的文獻庫刪 PDF（辨認完才發現的、收檔時伺服器就說放不下的都是這樣）。 */
+function OverQuota() {
+  const { t } = useTranslation("upload");
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-[2px]">
+      <span className="text-s15 leading-170 text-text-primary">{t("upload.row.overQuota")}</span>
+      <Link to="/library" className={GOLD_LINK}>
+        {t("upload.limit.toLibrary")}
+      </Link>
+    </div>
+  );
 }
 
 function Identifying() {
@@ -119,10 +135,11 @@ function ItemStatus({ row, actions }: { row: Extract<TableRow, { kind: "item" }>
       return (
         <>
           {item.paper === null ? null : (
+            // 標題一行 24px 高：上下各補 10px 透明的可點範圍（ADR-0037，同找論文的 RowTitle），負外距抵掉。
             <Link
               to="/papers/$paperId"
               params={{ paperId: item.paper.id }}
-              className="block font-display text-s18 leading-135 tracking-0005 text-pretty text-text-primary no-underline decoration-1 underline-offset-[5px] hover:underline"
+              className="-my-[10px] block py-[10px] font-display text-s18 leading-135 tracking-0005 text-pretty text-text-primary no-underline decoration-1 underline-offset-[5px] hover:underline"
             >
               {item.paper.title}
             </Link>
@@ -143,24 +160,17 @@ function ItemStatus({ row, actions }: { row: Extract<TableRow, { kind: "item" }>
       return (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-[6px]">
           <span className="text-s15 leading-170 text-text-primary">{t("upload.row.failed")}</span>
-          <button type="button" data-upload="retry" disabled={busy} onClick={() => actions.onRetry(item)} className={SM_BUTTON}>
+          <button type="button" data-upload="retry" disabled={busy} onClick={() => actions.onRetry(item, row.key)} className={SM_BUTTON}>
             <span className={SM_FACE}>{t("upload.row.retry")}</span>
           </button>
-          <button type="button" data-upload="delete" disabled={busy} onClick={() => actions.onDelete(item)} className={TXT_BUTTON}>
+          <button type="button" data-upload="delete" disabled={busy} onClick={() => actions.onDelete(item, row.key)} className={TXT_BUTTON}>
             {t("upload.row.delete")}
           </button>
           {failedNote}
         </div>
       );
     case "overQuota":
-      return (
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-[2px]">
-          <span className="text-s15 leading-170 text-text-primary">{t("upload.row.overQuota")}</span>
-          <Link to="/library" className={GOLD_LINK}>
-            {t("upload.limit.toLibrary")}
-          </Link>
-        </div>
-      );
+      return <OverQuota />;
     case "blank":
       return null;
   }

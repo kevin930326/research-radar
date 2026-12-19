@@ -583,6 +583,7 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       // 還沒打開網址的空白頁沒有儲存空間。
     }
   }, KEEP_QA_NOTE);
+  page.on("requestfailed", (request) => state.upload.aborted.add(request));
   await page.route("**/api/v1/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());

@@ -130,7 +130,9 @@
 //   http://127.0.0.1:4180/__mock?uploadPickKb=4096       自動選的每個 PDF 多大（KB；預設 64）
 //   http://127.0.0.1:4180/__mock?uploadStart=1           自動選完再按「開始」
 //   http://127.0.0.1:4180/__mock?uploadHang=4            第幾份起（從 0 數）一直傳不完，停在 82%、64%、31%、8%、0%…（-1 是不停）
-//   http://127.0.0.1:4180/__mock?uploadCut=7             第幾份（從 0 數）網路中斷，之後的都停在 0%（-1 是不斷）
+//   http://127.0.0.1:4180/__mock?uploadCut=7             第幾份（從 0 數）網路中斷，同時在傳的停在 0%，按「繼續上傳」後照常傳（-1 是不斷）
+//   http://127.0.0.1:4180/__mock?uploadQuota=0           第幾份（從 0 數）起收檔時回 409 空間不夠（upload_quota_exceeded；-1 是不回）
+//   http://127.0.0.1:4180/__mock?uploadDeclare=1         自動選完先勾「這是我自己用學校權限下載的」（再按「開始」）
 //   uploadPick、uploadStart、uploadHang、uploadCut 也是在頁面殼裡多載入 /__mock/inject.js。
 // 上傳頁：http://127.0.0.1:4180/__mock/upload 列出每一種狀態怎麼看（啟動時也印出來）。
 // 參數可以一起給；回傳目前的情境（JSON）。
@@ -263,6 +265,8 @@ const scenario = {
   uploadStart: 0,
   uploadHang: -1,
   uploadCut: -1,
+  uploadQuota: -1,
+  uploadDeclare: 0,
   alwaysSignedIn: args.signedIn,
 };
 /** 每一篇的修正歷史（新的在前）與修正後的分類區塊（論文 ID → 那一篇的）。 */
@@ -942,9 +946,12 @@ function libraryIndex() {
 let uploadItems = new Map();
 /** 收下的 PDF：項目 ID → 收下的時間與第幾份（決定什麼時候有結果）。 */
 let uploadReceived = new Map();
+/** 收到第幾份 PDF（從 0 數；uploadQuota 用）。 */
+let uploadPuts = 0;
 function resetUploads() {
   uploadItems = new Map([[MEMBERS[0].member_id, structuredClone(UPLOADS.scenarios[scenario.uploads] ?? [])]]);
   uploadReceived = new Map();
+  uploadPuts = 0;
 }
 resetUploads();
 const UPLOAD_SETTLE_MS = 6000;
@@ -987,12 +994,19 @@ async function upload(req, res, path) {
     } catch {
       // 檔名編碼壞掉時用預設的名字。
     }
+    const order = uploadPuts;
+    uploadPuts += 1;
+    if (scenario.uploadQuota >= 0 && order >= scenario.uploadQuota) return problem(res, 409, "upload_quota_exceeded");
     const id = randomUUID();
     uploadReceived.set(id, { at: Date.now(), order: uploadReceived.size });
     items.push({ id, batch_id: decodeURIComponent(put[1]), filename, status: "identifying", prior_status: "received", manual_reason: null, declared: true, size_bytes: size, page_count: null, created_at: new Date().toISOString(), paper: null, candidate: null, target_paper: null, replace: null });
     return json(res, 201, { id, batch_id: decodeURIComponent(put[1]), status: "identifying", size_bytes: size });
   }
-  if (req.method === "POST" && /^\/api\/v1\/uploads\/[^/]+\/seen$/.test(path)) {
+  const seen = /^\/api\/v1\/uploads\/([^/]+)\/seen$/.exec(path);
+  if (req.method === "POST" && seen !== null) {
+    // 還有項目在處理中的批次照後端回 409、不記（ADR-0013；Story 6.4）。
+    const batch = decodeURIComponent(seen[1]);
+    if (items.some((item) => item.batch_id === batch && (item.status === "received" || item.status === "identifying"))) return problem(res, 409, "upload_batch_processing");
     scenario.uploadsUnseen = 0;
     return json(res, 200, {});
   }
@@ -1015,12 +1029,12 @@ async function upload(req, res, path) {
 /** 上傳頁每一種狀態怎麼看（給人看的清單）：先打開 url，再開 /upload（手機一樣）。 */
 function uploadIndex() {
   const base = `http://127.0.0.1:${args.port}`;
-  const reset = "uploads=empty&uploadStorage=normal&uploadsUnseen=0&uploadIdentified=-1&uploadPick=0&uploadPickKb=64&uploadStart=0&uploadHang=-1&uploadCut=-1";
+  const reset = "uploads=empty&uploadStorage=normal&uploadsUnseen=0&uploadIdentified=-1&uploadPick=0&uploadPickKb=64&uploadStart=0&uploadHang=-1&uploadCut=-1&uploadQuota=-1&uploadDeclare=0";
   const rows = [
     ["empty", "", "可以操作（只有第一段）"],
     ["chosen", "uploadPick=12", "選好 PDF：已選 12 個（勾了聲明：再點「這是我自己用學校權限下載的」）"],
     ["toomany", "uploadPick=132", "超過 100 個"],
-    ["nospace", "uploadStorage=full&uploadPick=12&uploadPickKb=4096", "空間不夠：再勾「這是我自己用學校權限下載的」"],
+    ["nospace", "uploadStorage=full&uploadPick=12&uploadPickKb=4096&uploadDeclare=1&uploadStart=1&uploadQuota=0", "空間不夠：勾了聲明、按了「開始」，伺服器收檔時回 409（前端不先擋）"],
     ["uploading", "uploadPick=12&uploadStart=1&uploadIdentified=0&uploadHang=4", "上傳中 4／12"],
     ["processing", "uploads=processing", "處理中 5／12"],
     ["cut", "uploadPick=12&uploadStart=1&uploadIdentified=4&uploadCut=7", "網路中斷（按「繼續上傳」會把停住的再傳一次）"],
@@ -1106,11 +1120,14 @@ function injectScript() {
   const uploadHang = ${Number(scenario.uploadHang)};
   const uploadCut = ${Number(scenario.uploadCut)};
   if ((uploadHang >= 0 || uploadCut >= 0) && location.pathname === "/upload") {
-    // 收一份 PDF 的請求：第 uploadCut 份網路中斷、之後的停住；第 uploadHang 份起停在固定的百分比（不真的送出：網路是安靜的）。
+    // 收一份 PDF 的請求：第 uploadCut 份網路中斷、同時在傳的停住，按「繼續上傳」（中斷之後的下一份）時停住的接著送；
+    // 第 uploadHang 份起停在固定的百分比（不真的送出：網路是安靜的）。
     const HANG = [82, 64, 31, 8];
     const open = XMLHttpRequest.prototype.open;
     const sendXhr = XMLHttpRequest.prototype.send;
     let sent = 0;
+    let cut = false;
+    const held = [];
     XMLHttpRequest.prototype.open = function (method, url, ...rest) {
       this.__mockPut = method === "PUT" && String(url).endsWith("/items");
       return open.call(this, method, url, ...rest);
@@ -1119,8 +1136,14 @@ function injectScript() {
       if (!this.__mockPut) return sendXhr.call(this, body);
       const index = sent;
       sent += 1;
-      if (uploadCut >= 0 && index === uploadCut) return void setTimeout(() => this.onerror?.(), 0);
-      if (uploadCut >= 0 && index > uploadCut) return undefined;
+      if (uploadCut >= 0 && index === uploadCut) {
+        return void setTimeout(() => {
+          cut = true;
+          this.onerror?.();
+        }, 0);
+      }
+      if (uploadCut >= 0 && index > uploadCut && !cut) return void held.push([this, body]);
+      if (cut) for (const [xhr, heldBody] of held.splice(0)) sendXhr.call(xhr, heldBody);
       if (uploadHang >= 0 && index >= uploadHang) {
         const percent = HANG[index - uploadHang] ?? 0;
         return void setTimeout(() => this.upload.onprogress?.({ lengthComputable: true, loaded: percent, total: 100 }), 0);
@@ -1141,7 +1164,12 @@ function injectScript() {
       }
       input.files = files.files;
       input.dispatchEvent(new Event("change", { bubbles: true }));
-      if (${Number(scenario.uploadStart) > 0}) requestAnimationFrame(() => requestAnimationFrame(() => document.querySelector("[data-upload=start]")?.click()));
+      const declare = ${Number(scenario.uploadDeclare) > 0};
+      const startNow = ${Number(scenario.uploadStart) > 0};
+      requestAnimationFrame(() => {
+        if (declare) document.querySelector("[data-upload=declare]")?.click();
+        requestAnimationFrame(() => requestAnimationFrame(() => (startNow ? document.querySelector("[data-upload=start]")?.click() : undefined)));
+      });
     }, 50);
   }
   const picks = ${JSON.stringify(picks)};
@@ -1254,11 +1282,11 @@ function control(res, query) {
   for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope", "qaHistory", "uploads", "uploadStorage"]) {
     if (query.has(key)) scenario[key] = query.get(key);
   }
-  for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay", "qaHang", "qaRetrieval", "qaRemaining", "qaHistoryFail", "qaDeleteFail", "qaOpen", "qaConfirm", "qaDeleteAll", "uploadsUnseen", "uploadIdentified", "uploadPick", "uploadPickKb", "uploadStart", "uploadHang", "uploadCut"]) {
+  for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay", "qaHang", "qaRetrieval", "qaRemaining", "qaHistoryFail", "qaDeleteFail", "qaOpen", "qaConfirm", "qaDeleteAll", "uploadsUnseen", "uploadIdentified", "uploadPick", "uploadPickKb", "uploadStart", "uploadHang", "uploadCut", "uploadQuota", "uploadDeclare"]) {
     if (query.has(key)) scenario[key] = Number(query.get(key));
   }
   if (query.has("qaHistory")) qaRecords.clear();
-  if (query.has("uploads")) resetUploads();
+  if (query.has("uploads") || query.has("uploadQuota")) resetUploads();
   if (query.has("listDelayAfter") || query.has("listFailAfter")) listRequests = 0;
   if (query.has("libraryEmpty")) {
     // 每位成員的文獻庫都回到一開始的樣子（第一位假成員是空的或一開始那幾篇，其他人是空的）。

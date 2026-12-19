@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { GoArrow } from "../components/qa/parts";
@@ -14,7 +14,8 @@ import {
   cancelUpload,
   continueUpload,
   declarationFromCheckbox,
-  looksLikePdf,
+  dropPageOnlyRows,
+  peekCarriedFiles,
   startUpload,
   subscribeUploads,
   takeCarriedFiles,
@@ -23,30 +24,46 @@ import {
   type LocalRow,
 } from "../routes/upload-session";
 import { splitTemplate } from "./paper-format";
-import { MAX_FILE_BYTES, MAX_FILES, TOGGLE_DEFAULT_LIMIT, formatBytes, inProgress, notAdded, remainingMb, summarize, uploadRowView } from "./upload-rows";
+import { MAX_FILES, TOGGLE_DEFAULT_LIMIT, formatBytes, inProgress, notAdded, remainingMb, summarize, uploadRowView } from "./upload-rows";
 
 // 上傳與匯入（Story 6.8；EXPERIENCE.md 畫面 14 第一、二段、State Patterns「14. 上傳與匯入」；設計稿 docs/ux/reference/screens/upload.html）。
 // 第三段「要你確認的」是 Story 6.9：表格裡「可能是這一篇，請確認」這類連結先連到那一張的位置（#upload-card-<項目 ID>），那一段還沒有。
-// - 第一段：上傳區（拖 PDF 或整個資料夾、按了選 PDF）、「已選 N 個 PDF」＋「清除」、超過 100 個與空間不夠（只有勾了下載聲明時）
-//   在開始之前擋下、兩個勾選框、固定那一句、「開始」。按了「開始」之後收成「＋ 再上傳一批」，點了才展開。
+// - 第一段：上傳區（拖 PDF 或整個資料夾、按了選 PDF）、「已選 N 個 PDF」＋「清除」、超過 100 個在開始之前擋下、兩個勾選框、
+//   固定那一句、「開始」。批次建好之後收成「＋ 再上傳一批」，點了才展開；沒有建成時選的 PDF 與勾選框照原樣留著，可以再按「開始」。
+// - 空間不夠不在前端先算（/me/storage 沒有伺服器收檔用的寬限與「收進來還沒算的」，PR 5 決定紀錄）：伺服器收檔回 409
+//   upload_quota_exceeded 時，那幾列寫「空間不夠，沒有加入」，上面一句「空間剩 N MB，這些 PDF 放不下」（N 只在顯示時取整）。
 // - 第二段：總結（上傳中、處理中、網路中斷、全部完成）、「沒加入的 N」「全部 N」的切換、表格。後端的項目每隔 client-config
-//   的秒數重讀，只在有東西還在處理時；讀到 401、409 時安靜地停（第一次就讀不到才照登入過期、換人處理）。
-// - 上傳中的 PDF 放在全站共用的上傳狀態（routes/upload-session.ts）：在站內換頁也繼續傳，回來還在。
+//   的秒數重讀，只在有東西還在處理或暫時查不到時；讀到 401、409 時安靜地停（這次進頁之後第一次就讀不到才照登入過期、換人處理）。
+// - 上傳中的 PDF 放在全站共用的上傳狀態（routes/upload-session.ts）：在站內換頁也繼續傳，回來還在（不接受、已取消、空間不夠的不留）。
 // - 進到這一頁就把做完的批次記成看過了（導覽列的小圓點消失）。
 // - 下載聲明（紅線）：只有勾選框做出的選擇能開始上傳（declarationFromCheckbox）；從首頁帶過來的 PDF 也停在「已選 N 個 PDF」，不自己開始。
 
 interface UploadPageProps {
   memberId: string;
+  /** 換人進行中（路由還是上一位）：不讀（同我的文獻庫）。 */
+  paused?: boolean;
   onSignedOut: () => void;
   onMemberChanged: () => Promise<void>;
 }
 
-/** 讀到過的最後一份（輪詢再讀時 401、409 不蓋掉畫面）；第一次就讀不到時回 `refused`。 */
-function useLastFound<T>(result: UploadRead<T> | undefined): { found: T | null; refused: "signedOut" | "memberChanged" | null } {
+/**
+ * 讀到過的最後一份（輪詢再讀時 401、409 不蓋掉畫面）；這次掛上之後第一次讀就讀不到時回 `refused`
+ * （輪詢留在快取裡的 401、409 不算：回到這一頁時那是上一次的結果）。
+ */
+function useLastFound<T>(query: { data: UploadRead<T> | undefined; isFetchedAfterMount: boolean }): {
+  found: T | null;
+  refused: "signedOut" | "memberChanged" | null;
+} {
+  const result = query.data;
   const [last, setLast] = useState<T | null>(null);
   if (result?.kind === "found" && result.data !== last) setLast(result.data);
   if (result?.kind === "found") return { found: result.data, refused: null };
-  return { found: last, refused: result !== undefined && last === null ? result.kind : null };
+  return { found: last, refused: result !== undefined && last === null && query.isFetchedAfterMount ? result.kind : null };
+}
+
+/** 清單上還在處理的（辨認中）。 */
+function processingItem(item: UploadListItemResponse): boolean {
+  return item.status === "received" || item.status === "identifying";
 }
 
 /** 把表格要列的列排好：先是後端清單裡不是這一頁傳的，再接這一頁傳的（照選的順序；收下了就照後端的狀態畫）。 */
@@ -69,32 +86,40 @@ export function tableRows(items: readonly UploadListItemResponse[], local: reado
           ? "processing"
           : row.state === "cancelled"
             ? "cancelled"
-            : "rejected";
+            : row.state === "overQuota"
+              ? "overQuota"
+              : "rejected";
     return { key: row.key, filename: row.filename, category, outOfScope: false, kind: "local", local: row };
   });
   return [...earlier, ...now];
 }
 
-export function UploadPage({ memberId, onSignedOut, onMemberChanged }: UploadPageProps) {
+export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChanged }: UploadPageProps) {
   const { t } = useTranslation("upload");
   const { t: tc } = useTranslation("common");
   const queryClient = useQueryClient();
   const shared = useSyncExternalStore(subscribeUploads, uploadSnapshot, uploadSnapshot);
   const mine = shared.memberId === memberId;
   const local = mine ? shared.rows : [];
-  const interrupted = mine && shared.interrupted;
+  const interrupted = mine && local.some((row) => row.batchId !== null && unsent(row) && shared.paused.has(row.batchId));
   const uploading = local.some(unsent);
+  // 不接受、已取消、空間不夠的列只在當下這一頁（進來、離開時拿掉）。
+  useLayoutEffect(() => {
+    dropPageOnlyRows();
+    return dropPageOnlyRows;
+  }, []);
 
-  const [processingSeen, setProcessingSeen] = useState(false);
-  const seconds = usePollSeconds(processingSeen || uploading);
-  const itemsQuery = useQuery(uploadItemsQuery(memberId, seconds));
-  const storageQuery = useQuery(uploadStorageQuery(memberId));
+  const [pollSeen, setPollSeen] = useState(false);
+  const seconds = usePollSeconds(pollSeen || uploading);
+  const itemsQuery = useQuery({ ...uploadItemsQuery(memberId, seconds), enabled: !paused });
+  const storageQuery = useQuery({ ...uploadStorageQuery(memberId), enabled: !paused });
   // 導覽列（routes/member.tsx）讀的我的狀態：這裡只看，不自己讀。
   const status = useQuery({ ...uploadStatusQuery(memberId, seconds), enabled: false });
-  const items = useLastFound(itemsQuery.data);
-  const storage = useLastFound(storageQuery.data);
+  const items = useLastFound(itemsQuery);
+  const storage = useLastFound(storageQuery);
 
-  const refused = items.refused ?? storage.refused;
+  // 這次進頁之後第一次讀就 401、409，或收檔時伺服器說 401、409（佇列已經停下）：照全站做法回登入頁、走換人流程。
+  const refused = items.refused ?? storage.refused ?? (mine ? shared.stopped : null);
   const notified = useRef(false);
   useEffect(() => {
     if (refused === null || notified.current) return;
@@ -104,47 +129,92 @@ export function UploadPage({ memberId, onSignedOut, onMemberChanged }: UploadPag
   }, [refused, onSignedOut, onMemberChanged]);
 
   const rows = tableRows(items.found?.items ?? [], local);
-  const anyProcessing = rows.some((row) => row.category === "processing");
-  if (anyProcessing !== processingSeen) setProcessingSeen(anyProcessing);
+  const pollNow = rows.some((row) => row.category === "processing") || rows.some((row) => row.category === "deferred");
+  if (pollNow !== pollSeen) setPollSeen(pollNow);
 
-  // 做完的批次記成看過了（導覽列的小圓點）：有做完還沒看的、而且這一頁沒有還在傳的才送；每一批這一頁只送一次。
+  // 做完的批次記成看過了（導覽列的小圓點）：有做完還沒看的、這一頁沒有還在傳的、清單沒有被截斷（那一批的項目都在清單上）才送；
+  // 每一批這一頁只送一次，沒有送成（伺服器說還在處理、斷線）的下一次讀到清單時再送。
   const unseen = status.data?.kind === "found" ? status.data.data.unseen_uploads : 0;
   const marked = useRef(new Set<string>());
+  const list = items.found;
   const doneBatches = (() => {
-    if (items.found === null || uploading || unseen === 0) return "";
-    const busy = new Set(items.found.items.filter((item) => item.status === "received" || item.status === "identifying").map((item) => item.batch_id));
-    return [...new Set(items.found.items.map((item) => item.batch_id))].filter((id) => !busy.has(id)).join(" ");
+    if (list === null || uploading || unseen === 0 || list.total > list.items.length) return "";
+    const busy = new Set(list.items.filter(processingItem).map((item) => item.batch_id));
+    return [...new Set(list.items.map((item) => item.batch_id))].filter((id) => !busy.has(id)).join(" ");
   })();
+  const listReadAt = itemsQuery.dataUpdatedAt;
   useEffect(() => {
     if (doneBatches === "") return;
-    const batches = doneBatches.split(" ").filter((id) => !marked.current.has(id));
-    if (batches.length === 0) return;
-    for (const id of batches) marked.current.add(id);
-    void Promise.all(batches.map((id) => uploadSource().markSeen(id, memberId))).then((results) => {
-      batches.forEach((id, index) => {
-        if (results[index]?.kind !== "done") marked.current.delete(id);
-      });
-      void queryClient.invalidateQueries({ queryKey: ["upload-status", memberId] });
-    });
-  }, [doneBatches, memberId, queryClient]);
+    for (const id of doneBatches.split(" ").filter((batch) => !marked.current.has(batch))) {
+      marked.current.add(id);
+      void uploadSource()
+        .markSeen(id, memberId)
+        .then(
+          (result) => result.kind === "done",
+          () => false,
+        )
+        .then((ok) => {
+          if (!ok) marked.current.delete(id);
+          void queryClient.invalidateQueries({ queryKey: ["upload-status", memberId] });
+        });
+    }
+  }, [doneBatches, listReadAt, memberId, queryClient]);
 
   const refreshItems = () => {
     void queryClient.invalidateQueries({ queryKey: ["upload-items", memberId] });
     void queryClient.invalidateQueries({ queryKey: ["upload-status", memberId] });
   };
+  const refreshStorage = () => void queryClient.invalidateQueries({ queryKey: ["upload-storage", memberId] });
+  // 收下一份：清單、我的狀態、已用空間都重讀。
+  const onSent = () => {
+    refreshItems();
+    refreshStorage();
+  };
+  // 已用空間在用量可能變的時候重讀：清單上有項目從處理中變成有結果、伺服器收檔時說放不下。
+  const processingIds = (list?.items ?? []).filter(processingItem).map((item) => item.id);
+  const processingKey = processingIds.join(" ");
+  const quotaRows = local.filter((row) => row.state === "overQuota").length;
+  const usage = useRef({ processing: processingIds, quota: quotaRows });
+  useEffect(() => {
+    const before = usage.current;
+    const now = processingKey === "" ? [] : processingKey.split(" ");
+    usage.current = { processing: now, quota: quotaRows };
+    if (quotaRows > before.quota || before.processing.some((id) => !now.includes(id))) {
+      void queryClient.invalidateQueries({ queryKey: ["upload-storage", memberId] });
+    }
+  }, [processingKey, quotaRows, memberId, queryClient]);
+
+  // 動作之後焦點移到哪裡（按的那一顆不見了時；ADR-0037）：選擇器，畫出來就移過去。
+  const focusNext = useRef<string | null>(null);
+  useEffect(() => {
+    const target = focusNext.current === null ? null : document.querySelector<HTMLElement>(focusNext.current);
+    if (target === null) return;
+    focusNext.current = null;
+    target.focus();
+  });
 
   // 第一段：選好的 PDF、兩個勾選框、展開與否（null：自己決定，沒有任何列時展開）。
-  const [chosen, setChosen] = useState<readonly File[]>(() => takeCarriedFiles() ?? []);
+  // 從首頁帶過來的 PDF（6.11）：第一次畫的時候只看（是這一位帶的才收），掛上之後在 effect 裡拿走一次（StrictMode 跑兩次也不會丟、
+  // 不會重複）；有帶過來的就展開第一段、停在「已選 N 個 PDF」，勾選框不勾、不自己開始。
+  const [chosen, setChosen] = useState<readonly File[]>(() => peekCarriedFiles(memberId) ?? []);
   const [declared, setDeclared] = useState(false);
   const [share, setShare] = useState(false);
-  const [expanded, setExpanded] = useState<boolean | null>(null);
+  const [expanded, setExpanded] = useState<boolean | null>(() => (peekCarriedFiles(memberId) === null ? null : true));
+  const [starting, setStarting] = useState(false);
+  const [startFailed, setStartFailed] = useState(false);
+  useEffect(() => void takeCarriedFiles(memberId), [memberId]);
   const open = expanded ?? (rows.length === 0 && items.found !== null);
   const remaining = storage.found === null ? null : remainingMb(storage.found.used_bytes, storage.found.limit_bytes);
-  const limits = uploadLimits(chosen, declared, remaining);
+  const tooMany = chosen.length > MAX_FILES;
+  const choose = (files: readonly File[]) => {
+    setChosen(files);
+    setStartFailed(false);
+    if (files.length === 0) focusNext.current = "[data-upload=pick]";
+  };
 
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [actionFailed, setActionFailed] = useState<ReadonlySet<string>>(new Set());
-  const act = (item: UploadListItemResponse, action: "retry" | "delete") => {
+  const act = (item: UploadListItemResponse, key: string, action: "retry" | "delete") => {
     if (busy.has(item.id)) return;
     setBusy((current) => new Set(current).add(item.id));
     const sent = action === "retry" ? uploadSource().retry(item.id, memberId) : uploadSource().decline([item.id], memberId);
@@ -160,8 +230,9 @@ export function UploadPage({ memberId, onSignedOut, onMemberChanged }: UploadPag
           return next;
         });
         if (ok) {
+          focusNext.current = `[data-upload-file="${key}"]`;
           refreshItems();
-          if (action === "delete") void queryClient.invalidateQueries({ queryKey: ["upload-storage", memberId] });
+          if (action === "delete") refreshStorage();
         }
       })
       .catch(() => setActionFailed((current) => new Set(current).add(item.id)))
@@ -174,31 +245,40 @@ export function UploadPage({ memberId, onSignedOut, onMemberChanged }: UploadPag
       );
   };
 
+  // 「開始」：批次建好之前第一段照原樣（選的 PDF、勾選框都是使用者剛才的樣子），建好才清掉、收起來。
   const start = () => {
     const files = chosen;
-    if (files.length === 0 || limits.tooMany || limits.noSpace) return;
+    if (files.length === 0 || tooMany || starting) return;
     const declaration = declarationFromCheckbox(declared, share);
-    setChosen([]);
-    setDeclared(false);
-    setShare(false);
-    setExpanded(false);
-    void startUpload(memberId, files, declaration, refreshItems).then((result) => {
-      if (result === "signedOut") onSignedOut();
+    setStarting(true);
+    setStartFailed(false);
+    setExpanded(true);
+    void startUpload(memberId, files, declaration, onSent).then((result) => {
+      setStarting(false);
+      if (result === "started" || result === "nothing") {
+        setChosen([]);
+        setDeclared(false);
+        setShare(false);
+        setExpanded(false);
+        focusNext.current = "[data-upload=again]";
+        refreshItems();
+      } else if (result === "signedOut") onSignedOut();
       else if (result === "memberChanged") void onMemberChanged();
-      else refreshItems();
+      else if (result === "failed") setStartFailed(true);
     });
   };
 
   // 第二段：總結、切換、表格。
   const counted = summarize(rows);
-  const listed = rows.filter((row) => row.category !== "cancelled");
-  const waiting = listed.filter((row) => notAdded(row.category));
+  // 「全部 N」和總結的 PDF 數同一個篩選（不算已取消、不接受）；「沒加入的」照畫面 14 也列不接受的。
+  const listed = rows.filter((row) => row.category !== "cancelled" && row.category !== "rejected");
+  const waiting = rows.filter((row) => notAdded(row.category));
   const allDone = !interrupted && rows.length > 0 && !rows.some((row) => inProgress(row.category));
   const [toggleShown, setToggleShown] = useState(false);
   if (allDone && counted.total > 0 && !toggleShown) setToggleShown(true);
   const [view, setView] = useState<"notAdded" | "all" | null>(null);
   const showToggle = toggleShown && waiting.length > 0;
-  const chosenView = view ?? (listed.length > TOGGLE_DEFAULT_LIMIT ? "notAdded" : "all");
+  const chosenView = view ?? (counted.total > TOGGLE_DEFAULT_LIMIT ? "notAdded" : "all");
   const shownRows = showToggle && chosenView === "notAdded" ? waiting : rows;
 
   let summary: ReactNode = null;
@@ -209,9 +289,9 @@ export function UploadPage({ memberId, onSignedOut, onMemberChanged }: UploadPag
           <span className="flex text-danger">
             <NoticeIcon className="mt-[7px]" />
           </span>
-          <span>{t("upload.progress.cut", { count: local.filter((row) => row.state === "sent").length })}</span>
+          <span>{t("upload.progress.cut", { count: local.filter((row) => row.state === "sent" && row.batchId !== null && shared.paused.has(row.batchId)).length })}</span>
         </span>
-        <SmallButton onClick={() => continueUpload(memberId, refreshItems)} data="resume">
+        <SmallButton onClick={() => continueUpload(memberId)} data="resume">
           {t("upload.progress.resume")}
         </SmallButton>
       </div>
@@ -238,7 +318,7 @@ export function UploadPage({ memberId, onSignedOut, onMemberChanged }: UploadPag
           )}
         </p>
         {allDone ? (
-          <Link to="/library" className="mt-2 inline-flex min-h-[32px] items-center text-s15 leading-normal tracking-002 text-accent-gold no-underline hover:underline">
+          <Link to="/library" className="mt-[2px] -mb-[6px] inline-flex min-h-tap-target items-center text-s15 leading-normal tracking-002 text-accent-gold no-underline hover:underline">
             {t("upload.summary.toLibrary")}
             <GoArrow />
           </Link>
@@ -247,6 +327,9 @@ export function UploadPage({ memberId, onSignedOut, onMemberChanged }: UploadPag
     );
   }
 
+  // 收檔時伺服器說放不下（409 upload_quota_exceeded）：「空間剩 N MB，這些 PDF 放不下」＋到我的文獻庫刪 PDF（設計稿「空間不夠」那一句）。
+  // N 是重讀的 /me/storage 只在顯示時取整（照已用空間的 MB 寫法）；讀不到已用空間時只有那幾列。
+  const quotaNote = quotaRows > 0 && remaining !== null ? <Alert note={t("upload.limit.noSpace", { mb: remaining })} toLibrary /> : null;
   const failed = items.found === null && itemsQuery.isError;
   const collapsed = !open;
   const section2 =
@@ -264,25 +347,28 @@ export function UploadPage({ memberId, onSignedOut, onMemberChanged }: UploadPag
         {showToggle ? (
           <div role="group" aria-label={t("upload.filter.label")} className="mt-[28px] flex">
             {(["notAdded", "all"] as const).map((option) => (
+              // 看得到的字與底線 27px 高，按鈕撐到 44px（ADR-0037），上下負外距抵掉。
               <button
                 key={option}
                 type="button"
                 aria-pressed={chosenView === option}
                 onClick={() => setView(option)}
-                className="mr-[28px] cursor-pointer border-b border-transparent bg-transparent p-[0px] pb-[5px] text-s15 leading-normal tracking-002 text-text-secondary transition-[color,border-color] duration-200 hover:text-text-primary aria-pressed:border-accent-gold aria-pressed:text-text-primary"
+                className="group -my-[8.5px] mr-[28px] inline-flex min-h-tap-target cursor-pointer items-center bg-transparent p-[0px] text-s15 leading-normal tracking-002 text-text-secondary transition-[color] duration-200 hover:text-text-primary aria-pressed:text-text-primary"
               >
-                <Numbers
-                  template={t(option === "notAdded" ? "upload.filter.notAdded" : "upload.filter.all")}
-                  values={{ count: option === "notAdded" ? waiting.length : listed.length }}
-                  small
-                />
+                <span className="border-b border-transparent pb-[5px] transition-[border-color] duration-200 group-aria-pressed:border-accent-gold">
+                  <Numbers
+                    template={t(option === "notAdded" ? "upload.filter.notAdded" : "upload.filter.all")}
+                    values={{ count: option === "notAdded" ? waiting.length : listed.length }}
+                    small
+                  />
+                </span>
               </button>
             ))}
           </div>
         ) : null}
         <UploadTable
           rows={shownRows}
-          actions={{ onCancel: cancelUpload, onRetry: (item) => act(item, "retry"), onDelete: (item) => act(item, "delete"), busy, failed: actionFailed }}
+          actions={{ onCancel: cancelUpload, onRetry: (item, key) => act(item, key, "retry"), onDelete: (item, key) => act(item, key, "delete"), busy, failed: actionFailed }}
         />
       </section>
     );
@@ -302,30 +388,40 @@ export function UploadPage({ memberId, onSignedOut, onMemberChanged }: UploadPag
         <h1 className="mt-2 font-title-zh text-page-title-zh text-text-primary split:mt-[10px]">{t("upload.page.title")}</h1>
         {collapsed && rows.length > 0 ? (
           <div className="mt-6 split:mt-8">
-            <SmallButton onClick={() => setExpanded(true)} data="again" tall>
+            <SmallButton
+              onClick={() => {
+                setExpanded(true);
+                focusNext.current = "[data-upload=pick]";
+              }}
+              data="again"
+              tall
+            >
               <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true" className="mr-[9px]">
                 <path d="M5.5 0.5v10M0.5 5.5h10" stroke="currentColor" strokeWidth="1" />
               </svg>
               {t("upload.form.again")}
             </SmallButton>
+            {open ? null : quotaNote}
           </div>
         ) : null}
         {open ? (
           <UploadForm
             chosen={chosen}
-            onChoose={setChosen}
+            onChoose={choose}
             declared={declared}
             onDeclared={setDeclared}
             share={share}
             onShare={setShare}
-            remaining={remaining}
-            limits={limits}
+            note={tooMany ? t("upload.limit.tooMany", { count: chosen.length }) : null}
+            quota={quotaNote}
+            failed={startFailed}
+            starting={starting}
             onStart={start}
           />
         ) : null}
         {section2}
       </div>
-      {storage.found === null ? null : <StorageRail used={storage.found.used_bytes} limit={storage.found.limit_bytes} full={(open && limits.noSpace) || rows.some((row) => row.category === "overQuota")} />}
+      {storage.found === null ? null : <StorageRail used={storage.found.used_bytes} limit={storage.found.limit_bytes} full={rows.some((row) => row.category === "overQuota")} />}
     </div>
   );
 }
@@ -374,9 +470,14 @@ interface UploadFormProps {
   onDeclared: (value: boolean) => void;
   share: boolean;
   onShare: (value: boolean) => void;
-  /** 剩幾 MB（讀不到已用空間時是 null：不在前端擋，交給後端）。 */
-  remaining: number | null;
-  limits: { tooMany: boolean; noSpace: boolean };
+  /** 開始之前就擋下的那一句（超過 100 個）；有的時候不顯示「已選 N 個 PDF」（同設計稿）。 */
+  note: string | null;
+  /** 收檔時空間不夠的那一句（展開第一段時放在設計稿「空間不夠」那一句的位置）。 */
+  quota: ReactNode;
+  /** 批次沒有建成：可以再按「開始」。 */
+  failed: boolean;
+  /** 批次建立中：「開始」擋著。 */
+  starting: boolean;
   onStart: () => void;
 }
 
@@ -428,20 +529,33 @@ function Checkbox({ checked, onChange, data, children }: { checked: boolean; onC
   );
 }
 
-/** 開始之前就擋下的兩種：超過 100 個；勾了下載聲明、會收的 PDF（是 PDF、50 MB 以內）加起來比剩的空間大（沒勾的辨認完就刪除，不佔空間）。 */
-export function uploadLimits(chosen: readonly File[], declared: boolean, remaining: number | null): { tooMany: boolean; noSpace: boolean } {
-  const tooMany = chosen.length > MAX_FILES;
-  const bytes = chosen.filter((file) => looksLikePdf(file) && file.size <= MAX_FILE_BYTES).reduce((sum, file) => sum + file.size, 0);
-  return { tooMany, noSpace: declared && remaining !== null && !tooMany && bytes > remaining * 1024 * 1024 };
+/** 擋下或沒有成功的那一句（設計稿「超過 100 個」「空間不夠」的樣子）；`toLibrary`：後面接「到我的文獻庫刪 PDF」。 */
+function Alert({ note, toLibrary = false }: { note: string; toLibrary?: boolean }) {
+  const { t } = useTranslation("upload");
+  return (
+    <div className="mt-4">
+      <div role="alert" data-upload-limit className="flex items-start gap-[10px] text-s15 leading-170 text-text-primary">
+        <span className="flex text-danger">
+          <NoticeIcon className="mt-[7px]" />
+        </span>
+        <span>
+          {note}
+          {toLibrary ? (
+            <Link to="/library" className="ml-[14px] whitespace-nowrap text-accent-gold no-underline hover:underline">
+              {t("upload.limit.toLibrary")}
+            </Link>
+          ) : null}
+        </span>
+      </div>
+    </div>
+  );
 }
 
-function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, remaining, limits, onStart }: UploadFormProps) {
+function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, note, quota, failed, starting, onStart }: UploadFormProps) {
   const { t } = useTranslation("upload");
   const input = useRef<HTMLInputElement>(null);
   const [over, setOver] = useState(false);
-  const { tooMany, noSpace } = limits;
-  const blocked = chosen.length === 0 || tooMany || noSpace;
-  const note = tooMany ? t("upload.limit.tooMany", { count: chosen.length }) : noSpace ? t("upload.limit.noSpace", { mb: remaining ?? 0 }) : null;
+  const blocked = chosen.length === 0 || note !== null || starting;
   return (
     <section data-upload-form className="mt-[28px] split:mt-[40px]">
       <input
@@ -503,29 +617,15 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, re
             type="button"
             data-upload="clear"
             onClick={() => onChoose([])}
-            className="-my-[8px] inline-flex min-h-tap-target cursor-pointer items-center bg-transparent p-[0px] text-s13 tracking-004 text-text-secondary transition-[color] duration-200 hover:text-text-primary"
+            className="-my-[8px] inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center bg-transparent p-[0px] text-s13 tracking-004 text-text-secondary transition-[color] duration-200 hover:text-text-primary"
           >
             {t("upload.chosen.clear")}
           </button>
         </div>
       ) : null}
-      {note === null ? null : (
-        <div className="mt-4">
-          <div role="alert" data-upload-limit className="flex items-start gap-[10px] text-s15 leading-170 text-text-primary">
-            <span className="flex text-danger">
-              <NoticeIcon className="mt-[7px]" />
-            </span>
-            <span>
-              {note}
-              {noSpace ? (
-                <Link to="/library" className="ml-[14px] whitespace-nowrap text-accent-gold no-underline hover:underline">
-                  {t("upload.limit.toLibrary")}
-                </Link>
-              ) : null}
-            </span>
-          </div>
-        </div>
-      )}
+      {note === null ? null : <Alert note={note} />}
+      {quota}
+      {failed ? <Alert note={t("upload.row.sendFailed")} /> : null}
       <div className="mt-8">
         <Checkbox checked={declared} onChange={onDeclared} data="declare">
           {t("upload.form.declare")}

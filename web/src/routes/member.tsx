@@ -27,10 +27,10 @@ import { UploadPage } from "../pages/UploadPage";
 import { isPaperId } from "../pages/paper-format";
 import { validateSearchParams, type SearchParams } from "../pages/search-filters";
 import { validateTrendParams, type TrendSearch } from "../pages/trend-params";
-import type { ReadAs } from "../datasource/types";
+import type { Member, ReadAs } from "../datasource/types";
 import { classificationFixesQuery, useSendClassificationFix } from "./classification-fix";
 import { useSendSummaryReport } from "./summary-report";
-import { libraryShown, useFollowMemberChange, useLibraryChange } from "./library-change";
+import { alreadyFollowed, libraryShown, useFollowMemberChange, useLibraryChange } from "./library-change";
 import { useMemberChangeHints } from "./member-broadcast";
 import { useUploadsDone } from "./upload-queries";
 import { switchUploadsTo } from "./upload-session";
@@ -668,22 +668,27 @@ const libraryRoute = createRoute({
 });
 
 // 上傳與匯入（Story 6.8）：資料在頁面裡讀；第一次讀就 401 照登入過期、409 照「發現換人」處理（輪詢再讀時不處理）。
-// 換了人時整頁重新掛上（同我的文獻庫），上一位這一頁選的 PDF、勾選框都不留。
+// 換了人時整頁重新掛上（同我的文獻庫），上一位這一頁選的 PDF、勾選框都不留；換人進行中不讀（useMemberSwapPending）。
+// 寫入（建批次、收檔、重試、刪除）回 409 時，換人流程已經做完之後才回來的舊回應不再跑一次（alreadyFollowed，同 useLibraryChange）。
 const uploadRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/upload",
   component: function UploadRoute() {
     const navigate = uploadRoute.useNavigate();
+    const router = useRouter();
     const queryClient = useQueryClient();
     const href = useLocation({ select: (location) => location.href });
     const swaps = useMemberSwaps(queryClient);
     const { member } = uploadRoute.useRouteContext();
     const follow = useFollowMemberChange();
+    const paused = useMemberSwapPending(queryClient, member.member_id);
+    const routeMember = () => (router.state.matches.at(-1)?.context as { member?: Member } | undefined)?.member?.member_id;
     return (
       <UploadPage
         key={`${member.member_id}-${swaps}`}
         memberId={member.member_id}
-        onMemberChanged={follow}
+        paused={paused}
+        onMemberChanged={() => (alreadyFollowed(queryClient, member.member_id, routeMember()) ? Promise.resolve() : follow())}
         onSignedOut={() =>
           void (async () => {
             await clearMemberQueries(queryClient);

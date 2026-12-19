@@ -1,7 +1,9 @@
 // e2e 用的上傳替身（Story 6.8）：上傳項目清單、已用空間、建一批、收一份 PDF、記成看過了、重試、刪除（「不加入」同一個端點）。
 // api-mock.ts 先問這裡，不是上傳的路徑回 undefined、照原本的處理。規則照後端 entrypoints/api/uploads.py：先檢查登入、再比預期成員。
-// 「處理中」「做完還沒看」的數字在我的狀態（qa-mock.ts 的 state.qa.status），測試自己設；記成看過了時「做完還沒看」歸零。
-import type { Route } from "@playwright/test";
+// 「處理中」「做完還沒看」的數字在我的狀態（qa-mock.ts 的 state.qa.status），測試自己設；「做完還沒看」每一批幾個記在
+// unseenByBatch，記成看過了時只扣那一批的（還有項目在處理中的批次照後端回 409 upload_batch_processing、不記）。
+// 瀏覽器已經中止的收檔（取消、換人、登出）不記成收下（requestfailed）。
+import type { Request, Route } from "@playwright/test";
 
 import type { MemberResponse, MemberStatus, StorageUsageResponse, UploadListItemResponse, UploadStatus } from "../src/generated/model";
 import uploadFixture from "./fixtures/uploads.json" with { type: "json" };
@@ -24,13 +26,23 @@ export interface UploadMockState {
   /** 上傳項目清單（收下的 PDF 接在後面）。 */
   items: UploadListItemResponse[];
   itemsResult: Result;
+  /** 接下來幾次讀清單的結果（用完才照 itemsResult）。 */
+  itemsQueue: Result[];
+  /** 清單的 total（null 是清單的長度；比長度大表示還有更多，清單被截斷）。 */
+  itemsTotal: number | null;
   storage: StorageUsageResponse;
   storageResult: Result;
   /** 建一批的結果。 */
   batchResult: Result;
-  /** 收一份 PDF：ok（201）／network（連線斷掉）／hold（等 sendGate）／其他是後端的錯誤代碼。 */
-  send: "ok" | "network" | "hold" | "upload_not_pdf" | "upload_too_large" | "upload_quota_exceeded";
+  /** 收一份 PDF：ok（201）／network（連線斷掉）／hold（等 sendGate）／expired（401）／其他是後端的錯誤代碼。 */
+  send: Send;
+  /** 照檔名指定的收檔結果（比 send 優先）。 */
+  sendByName: Record<string, Send>;
   sendGate: Promise<void> | null;
+  /** 收檔的請求進到這裡幾個（測試要中止一份之前，先等它真的送到了）。 */
+  putsStarted: number;
+  /** 收檔的請求處理完了幾個（含中止的；測試等它當同步點）。 */
+  putsHandled: number;
   /** 收下的項目一開始的狀態。 */
   receivedAs: UploadStatus;
   /** 重試、刪除的結果。 */
@@ -39,24 +51,40 @@ export interface UploadMockState {
   batches: unknown[];
   /** 收到的 PDF 檔名（解碼後，依序）。 */
   received: string[];
-  /** 記成看過了的批次 ID（依序）。 */
+  /** 記成看過了的批次 ID（依序；後端拒絕的不算）。 */
   seen: string[];
+  /** 每一批還沒看的個數。 */
+  unseenByBatch: Record<string, number>;
+  /** 接下來幾次記成看過了的結果（用完是 ok）。 */
+  seenQueue: Result[];
+  /** 瀏覽器中止的請求（api-mock.ts 從頁面的 requestfailed 記下來；收檔時拿來判斷要不要記成收下）。 */
+  aborted: WeakSet<Request>;
 }
+
+type Send = "ok" | "network" | "hold" | "expired" | "upload_not_pdf" | "upload_too_large" | "upload_quota_exceeded";
 
 export function createUploadState(): UploadMockState {
   return {
     items: [],
     itemsResult: "ok",
+    itemsQueue: [],
+    itemsTotal: null,
     storage: structuredClone(UPLOAD_FIXTURES.storage),
     storageResult: "ok",
     batchResult: "ok",
     send: "ok",
+    sendByName: {},
     sendGate: null,
+    putsStarted: 0,
+    putsHandled: 0,
     receivedAs: "identifying",
     actionResult: "ok",
     batches: [],
     received: [],
     seen: [],
+    unseenByBatch: {},
+    aborted: new WeakSet(),
+    seenQueue: [],
   };
 }
 
@@ -107,7 +135,7 @@ export async function answerUploadRequest(
     return true;
   }
   if (method === "GET" && path === "/api/v1/upload-items") {
-    if (!(await refused(route, state.itemsResult, problem))) await ok(route, { items: state.items, total: state.items.length });
+    if (!(await refused(route, state.itemsQueue.shift() ?? state.itemsResult, problem))) await ok(route, { items: state.items, total: state.itemsTotal ?? state.items.length });
     return true;
   }
   if (method === "GET" && path === "/api/v1/me/storage") {
@@ -123,15 +151,21 @@ export async function answerUploadRequest(
   }
   const put = /^\/api\/v1\/uploads\/([^/]+)\/items$/.exec(path);
   if (method === "PUT" && put !== null) {
+    state.putsStarted += 1;
     const filename = decodeURIComponent((await request.allHeaders())["x-radar-filename"] ?? "");
-    if (state.send === "hold") await state.sendGate;
-    if (state.send === "network") {
-      await route.abort("connectionreset");
+    const send = () => state.sendByName[filename] ?? state.send;
+    if (send() === "hold") await state.sendGate;
+    const result = send();
+    if (state.aborted.has(request) || request.failure() !== null) {
+      // 瀏覽器已經中止（取消、換人、登出）：不記成收下。
+      state.putsHandled += 1;
       return true;
     }
-    if (state.send === "upload_not_pdf") await problem(route, 422, state.send);
-    else if (state.send === "upload_too_large") await problem(route, 413, state.send);
-    else if (state.send === "upload_quota_exceeded") await problem(route, 409, state.send);
+    if (result === "network") await route.abort("connectionreset");
+    else if (result === "expired") await problem(route, 401, "not_authenticated");
+    else if (result === "upload_not_pdf") await problem(route, 422, result);
+    else if (result === "upload_too_large") await problem(route, 413, result);
+    else if (result === "upload_quota_exceeded") await problem(route, 409, result);
     else {
       state.received.push(filename);
       const id = `00000000-0000-4000-8000-0000000007${String(state.received.length).padStart(2, "0")}`;
@@ -154,12 +188,20 @@ export async function answerUploadRequest(
       state.items.push(item);
       await created(route, { id, batch_id: item.batch_id, status: item.status, size_bytes: item.size_bytes });
     }
+    state.putsHandled += 1;
     return true;
   }
   const seen = /^\/api\/v1\/uploads\/([^/]+)\/seen$/.exec(path);
   if (method === "POST" && seen !== null) {
-    state.seen.push(decodeURIComponent(seen[1]!));
-    status.unseen_uploads = 0;
+    const batch = decodeURIComponent(seen[1]!);
+    if (await refused(route, state.seenQueue.shift() ?? "ok", problem)) return true;
+    if (state.items.some((item) => item.batch_id === batch && (item.status === "received" || item.status === "identifying"))) {
+      await problem(route, 409, "upload_batch_processing");
+      return true;
+    }
+    state.seen.push(batch);
+    status.unseen_uploads = Math.max(0, status.unseen_uploads - (state.unseenByBatch[batch] ?? 0));
+    delete state.unseenByBatch[batch];
     await ok(route, {});
     return true;
   }

@@ -66,6 +66,7 @@ export function MobileMenu({ member, open, onOpenChange, triggerRef, desktopFocu
   const { t } = useTranslation("nav");
   const logOut = useLogOut();
   const errorId = useId();
+  const dotId = useId();
   const closedByBreakpoint = useRef(false);
   const popupRef = useRef<HTMLDivElement>(null);
   // 打開、關掉都經過這裡（Dialog、品牌與使用須知的連結、視窗變寬）：登出中以外都清掉上一次的錯誤。
@@ -83,9 +84,14 @@ export function MobileMenu({ member, open, onOpenChange, triggerRef, desktopFocu
 
   return (
     <Dialog.Root open={open} onOpenChange={changeOpen}>
-      <Dialog.Trigger ref={triggerRef} aria-label={t("nav.menu.open")} className={`${ICON_BUTTON_CLASS} relative split:hidden`}>
+      <Dialog.Trigger
+        ref={triggerRef}
+        aria-label={t("nav.menu.open")}
+        aria-describedby={uploadsDone ? dotId : undefined}
+        className={`${ICON_BUTTON_CLASS} relative split:hidden`}
+      >
         <MenuIcon />
-        {uploadsDone ? <UploadDot place="menuButton" /> : null}
+        {uploadsDone ? <UploadDot place="menuButton" id={dotId} /> : null}
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Popup

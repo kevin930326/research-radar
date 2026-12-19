@@ -44,7 +44,10 @@ export const uploadStatusQuery = (memberId: string, seconds: number) =>
       pollInterval(query.state.data, (data) => data.processing_uploads > 0, seconds, query.state.status === "error"),
   });
 
-/** 上傳項目清單（第二段）：有東西還在處理才輪詢。 */
+/**
+ * 上傳項目清單（第二段）：有東西還在處理、或有「暫時查不到」（之後自動查到時那一列和總結要自己更新，EXPERIENCE.md 畫面 14）
+ * 才輪詢。只在上傳頁；導覽列讀我的狀態的條件（處理中大於 0）不變。
+ */
 export const uploadItemsQuery = (memberId: string, seconds: number) =>
   queryOptions({
     queryKey: ["upload-items", memberId],
@@ -55,7 +58,7 @@ export const uploadItemsQuery = (memberId: string, seconds: number) =>
     refetchInterval: (query) =>
       pollInterval(
         query.state.data,
-        (data) => data.items.some((item) => item.status === "received" || item.status === "identifying"),
+        (data) => data.items.some((item) => item.status === "received" || item.status === "identifying" || item.status === "lookup_deferred"),
         seconds,
         query.state.status === "error",
       ),
@@ -88,7 +91,7 @@ export function usePollSeconds(processing: boolean): number {
 /**
  * 導覽列要不要畫小圓點（只掛在 routes/member.tsx 的外框）：讀我的狀態，有做完還沒看的上傳、而且不在上傳頁。
  * - 換頁時讀一次；處理中大於 0 時每隔 client-config 的秒數讀一次（uploadStatusQuery）。
- * - 問答頁不自己讀（問答頁自己讀同一個端點、e2e 等的是那一次；處理中大於 0 時照樣輪詢）：直接打開問答頁時沒有小圓點，
+ * - 問答頁一律不讀、也不輪詢（問答頁自己讀同一個端點，那一次照舊是問答頁的）：在問答頁時小圓點不更新，
  *   換到別頁時才讀（PR 5 決定紀錄）。
  * - 讀到 401、409 或讀不到：不畫、不再自己讀，也不叫登出或換人的流程（Kevin 2026-12-19 決定 11）。
  */
@@ -100,7 +103,7 @@ export function useUploadsDone(memberId: string): boolean {
   const seconds = usePollSeconds(processing);
   const status = useQuery({
     ...uploadStatusQuery(memberId, seconds),
-    enabled: (query) => !onQa || (query.state.data?.kind === "found" && query.state.data.data.processing_uploads > 0),
+    enabled: !onQa,
   });
   const found = status.data?.kind === "found" ? status.data.data : null;
   const nowProcessing = found !== null && found.processing_uploads > 0;

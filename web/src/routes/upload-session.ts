@@ -1,7 +1,8 @@
 // 成員版全站共用的上傳狀態（Story 6.8 建骨架，6.9、6.11 接著用；ADR-0013「不加入」第 2 點、Kevin 2026-12-19 決定 7）：
 // - 這一頁正在傳的 PDF（離開上傳頁、在站內換頁也繼續傳，回來還在；重新整理或關掉分頁就沒了，已經傳完的由後端繼續處理）。
 // - 還沒送出的「不加入」（6.9 用；導覽列、上傳頁、我的文獻庫上方的等確認篇數都要先扣掉）。
-// - 從首頁帶過來的已選 PDF（6.11 用；到上傳頁停在「已選 N 個 PDF」，不自己開始上傳）。
+// - 從首頁帶過來的已選 PDF（6.11 用；到上傳頁停在「已選 N 個 PDF」，不自己開始上傳）。記下是哪一位帶的，拿的時候比對。
+// 不接受、已取消、空間不夠的列沒有進系統，只在當下這一頁列出來（EXPERIENCE.md 畫面 14）：上傳頁進出時拿掉（dropPageOnlyRows）。
 // 只放在記憶體裡（這個模組的變數），不寫 localStorage、sessionStorage、IndexedDB（決定 7）。只有成員版的路由 import 它。
 import { datasource } from "../datasource";
 import type { SendResult, UploadSource } from "../datasource/types";
@@ -11,22 +12,26 @@ import { MAX_FILE_BYTES } from "../pages/upload-rows";
 export interface LocalRow {
   key: string;
   filename: string;
-  /** 還在等、正在傳、傳完了、按了取消、不接受（不是 PDF、超過 50 MB）、後端不收（其他原因）。 */
-  state: "queued" | "uploading" | "sent" | "cancelled" | "notPdf" | "tooLarge" | "failed";
+  /** 還在等、正在傳、傳完了、按了取消、不接受（不是 PDF、超過 50 MB）、收檔時空間不夠、後端不收（其他原因）。 */
+  state: "queued" | "uploading" | "sent" | "cancelled" | "notPdf" | "tooLarge" | "overQuota" | "failed";
   percent: number;
   /** 收下之後的項目 ID（之後照後端的狀態顯示）。 */
   itemId: string | null;
+  /** 哪一批（建好批次之前是 null）。 */
+  batchId: string | null;
 }
 
 export interface UploadShared {
   memberId: string | null;
   rows: readonly LocalRow[];
-  /** 上傳中斷（網路）：已傳完的繼續處理，剩下的等「繼續上傳」。 */
-  interrupted: boolean;
+  /** 上傳中斷（網路）的批次：已傳完的繼續處理，剩下的等「繼續上傳」；每一批各自記，別批照樣傳。 */
+  paused: ReadonlySet<string>;
+  /** 收檔時伺服器說登入過期（401）或換了人（409）：整個佇列停下，交給上傳頁照全站做法處理。 */
+  stopped: "signedOut" | "memberChanged" | null;
   /** 還沒送出的「不加入」（項目 ID；6.9 用）。 */
   pendingDeclines: ReadonlySet<string>;
-  /** 從首頁帶過來、還沒交給上傳頁的 PDF（6.11 用）。 */
-  carried: readonly File[] | null;
+  /** 從首頁帶過來、還沒交給上傳頁的 PDF（6.11 用），和帶的是哪一位。 */
+  carried: { memberId: string; files: readonly File[] } | null;
 }
 
 /**
@@ -55,9 +60,11 @@ interface Job {
   batchId: string;
   running: boolean;
   controller: AbortController | null;
+  /** 收下這一份之後叫（上傳頁重讀清單）。 */
+  onSent: () => void;
 }
 
-const EMPTY: UploadShared = { memberId: null, rows: [], interrupted: false, pendingDeclines: new Set(), carried: null };
+const EMPTY: UploadShared = { memberId: null, rows: [], paused: new Set(), stopped: null, pendingDeclines: new Set(), carried: null };
 let state: UploadShared = EMPTY;
 let jobs: Job[] = [];
 let nextKey = 0;
@@ -97,20 +104,29 @@ function clear(memberId: string | null): void {
   set({ ...EMPTY, memberId, pendingDeclines: new Set() });
 }
 
-/** 換了人：上一位還在傳的全部中止，畫面上的列、不加入、帶過來的 PDF 都不留。 */
-export function switchUploadsTo(memberId: string): void {
-  if (state.memberId !== memberId) clear(memberId);
+/**
+ * 換了人（或登出：`null`）：上一位還在傳的全部中止，畫面上的列、不加入、帶過來的 PDF 都不留。
+ * 佇列因為 401、409 停下過的，同一位再登入也從頭來。
+ */
+export function switchUploadsTo(memberId: string | null): void {
+  if (state.memberId !== memberId || state.stopped !== null) clear(memberId);
 }
 
-/** 首頁把拖進來的 PDF 帶到上傳頁（6.11）。 */
-export function carryFiles(files: readonly File[]): void {
-  set({ carried: [...files] });
+/** 首頁把拖進來的 PDF 帶到上傳頁（6.11）：記下是哪一位帶的。 */
+export function carryFiles(memberId: string, files: readonly File[]): void {
+  set({ carried: { memberId, files: [...files] } });
 }
 
-/** 上傳頁拿走帶過來的 PDF（拿了就清掉）。 */
-export function takeCarriedFiles(): readonly File[] | null {
+/** 帶過來、還沒拿走的 PDF（只看不拿；上傳頁第一次畫的時候用）：不是這一位帶的回 null。 */
+export function peekCarriedFiles(memberId: string): readonly File[] | null {
   const carried = state.carried;
-  if (carried !== null) set({ carried: null });
+  return carried !== null && carried.memberId === memberId ? carried.files : null;
+}
+
+/** 上傳頁拿走帶過來的 PDF（拿了就清掉；掛上之後在 effect 裡叫）；不是這一位帶的就丟掉、回 null。 */
+export function takeCarriedFiles(memberId: string): readonly File[] | null {
+  const carried = peekCarriedFiles(memberId);
+  if (state.carried !== null) set({ carried: null });
   return carried;
 }
 
@@ -119,16 +135,29 @@ export function unsent(row: LocalRow): boolean {
   return row.state === "queued" || row.state === "uploading";
 }
 
+/** 只在當下這一頁列出來的：沒有進系統的不接受、已取消、空間不夠（EXPERIENCE.md 畫面 14「離開再回來時不列」）。 */
+export function pageOnly(row: LocalRow): boolean {
+  return row.state === "cancelled" || row.state === "notPdf" || row.state === "tooLarge" || row.state === "overQuota";
+}
+
+/** 上傳頁進出時叫：只在當下這一頁的列拿掉。 */
+export function dropPageOnlyRows(): void {
+  if (state.rows.some(pageOnly)) set({ rows: state.rows.filter((row) => !pageOnly(row)) });
+}
+
 /** 選的檔案是不是 PDF：看副檔名或類型（後端另外檢查開頭是不是 `%PDF-`）。 */
 export function looksLikePdf(file: { name: string; type: string }): boolean {
   return file.type === "application/pdf" || /\.pdf$/i.test(file.name);
 }
 
-export type StartResult = "started" | "nothing" | "signedOut" | "memberChanged" | "failed";
+/** `stale`：建批次的期間這個分頁已經換了人（本地換人，不用再叫換人流程）。 */
+export type StartResult = "started" | "nothing" | "signedOut" | "memberChanged" | "failed" | "stale";
 
 /**
  * 開始上傳（「開始」唯一的入口）：不接受的先列出來，其餘建一批再一份一份傳。
  * `declaration` 一定要是勾選框做出來的；不是就什麼都不送、丟例外。`onSent`：每收下一份叫一次（重讀清單）。
+ * 建批次的期間按了「取消」的，批次回來時跳過。批次沒有建成（斷線、伺服器錯誤、401、409）：這一次加的列都拿掉，
+ * 選的 PDF 留在上傳頁的第一段，可以再按「開始」。
  */
 export async function startUpload(
   memberId: string,
@@ -141,9 +170,9 @@ export async function startUpload(
   const added = files.map((file): LocalRow => {
     nextKey += 1;
     const rejected = !looksLikePdf(file) ? "notPdf" : file.size > MAX_FILE_BYTES ? "tooLarge" : null;
-    return { key: `local-${String(nextKey)}`, filename: file.name, state: rejected ?? "queued", percent: 0, itemId: null };
+    return { key: `local-${String(nextKey)}`, filename: file.name, state: rejected ?? "queued", percent: 0, itemId: null, batchId: null };
   });
-  set({ rows: [...state.rows, ...added], interrupted: false });
+  set({ rows: [...state.rows, ...added] });
   const accepted = added.flatMap((row, index) => (row.state === "queued" ? [{ key: row.key, file: files[index] as File }] : []));
   if (accepted.length === 0) return "nothing";
   let result: StartResult;
@@ -152,10 +181,13 @@ export async function startUpload(
       { declared: declaration.declared, share_out_of_scope: declaration.share, file_count: accepted.length },
       memberId,
     );
-    if (state.memberId !== memberId) return "memberChanged";
+    if (state.memberId !== memberId) return "stale";
     if (batch.kind === "done") {
-      jobs.push(...accepted.map(({ key, file }) => ({ key, file, batchId: batch.data.id, running: false, controller: null })));
-      pump(memberId, onSent);
+      const keep = accepted.filter(({ key }) => rowOf(key)?.state === "queued");
+      const keys = new Set(keep.map(({ key }) => key));
+      set({ rows: state.rows.map((row) => (keys.has(row.key) ? { ...row, batchId: batch.data.id } : row)) });
+      jobs.push(...keep.map(({ key, file }) => ({ key, file, batchId: batch.data.id, running: false, controller: null, onSent })));
+      pump();
       return "started";
     }
     result = batch.kind;
@@ -163,36 +195,45 @@ export async function startUpload(
     result = "failed";
   }
   if (state.memberId === memberId) {
-    const keys = new Set(accepted.map(({ key }) => key));
-    set({ rows: state.rows.map((row) => (keys.has(row.key) ? { ...row, state: "failed" } : row)) });
+    const keys = new Set(added.map(({ key }) => key));
+    set({ rows: state.rows.filter((row) => !keys.has(row.key)) });
   }
   return result;
 }
 
-/** 上傳中斷之後「繼續上傳」：還沒傳完的照原本那一批再傳。 */
-export function continueUpload(memberId: string, onSent: () => void): void {
+/** 上傳中斷之後「繼續上傳」：停住的批次照原本那一批再傳。 */
+export function continueUpload(memberId: string): void {
   if (state.memberId !== memberId) return;
-  set({ interrupted: false });
-  pump(memberId, onSent);
+  set({ paused: new Set() });
+  pump();
 }
 
-/** 「取消」：只能取消還沒傳完的；取消後那一列是「已取消」。 */
+/** 「取消」：只能取消還沒傳完的（建批次的期間也可以）；取消後那一列是「已取消」，空出來的名額接著傳下一份。 */
 export function cancelUpload(key: string): void {
+  const row = rowOf(key);
+  if (row === undefined || !unsent(row)) return;
   const job = jobs.find((candidate) => candidate.key === key);
-  if (job === undefined) return;
   jobs = jobs.filter((candidate) => candidate !== job);
-  job.controller?.abort();
+  job?.controller?.abort();
   updateRow(key, { state: "cancelled" });
+  pump();
 }
 
-function pump(memberId: string, onSent: () => void): void {
-  if (state.interrupted) return;
+function pump(): void {
+  const memberId = state.memberId;
+  if (memberId === null || state.stopped !== null) return;
   const running = jobs.filter((job) => job.running).length;
-  const waiting = jobs.filter((job) => !job.running);
-  for (const job of waiting.slice(0, Math.max(0, PARALLEL - running))) void send(job, memberId, onSent);
+  const waiting = jobs.filter((job) => !job.running && !state.paused.has(job.batchId));
+  for (const job of waiting.slice(0, Math.max(0, PARALLEL - running))) void send(job, memberId);
 }
 
-async function send(job: Job, memberId: string, onSent: () => void): Promise<void> {
+/** 收檔回 401、409：還在傳的中止、回到還沒傳，不再送下一份（之後由上傳頁回登入頁或走換人流程）。 */
+function stop(reason: "signedOut" | "memberChanged"): void {
+  for (const job of jobs) job.controller?.abort();
+  set({ stopped: reason, rows: state.rows.map((row) => (row.state === "uploading" ? { ...row, state: "queued", percent: 0 } : row)) });
+}
+
+async function send(job: Job, memberId: string): Promise<void> {
   job.running = true;
   job.controller = new AbortController();
   updateRow(job.key, { state: "uploading", percent: 0 });
@@ -205,28 +246,36 @@ async function send(job: Job, memberId: string, onSent: () => void): Promise<voi
   });
   job.running = false;
   job.controller = null;
-  // 換了人或已經取消：這一份不再算。
-  if (state.memberId !== memberId || !jobs.includes(job)) return;
-  if (result.kind === "network") {
-    // 網路中斷：這一份回到還沒傳，其他的傳完手上那一份也停下，等「繼續上傳」。
-    set({ interrupted: true });
+  // 換了人、已經取消或佇列已經停下：這一份不再算。
+  if (state.memberId !== memberId || !jobs.includes(job) || state.stopped !== null) return;
+  if (result.kind === "signedOut" || result.kind === "memberChanged") {
     updateRow(job.key, { state: "queued", percent: 0 });
+    stop(result.kind);
+    return;
+  }
+  if (result.kind === "network") {
+    // 網路中斷：這一份回到還沒傳，同一批的其他份傳完手上那一份也停下，等「繼續上傳」；別批照樣傳。
+    set({ paused: new Set(state.paused).add(job.batchId) });
+    updateRow(job.key, { state: "queued", percent: 0 });
+    pump();
     return;
   }
   jobs = jobs.filter((candidate) => candidate !== job);
   if (result.kind === "done") {
     updateRow(job.key, { state: "sent", percent: 100, itemId: result.item.id });
-    onSent();
+    job.onSent();
   } else if (result.kind === "failed" && result.code === "upload_not_pdf") {
     updateRow(job.key, { state: "notPdf" });
   } else if (result.kind === "failed" && result.code === "upload_too_large") {
     updateRow(job.key, { state: "tooLarge" });
+  } else if (result.kind === "failed" && result.code === "upload_quota_exceeded") {
+    updateRow(job.key, { state: "overQuota" });
   } else if (result.kind === "aborted") {
     updateRow(job.key, { state: "cancelled" });
   } else {
     updateRow(job.key, { state: "failed" });
   }
-  pump(memberId, onSent);
+  pump();
 }
 
 /** 測試用：回到一開始（沒有人、沒有列）。 */
