@@ -49,10 +49,29 @@
    之後的項目不量，結束碼 1。
 9. 每一項量 `--runs` 次（預設 3），結果寫成 JSON 與 Markdown 表到 `--out`。`--scale` 不是 1 時，
    項目名稱與輸出都標「試跑」。有任何失敗、中途停下或登出失敗，結束碼是 1。
+10. 最後一項（2026-12-19 加，epic-6e「決定 A」）：worker **行程**已經載入 Anthropic 程式庫時，
+   讀 50 MiB 的同時跑兩個 `radar enqueue sweep`。正式的 worker 第一次做 LLM 工作時才 import 這個
+   程式庫、之後一直留著；量測環境沒有金鑰（第三道保護），平常的路一定在建 provider 之前就停下、
+   不會 import。所以重啟 worker 之前在 worker 容器裡放標記檔 `LLM_LIBRARY_MARKER`，
+   compose.bench.yaml 的 worker 指令看到它就在同一個行程裡先 import `radar.adapters.anthropic`、
+   印一行 `LLM_LIBRARY_EVENT`，再跑同一個 `main()`（三道保護照舊）。只 import，不建 client、
+   不讀金鑰、不送請求。其他項目重啟 worker 之前一律先拿掉標記，就緒後確認這次啟動**沒有**那一行
+   （要先在這次啟動的日誌看到 `WORKER_START_EVENT` 才算；日誌查不到就停、寫「無法確認」）；
+   這一項確認恰好一行、PID 是 1（容器的主行程）、模組數大於 0，量完再確認一次（中間沒有又啟動
+   一次），接著拿掉標記、重啟 worker 回到一般狀態。中途當掉留下標記（或 worker 行程還
+   載入著）：下一次跑在前置檢查過了之後、第一項之前先拿掉標記，worker 行程載入過就重啟
+   （api 收 50 MiB 那一項也要 worker 讀完），結果一樣。只有通過前置檢查（含三道保護）才會拿掉
+   標記；被保護擋下（例如上一次留下的資料讓資料庫不是空的）就停在那裡、標記還留著，照
+   docs/bench.md 重建量測環境（容器重建，標記也一起消失）再跑。這次啟動的紀錄查不到（例如日誌被
+   輪替掉）也停，訊息寫怎麼處理（`START_RECORD_MISSING_HINT`）。報表另列一節：每次的證據、失敗那幾次
+   已經量到的峰值與 OOM，和沒載入的同一情境比最少剩餘（只比較成功的輪次）少了多少。只 import、
+   不建 client、不解析回應，所以量到的是**下限**：正式的 worker 做過 AI 工作之後還會多一些，
+   判斷時要留安全距離。
 
 項目：api 閒置、api 收 50 MiB、worker 閒置、worker 讀 50 MiB（子行程在 worker 容器裡，數字是
 兩者合計）、同時兩個 `radar enqueue sweep`、worker 讀 50 MiB 的同時跑兩個 `radar enqueue sweep`、
-worker 讀圖多的 PDF（兩種）、worker 讀第一頁文字很多的 PDF、讀它的同時跑兩個 `radar enqueue sweep`。
+worker 讀圖多的 PDF（兩種）、worker 讀第一頁文字很多的 PDF、讀它的同時跑兩個 `radar enqueue sweep`、
+（最後）worker 行程已載入 Anthropic 程式庫時讀 50 MiB 的同時跑兩個 `radar enqueue sweep`。
 """
 
 import argparse
@@ -135,6 +154,23 @@ QUEUED_LOG_EVENT = "已排入工作"
 # worker 讀完一份的日誌（radar/services/uploads 的 identify_upload）。
 READ_OK_EVENT = "辨認：讀好了"
 READ_FAILED_EVENT = "辨認：讀不了"
+# 「worker 已載入 Anthropic 程式庫」那一項（做的事第 10 點）：標記檔的位置（worker 容器裡）與
+# worker 行程 import 完印的那一行（compose.bench.yaml 的 worker 指令；
+# tests/arch/test_bench_llm_library.py 核對兩邊一樣）。
+LLM_LIBRARY_MARKER = "/tmp/radar-bench-llm-library"
+LLM_LIBRARY_EVENT = "量測：worker 行程已載入 Anthropic 程式庫"
+# 這一項的名稱＝沒載入的同一情境的名稱加這個字尾（報表拿它找對照的那一項）。
+LLM_LIBRARY_SUFFIX = "-llm-library"
+# worker 開始接工作之前一定記的那一行（radar/entrypoints/worker/main.py 的 run_until_signal；
+# tests/arch/test_bench_llm_library.py 核對兩邊一樣）：判「這次啟動沒有載入」的正面證據。
+WORKER_START_EVENT = "worker 啟動"
+# 等不到這次啟動的紀錄時停下的訊息最後那一段：怎麼處理（2026-12-19 第三輪）。日誌有輪替
+# （compose.bench.yaml 的 `x-logging`），worker 跑很久、那一行被輪替掉也會走到這裡。
+START_RECORD_MISSING_HINT = (
+    "。這次啟動的日誌可能已經被輪替掉（compose.bench.yaml 每個容器只留 3 份、每份 10 MiB）："
+    "先 deploy/bench.sh down 再 deploy/bench.sh up（容器重建，標記也一起消失）再重跑；"
+    "up 時三道保護沒過，照 docs/bench.md「手動刪掉量測資料庫與 bench/ 底下的檔案」重建量測環境"
+)
 
 # 在 sampler 容器裡跑（python -I -c）：找到容器的 cgroup（只收兩種標準路徑），讀開始的值、印
 # `ready <開始的值 JSON>`，之後每 interval 讀一次 memory.current，stdin 關掉就讀結束的值、
@@ -329,6 +365,25 @@ exit "$status"
 """
 )
 
+# 在 worker 容器裡跑（sh -c）：$1 是 `on`（放標記檔）或 `off`（拿掉），做完印
+# `marker on`／`marker off`（實際的狀態，不是收到的參數）。其他參數結束碼 2。
+LLM_LIBRARY_SH = (
+    r"""
+case $1 in
+  on) : >"""
+    + LLM_LIBRARY_MARKER
+    + r""" ;;
+  off) rm -f """
+    + LLM_LIBRARY_MARKER
+    + r""" ;;
+  *) echo "unknown $1"; exit 2 ;;
+esac
+if [ -e """
+    + LLM_LIBRARY_MARKER
+    + r""" ]; then echo "marker on"; else echo "marker off"; fi
+"""
+)
+
 # worker 本機放讀檔暫存檔的資料夾（radar/entrypoints/bootstrap 的 PDF_WORK_DIR_NAME）裡還有
 # 幾個東西：印 `count <數>`。資料夾不在是 0；在但不是資料夾、或列舉失敗（看 `ls` 自己的結束碼，
 # 不經管線），印別的、結束碼 4（量測腳本判這一次失敗，不當成已清空）。
@@ -348,6 +403,11 @@ fi
 
 class BenchError(Exception):
     """量測沒辦法繼續（保護沒過、容器沒起來、上限不對、逾時、容器在量測中結束）。"""
+
+
+class NotRunningError(BenchError):
+    """`compose ps` 找不到服務的容器：確定沒在跑（`container_id`）。其他讀不到的情況是
+    `BenchError`。"""
 
 
 # --- docker（只經 COMPOSE 與 DOCKER_INSPECT） ---------------------------------------------------
@@ -420,7 +480,7 @@ def container_id(service: str) -> str:
     """服務的完整容器 ID（只收 64 碼十六進位的一個；沒在跑丟 BenchError）。"""
     cid = compose("ps", "--quiet", "--no-trunc", service).strip()
     if not cid:
-        raise BenchError(f"radar-bench 的 {service} 沒在跑；先執行 deploy/bench.sh up")
+        raise NotRunningError(f"radar-bench 的 {service} 沒在跑；先執行 deploy/bench.sh up")
     if not CONTAINER_ID.fullmatch(cid):
         raise BenchError(f"radar-bench 的 {service} 的容器 ID 不是一個 64 碼十六進位")
     return cid
@@ -523,7 +583,92 @@ def restart(service: str) -> Instance:
 
     `compose restart` 一回來、等就緒**之前**就讀容器的 `StartedAt`、`RestartCount`，確認是新的一次
     啟動、沒換容器、`RestartCount` 照受控重啟的規則；等就緒的每一輪與就緒時都要和它一樣（就緒前
-    又重啟過，就不會被當成這一次的起點）。"""
+    又重啟過，就不會被當成這一次的起點）。
+
+    worker：重啟之前先拿掉 `LLM_LIBRARY_MARKER`，就緒後確認這次啟動**沒有**載入 Anthropic 程式庫
+    （上一次中途當掉留下標記，也不會混進其他項目）。"""
+    return _restart(service, llm_library=False)
+
+
+def restart_with_llm_library() -> Instance:
+    """重啟 worker，這一次啟動的 worker 行程先載入 Anthropic 程式庫（做的事第 10 點）：重啟之前
+    放 `LLM_LIBRARY_MARKER`，就緒後確認這次啟動的日誌恰好有一行 `LLM_LIBRARY_EVENT`（等到出現，
+    有期限）。其餘和 `restart("worker")` 一樣。"""
+    return _restart("worker", llm_library=True)
+
+
+def set_llm_library_marker(on: bool) -> None:
+    """在 worker 容器裡放（`on`）或拿掉 `LLM_LIBRARY_MARKER`；印出來的實際狀態不對就停。
+
+    worker 容器沒在跑（例如上一次量到一半被砍、停著）就停，不硬跑 `compose exec`：標記在容器的
+    可寫層，先 `deploy/bench.sh up` 讓它跑起來，重跑時前置檢查之後會先拿掉
+    （`worker_back_to_normal`）。"""
+    word = "on" if on else "off"
+    try:
+        container_id("worker")
+    except NotRunningError:
+        # 只有確定停著才給 `bench.sh up` 的提示；其他讀不到的原因（compose 失敗、ID 不對）
+        # 照原訊息往上丟。
+        raise BenchError(
+            f"worker 沒在跑，沒辦法把載入標記設成 {word}（上一次量到一半可能還留著）；"
+            "先執行 deploy/bench.sh up 再重跑：重跑時會先拿掉標記，worker 行程載入過就重啟"
+        ) from None
+    out = compose(
+        "exec", "-T", "worker", "sh", "-c", LLM_LIBRARY_SH, "radar-bench-llm-library", word
+    )
+    if out.strip() != f"marker {word}":
+        raise BenchError(f"worker 容器裡的載入標記沒有設成 {word}：{out.strip()[-200:]}")
+
+
+def worker_logs(since: str) -> str:
+    """worker 容器 `since`（這次啟動的 `StartedAt`）之後的日誌。"""
+    return compose("logs", "--no-color", "--no-log-prefix", "--since", since, "worker")
+
+
+def worker_start_record(since: str, abort: Abort | None = None) -> str:
+    """worker 這次啟動（`since` 之後）的日誌，等到有正面證據才回：`LLM_LIBRARY_EVENT`（載入了）或
+    `WORKER_START_EVENT`（行程進到開始接工作那一步；載入的話那一行一定在它前面）。等不到（日誌是空的、
+    讀不到這次啟動的紀錄）就停、寫「無法確認」，不當成沒載入。"""
+    text = ""
+
+    def found() -> bool:
+        nonlocal text
+        text = worker_logs(since)
+        return bool(llm_library_events(text) or log_events(text, WORKER_START_EVENT))
+
+    try:
+        wait_until("worker 這次啟動的紀錄", found, LOG_TIMEOUT_SECONDS, abort=abort)
+    except BenchError as exc:
+        raise BenchError(
+            f"無法確認 worker 這次啟動有沒有載入 Anthropic 程式庫：{exc}{START_RECORD_MISSING_HINT}"
+        ) from None
+    return text
+
+
+def worker_back_to_normal() -> bool:
+    """worker 回到一般狀態：拿掉 `LLM_LIBRARY_MARKER`；這次啟動的 worker 行程載入過 Anthropic
+    程式庫（上一次量到一半當掉，或剛量完最後一項）就等佇列空了再 `restart("worker")`（照它的
+    確認方式：新的一次啟動、就緒、這次啟動沒有載入）。回有沒有重啟。worker 沒在跑就停
+    （`set_llm_library_marker`）；這次啟動的日誌查不到正面證據也停（`worker_start_record`）。"""
+    set_llm_library_marker(False)
+    started_at = container_info(container_id("worker")).started_at
+    if not llm_library_events(worker_start_record(started_at)):
+        return False
+    wait_queue_idle()
+    restart("worker")
+    return True
+
+
+def llm_library_record(since: str) -> tuple[list[str], dict[str, Any] | None]:
+    """這次啟動載入 Anthropic 程式庫的紀錄（見 `judge_llm_library`；要恰好一行）。"""
+    return judge_llm_library(worker_logs(since), expected=True)
+
+
+def _restart(service: str, *, llm_library: bool) -> Instance:
+    if service == "worker":
+        set_llm_library_marker(llm_library)
+    elif llm_library:
+        raise BenchError("只有 worker 能先載入 Anthropic 程式庫")
     before_cid = container_id(service)
     before = container_info(before_cid)
     worker_row = latest_worker_row() if service == "worker" else 0
@@ -558,6 +703,23 @@ def restart(service: str) -> Instance:
     problems = changed()
     if problems:
         raise BenchError(f"就緒時：{'；'.join(problems)}")
+    if service == "worker":
+        if llm_library:
+            # worker 行程 import 完才進 main()，就緒（登記到佇列）時通常已經在日誌裡；
+            # 等到出現，有期限。
+            wait_until(
+                "worker 載入 Anthropic 程式庫的紀錄",
+                lambda: bool(llm_library_events(worker_logs(instance.started_at))),
+                LOG_TIMEOUT_SECONDS,
+                abort=changed,
+            )
+            log = worker_logs(instance.started_at)
+        else:
+            # 判「沒有載入」要先看到這次啟動的正面證據（`WORKER_START_EVENT`），日誌空的不算。
+            log = worker_start_record(instance.started_at, abort=changed)
+        problems, _ = judge_llm_library(log, expected=llm_library)
+        if problems:
+            raise BenchError(f"就緒時：{'；'.join(problems)}")
     return instance
 
 
@@ -1525,6 +1687,63 @@ def judge_binding(identify_jobs: Sequence[tuple[int, str, str]], item_id: str) -
     return []
 
 
+def log_events(log_text: str, event: str) -> list[dict[str, Any]]:
+    """日誌裡 `event` 是 `event` 的那幾行（JSON）。"""
+    found: list[dict[str, Any]] = []
+    for line in log_text.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("event") == event:
+            found.append(record)
+    return found
+
+
+def llm_library_events(log_text: str) -> list[dict[str, Any]]:
+    """worker 日誌裡 `LLM_LIBRARY_EVENT` 那幾行（JSON；compose.bench.yaml 的 worker 指令印的）。"""
+    return log_events(log_text, LLM_LIBRARY_EVENT)
+
+
+def judge_llm_library(log_text: str, *, expected: bool) -> tuple[list[str], dict[str, Any] | None]:
+    """這次啟動有沒有在 worker 行程裡載入 Anthropic 程式庫，要和 `expected` 一樣。
+
+    `expected` 為真：恰好一行紀錄，`pid` 是 1（容器的主行程：worker 指令是 `sh -c` 再
+    `exec python`，compose.bench.yaml 的 worker 沒有 `init`）、`anthropic_modules` 是大於 0 的整數、
+    `anthropic_version` 是字串，回（[], 證據）。為假：一行都不能有（標記沒拿掉、混進其他項目），
+    而且要有這次啟動的正面證據（`WORKER_START_EVENT`；日誌是空的不算沒載入）。
+    其他都回（問題, None）。"""
+    events = llm_library_events(log_text)
+    if not expected:
+        if events:
+            return [
+                f"這次啟動載入了 Anthropic 程式庫（{len(events)} 行紀錄），這一項不該載入"
+            ], None
+        if not log_events(log_text, WORKER_START_EVENT):
+            return [
+                "無法確認這次啟動沒有載入 Anthropic 程式庫（日誌裡沒有這次啟動的"
+                f"「{WORKER_START_EVENT}」那一行）"
+            ], None
+        return [], None
+    if len(events) != 1:
+        return [f"這次啟動載入 Anthropic 程式庫的紀錄有 {len(events)} 行（應該恰好一行）"], None
+    record = events[0]
+    pid, modules, version = (
+        record.get("pid"),
+        record.get("anthropic_modules"),
+        record.get("anthropic_version"),
+    )
+    if type(pid) is not int or pid != 1:
+        return [f"載入 Anthropic 程式庫的不是容器的主行程（pid {pid}）"], None
+    if type(modules) is not int or modules <= 0:
+        return [f"載入 Anthropic 程式庫的紀錄不對（模組 {modules}）"], None
+    if not isinstance(version, str):
+        return ["載入 Anthropic 程式庫的紀錄沒有版本"], None
+    return [], {"pid": pid, "anthropic_modules": modules, "anthropic_version": version[:40]}
+
+
 def finish_run(
     memory: dict[str, Any], problems: list[str], expected: str | None = None
 ) -> dict[str, Any]:
@@ -1594,6 +1813,17 @@ def summarize(report: Mapping[str, Any]) -> str:
         )
     lines += ["", "## 失敗（不進上表）", ""] + (failures or ["（沒有）"])
     lines += ["", "## 讀不了、照實記錄（不算失敗、不進上表）", ""] + (expected or ["（沒有）"])
+    library = llm_library_summary(report["results"])
+    if library:
+        lines += [
+            "",
+            "## worker 行程先載入 Anthropic 程式庫"
+            "（只 import，不建 client、不送請求；量到的是下限）",
+            "",
+            "- 只把程式庫讀進 worker 行程，沒有建 client、沒有解析回應；"
+            "正式的 worker 做過 AI 工作之後還會多一些，判斷時要留安全距離。",
+            *library,
+        ]
     if report.get("stopped"):
         lines += ["", "## 中途停下（之後的項目沒有量）", "", f"- {report['stopped']}"]
     if report.get("logout_failed"):
@@ -1604,6 +1834,79 @@ def summarize(report: Mapping[str, Any]) -> str:
             "- 量測的 session 沒有確定撤銷（`radar bench session` 建的）",
         ]
     return "\n".join(lines) + "\n"
+
+
+# 失敗那一次有沒有量到記憶體數字：這幾欄有任何一個不是空的就列數字（`llm_library_summary`）。
+FAILED_MEMORY_KEYS = (
+    "peak_since_restart_mib",
+    "max_current_mib",
+    "remaining_mib",
+    "oom",
+    "oom_kill",
+)
+
+
+def _mib_text(run: Mapping[str, Any], key: str) -> str:
+    value = run.get(key)
+    return "—" if value is None else f"{value} MiB"
+
+
+def _count_text(run: Mapping[str, Any], key: str) -> str:
+    value = run.get(key)
+    return "—" if value is None else str(value)
+
+
+def _least_remaining(runs: Sequence[Mapping[str, Any]]) -> float | None:
+    remaining = [run["remaining_mib"] for run in runs if run["status"] == "ok"]
+    return min(remaining) if remaining else None
+
+
+def llm_library_summary(results: Mapping[str, Sequence[Mapping[str, Any]]]) -> list[str]:
+    """報表的「先載入 Anthropic 程式庫」那一節：名稱以 `LLM_LIBRARY_SUFFIX` 結尾的項目，每次成功的
+    證據（版本、模組數、worker 行程的 PID）；每次失敗已經量到的峰值、取樣最大值、剩餘與 OOM（OOM 的
+    那幾次最重要；中途停下、沒有數字的照實寫）；和沒載入的同一情境（去掉字尾的那一項）比最少剩餘
+    少了多少——**只比較成功的輪次**，句子裡寫明。全部失敗也列失敗的數字。沒有這一項回空清單（不加
+    這一節）。"""
+    lines: list[str] = []
+    for item, runs in results.items():
+        if not item.endswith(LLM_LIBRARY_SUFFIX):
+            continue
+        for index, run in enumerate(runs, start=1):
+            evidence = run.get("llm_library")
+            if run["status"] == "ok" and isinstance(evidence, Mapping):
+                lines.append(
+                    f"- {item} 第 {index} 次：Anthropic {evidence['anthropic_version']}、"
+                    f"{evidence['anthropic_modules']} 個模組、worker 行程 PID {evidence['pid']}"
+                )
+            elif run["status"] == "failed" and any(
+                run.get(key) is not None for key in FAILED_MEMORY_KEYS
+            ):
+                # 只量到一部分（某幾欄是空的）也照列已知的數字與 OOM，空的寫「—」。
+                lines.append(
+                    f"- {item} 第 {index} 次失敗："
+                    f"memory.peak {_mib_text(run, 'peak_since_restart_mib')}、"
+                    f"取樣最大值 {_mib_text(run, 'max_current_mib')}、"
+                    f"剩餘 {_mib_text(run, 'remaining_mib')}、"
+                    f"OOM {_count_text(run, 'oom')}／{_count_text(run, 'oom_kill')}"
+                )
+            elif run["status"] == "failed":
+                lines.append(
+                    f"- {item} 第 {index} 次失敗：沒有量到記憶體數字（中途停下，見「失敗」）"
+                )
+        base = item.removesuffix(LLM_LIBRARY_SUFFIX)
+        loaded, plain = _least_remaining(runs), _least_remaining(results.get(base, []))
+        if loaded is None:
+            lines.append(f"- {item}：沒有成功的一次，不比較（失敗那幾次的數字見上）")
+        elif plain is None:
+            lines.append(
+                f"- 沒有 {base} 成功的輪次可以比（{item} 成功輪次的最少剩餘 {loaded} MiB）"
+            )
+        else:
+            lines.append(
+                f"- 和沒載入的 {base} 比（只比較成功的輪次）：最少剩餘 {plain} → {loaded} MiB"
+                f"（少了 {round(plain - loaded, 1)} MiB）"
+            )
+    return lines
 
 
 def has_failures(results: Mapping[str, Sequence[Mapping[str, Any]]]) -> bool:
@@ -1760,7 +2063,41 @@ def measure_read_with_two_enqueues(
     enqueue，記三者的區間（同一個時鐘），三者沒有同時存活就算失敗。子行程只接受恰好一個，而且要在
     這次上傳的辨認工作開始之後才出現、工作結束時已經消失；開始之後的辨認工作恰好一筆、是這次的項目。"""
     wait_queue_idle()
-    instance = restart("worker")
+    return _read_with_two_enqueues(
+        token, pdf, kind, allow_memory_limit=allow_memory_limit, llm_library=False
+    )
+
+
+def measure_read_with_two_enqueues_llm_library(
+    token: str, pdf: Path, kind: PdfKind
+) -> dict[str, Any]:
+    """和 `measure_read_with_two_enqueues` 同一個情境，但 worker 行程這次啟動時先載入 Anthropic
+    程式庫（`restart_with_llm_library`，做的事第 10 點）。量完再讀一次這次啟動的紀錄，要仍然恰好
+    一行（中間沒有又啟動一次）；證據放進結果的 `llm_library`。最後拿掉標記、重啟 worker 回到一般
+    狀態（`worker_back_to_normal`）；做不到（任何錯，不只 `BenchError`）這一次記失敗（量到的數字
+    照留）。量到一半丟錯時不收拾，由下一次跑的前置檢查收（`preflight`）。"""
+    wait_queue_idle()
+    result = _read_with_two_enqueues(token, pdf, kind, allow_memory_limit=False, llm_library=True)
+    try:
+        worker_back_to_normal()
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, BenchError) else f"{type(exc).__name__}：{exc}"
+        problem = f"量完之後 worker 沒回到一般狀態：{reason[:800]}"
+        earlier = result["problem"] if result["status"] == "failed" else None
+        result = {
+            **result,
+            "status": "failed",
+            "problem": f"{earlier}；{problem}" if earlier else problem,
+        }
+    return result
+
+
+def _read_with_two_enqueues(
+    token: str, pdf: Path, kind: PdfKind, *, allow_memory_limit: bool, llm_library: bool
+) -> dict[str, Any]:
+    """`measure_read_with_two_enqueues` 與 `measure_read_with_two_enqueues_llm_library` 共用的本體
+    （佇列已經確認是空的之後）。"""
+    instance = restart_with_llm_library() if llm_library else restart("worker")
 
     def alive() -> list[str]:
         return check_instance(instance)
@@ -1787,6 +2124,11 @@ def measure_read_with_two_enqueues(
     identify_jobs = identify_jobs_of(item_id)
     problems += judge_child(report.children, identify_jobs)
     problems += check_instance(instance)
+    library: dict[str, Any] = {}
+    if llm_library:
+        library_problems, evidence = llm_library_record(instance.started_at)
+        problems += library_problems
+        library["llm_library"] = evidence
     outcome = collect_read_outcome(item_id, instance.started_at, database)
     read_problems, expected = _read_problems(outcome, kind, allow_memory_limit)
     memory = container_result(result[0], instance.cid, "worker")
@@ -1799,6 +2141,7 @@ def measure_read_with_two_enqueues(
         "enqueue_outcome": enqueue_outcome,
         # 這次上傳的辨認工作：id、started 幾筆、第一筆 started（µs）、結束事件幾筆、最後一筆（µs）。
         "identify_jobs": [list(job) for job in identify_jobs],
+        **library,
     }
 
 
@@ -1806,7 +2149,9 @@ def measure_read_with_two_enqueues(
 
 
 def preflight() -> None:
-    """量之前：本機 Docker、這個 clone 的 radar-bench、api 與 worker 都過三道保護。"""
+    """量之前：本機 Docker、這個 clone 的 radar-bench、api 與 worker 都過三道保護；都過了之後讓
+    worker 回到一般狀態（`worker_back_to_normal`：上一次量到一半留下的載入標記拿掉，必要時
+    重啟）。"""
     for variable in DOCKER_TARGET_VARIABLES:
         if os.environ.get(variable):
             raise BenchError(f"有設定 {variable}（可能連到別台 Docker），不量")
@@ -1832,6 +2177,10 @@ def preflight() -> None:
         )
         if check.returncode != 0:
             raise BenchError(f"{service} 的三道保護沒過，不量：{check.stderr.strip()[-800:]}")
+    # 三道保護都過了、第一項之前：上一次量到一半留下的載入標記拿掉；worker 行程還載入著就重啟
+    # （api 收 50 MiB 那一項也要 worker 讀完、讀成功，不能讓它帶著程式庫讀）。
+    if worker_back_to_normal():
+        print("上一次留下的載入標記已拿掉，worker 行程載入過 Anthropic 程式庫，已重啟", flush=True)
 
 
 def item_name(name: str, scale: float) -> str:
@@ -1920,6 +2269,11 @@ def run(args: argparse.Namespace) -> int:
             (
                 "worker-read-text-heavy-with-two-enqueues",
                 lambda: measure_read_with_two_enqueues(token, *text_heavy, allow_memory_limit=True),
+            ),
+            # 一定放最後（2026-12-19 加）：前面各項的順序與次數不動。
+            (
+                "worker-read-50mib-with-two-enqueues" + LLM_LIBRARY_SUFFIX,
+                lambda: measure_read_with_two_enqueues_llm_library(token, *large),
             ),
         )
         stopped = measure_plan(plan, runs=args.runs, scale=args.scale, results=results)

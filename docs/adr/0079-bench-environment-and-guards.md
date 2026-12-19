@@ -196,6 +196,27 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
 - 證明不了的一段：主機上 `/opt/research-radar/compose.yaml` 是不是真的是 `compose.trial.yaml`，是安裝步驟
   （`docs/deploy/trial-host.md`），repo 的測試看不到主機。
 
+### 7. 2026-12-19 補：worker 已載入 Anthropic 程式庫的那一項（epic-6e 的決定 A）
+
+- **項目清單多一項，放最後**：`worker-read-50mib-with-two-enqueues-llm-library`，和「worker 讀 50 MiB 的同時跑兩個
+  `radar enqueue sweep`」同一個情境，但這一次啟動的 worker 行程先載入 Anthropic 程式庫（正式的 worker 第一次做 LLM
+  工作時才載入、之後一直留著）。前面十項的順序與次數不動；正式量測共 11 項。
+- **worker 指令改成 `sh -c`，多一條標記分支**（上面第 3 節的 worker 指令原本是 `python -m radar.entrypoints.worker`）：
+  容器裡沒有 `/tmp/radar-bench-llm-library` → `exec python -m radar.entrypoints.worker`（和以前一樣）；有 → `exec python -c`
+  在同一個行程裡 `import anthropic`、`import radar.adapters.anthropic`，印一行紀錄（PID、版本、模組數），再跑同一個
+  `main()`（三道保護照舊在裡面）。只 import：不建 client、不讀金鑰、不送請求；量測環境本來就沒有金鑰（第三道保護），
+  平常建 provider 的路在 import 之前就停下，所以只能這樣載入。沒有 `init`，`exec` 之後 python 是容器的主行程（PID 1）。
+- **量測腳本**：只有最後一項在重啟 worker 前放標記，就緒後要看到這次啟動恰好一行紀錄、PID 是 1，量完再確認一次，接著
+  拿掉標記、重啟 worker 回到一般狀態。其他 worker 項目重啟前一律拿掉標記，並確認那次啟動沒有載入（要先在那次啟動的日誌看到「worker 啟動」
+  那一行才算；日誌查不到就停、寫「無法確認」，不當成沒載入）。前置檢查過了之後、
+  第一項之前也先拿掉標記；worker 行程還載入著（上一次量到一半當掉）就重啟，所以重跑結果一樣。worker 沒在跑就停、
+  請先 `deploy/bench.sh up`。只有通過前置檢查（含三道保護）才會拿掉標記：被保護擋下（例如上一次留下的資料讓資料庫
+  不是空的）就停、標記還留著，照 `docs/bench.md` 重建量測環境（容器重建，標記也一起消失）。這次啟動的紀錄查不到
+  （例如日誌被輪替掉）也停，訊息寫怎麼處理（先 `down` 再 `up`，保護沒過就重建）。
+- **量到的是下限**：沒有建 client、沒有解析回應；正式的 worker 做過 AI 工作之後還會多一些。
+- 守的測試：`tests/arch/test_bench_llm_library.py`（指令寫法、只 import 不連線不建 client、有標記時同一個 `main()`
+  先過三道保護才啟動、只有最後一項放標記）與 `tests/unit/test_bench_measure_report.py` 檔尾那一段。
+
 ### Kevin 2026-12-10 的決定
 
 - **`RADAR_ENVIRONMENT` 認不得時所有 `radar` 指令都不跑**（上面「所有 `radar` 指令共用」那一條）：接受。部署前要確認主機 `.env.radar` 裡那一行的寫法（沒有這一行，或值是空的、`trial`、`production`）。
