@@ -122,42 +122,57 @@ async function dropFiles(page: Page, selector: string, names: string[]) {
 }
 
 /**
- * 同 dropFiles，但每一份要等 `releaseDrop()`（頁面上的函式）之後才讀得到（像很大的資料夾要一層一層打開；審查 T2）。
+ * 同 dropFiles，但每一份要等 `releaseDrop(key)` 之後才讀得到（像很大的資料夾要一層一層打開；審查 T2）。`key` 分開每一次拖放
+ * （兩次都先掛著、分別放行；審查 U2）。`failAt`：放行時第幾份讀不到（從 0 算；讀取失敗的那一條路）。
  * 放出去之後的讀取都立刻完成；讀完的那一串都在同一輪的微任務裡跑完，`releaseDrop` 的 evaluate 回來時已經跑完了。
  */
-async function dropFilesLater(page: Page, selector: string, names: string[]) {
-  await page.locator(selector).evaluate((target, files) => {
-    let released = false;
-    const waiting: (() => void)[] = [];
-    (window as unknown as { releaseDrop: () => void }).releaseDrop = () => {
-      released = true;
-      for (const go of waiting.splice(0)) go();
-    };
-    const transfer = {
-      types: ["Files"],
-      files: [],
-      items: files.map((name) => ({
-        webkitGetAsEntry: () => ({
-          name,
-          isFile: true,
-          isDirectory: false,
-          file: (resolve: (file: File) => void) => {
-            const go = () => resolve(new File(["%PDF-1.7"], name, { type: "application/pdf" }));
-            if (released) go();
-            else waiting.push(go);
-          },
-        }),
-      })),
-    };
-    for (const type of ["dragover", "drop"]) {
-      const event = new DragEvent(type, { bubbles: true, cancelable: true });
-      Object.defineProperty(event, "dataTransfer", { value: transfer });
-      target.dispatchEvent(event);
-    }
-  }, names);
+async function dropFilesLater(page: Page, selector: string, names: string[], key = "drop", failAt: number | null = null) {
+  await page.locator(selector).evaluate(
+    (target, { files, key, failAt }) => {
+      let released = false;
+      const waiting: (() => void)[] = [];
+      const scope = window as unknown as { releaseDrops?: Record<string, () => void> };
+      scope.releaseDrops = {
+        ...scope.releaseDrops,
+        [key]: () => {
+          released = true;
+          for (const go of waiting.splice(0)) go();
+        },
+      };
+      const transfer = {
+        types: ["Files"],
+        files: [],
+        items: files.map((name, index) => ({
+          webkitGetAsEntry: () => ({
+            name,
+            isFile: true,
+            isDirectory: false,
+            file: (resolve: (file: File) => void, reject: (error: Error) => void) => {
+              const go = () =>
+                index === failAt ? reject(new DOMException("unreadable", "NotReadableError")) : resolve(new File(["%PDF-1.7"], name, { type: "application/pdf" }));
+              if (released) go();
+              else waiting.push(go);
+            },
+          }),
+        })),
+      };
+      for (const type of ["dragover", "drop"]) {
+        const event = new DragEvent(type, { bubbles: true, cancelable: true });
+        Object.defineProperty(event, "dataTransfer", { value: transfer });
+        target.dispatchEvent(event);
+      }
+    },
+    { files: names, key, failAt },
+  );
 }
 
-const releaseDrop = (page: Page) => page.evaluate(() => (window as unknown as { releaseDrop: () => void }).releaseDrop());
+const releaseDrop = (page: Page, key = "drop") =>
+  page.evaluate((key) => (window as unknown as { releaseDrops: Record<string, () => void> }).releaseDrops[key]!(), key);
+
+/** 等兩個畫面更新（放行之後該畫的都畫了，再看「沒有發生」）。 */
+async function twoFrames(page: Page): Promise<void> {
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+}
 
 test.describe("my library: filters (Story 6.11)", () => {
   test("one 'how it was added' at a time, two independent switches; each choice goes into the address and the request", async ({ page, apiMock }) => {
@@ -303,6 +318,45 @@ test.describe("my library: filters (Story 6.11)", () => {
     await expect(sheet).toBeVisible();
   });
 
+  test("clearing the filters back to a truly empty library: the focus goes to 'upload or import' (desktop, phone, the sheet)", async ({ page, apiMock }) => {
+    libraryOf(apiMock, FIRST).items = [];
+    const upload = page.locator("[data-state='empty'] [data-library-upload]");
+    const clearToEmpty = async () => {
+      await expect(page).toHaveURL(/\/library$/);
+      // 等沒有篩選的清單畫完（是真正空的那一種），再看焦點（審查 U4）。
+      await expect(page.locator("[data-state='empty']")).toBeVisible();
+      await expect(page.locator("[data-library-filters]")).toHaveCount(0);
+      await expect(upload).toBeFocused();
+    };
+    // 桌機：篩到 0 篇的「清除篩選」。
+    await openLibrary(page, DESKTOP, "?added_via=manual");
+    await page.locator("[data-state='no-match'] [data-library-clear]").focus();
+    await page.keyboard.press("Enter");
+    await clearToEmpty();
+    // 手機：篩到 0 篇的「清除篩選」。
+    await openLibrary(page, PHONE, "?added_via=manual");
+    await page.locator("[data-state='no-match'] [data-library-clear]").focus();
+    await page.keyboard.press("Enter");
+    await clearToEmpty();
+    // 手機滿版篩選底部的「清除篩選」：面板跟著篩選列不見。
+    await openLibrary(page, PHONE, "?added_via=manual");
+    await expect(page.locator("[data-state='no-match']")).toBeVisible();
+    await page.locator("[data-mobile-filter]").click();
+    const sheet = page.getByRole("dialog");
+    await sheet.locator("[data-sheet-clear]").focus();
+    await page.keyboard.press("Enter");
+    await clearToEmpty();
+    await expect(sheet).toHaveCount(0);
+  });
+
+  test("opening an empty library directly does not move the focus", async ({ page, apiMock }) => {
+    libraryOf(apiMock, FIRST).items = [];
+    await openLibrary(page);
+    await expect(page.locator("[data-state='empty']")).toBeVisible();
+    await twoFrames(page);
+    expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+  });
+
   test("a paper removed under 'all': going back to a filter read earlier, its count and rows are right (in that filter or not)", async ({ page, apiMock }) => {
     setUpLibrary(apiMock);
     // 先讀過「我上傳的」「我自己加入的」兩組（各有一份快取）。
@@ -326,6 +380,59 @@ test.describe("my library: filters (Story 6.11)", () => {
     await via(page, "manual").click();
     await expect.poll(() => shownIds(page)).toEqual([MANUAL]);
     await expect(countLine(page)).toHaveText(countText(1));
+  });
+
+  /** 到「全部」按 PLAIN 的「移出」、回應先卡住，換到「我自己加入的」（那一組也有 PLAIN）、讀完；回傳放行移出與等重讀的方法。 */
+  async function removeThenSwitch(page: Page, apiMock: ApiMockState) {
+    setUpLibrary(apiMock);
+    await openLibrary(page);
+    await expect(rows(page)).toHaveCount(5);
+    const [changeGate, releaseChange] = gate();
+    apiMock.libraryChangeGate = changeGate;
+    const sent = page.waitForRequest((request) => request.method() === "DELETE");
+    await row(page, PLAIN).locator("[data-library='remove']:visible").click();
+    await sent;
+    await via(page, "manual").click();
+    await expect.poll(() => shownIds(page)).toEqual([MANUAL, PLAIN]);
+    await expect(countLine(page)).toHaveText(countText(2));
+    const manualReads = () => libraryReads(apiMock).filter((path) => path === "/api/v1/library?added_via=manual").length;
+    expect(manualReads()).toBe(1);
+    return {
+      manualReads,
+      /** 放行移出，等移出的回應與「我自己加入的」的重讀回應。 */
+      async release() {
+        const deleted = page.waitForResponse((response) => response.request().method() === "DELETE");
+        const reread = page.waitForResponse((response) => response.request().method() === "GET" && response.url().endsWith("/api/v1/library?added_via=manual"));
+        apiMock.libraryChangeGate = null;
+        releaseChange();
+        await deleted;
+        await reread;
+        await twoFrames(page);
+      },
+    };
+  }
+
+  test("a remove still on its way when the filter changes: the filter now shown is read again and the paper is gone (count and rows)", async ({ page, apiMock }) => {
+    const { release, manualReads } = await removeThenSwitch(page, apiMock);
+    await release();
+    expect(manualReads()).toBe(2);
+    await expect.poll(() => shownIds(page)).toEqual([MANUAL]);
+    await expect(countLine(page)).toHaveText(countText(1));
+  });
+
+  test("a remove still on its way when the filter changes, the read again fails: the old rows stay, the paper says removed and is not counted; restore counts it again", async ({ page, apiMock }) => {
+    const { release, manualReads } = await removeThenSwitch(page, apiMock);
+    apiMock.library = "failed";
+    await release();
+    expect(manualReads()).toBe(2);
+    // 重讀失敗：留著舊的列，那一篇寫「已移出」，篇數跟列一致（審查 U1）。
+    expect(await shownIds(page)).toEqual([MANUAL, PLAIN]);
+    await expect(row(page, PLAIN).locator("[data-library='restore']")).toBeVisible();
+    await expect(countLine(page)).toHaveText(countText(1));
+    // 在這一組復原：篇數加回來。
+    await row(page, PLAIN).locator("[data-library='restore']").click();
+    await expect(row(page, PLAIN).locator("[data-library='remove']:visible")).toBeVisible();
+    await expect(countLine(page)).toHaveText(countText(2));
   });
 
   test("after 'load more', a new filter goes back to one page and does not carry on from the other filter's list", async ({ page, apiMock }) => {
@@ -706,17 +813,43 @@ test.describe("home: the upload zone of an empty library (Story 6.11)", () => {
     await page.setViewportSize(DESKTOP);
     await page.goto(`${member.baseURL}/`);
     await expect(page.locator("[data-home-drop]")).toBeVisible();
-    await dropFilesLater(page, "[data-home-drop]", ["a.pdf", "b.pdf", "c.pdf"]);
-    await dropFiles(page, "[data-home-drop]", ["d.pdf"]);
+    // 兩次都還在讀；首頁還在的時候先放行第一次（只靠「離開首頁」擋不住這一次；審查 U2）。
+    await dropFilesLater(page, "[data-home-drop]", ["a.pdf", "b.pdf", "c.pdf"], "first");
+    await dropFilesLater(page, "[data-home-drop]", ["d.pdf"], "second");
+    await releaseDrop(page, "first");
+    await twoFrames(page);
+    await expect(page).toHaveURL(`${member.baseURL}/`);
+    await expect(page.locator("[data-home-drop]")).toBeVisible();
+    // 再放行第二次：只帶這一份。
+    await releaseDrop(page, "second");
     await expect(page).toHaveURL(/\/upload$/);
     await expect(page.locator("[data-upload-chosen]")).toContainText(fill(text("upload:upload.chosen.count"), { count: 1 }));
-    await releaseDrop(page);
-    // 先拖的那一次讀完了：不再帶過去。離開上傳頁、在站內再回來，沒有「已選」。
+    // 離開上傳頁、在站內再回來，沒有「已選」（先拖的那一次沒有留在記憶體裡）。
     await page.locator("header nav").getByRole("link", { name: text("nav:nav.links.library") }).click();
     await expect(page.locator("[data-state='empty']")).toBeVisible();
     await page.locator("[data-state='empty'] [data-library-upload]").click();
     await expect(page.locator("[data-upload-form]")).toBeVisible();
     await expect(page.locator("[data-upload-chosen]")).toHaveCount(0);
+  });
+
+  test("a dropped file that cannot be read: nothing is carried and the page does not change", async ({ page, apiMock }) => {
+    apiMock.libraryIds = [];
+    const writes = uploadWrites(page);
+    await page.setViewportSize(DESKTOP);
+    await page.goto(`${member.baseURL}/`);
+    await expect(page.locator("[data-home-drop]")).toBeVisible();
+    // 第二份讀不到（第一份讀得到，也不帶）。
+    await dropFilesLater(page, "[data-home-drop]", ["a.pdf", "b.pdf"], "drop", 1);
+    await releaseDrop(page);
+    await twoFrames(page);
+    await expect(page).toHaveURL(`${member.baseURL}/`);
+    await expect(page.locator("[data-home-drop]")).toBeVisible();
+    // 在站內走到上傳頁：沒有「已選」。
+    await page.locator("[data-home-drop]").click();
+    await expect(page.locator("[data-upload-form]")).toBeVisible();
+    await expect(page.locator("[data-upload-chosen]")).toHaveCount(0);
+    await syncPoint(page);
+    expect(writes).toEqual([]);
   });
 
   test("a library with papers has no upload zone", async ({ page }) => {
