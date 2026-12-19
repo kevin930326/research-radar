@@ -226,6 +226,7 @@ def test_display_names_and_client_config() -> None:
         "timezone": "Asia/Taipei",
         "library_page_size": 50,
         "paper_list_page_size": 20,
+        "upload_status_poll_seconds": 5,
     }
     assert names.headers["cache-control"] == config.headers["cache-control"] == "no-store"
 
