@@ -82,6 +82,8 @@ ENTRY_JSON = {
     },
     "added_via": "upload",
     "added_at": "2026-11-18T09:30:15.123456Z",
+    "has_my_pdf": False,
+    "is_manual_entry": False,
 }
 NEXT = encode_library_cursor(LibraryCursor(added_at=ADDED_AT, item_id=ITEM_ID))
 CHANGES = (
