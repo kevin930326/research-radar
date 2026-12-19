@@ -60,6 +60,7 @@ import type {
 } from "../src/generated/model";
 import cubeFixture from "./fixtures/cube.json" with { type: "json" };
 import { answerQaRequest, createQaState, qaPaperPage, type QaMockState } from "./qa-mock.ts";
+import { answerUploadRequest, createUploadState, type UploadMockState } from "./upload-mock.ts";
 import trendCubeFixture from "./fixtures/trend-cube.json" with { type: "json" };
 import listFixtures from "./fixtures/paper-list.json" with { type: "json" };
 import fixtures from "./fixtures/papers.json" with { type: "json" };
@@ -355,6 +356,8 @@ export interface ApiMockState {
   reportedBlocks: Record<string, ZhSummaryBlock>;
   /** 問答（Story 5.4；qa-mock.ts）。 */
   qa: QaMockState;
+  /** 上傳（Story 6.8；upload-mock.ts）。 */
+  upload: UploadMockState;
   /** 收到的請求（依序）。 */
   requests: ApiRequest[];
   /** 沒帶 X-Radar-Expected-Member 的加入、移出、復原、修正分類、回報錯誤（fixtures.ts 在測試結束時要求是空的；ADR-0055）。 */
@@ -458,6 +461,7 @@ export function createApiState(): ApiMockState {
     summaryReportGate: null,
     reportedBlocks: {},
     qa: createQaState(),
+    upload: createUploadState(),
     requests: [],
     writesWithoutExpectedMember: [],
   };
@@ -596,6 +600,14 @@ export async function installApiMock(page: Page, state: ApiMockState): Promise<v
       await state.meGate;
       if (state.meFails) return problem(route, 500, "internal_error");
       return state.member === null ? problem(route, 401, "not_authenticated") : json(route, state.member);
+    }
+    if (path.startsWith("/api/v1/upload") || path === "/api/v1/me/storage") {
+      const asker = state.member;
+      const expected = (await request.allHeaders())[EXPECTED_MEMBER_HEADER];
+      state.requests.push({ method, path, body: method === "PUT" ? null : body });
+      if (method !== "GET" && expected === undefined) state.writesWithoutExpectedMember.push({ method, path, body: null });
+      const mismatch = asker === null ? null : expectedMemberProblem(expected, asker);
+      if ((await answerUploadRequest(route, state.upload, state.qa.status, asker, mismatch, problem)) === true) return undefined;
     }
     if (path === "/api/v1/me/status" || path === "/api/v1/qa" || path === "/api/v1/qa/history" || path.startsWith("/api/v1/qa/history/")) {
       const asker = state.member;
