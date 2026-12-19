@@ -982,8 +982,11 @@ test.describe("navigation dot and polling", () => {
     const meReads = () => count("GET", "/api/v1/me");
     await expect.poll(reads).toBe(1);
     const me = meReads();
+    // 第二次讀的回應收完才換成 409（不然替身可能拿 409 回第二次讀）。
+    const second = responded(page, "/api/v1/me/status", 200);
     await page.clock.fastForward(1000);
-    await expect.poll(reads).toBe(2);
+    await second();
+    expect(reads()).toBe(2);
     apiMock.qa.statusResult = "memberChanged";
     const changed = responded(page, "/api/v1/me/status", 409);
     await page.clock.fastForward(1000);
@@ -996,10 +999,11 @@ test.describe("navigation dot and polling", () => {
     await expect(page).toHaveURL(/\/notice$/);
     // 401 也一樣。
     apiMock.qa.statusResult = "ok";
+    const fourth = responded(page, "/api/v1/me/status", 200);
     await page.locator("header nav").getByRole("link", { name: text("nav:nav.links.search") }).click();
-    await expect.poll(reads).toBe(4);
+    await fourth();
+    expect(reads()).toBe(4);
     await expect(page).toHaveURL(/\/search/);
-    await syncPoint(page);
     const meAfterSearch = meReads();
     apiMock.qa.statusResult = "expired";
     const expired = responded(page, "/api/v1/me/status", 401);
