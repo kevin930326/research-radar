@@ -18,7 +18,7 @@ from radar.domain.llm import (
 )
 from radar.domain.policy import CloudSafeText
 from radar.domain.raw_records import JournalQuery, RawSource, SourcePage
-from radar.domain.storage_keys import ListedObject, PendingUpload
+from radar.domain.storage_keys import ListedObject, OpenedObject, PendingUpload
 
 
 class PaperSource(Protocol):
@@ -240,6 +240,15 @@ class ObjectStore(Protocol):
 
         Raises:
             ObjectNotFoundError: 沒有這個鍵。
+        """
+        ...
+
+    def open_stream(self, key: str) -> OpenedObject:
+        """打開物件、還不讀內容（Story 6.7 開啟 PDF：api 一邊讀一邊送，不整份讀進記憶體）。開始讀
+        之前的請求可以重試；讀到一半斷掉不重試（回應已經送出一部分）。
+
+        Raises:
+            ObjectNotFoundError: 沒有這個鍵（和其他錯誤分得出來）。
         """
         ...
 

@@ -26,6 +26,9 @@
   要求兩者都沒有問題，所以新增端點卻沒登記時 CI 失敗。
 - 串流端點（路由宣告的回應類別是 `text/event-stream`，目前只有問答）：換人與金絲雀測試改用串流的
   判定（檔尾那一節）；其他端點走的仍是上面的判定，一個字都沒變。
+- PDF 端點（路由宣告的回應類別是 `application/pdf`，目前只有開啟自己的 PDF，Story 6.7）：瀏覽器
+  直接開的網址，打不開時轉址、不回 JSON。換人與金絲雀測試改用轉址的判定（檔尾最後一節）：B 要被
+  303 轉到「找不到這份 PDF」頁、拿不到任何內容；A 要拿到 PDF。其他端點一樣不受影響。
 """
 
 import json
@@ -250,8 +253,10 @@ class PermissionContext:
         request: EndpointRequest,
         *,
         request_id: str | None = None,
+        follow_redirects: bool = True,
     ) -> SentRequest:
-        """以 `member` 的身分送登記的端點：方法與路徑樣板來自 `endpoint`，其餘來自 `request`。"""
+        """以 `member` 的身分送登記的端點：方法與路徑樣板來自 `endpoint`，其餘來自 `request`。
+        `follow_redirects` 只有 PDF 端點的判定關掉（要看轉址本身）。"""
         headers = {} if request_id is None else {REQUEST_ID_HEADER: request_id}
         headers = {**request.headers, **headers}
         body: dict[str, Any] = (
@@ -264,6 +269,7 @@ class PermissionContext:
             endpoint_url(endpoint, request.path_params),
             params=dict(request.query),
             headers=headers,
+            follow_redirects=follow_redirects,
             **body,
         )
         return SentRequest(response, _reached(self.app, self._recorder.route))
@@ -599,6 +605,9 @@ def run_cross_member_case(case: EndpointCase, ctx: PermissionContext) -> None:
     if is_stream_endpoint(ctx.app, case.endpoint):  # 串流端點（見檔尾那一節）
         run_stream_cross_member_case(case, ctx)
         return
+    if is_pdf_endpoint(ctx.app, case.endpoint):  # PDF 端點（見檔尾最後一節）
+        run_pdf_cross_member_case(case, ctx)
+        return
     request = case.call(ctx)
     other = ctx.send(ctx.other, case.endpoint, request)
     assert_reached(other, case.endpoint, "成員 B ")
@@ -640,6 +649,9 @@ def run_canary_case(
     """
     if case.exempt_reason is None and is_stream_endpoint(ctx.app, case.endpoint):
         run_stream_canary_case(case, ctx, read_logs)  # 串流端點（見檔尾那一節）
+        return
+    if case.exempt_reason is None and is_pdf_endpoint(ctx.app, case.endpoint):
+        run_pdf_canary_case(case, ctx, read_logs)  # PDF 端點（見檔尾最後一節）
         return
     request = case.call(ctx)
     read_logs()
@@ -939,6 +951,119 @@ def run_stream_canary_case(
 
     assert_reached(sent, case.endpoint, "成員 B ")
     assert_stream_hidden_from_other_member(sent.response)
+    assert sent.response.headers.get(REQUEST_ID_HEADER) == request_id, (
+        f"回應的 {REQUEST_ID_HEADER} 不是送出去的那一個"
+    )
+    finished = [
+        record
+        for record in request_log_records(logs, request_id)
+        if record.get("event") == REQUEST_FINISHED_EVENT
+    ]
+    assert finished, (
+        f"沒有接到這個請求（{request_id}）的「{REQUEST_FINISHED_EVENT}」日誌，"
+        "「日誌裡沒有金絲雀」不能當證據"
+    )
+    labels = {CANARY: "金絲雀", ctx.owner.token: "成員 A 的 session token"}
+    leaked = secrets_found([*response_texts(sent.response), logs], labels)
+    assert leaked == [], (
+        f"成員 B 打 {case.endpoint} 的回應或日誌出現了：{'、'.join(labels[s] for s in leaked)}"
+    )
+
+
+# --- PDF 端點（Story 6.7、ADR-0013「開啟 PDF」第 6、7 點）-------------------------------------
+#
+# 開啟自己的 PDF 是瀏覽器直接開的網址：打不開時不回 404 JSON，而是轉到前端的「找不到這份 PDF」頁。
+# 哪些端點走這一套，和串流一樣看路由**宣告的回應類別**（`application/pdf`）。判定：
+# - B（`assert_pdf_hidden_from_other_member`）：剛好 303、`Location` 剛好是「找不到」頁、本文是
+#   空的、不是 PDF、沒有 `Content-Disposition`（拿不到內容、也拿不到檔名）、`no-store`。
+# - A（`assert_pdf_visible_to_owner`）：200、`application/pdf`、本文是 PDF（開頭 `%PDF-`）。
+# 兩個都不跟著轉址走（要看轉址本身）。
+
+PDF_MEDIA_TYPE = "application/pdf"
+PDF_NOT_FOUND_LOCATION = "/pdf-not-found"
+
+
+def is_pdf_endpoint(app: FastAPI, endpoint: Endpoint) -> bool:
+    """app 路由表裡處理這個端點的路由，宣告的回應類別是不是 PDF（做法和 `is_stream_endpoint`
+    一樣）。找不到路由回 False。"""
+    for context in iter_route_contexts(app.routes):
+        route = context.original_route
+        if not isinstance(route, APIRoute) or context.path_format != endpoint.path:
+            continue
+        if endpoint.method not in (context.methods or ()):
+            continue
+        response_class = getattr(route.response_class, "value", route.response_class)
+        return getattr(response_class, "media_type", None) == PDF_MEDIA_TYPE
+    return False
+
+
+def assert_pdf_hidden_from_other_member(response: Response) -> None:
+    """PDF 端點「看不到」的判定：被轉到「找不到」頁、拿不到任何內容。
+
+    Raises:
+        AssertionError: 不是 303、轉去別的地方、帶了本文、是 PDF、帶了檔名、沒有 `no-store`。
+    """
+    assert response.status_code == 303, (
+        f"成員 B 開別人的 PDF 要被 303 轉到「找不到」，實際是 {response.status_code}"
+    )
+    location = response.headers.get("location")
+    assert location == PDF_NOT_FOUND_LOCATION, f"成員 B 被轉到 {location!r}，不是「找不到」頁"
+    assert response.content == b"", "成員 B 的轉址帶了本文"
+    assert _media_type(response) != PDF_MEDIA_TYPE, "成員 B 拿到的是 PDF"
+    assert "content-disposition" not in response.headers, "成員 B 的轉址帶了檔名"
+    assert response.headers.get("cache-control") == "no-store", "成員 B 的轉址沒有 no-store"
+
+
+def assert_pdf_visible_to_owner(response: Response) -> None:
+    """PDF 端點的對照：A 自己開要拿到 PDF。
+
+    Raises:
+        AssertionError: 不是 200、不是 `application/pdf`、本文不是 PDF。
+    """
+    assert response.status_code == 200, (
+        f"對照失敗：成員 A 自己也開不了（{response.status_code}，"
+        f"{response.headers.get('location')}），換人測試的轉址不能當證據"
+    )
+    assert _media_type(response) == PDF_MEDIA_TYPE, (
+        f"對照失敗：成員 A 拿到的不是 PDF：{response.headers.get('content-type')}"
+    )
+    assert response.content.startswith(b"%PDF-"), "對照失敗：成員 A 拿到的本文不是 PDF"
+
+
+def run_pdf_cross_member_case(case: EndpointCase, ctx: PermissionContext) -> None:
+    """PDF 端點的換人測試：同一份請求，B 送要被轉到「找不到」、拿不到內容，接著 A 送要拿到 PDF；
+    兩次都要打到登記的端點。
+
+    Raises:
+        AssertionError: 任何一項不符合。
+    """
+    request = case.call(ctx)
+    other = ctx.send(ctx.other, case.endpoint, request, follow_redirects=False)
+    assert_reached(other, case.endpoint, "成員 B ")
+    assert_pdf_hidden_from_other_member(other.response)
+    owner = ctx.send(ctx.owner, case.endpoint, request, follow_redirects=False)
+    assert_reached(owner, case.endpoint, "對照（成員 A）")
+    assert_pdf_visible_to_owner(owner.response)
+
+
+def run_pdf_canary_case(
+    case: EndpointCase, ctx: PermissionContext, read_logs: Callable[[], str]
+) -> None:
+    """PDF 端點的金絲雀測試：和 `run_canary_case` 相同，只是「看不到」改用轉址的判定。
+
+    Raises:
+        AssertionError: 同 `run_canary_case`。
+    """
+    request = case.call(ctx)
+    read_logs()
+    request_id = uuid.uuid4().hex
+    sent = ctx.send(
+        ctx.other, case.endpoint, request, request_id=request_id, follow_redirects=False
+    )
+    logs = read_logs()
+
+    assert_reached(sent, case.endpoint, "成員 B ")
+    assert_pdf_hidden_from_other_member(sent.response)
     assert sent.response.headers.get(REQUEST_ID_HEADER) == request_id, (
         f"回應的 {REQUEST_ID_HEADER} 不是送出去的那一個"
     )

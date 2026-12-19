@@ -51,31 +51,48 @@
     本文驗證回 422 `request_invalid`；大於 1、收第二份 → 422 `upload_too_many_files`）；那一篇
     不存在、成員看不到、被排除 → 和不存在一樣的 404。
   - `/upload-items/{item_id}/confirm-replace`（`confirm_upload_replace`）：確認取代；超過配額 → 409
-    `upload_quota_exceeded`（兩份都不動、狀態留著）；那一篇被排除了 → 409
-    `upload_paper_unavailable`。
+    `upload_quota_exceeded`（兩份都不動、狀態留著）；那一篇被排除了，或是上傳者已經刪掉的手填書目
+    （Story 6.7；還在文獻庫的手填書目照常換）→ 409 `upload_paper_unavailable`。
   - `/upload-items/{item_id}/place-on-paper`（`place_upload_on_paper`）：「放在這一篇」，論文取自
     批次、本文不收論文 ID；那一篇被排除或看不到了 → 409 `upload_paper_unavailable`。
   - 兩個決定的共同規則同上一段；帶目標建批次遇到非預期的例外也換成只帶錯誤類別的
     `UploadDecisionError`（資料庫的 DETAIL 可能帶論文 ID）。
+- 開啟與刪除自己的 PDF（Story 6.7、ADR-0013「開啟 PDF」「2026-12-19 補：開啟與刪除」）：
+  - `GET /api/v1/pdf-files/{pdf_file_id}/content`（`open_pdf_file`）：瀏覽器直接開的網址，**不回
+    JSON**。沒登入（session 無效或過期）→ 303 到 `/login?next=<這個網址>`（ID 不是 UUID 時只到
+    `/login`）；不是擁有者、已刪除、不存在、ID 不是 UUID、紀錄還在但物件不見了 → 同一個 303 到
+    `PDF_NOT_FOUND_PATH`（狀態碼、標頭、本文都一樣，不分原因）。擁有者 → 200，一邊從物件儲存讀
+    一邊送（`PdfStreamResponse`，不管怎麼結束都關掉物件儲存的連線；因出錯結束時關連線的錯只記類別、
+    不蓋掉原本的錯），標頭照 ADR-0013「開啟 PDF」第 4 點整組固定（`pdf_content_headers`；不送
+    `Accept-Ranges`）。物件儲存連不上 → 500（不是「找不到」）。
+    GET 不檢查 `Origin` 也不比對預期成員（新分頁的導覽帶不了那個標頭）。檔名只進回應標頭，不寫日誌。
+  - `DELETE /api/v1/pdf-files/{pdf_file_id}`（`delete_pdf_file`）：刪掉自己的 PDF，回 200 與
+    `{id, paper_id, deleted_at}`；已經刪過的回同一個（重送一樣）。別人的、不存在、ID 不是 UUID →
+    同一個 404。登入、`Origin`、預期成員的檢查和上面的決定一樣。
 - 上傳路由沒組（`openapi.json`、沒組上傳的測試，或 api 沒有物件儲存的設定）：全部端點照樣在，
   一律回 503 `upload_not_configured`（端點清單不因為有沒有物件儲存而不同）。
 - 這裡只做形狀轉換與錯誤代碼的對應，權限與檢查在 `services/uploads`。一定要在 `mount_web` 之前裝。
 """
 
+import re
 import uuid
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Annotated, Any, Final
+from typing import Annotated, Any, Final, Self
+from urllib.parse import quote
 
 import anyio
 import anyio.from_thread
 import anyio.to_thread
+import structlog
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 from starlette.requests import ClientDisconnect
+from starlette.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from radar.domain.auth import AuthenticatedMember
 from radar.domain.contracts import UtcDateTime
@@ -87,6 +104,7 @@ from radar.domain.uploads import (
     InvalidUploadFilenameError,
     ManualEntry,
     ManualField,
+    PdfFile,
     UploadBatch,
     UploadItem,
     UploadsConfig,
@@ -97,6 +115,7 @@ from radar.domain.viewer import MemberViewer
 from radar.entrypoints.api.auth import (
     API_V1_PREFIX,
     NO_STORE,
+    SESSION_COOKIE,
     AuthRoutes,
     member_as_expected,
     origin_dependency,
@@ -108,6 +127,8 @@ from radar.services import uploads as upload_service
 from radar.services.uploads import (
     MAX_DECLINE_ITEMS,
     InvalidUploadBatchError,
+    OpenedPdf,
+    PdfFileNotFoundError,
     UploadBatchNotFoundError,
     UploadBatchStillProcessingError,
     UploadCandidateChangedError,
@@ -121,6 +142,8 @@ from radar.services.uploads import (
     UploadRejectedError,
     UploadTargetNotFoundError,
 )
+
+log = structlog.get_logger(__name__)
 
 FILENAME_HEADER: Final = "X-Radar-Filename"
 PDF_MEDIA_TYPE: Final = "application/pdf"
@@ -142,6 +165,10 @@ type ConfirmCandidate = Callable[[MemberViewer, uuid.UUID, uuid.UUID], UploadDec
 type DecideItem = Callable[[MemberViewer, uuid.UUID], UploadDecision]
 type SaveManualEntry = Callable[[MemberViewer, uuid.UUID, ManualEntry], UploadDecision]
 type DeclineItems = Callable[[MemberViewer, list[uuid.UUID]], list[UploadDecision]]
+# 開啟與刪除自己的 PDF（Story 6.7）：（成員, `pdf_file` ID）→ 打開的 PDF（找不到是 None）／
+# 刪掉之後的那一列。
+type OpenPdf = Callable[[MemberViewer, uuid.UUID], OpenedPdf | None]
+type DeletePdf = Callable[[MemberViewer, uuid.UUID], PdfFile]
 
 
 @dataclass(frozen=True)
@@ -169,6 +196,9 @@ class UploadRoutes:
     start_target_batch: StartTargetBatch = field(default=lambda *_args: _never_called())
     confirm_replace: DecideItem = field(default=lambda *_args: _never_called())
     place_on_paper: DecideItem = field(default=lambda *_args: _never_called())
+    # 開啟與刪除自己的 PDF（Story 6.7）。
+    open_pdf: OpenPdf = field(default=lambda *_args: _never_called())
+    delete_pdf: DeletePdf = field(default=lambda *_args: _never_called())
     # 手填書目的年份上限用「今年」（測試換成固定的時鐘）。
     current_year: Callable[[], int] = field(default=lambda: _this_year())
 
@@ -294,6 +324,12 @@ def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) ->
     def place_on_paper(viewer: MemberViewer, item_id: uuid.UUID) -> UploadDecision:
         return upload_service.place_upload_on_paper(viewer, database, ready, item_id)
 
+    def open_pdf(viewer: MemberViewer, pdf_file_id: uuid.UUID) -> OpenedPdf | None:
+        return upload_service.open_pdf_file(viewer, database, ready, pdf_file_id)
+
+    def delete_pdf(viewer: MemberViewer, pdf_file_id: uuid.UUID) -> PdfFile:
+        return upload_service.delete_pdf_file(viewer, database, ready, pdf_file_id)
+
     return UploadRoutes(
         unavailable=None,
         start_batch=start_batch,
@@ -310,6 +346,8 @@ def build_upload_routes(database: Database, setup: UploadReceiveSetup | None) ->
         start_target_batch=start_target_batch,
         confirm_replace=confirm_replace,
         place_on_paper=place_on_paper,
+        open_pdf=open_pdf,
+        delete_pdf=delete_pdf,
     )
 
 
@@ -410,6 +448,120 @@ class UploadDeclineResponse(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     items: list[UploadItemDecisionResponse]
+
+
+class PdfFileDeletedResponse(BaseModel):
+    """刪掉的那一份 PDF：ID、哪一篇、刪除的時間（UTC）。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: uuid.UUID
+    paper_id: uuid.UUID
+    deleted_at: UtcDateTime
+
+
+# --- 開啟 PDF 的回應（ADR-0013「開啟 PDF」第 4、6 點） -----------------------------------------
+
+# 打不開（不是擁有者、已刪除、不存在、物件不見了）時轉去的前端頁面（PR 7 做這一頁，只在成員版）。
+PDF_NOT_FOUND_PATH: Final = "/pdf-not-found"
+# 沒登入時轉去的登入頁；`next` 是登入後回來的站內路徑（前端 `routes/session.ts` 的
+# `safeNextPath`）。
+LOGIN_PATH: Final = "/login"
+# 備用檔名（`filename`）只留這幾種字，其他換成底線；主檔名全部換掉之後沒有英數字的用預設的。
+_ASCII_FILENAME_DROP: Final = re.compile(r"[^A-Za-z0-9._-]")
+_DEFAULT_ASCII_STEM: Final = "document"
+
+
+class PdfStreamResponse(StreamingResponse):
+    """開啟自己的 PDF 的回應：一邊讀一邊送。`media_type` 讓 OpenAPI 與換人測試的框架認得這個端點
+    回的是 PDF（框架看路由宣告的回應類別）。
+
+    `for_opened` 組的回應自己拿著物件儲存的連線：送完、送到一半斷線、還沒送第一段就斷線或被取消，
+    `__call__` 結束時都呼叫 `OpenedPdf.close`（還沒開始的產生器關不到底層連線，見 `OpenedObject`）。
+    因為出錯而結束時，關連線自己出的錯只記類別、不蓋掉原本的例外（`_close_after_error`）。
+    組回應時出錯由路由關掉。不改 `__init__`：FastAPI 產生 OpenAPI 時看它的參數。"""
+
+    media_type = PDF_MEDIA_TYPE
+    _close: Callable[[], None] | None = None
+
+    @classmethod
+    def for_opened(cls, opened: OpenedPdf) -> Self:
+        response = cls(
+            _send_chunks(opened.chunks), headers=pdf_content_headers(opened.filename, opened.size)
+        )
+        response._close = opened.close
+        return response
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        except BaseException:
+            if self._close is not None:
+                _close_after_error(self._close)
+            raise
+        if self._close is not None:
+            self._close()
+
+
+def _close_after_error(close: Callable[[], None]) -> None:
+    """已經有例外在路上時關掉物件儲存的連線：關的時候自己出錯只記錯誤類別（不帶訊息），不蓋掉原本的
+    例外（斷線、取消、組回應失敗），日誌照樣看得到真正的原因。"""
+    try:
+        close()
+    except Exception as exc:
+        log.warning("關掉 PDF 的連線時出錯", error_type=type(exc).__name__)
+
+
+def ascii_filename(filename: str) -> str:
+    """`Content-Disposition` 的備用檔名：英數字、`.`、`_`、`-` 以外的換成 `_`；主檔名（最後一個
+    `.` 之前）沒有任何英數字時換成 `document`、副檔名照留（例如全是中文的檔名）。"""
+    stem, dot, extension = filename.rpartition(".")
+    if not dot:
+        stem, extension = filename, ""
+    safe_stem = _ASCII_FILENAME_DROP.sub("_", stem)
+    if not any(char.isascii() and char.isalnum() for char in safe_stem):
+        safe_stem = _DEFAULT_ASCII_STEM
+    return f"{safe_stem}{dot}{_ASCII_FILENAME_DROP.sub('_', extension)}"
+
+
+def pdf_content_headers(filename: str, size: int) -> dict[str, str]:
+    """開啟 PDF 的整組固定標頭（ADR-0013「開啟 PDF」第 4 點；只寫在這裡）：`inline` 加兩種檔名
+    （`filename*` 是 UTF-8 百分比編碼的原始檔名，中文不亂碼）、`nosniff`、`private, no-store`、
+    檔案大小。不送 `Accept-Ranges`（v1 不支援分段讀取）。"""
+    return {
+        "Content-Type": PDF_MEDIA_TYPE,
+        "Content-Disposition": (
+            f'inline; filename="{ascii_filename(filename)}"; '
+            f"filename*=UTF-8''{quote(filename, safe='')}"
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+        "Content-Length": str(size),
+    }
+
+
+def pdf_redirect(location: str) -> Response:
+    """打不開時的轉址（303、沒有本文、`no-store`）：四種「找不到」用同一個 `location`，回應一樣。"""
+    return Response(status_code=303, headers={"Location": location, **NO_STORE})
+
+
+def login_redirect(pdf_file_id: str) -> Response:
+    """沒登入時轉到登入頁，`next` 是這個網址。路徑參數先驗是不是 UUID：是就用正規化的寫法組回來的
+    網址（只有可印出的 ASCII），不是就只轉到登入頁、不帶 `next`（送來的字不反射進 `Location`）。"""
+    try:
+        back_id = uuid.UUID(pdf_file_id)
+    except ValueError:
+        return pdf_redirect(LOGIN_PATH)
+    back = f"{API_V1_PREFIX}/pdf-files/{back_id}/content"
+    return pdf_redirect(f"{LOGIN_PATH}?next={quote(back, safe='')}")
+
+
+def _send_chunks(chunks: Generator[bytes]) -> Iterator[bytes]:
+    """一段一段交給回應；送完、斷線或出錯時關掉物件儲存的連線。"""
+    try:
+        yield from chunks
+    finally:
+        chunks.close()
 
 
 class UploadDecisionError(Exception):
@@ -520,6 +672,24 @@ def _start_target_batch(call: Callable[[], UploadBatch]) -> UploadBatch:
     if problem is not None:
         raise problem
     raise UploadDecisionError(error_type or "unknown")
+
+
+def _delete_pdf(call: Callable[[], PdfFile]) -> PdfFile:
+    """刪除自己的 PDF：不存在、別人的 → 404；其他例外換成只帶錯誤類別的 `UploadDecisionError`（在
+    `except` 之外丟：資料庫例外的 DETAIL 可能帶那一列的原始檔名）。"""
+    missing = False
+    error_type: str | None = None
+    try:
+        deleted = call()
+    except PdfFileNotFoundError:
+        missing = True
+    except Exception as exc:
+        error_type = type(exc).__name__
+    if missing:
+        raise _not_found()
+    if error_type is not None or deleted.deleted_at is None:
+        raise UploadDecisionError(error_type or "not_deleted")
+    return deleted
 
 
 def _decision_response(decision: UploadDecision) -> UploadItemDecisionResponse:
@@ -646,6 +816,23 @@ _PLACE_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
 }
 _DECLINE_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
     422: _problem_response("形狀不對、沒有或超過上限的 ID（`request_invalid`）"),
+    503: _problem_response("api 沒有組上傳（`upload_not_configured`）"),
+}
+_OPEN_PDF_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
+    200: {
+        "description": "自己的 PDF（一邊讀一邊送；標頭整組固定，見 ADR-0013「開啟 PDF」第 4 點）",
+        "content": {PDF_MEDIA_TYPE: {"schema": {"type": "string", "format": "binary"}}},
+    },
+    303: {
+        "description": (
+            f"沒登入轉到 `{LOGIN_PATH}?next=<這個網址>`；不是擁有者、已刪除、不存在、物件不見了轉到"
+            f" `{PDF_NOT_FOUND_PATH}`（不分原因）"
+        )
+    },
+    503: _problem_response("api 沒有組上傳（`upload_not_configured`）"),
+}
+_DELETE_PDF_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
+    404: _problem_response("不存在或是別人的（`not_found`）"),
     503: _problem_response("api 沒有組上傳（`upload_not_configured`）"),
 }
 _SEEN_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
@@ -984,5 +1171,49 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         decision = _decide(lambda: routes.place_on_paper(member.viewer, item_uuid))
         response.headers.update(NO_STORE)
         return _decision_response(decision)
+
+    @router.get(
+        "/pdf-files/{pdf_file_id}/content",
+        response_class=PdfStreamResponse,
+        responses=_OPEN_PDF_RESPONSES,
+    )
+    def open_pdf_file(pdf_file_id: str, request: Request) -> Response:
+        """在新分頁打開自己的 PDF（一邊讀一邊送）。沒登入 303 到登入頁（登入後回到這個網址）；不是
+        擁有者、已刪除、不存在、ID 不是 UUID、紀錄還在但物件不見了都 303 到同一個「找不到這份 PDF」
+        頁；api 沒有組上傳 503。"""
+        member = auth_routes.authenticate(request.cookies.get(SESSION_COOKIE))
+        if member is None:
+            return login_redirect(pdf_file_id)
+        _ready()
+        try:
+            pdf_uuid = uuid.UUID(pdf_file_id)
+        except ValueError:
+            return pdf_redirect(PDF_NOT_FOUND_PATH)
+        opened = routes.open_pdf(member.viewer, pdf_uuid)
+        if opened is None:
+            return pdf_redirect(PDF_NOT_FOUND_PATH)
+        try:
+            return PdfStreamResponse.for_opened(opened)
+        except BaseException:
+            _close_after_error(opened.close)  # 組回應時出錯：回應還沒拿到連線，這裡關
+            raise
+
+    @router.delete("/pdf-files/{pdf_file_id}", responses=_DELETE_PDF_RESPONSES)
+    def delete_pdf_file(
+        pdf_file_id: str,
+        member: Annotated[AuthenticatedMember, Depends(acting_member)],
+        response: Response,
+    ) -> PdfFileDeletedResponse:
+        """刪掉自己的 PDF（論文留在文獻庫、加入方式不變；已用空間立刻少掉這一份），回刪掉的那一份；
+        已經刪過的回同一個。別人的、不存在、ID 不是 UUID 都回同一個 404；沒登入 401；`Origin` 缺少
+        或不是本站 403 `origin_rejected`；`X-Radar-Expected-Member` 和登入的成員不同 409
+        `member_changed`、格式不對 400 `expected_member_invalid`；api 沒有組上傳 503。"""
+        _ready()
+        pdf_uuid = _item_uuid(pdf_file_id)
+        deleted = _delete_pdf(lambda: routes.delete_pdf(member.viewer, pdf_uuid))
+        response.headers.update(NO_STORE)
+        return PdfFileDeletedResponse(
+            id=deleted.id, paper_id=deleted.paper_id, deleted_at=deleted.deleted_at
+        )
 
     app.include_router(router)

@@ -781,13 +781,17 @@ def count_member_upload_status(viewer: Viewer, connection: Connection) -> Member
     )
 
 
-def find_pdf_file(viewer: Viewer, connection: Connection, pdf_file_id: uuid.UUID) -> PdfFile | None:
+def find_pdf_file(
+    viewer: Viewer, connection: Connection, pdf_file_id: uuid.UUID, *, lock: bool = False
+) -> PdfFile | None:
     """`viewer` 看得到的那一筆 `pdf_file`（含已刪除的；呼叫端看 `deleted_at`）；不存在或是別人的回
-    None（AD-4：只給擁有者）。"""
+    None（AD-4：只給擁有者）。`lock` 為真時鎖住那一列（刪除自己的 PDF，Story 6.7：呼叫端已經拿了
+    配額鎖，順序和確認取代一樣）。"""
     visible = visible_own_uploads(viewer, alias="pdf_file")
+    suffix = " FOR UPDATE" if lock else ""
     row = (
         connection.execute(
-            text(f"SELECT {_PDF_COLUMNS} FROM pdf_file WHERE {visible} AND id = :id"),
+            text(f"SELECT {_PDF_COLUMNS} FROM pdf_file WHERE {visible} AND id = :id{suffix}"),
             {"id": pdf_file_id},
         )
         .mappings()

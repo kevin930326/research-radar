@@ -41,6 +41,10 @@ PROBLEM_STATUS: Final[Mapping[ErrorCode, HTTPStatus]] = MappingProxyType(
         ErrorCode.NOT_FOUND: HTTPStatus.NOT_FOUND,
         ErrorCode.MEMBER_CHANGED: HTTPStatus.CONFLICT,
         ErrorCode.SUMMARY_CHANGED: HTTPStatus.CONFLICT,
+        # 移出文獻庫、刪除手填書目（Story 6.7）：有自己的 PDF、是手填書目，什麼都不改（409）。
+        ErrorCode.LIBRARY_ITEM_HAS_PDF: HTTPStatus.CONFLICT,
+        ErrorCode.LIBRARY_ITEM_MANUAL_ENTRY: HTTPStatus.CONFLICT,
+        ErrorCode.MANUAL_ENTRY_HAS_PDF: HTTPStatus.CONFLICT,
         ErrorCode.METHOD_NOT_ALLOWED: HTTPStatus.METHOD_NOT_ALLOWED,
         ErrorCode.INTERNAL_ERROR: HTTPStatus.INTERNAL_SERVER_ERROR,
         # 搜尋（`GET /api/v1/papers?q=`，Story 4.1 PR B、ADR-0005）：查詢沒能轉成向量。兩種都是
@@ -95,7 +99,10 @@ ProblemCode = Literal[
     "admin_member_missing",
     "expected_member_invalid",
     "internal_error",
+    "library_item_has_pdf",
+    "library_item_manual_entry",
     "login_rejected",
+    "manual_entry_has_pdf",
     "member_changed",
     "method_not_allowed",
     "not_authenticated",
@@ -233,7 +240,8 @@ PROBLEM_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
 
 
 def problem_openapi(app: FastAPI) -> Callable[[], dict[str, Any]]:
-    """包住 `app.openapi`：`default` 回應的內容型別改成 `application/problem+json`。
+    """包住 `app.openapi`：`default` 回應的內容型別改成 `application/problem+json`（路由的回應型別
+    不是 JSON 的也一樣）。
 
     FastAPI 會把 `responses` 的模型掛在路由自己的回應型別（`application/json`）底下；錯誤回應實際上
     是 `application/problem+json`，文件要和實際一致。
@@ -249,9 +257,11 @@ def problem_openapi(app: FastAPI) -> Callable[[], dict[str, Any]]:
                 if default is None:
                     continue
                 content = default.get("content", {})
-                media = content.pop("application/json", None)
-                if media is not None:
-                    content[PROBLEM_MEDIA_TYPE] = media
+                # 路由自己的回應型別通常是 `application/json`；開啟 PDF（Story 6.7）是
+                # `application/pdf`。不管是哪一種，錯誤回應都只放在 problem+json 底下。
+                for media_type in [name for name in content if name != PROBLEM_MEDIA_TYPE]:
+                    content.setdefault(PROBLEM_MEDIA_TYPE, content[media_type])
+                    del content[media_type]
         return schema
 
     return openapi
