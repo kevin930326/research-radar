@@ -464,4 +464,5 @@ def test_display_names_and_client_config(api: Api) -> None:
         "timezone": "Asia/Taipei",
         "library_page_size": 50,
         "paper_list_page_size": 20,
+        "upload_status_poll_seconds": 5,
     }
