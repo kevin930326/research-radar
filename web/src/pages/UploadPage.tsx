@@ -445,7 +445,7 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
                 type="button"
                 aria-pressed={chosenView === option}
                 onClick={() => setView(option)}
-                className="group -my-[8.5px] mr-[28px] inline-flex min-h-tap-target cursor-pointer items-center bg-transparent p-[0px] text-s15 leading-normal tracking-002 text-text-secondary transition-[color] duration-200 hover:text-text-primary aria-pressed:text-text-primary"
+                className="group -my-[8.5px] mr-[28px] inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center bg-transparent p-[0px] text-s15 leading-normal tracking-002 text-text-secondary transition-[color] duration-200 hover:text-text-primary aria-pressed:text-text-primary"
               >
                 <span className="border-b border-transparent pb-[5px] transition-[border-color] duration-200 group-aria-pressed:border-accent-gold">
                   <Numbers
