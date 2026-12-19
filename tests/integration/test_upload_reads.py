@@ -3,8 +3,8 @@
 儲存）。
 
 - 上傳項目清單：還沒有結果的不管哪一批都列，結果出來的只列 7 天內建立的批次（6.9 天前已經有結果的
-  列、8 天前的不列）；批次時間、批次內順序（舊到新）；最多 200 項，超過時還沒有結果的先挑、剩下的
-  名額給新的，`total` 是全部；`batch_id` 只列那一批，別人的、不存在、不是 UUID 同一個 404；乙看甲
+  列、8 天前的不列）；批次時間、批次內順序（舊到新）；最多 200 項，超過時等確認的最先（較新的 200
+  個 `failed` 也擠不掉舊的等確認）、再來其他還沒有結果的、剩下的名額給新的，`total` 是全部；`batch_id` 只列那一批，別人的、不存在、不是 UUID 同一個 404；乙看甲
   的清單是空的。論文只帶現在看得到的：對到的、候選、論文頁上傳的目標各自帶，變成看不到（移出文獻庫
   的私人論文、刪掉的手填書目）就是 null、回應裡沒有它的文字；別人的私人論文不會是候選。取代確認帶
   原本的與新的兩份（檔名、頁數、上傳時間、大小各不同），原本的被刪了是 null（不會拿到別人的）。真的
@@ -15,7 +15,8 @@
   數字；每一種會影響配額的狀態逐一比；乙的用量不影響甲；別的成員的舊分頁 409。
 - 文獻庫篩選：加入方式（不給、upload、shared_list、manual）×有我的 PDF×不在追蹤範圍，16 種組合各
   一條、各自手寫答案；不帶參數和帶預設值完全一樣；先在論文頁加入、之後才傳 PDF 的那一篇不在 upload、
-  在有我的 PDF；刪掉的 PDF（含有一份等確認取代的）不算；帶篩選翻頁；每一列的 `has_my_pdf`、
+  在有我的 PDF；刪掉的 PDF（含有一份等確認取代的）不算；一次請求只讀一次 PDF；帶篩選翻頁（加入
+  方式，以及加入方式＋有我的 PDF）；每一列的 `has_my_pdf`、
   `is_manual_entry`；別人的 PDF 不算。
 - 論文頁：我的 PDF（ID、檔名、上傳時間）、自己的手填書目的出處與 DOI（沒填是 null，物件照給）；兩人
   對同一篇各有一份時只看得到自己的；別人看同一篇沒有這些；刪了 PDF 就空了。
@@ -25,6 +26,7 @@
 
 import json
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any
@@ -49,12 +51,15 @@ from radar.entrypoints.api.uploads import FILENAME_HEADER, build_upload_routes
 from radar.repo.db import Database
 from radar.repo.library import create_library_item
 from radar.repo.uploads import (
+    count_member_upload_status,
     count_upload_quota,
     create_upload_batch,
     create_upload_item,
+    list_live_pdf_files,
     update_upload_item_reading,
     update_upload_item_stored,
 )
+from radar.services import library as library_service
 from radar.services.library import add_library_item, delete_manual_entry, remove_library_item
 from radar.services.members import allow_member
 from radar.services.uploads import (
@@ -424,6 +429,44 @@ def test_over_the_cap_items_still_waiting_are_picked_before_newer_finished_ones(
     assert _ids(body) == [str(waiting), *(str(item) for item in finished[1:])]
     assert body["total"] == 201
     assert body["items"][0]["status"] == "needs_manual"
+
+
+def test_over_the_cap_an_old_awaiting_item_beats_200_newer_failed_ones(
+    db: TestDatabase, database: Database, api: Api
+) -> None:
+    # 第二輪修正 Y1：較新的 200 項都還沒放掉（`failed`），8 天前那一項在等確認（`/me/status` 的等
+    # 確認數是 1）。超過 200 項時等確認的一定在清單裡，剩下的 199 個名額才給失敗的（新的先挑）。
+    alice = api.alice
+    waiting = _walked(database, alice, (S.IDENTIFYING, S.NEEDS_MANUAL), size=10)
+    _age_batch(db, waiting, 8)
+    with database.transaction() as connection:
+        batch = create_upload_batch(
+            connection, owner_id=alice.member_id, declared=False, share_out_of_scope=False
+        )
+        failed = [
+            create_upload_item(
+                connection,
+                item_id=uuid.uuid7(),
+                batch_id=batch.id,
+                owner_id=alice.member_id,
+                sha256="d" * 64,
+                size_bytes=10,
+                original_filename="many.pdf",
+            ).id
+            for _ in range(200)
+        ]
+    for item in failed:
+        for target in (S.IDENTIFYING, S.FAILED):
+            assert change_upload_item_status(SystemViewer(), database, item, target) is not None
+
+    body = api.items(api.alice_token)
+
+    with database.transaction() as connection:
+        assert count_member_upload_status(alice, connection).awaiting == 1
+    assert _ids(body) == [str(waiting), *(str(item) for item in failed[1:])]
+    assert body["total"] == 201
+    assert body["items"][0]["status"] == "needs_manual"
+    assert {item["status"] for item in body["items"][1:]} == {"failed"}
 
 
 def test_a_matched_item_shows_the_paper_and_a_needs_confirm_item_its_candidate(
@@ -1018,6 +1061,40 @@ def test_a_deleted_pdf_is_not_my_pdf_even_with_a_replacement_waiting(
     assert with_pdf["items"][0]["has_my_pdf"] is True
 
 
+def test_one_has_my_pdf_request_reads_my_pdfs_once(
+    db: TestDatabase,
+    database: Database,
+    store: FakeObjectStore,
+    api: Api,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 第二輪修正 Y2：帶「有我的 PDF」的一次請求只讀一次 PDF（全部的，不限這一頁），篩選、總數與每一
+    # 列的旗標都用那一份；沒帶篩選時也只讀一次（只讀這一頁的幾篇）。改回在每一列那一步再讀一次會紅。
+    scene = _library_scene(db, database, store, api)
+    calls: list[Sequence[uuid.UUID] | None] = []
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs["paper_ids"])
+        return list_live_pdf_files(*args, **kwargs)
+
+    monkeypatch.setattr(library_service, "list_live_pdf_files", counted)
+
+    with_pdf = api.library(api.alice_token, {"has_my_pdf": "true"})
+
+    assert calls == [None]
+    assert with_pdf["total"] == 3
+    assert {row["paper"]["id"] for row in with_pdf["items"]} == {
+        str(scene[name]) for name in ("added_then_pdf", "uploaded", "entry_pdf")
+    }
+    assert {row["has_my_pdf"] for row in with_pdf["items"]} == {True}
+    calls.clear()
+
+    plain = api.library(api.alice_token)
+
+    assert len(calls) == 1
+    assert sorted(map(str, calls[0] or ())) == sorted(row["paper"]["id"] for row in plain["items"])
+
+
 def test_a_filtered_library_pages_through_with_the_cursor(database: Database, api: Api) -> None:
     # 分享清單加入的比一頁多三篇，中間夾著三篇自己加入的：帶篩選翻頁，不重複、不漏，兩頁的總數都是
     # 篩選之後的。
@@ -1041,6 +1118,44 @@ def test_a_filtered_library_pages_through_with_the_cursor(database: Database, ap
     listed = [row["paper"]["id"] for row in [*first["items"], *second["items"]]]
     assert sorted(listed) == sorted(str(paper) for paper in shared)
     assert {row["added_via"] for row in [*first["items"], *second["items"]]} == {"shared_list"}
+
+
+def test_upload_with_my_pdf_pages_through_with_the_cursor(
+    db: TestDatabase, database: Database, store: FakeObjectStore, api: Api
+) -> None:
+    # 第二輪修正 Y5：加入方式＋有我的 PDF 一起帶著翻頁。上傳加入、PDF 還在的比一頁多三篇；中間夾著
+    # 先自己加入才傳 PDF 的（manual）與上傳加入但 PDF 刪了的（upload、沒有 PDF），兩種都不列。
+    alice = api.alice
+    wanted_papers: list[uuid.UUID] = []
+    others: list[uuid.UUID] = []
+    for n in range(LIBRARY_PAGE_SIZE + 3):
+        doi = f"10.1/lib-pdf-page-{n}"
+        wanted_papers.append(_tracked(database, doi))
+        _matched(database, store, alice, doi, sha=f"{n:064x}")
+        if n % 25 == 0:
+            later = _tracked(database, f"10.1/lib-pdf-page-later-{n}")
+            assert add_library_item(alice, database, later) is not None
+            _matched(database, store, alice, f"10.1/lib-pdf-page-later-{n}", sha=f"{n + 500:064x}")
+            gone = _tracked(database, f"10.1/lib-pdf-page-gone-{n}")
+            gone_item = _matched(
+                database, store, alice, f"10.1/lib-pdf-page-gone-{n}", sha=f"{n + 900:064x}"
+            )
+            delete_pdf_file(alice, database, _decide(store), _pdf_id(db, gone_item))
+            others += [later, gone]
+    wanted = {"added_via": "upload", "has_my_pdf": "true"}
+
+    first = api.library(api.alice_token, wanted)
+    second = api.library(api.alice_token, {**wanted, "cursor": first["next_cursor"]})
+
+    assert len(first["items"]) == LIBRARY_PAGE_SIZE
+    assert first["next_cursor"] is not None
+    assert len(second["items"]) == 3
+    assert second["next_cursor"] is None
+    assert first["total"] == second["total"] == LIBRARY_PAGE_SIZE + 3
+    rows = [*first["items"], *second["items"]]
+    assert sorted(row["paper"]["id"] for row in rows) == sorted(map(str, wanted_papers))
+    assert {(row["added_via"], row["has_my_pdf"]) for row in rows} == {("upload", True)}
+    assert api.library(api.alice_token)["total"] == LIBRARY_PAGE_SIZE + 3 + len(others)
 
 
 def test_without_parameters_the_library_is_what_it_was_plus_the_two_flags(
