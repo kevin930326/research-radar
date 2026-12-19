@@ -2,11 +2,11 @@ import type { ReactNode } from "react";
 
 import { BackButton, useBackShown } from "../BackButton";
 import { NewTabNote } from "../ExternalArrow";
-import { AbstractSection, NoAbstractSection } from "./AbstractSection";
+import { AbstractSection, NoAbstractSection, type NoAbstractReplacement } from "./AbstractSection";
 import { citationSource, citationWaiting } from "./citation";
 import { CiteBlock } from "./CiteBlock";
 import { FullTextBar, FullTextMobile, FullTextRail } from "./FullText";
-import { PaperBiblio, classificationHasTags, type ClassificationFixRender } from "./PaperBiblio";
+import { PaperBiblio, classificationHasTags, type BiblioOverride, type ClassificationFixRender } from "./PaperBiblio";
 import { ResearchModelSection } from "./ResearchModelSection";
 import { ZhSummarySection, type SummaryReportRender } from "./ZhSummarySection";
 import type { DisplayNames, FullTextLinks, PaperPageResponse, Provenance } from "../../generated/model";
@@ -22,7 +22,8 @@ import { externalUrl } from "../../pages/paper-format";
 // 三個 AI 區塊各自照自己的狀態顯示（同一頁可以各是不同狀態）。
 // 「引用」（Story 3.10）在「取得全文」與成員版的「我的文獻庫」後面；手機版在書目下方那一塊的「我的文獻庫」後面。兩站一樣。
 // 成員版的「我的 PDF」（Story 6.10）在「引用」後面（輔助欄與手機版都是；設計稿 paper-my-pdf.html）。
-// 手填書目（paper.origin 是 manual，只有成員版有）：沒有摘要的那一塊換成手填書目的說法（NoAbstractSection 的 manual）。
+// 成員版可以給書目的覆寫（`biblio`）與沒有摘要那一塊的替換內容（`noAbstract`）：Story 6.10 的手填書目用，判斷與字都在成員版那一側
+// （components/paper/ManualEntry.tsx）；這個檔兩站共用，只留插槽（TASK「成員才有的東西不進兩站共用的檔」）。
 // 期刊的顯示名稱還沒讀到時引用先不能按（citationWaiting）。
 // 示範站沒有完整內容的論文（`limited`）：書目與分類之後只有一段說明（或什麼都沒有），沒有中文重點、研究模型、原文摘要；
 // 說明在手機版放在「取得全文」上面（設計稿 paper-demo.html「只有書目」的手機版）。
@@ -86,6 +87,10 @@ export interface MemberSlots {
   /** 我的 PDF（Story 6.10）：輔助欄「引用」後面、手機版書目下方那一塊的「引用」後面；沒給就沒有。 */
   pdfRail?: ReactNode;
   pdfMobile?: ReactNode;
+  /** 書目的覆寫（Story 6.10）；沒給就照論文的資料。 */
+  biblio?: BiblioOverride;
+  /** 沒有摘要那一塊的替換內容（Story 6.10）；沒給就照一般的說法。 */
+  noAbstract?: NoAbstractReplacement;
 }
 
 /** 示範站沒有完整內容的論文（Story 3.9）。 */
@@ -130,6 +135,7 @@ export function PaperLayout({ page, names, onRetryNames, member, limited }: Pape
           abstractMark={limited?.abstractMark}
           classificationFix={member?.classificationFix}
           badges={member?.badges}
+          override={member?.biblio}
         />
         {limited === undefined ? (
           <>
@@ -139,7 +145,7 @@ export function PaperLayout({ page, names, onRetryNames, member, limited }: Pape
               <CiteBlock source={citation} waiting={citationWait} mobile />
               {member?.pdfMobile}
             </div>
-            {page.abstract === null ? <NoAbstractSection doiUrl={links.doi_url} manual={page.paper.origin === "manual"} /> : null}
+            {page.abstract === null ? <NoAbstractSection doiUrl={links.doi_url} replacement={member?.noAbstract} /> : null}
             <ZhSummarySection block={page.zh_summary} firstBadge={first === "zh_summary"} report={member?.summaryReport} />
             <ResearchModelSection block={page.research_model} firstBadge={first === "research_model"} />
             {page.abstract === null ? null : <AbstractSection abstract={page.abstract} />}

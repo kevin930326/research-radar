@@ -17,8 +17,8 @@ import { MONO_LABEL_CLASS, NoteLine, badgeProvenance, useFailedText, usePaperSit
 // 論文頁的書目（EXPERIENCE.md 畫面 8 第 1、2 點；設計稿 paper.html 的第一塊）：資料日期列、英文標題（h1）、作者、
 // 期刊 · 年份 · 卷期頁碼、DOI 與 OpenAlex 連結、被引用次數與有沒有摘要，最後一行是分類（不是獨立的區塊）。
 // 狀態標記（使用者輸入、未經 OpenAlex 驗證、只有你看得到、追蹤範圍外；Story 6.10）由成員版用 `badges` 放進來，放在最上面。
-// 手填書目（`origin` 是 manual，只有成員版有；設計稿 paper-my-pdf.html「手填的書目」）：沒有資料日期列；期刊的位置是填的出處
-// （`manual_entry.venue`）；DOI 是填的文字、不是連結（API 不給連結，ManualEntryResponse）；沒有「被引用」與「有摘要」那一行。
+// 成員版可以給 `override`（書目的覆寫；Story 6.10 的手填書目用，判斷與內容都在成員版那一側的 ManualEntry.tsx，這裡只留插槽）：
+// 沒有資料日期列；期刊的位置換成給的字（899px 以下不換行）；DOI 不做連結；被引用與有沒有摘要那一行換成給的內容。
 // 站外連結至少 44×44（ADR-0037）：設計稿是 28px 高，用上下各 -8px 的外距讓這一列看起來一樣高。
 // 顯示名稱（期刊、主題、方法）沒有讀到時，只有用到它的地方受影響：期刊名稱不顯示，分類那一行換成訊息條
 // 「沒有載入成功」＋「重試」（State Patterns「錯誤」：只有那個區塊顯示訊息條與重試；Codex 審查 3.8 中 6）。
@@ -370,20 +370,27 @@ interface PaperBiblioProps {
   classificationFix?: ClassificationFixRender;
   /** 成員版的狀態標記（Story 6.10）；示範站不給。 */
   badges?: ReactNode;
+  /** 成員版的書目覆寫（Story 6.10）；示範站不給。 */
+  override?: BiblioOverride;
 }
 
-export function PaperBiblio({ page, names, onRetryNames, firstBadge, abstractMark, classificationFix, badges }: PaperBiblioProps) {
+/** 書目的覆寫（成員版給；兩站共用的檔只放插槽，不知道是哪一種論文）。 */
+export interface BiblioOverride {
+  /** 期刊的位置換成這一段字（null：不顯示）；899px 以下和年份同一行，不換行。 */
+  venue: string | null;
+  /** 放在被引用與有沒有摘要那一行的位置（那一行、資料日期列、DOI 連結都不顯示）。 */
+  details: ReactNode;
+}
+
+export function PaperBiblio({ page, names, onRetryNames, firstBadge, abstractMark, classificationFix, badges, override }: PaperBiblioProps) {
   const { t } = useTranslation("paper");
   const { paper } = page;
-  const manual = paper.origin === "manual";
-  const manualDoi = manual ? (page.manual_entry?.doi ?? null) : null;
-  const journal = manual ? (page.manual_entry?.venue ?? null) : journalName(paper.journal, names);
+  const journal = override === undefined ? journalName(paper.journal, names) : override.venue;
   // 顯示名稱沒讀到、而這一頁用得到它（期刊名稱或分類標籤）：分類那一行的位置顯示訊息條＋「重試」。
   const namesFailed = names === null && (paper.journal !== null || classificationHasTags(page.classification));
   const volume = formatVolume(paper);
-  // DOI 連結要有 DOI 號碼才放（字是號碼）；網址只收 http(s)。
-  // 手填書目的 DOI 只照填的文字顯示（下面的 manualDoi）。
-  const doiUrl = manual || paper.doi === null ? null : externalUrl(paper.doi_url);
+  // DOI 連結要有 DOI 號碼才放（字是號碼）；網址只收 http(s)。有覆寫時不放（覆寫自己決定 DOI 怎麼顯示）。
+  const doiUrl = override !== undefined || paper.doi === null ? null : externalUrl(paper.doi_url);
   const openAlexUrl = externalUrl(paper.openalex_url);
   // 期刊 · 年份 · 卷期頁碼：缺的部分省略。手機版期刊名稱自己一行（設計稿用換行取代第一個「·」）。
   const tail: ReactNode[] = [];
@@ -408,7 +415,7 @@ export function PaperBiblio({ page, names, onRetryNames, firstBadge, abstractMar
       {node}
     </Fragment>
   ));
-  const dateBar = manual ? null : <DataDateBar snapshot={page.snapshot} />;
+  const dateBar = override === undefined ? <DataDateBar snapshot={page.snapshot} /> : null;
   return (
     <div data-block="biblio">
       {dateBar}
@@ -434,10 +441,10 @@ export function PaperBiblio({ page, names, onRetryNames, firstBadge, abstractMar
             {journal !== null && tail.length > 0 ? <> {separator} </> : null}
             {tailNodes}
           </div>
-          {/* 899px 以下：期刊名稱自己一行（設計稿用換行取代第一個「·」）；手填書目的出處照 paper-my-pdf.html 不換行。兩份只會顯示一份。 */}
+          {/* 899px 以下：期刊名稱自己一行（設計稿用換行取代第一個「·」）；覆寫的字不換行（paper-my-pdf.html）。兩份只會顯示一份。 */}
           <div className="mt-1 text-s16 leading-170 text-text-secondary split:hidden">
             {journal}
-            {journal !== null && tail.length > 0 ? manual ? <> {separator} </> : <br /> : null}
+            {journal !== null && tail.length > 0 ? override === undefined ? <br /> : <> {separator} </> : null}
             {tailNodes}
           </div>
         </>
@@ -453,17 +460,13 @@ export function PaperBiblio({ page, names, onRetryNames, firstBadge, abstractMar
           {openAlexUrl !== null ? <BiblioLink href={openAlexUrl}>{t("paper.biblio.openAlex")}</BiblioLink> : null}
         </div>
       ) : null}
-      {manualDoi === null ? null : (
-        <div data-manual-doi className="mt-[20px] font-mono text-s13 tracking-004 text-text-secondary">
-          <span className="mr-2 text-text-tertiary">{t("paper.biblio.doi")}</span>
-          {manualDoi}
-        </div>
-      )}
-      {manual ? null : (
+      {override === undefined ? (
         <div className="mt-[14px] flex flex-wrap items-center gap-x-[22px] gap-y-[6px] font-mono text-s13 tracking-004 text-text-secondary">
           {paper.cited_by_count === null ? null : <Citations citations={paper.cited_by_count} perYear={perYear} />}
           {abstractMark === null ? null : <AbstractMark has={abstractMark ?? page.abstract !== null} />}
         </div>
+      ) : (
+        override.details
       )}
       <ClassificationLine block={page.classification} names={names} firstBadge={firstBadge} fix={classificationFix} />
       {namesFailed ? <NamesFailed onRetry={onRetryNames ?? (() => {})} /> : null}

@@ -1,6 +1,7 @@
 import { ClassificationFixArea, type ClassificationFixControl } from "../components/paper/ClassificationFix";
 import { FindSimilar } from "../components/paper/FindSimilar";
 import { LibraryMobile, LibraryRail, LibraryBarButton, type LibraryControl } from "../components/paper/LibraryBlock";
+import { useManualEntrySlots } from "../components/paper/ManualEntry";
 import { MyPdfBlock, type MyPdfControl } from "../components/paper/MyPdfBlock";
 import { PaperBadges, hasPaperBadges } from "../components/paper/PaperBadges";
 import { PaperLayout, paperLinks } from "../components/paper/PaperLayout";
@@ -13,7 +14,8 @@ import type { DisplayNames, PaperPageResponse } from "../generated/model";
 // 以及修正分類（Story 3.11）：分類那一行的「修正分類」、人數與歷史、原地展開的表單；
 // 回報錯誤（Story 3.12）：中文重點標題列的「回報錯誤」與原地展開的表單；
 // 找相似論文（Story 4.3）：主要欄最後一個按鈕，到找論文帶 similar_to。手填書目的論文沒有（State Patterns「8. 論文頁」）；
-// 我的 PDF（Story 6.10）：輔助欄與手機版「引用」後面；書目最上面的狀態標記（使用者輸入、追蹤範圍外…）。
+// 我的 PDF（Story 6.10）：輔助欄與手機版「引用」後面；書目最上面的狀態標記（使用者輸入、追蹤範圍外…）；
+// 手填書目的書目覆寫與沒有摘要那一塊的說法（components/paper/ManualEntry.tsx）。
 
 export { firstUnverifiedBadge } from "../components/paper/PaperLayout";
 
@@ -36,6 +38,7 @@ interface PaperPageProps {
 }
 
 export function PaperPage({ page, names, onRetryNames, library, classificationFix, summaryReport, findSimilar = false, myPdf }: PaperPageProps) {
+  const manualEntry = useManualEntrySlots(page);
   const member =
     library === undefined
       ? undefined
@@ -57,6 +60,7 @@ export function PaperPage({ page, names, onRetryNames, library, classificationFi
           badges: hasPaperBadges(page) ? <PaperBadges page={page} /> : undefined,
           pdfRail: myPdf === undefined ? undefined : <MyPdfBlock control={myPdf} placement="rail" />,
           pdfMobile: myPdf === undefined ? undefined : <MyPdfBlock control={myPdf} placement="mobile" />,
+          ...manualEntry,
         };
   return <PaperLayout page={page} names={names} onRetryNames={onRetryNames} member={member} />;
 }

@@ -31,21 +31,25 @@ export function AbstractSection({ abstract }: { abstract: PaperAbstractData }) {
   );
 }
 
+/** 沒有摘要那一塊的替換內容（成員版給；Story 6.10 的手填書目用）：標題與訊息條換成給的字，沒有「到出版社頁面」。 */
+export interface NoAbstractReplacement {
+  heading: string;
+  message: string;
+}
+
 /** 沒有摘要：「中文重點與原文摘要」一塊，說明＋到出版社頁面的連結（沒有 DOI 時不放連結）。 */
-export function NoAbstractSection({ doiUrl, manual = false }: { doiUrl: string | null; manual?: boolean }) {
+export function NoAbstractSection({ doiUrl, replacement }: { doiUrl: string | null; replacement?: NoAbstractReplacement }) {
   const { t } = useTranslation("paper");
-  // 手填書目（State Patterns「8. 論文頁」「空的：手動輸入書目的論文」；設計稿 paper-my-pdf.html「手填的書目」）：標題是「中文重點」、
-  // 訊息條改成「手填的書目沒有摘要，也沒有中文重點」，沒有「到出版社頁面」。
   return (
-    <section data-block="no-abstract" data-manual-entry={manual || undefined} aria-labelledby="paper-no-abstract" className={SECTION_CLASS}>
-      <SectionHeading id="paper-no-abstract" title={manual ? t("paper.summary.heading") : t("paper.noAbstract.heading")} />
+    <section data-block="no-abstract" aria-labelledby="paper-no-abstract" className={SECTION_CLASS}>
+      <SectionHeading id="paper-no-abstract" title={replacement?.heading ?? t("paper.noAbstract.heading")} />
       <div className="mt-[20px] flex items-start gap-[14px]">
         <span className="flex text-text-secondary">
           <InfoGlyph className="mt-[7px] shrink-0" />
         </span>
         <div>
-          <div className="text-s17 leading-170 text-text-primary">{manual ? t("paper.manualEntry.noAbstract") : t("paper.noAbstract.message")}</div>
-          {doiUrl === null || manual ? null : (
+          <div className="text-s17 leading-170 text-text-primary">{replacement?.message ?? t("paper.noAbstract.message")}</div>
+          {doiUrl === null || replacement !== undefined ? null : (
             <div className="mt-2 text-s14 tracking-004">
               <a
                 href={doiUrl}
