@@ -480,7 +480,9 @@ test.describe("upload page: third section", () => {
     apiMock.upload.actionGate = held;
     const box = card(page, SCAN.id);
     const yes = box.getByRole("button", { name: text("upload:upload.confirm.yes") });
-    await yes.click();
+    // 用鍵盤按：WebKit 用滑鼠點按鈕本來就不會把焦點放到按鈕上。
+    await yes.focus();
+    await yes.press("Enter");
     await expect.poll(() => decisions(apiMock, "confirm")).toHaveLength(1);
     // 送出中：按鈕標成不能按（aria-disabled），焦點留在按的那一顆；再按同一顆、按另一顆都不送。
     await expect(yes).toHaveAttribute("aria-disabled", "true");
