@@ -1,0 +1,88 @@
+{
+  "upload": {
+    "page": {
+      "title": "上傳與匯入",
+      "back": "我的文獻庫"
+    },
+    "drop": {
+      "lead": "把 PDF 或整個資料夾拖進來，或",
+      "pick": "按這裡選 PDF",
+      "pickMobile": "選 PDF",
+      "limits": "只接受 PDF，每個 50 MB 以內，一次最多 100 個",
+      "folderHint": "要匯入整個資料夾，請用電腦"
+    },
+    "chosen": {
+      "count": "已選 {{count}} 個 PDF",
+      "clear": "清除"
+    },
+    "form": {
+      "declare": "這是我自己用學校權限下載的",
+      "declareOn": "會保存，只有你看得到。研究模型仍然只根據摘要。",
+      "share": "把追蹤範圍外的論文也加入實驗室文獻庫（不顯示是誰加入的）",
+      "warning": "請不要上傳老師未發表的計畫書或審查中的稿件。",
+      "start": "開始",
+      "again": "再上傳一批"
+    },
+    "limit": {
+      "tooMany": "一次最多 100 個，你選了 {{count}} 個。請分幾次上傳",
+      "noSpace": "空間剩 {{mb}} MB，這些 PDF 放不下",
+      "toLibrary": "到我的文獻庫刪 PDF"
+    },
+    "progress": {
+      "heading": "處理進度",
+      "uploading": "上傳中 {{done}}／{{total}}",
+      "processing": "處理中 {{done}}／{{total}}，可以先離開這一頁",
+      "cut": "上傳中斷，已傳完的 {{count}} 個會繼續處理",
+      "resume": "繼續上傳"
+    },
+    "summary": {
+      "total": "{{count}} 個 PDF：",
+      "added": "{{count}} 篇已加入",
+      "outOfScope": "（{{count}} 篇追蹤範圍外）",
+      "duplicate": "{{count}} 篇重複",
+      "replaced": "{{count}} 篇換了 PDF",
+      "kept": "{{count}} 篇沒有換 PDF",
+      "awaiting": "{{count}} 篇等你確認",
+      "deferred": "{{count}} 篇暫時查不到",
+      "failed": "{{count}} 個失敗",
+      "overQuota": "{{count}} 個空間不夠",
+      "declined": "{{count}} 個沒有加入",
+      "separator": "、",
+      "toLibrary": "到我的文獻庫看"
+    },
+    "filter": {
+      "label": "表格要列哪些 PDF",
+      "notAdded": "沒加入的 {{count}}",
+      "all": "全部 {{count}}"
+    },
+    "row": {
+      "identifying": "辨認中…",
+      "percent": "{{percent}}%",
+      "cancel": "取消",
+      "cancelled": "已取消",
+      "added": "已加入",
+      "outOfScope": "追蹤範圍外",
+      "duplicate": "重複",
+      "confirm": "可能是這一篇，請確認",
+      "manual": "查不到這篇，請填書目",
+      "replace": "這篇已經有 PDF，要換嗎",
+      "replaced": "已換成新的 PDF",
+      "kept": "沒有換，原本的 PDF 還在",
+      "declined": "沒有加入",
+      "failed": "處理失敗：PDF 可能損壞或太大",
+      "retry": "重試",
+      "delete": "刪除",
+      "expired": "PDF 已經刪除，請重新上傳",
+      "overQuota": "空間不夠，沒有加入",
+      "deferred": "暫時查不到，稍後會自動再試",
+      "notPdf": "不是 PDF",
+      "tooLarge": "超過 50 MB，壓縮後再上傳",
+      "sendFailed": "沒有送出成功，再試一次"
+    },
+    "storage": {
+      "label": "儲存空間",
+      "value": "{{used}}／{{limit}}",
+      "note": "只有保存下來的 PDF 佔空間"
+    }
+  }
+}

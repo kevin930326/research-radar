@@ -18,14 +18,15 @@ import paper from "./zh-TW/paper.json";
 import qa from "./zh-TW/qa.json";
 import search from "./zh-TW/search.json";
 import trend from "./zh-TW/trend.json";
+import upload from "./zh-TW/upload.json";
 
 export const LANGUAGE = "zh-TW";
 
 export const resources = {
-  [LANGUAGE]: { common, notice, caveat, ai, errors, login, nav, paper, search, library, demo, coverage, home, trend, qa },
+  [LANGUAGE]: { common, notice, caveat, ai, errors, login, nav, paper, search, library, demo, coverage, home, trend, qa, upload },
 } as const;
 
-export const NAMESPACES = ["common", "notice", "caveat", "ai", "errors", "login", "nav", "paper", "search", "library", "demo", "coverage", "home", "trend", "qa"] as const;
+export const NAMESPACES = ["common", "notice", "caveat", "ai", "errors", "login", "nav", "paper", "search", "library", "demo", "coverage", "home", "trend", "qa", "upload"] as const;
 
 void i18n.use(initReactI18next).init({
   lng: LANGUAGE,
