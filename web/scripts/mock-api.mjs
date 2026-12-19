@@ -803,9 +803,12 @@ async function libraryList(req, res, query) {
   const size = LIST.clientConfig.library_page_size;
   const cursor = query.get("cursor");
   const offset = cursor !== null && /^o\d+$/.test(cursor) ? Number(cursor.slice(1)) : 0;
-  // 篩選（Story 6.11，同後端：先篩再分頁，total 是符合的篇數）。
+  // 篩選（Story 6.11，同後端：先篩再分頁，total 是符合的篇數）。沒有篩選時照 6.11 之前：整份清單（找不到資料的 ID 也算進
+  // total 與分頁，回應和以前一樣）。
   const via = query.get("added_via");
-  const records = libraryOf(member).items.filter((record) => {
+  const filtered = via !== null || query.get("has_my_pdf") === "true" || query.get("out_of_scope") === "true";
+  const all = libraryOf(member).items;
+  const matches = (record) => {
     const item = libraryItem(record.id, record.addedAt);
     if (item === undefined) return false;
     return (
@@ -813,7 +816,8 @@ async function libraryList(req, res, query) {
       (query.get("has_my_pdf") !== "true" || item.has_my_pdf) &&
       (query.get("out_of_scope") !== "true" || !item.paper.in_scope)
     );
-  });
+  };
+  const records = filtered ? all.filter(matches) : all;
   const items = records.slice(offset, offset + size).flatMap((record) => libraryItem(record.id, record.addedAt) ?? []);
   return json(res, 200, {
     items,
