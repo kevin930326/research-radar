@@ -124,7 +124,7 @@
 // 每位成員各自一份清單；收下的 PDF 先是「辨認中」，6 秒後照假資料裡同名的那一份變成結果（沒有同名的是「查不到」）。
 //   http://127.0.0.1:4180/__mock?uploads=done            清單換成這一份：empty（沒有）／done（全部完成）／processing（辨認中）／overQuota（辨認完空間不夠）
 //                                                        ／many（一次 25 個）／replace（要換 PDF 嗎；已用空間 full 時按「換成新的」回 409 空間不夠）
-//   http://127.0.0.1:4180/__mock?uploadStorage=full      已用空間：normal（212 MB／1.5 GB）／full（1.46 GB／1.5 GB）
+//   http://127.0.0.1:4180/__mock?uploadStorage=full      已用空間：normal（212 MB／1.5 GB）／full（1.46 GB／1.5 GB）／left12（只剩 12 MB）
 //   http://127.0.0.1:4180/__mock?uploadsUnseen=1         我的狀態的「做完還沒看」（導覽列的小圓點）：算在假清單的第一批；記成看過了只扣那一批的，
 //                                                         這一次收下的 PDF 那一批做完了也算（還有在辨認的批次不算、記看過了回 409；
 //                                                         只能記自己清單上的批次，別人的回 404）
@@ -141,6 +141,19 @@
 //   uploadPick、uploadStart、uploadHang、uploadCut、uploadFill 也是在頁面殼裡多載入 /__mock/inject.js。
 // Story 6.9 加上第三段「要你確認的」：是這一篇、不是、存手填書目、換成新的（換成新的照已用空間算放不放得下，放不下回 409）。
 // 上傳頁：http://127.0.0.1:4180/__mock/upload 列出每一種狀態怎麼看（啟動時也印出來）。
+// Story 6.10 加上論文頁的「我的 PDF」：論文頁多帶 my_pdfs、is_my_manual_entry、manual_entry；刪 PDF（DELETE /api/v1/pdf-files/{id}）、
+// 刪手填書目（DELETE /api/v1/manual-entries/{paper_id}）、論文頁上傳（建批帶 target_paper_id，讀那一批 ?batch_id=）、
+// 「放在這一篇」（POST /api/v1/upload-items/{id}/place-on-paper）、開啟 PDF（GET /api/v1/pdf-files/{id}/content：標頭照後端的
+// pdf_content_headers、內容是這支產生的小 PDF；找不到 303 到 /pdf-not-found、沒登入 303 到 /login?next=…）。
+// 論文頁假資料的一篇有 manualEntry（{venue, doi}）時，那一篇就是這位成員自己手填的書目（一定在文獻庫裡）。
+//   http://127.0.0.1:4180/__mock?myPdf=has               每一篇（手填的除外）一開始有沒有自己的 PDF：none／has
+//   http://127.0.0.1:4180/__mock?myPdfPick=ok            論文頁的表單一出現就自動選一個假檔案：ok（是這一篇）／other（讀出來是另一篇）／
+//                                                        notpdf（不是 PDF）／big（超過 50 MB）；空字串是不選
+//   http://127.0.0.1:4180/__mock?myPdfResult=fail        按「上傳」之後：ok（成功）／fail（沒有上傳成功）／space（收檔時回 409 空間不夠）
+//   http://127.0.0.1:4180/__mock?myPdfHang=40            送 PDF 停在這個百分比（看「上傳中」；-1 是不停）
+//   http://127.0.0.1:4180/__mock?myPdfIdentifying=1      讀那一批時一直是辨認中（看「辨認中…」）
+//   myPdfPick、myPdfHang 也是在頁面殼裡多載入 /__mock/inject.js。
+// 論文頁的我的 PDF：http://127.0.0.1:4180/__mock/my-pdf 列出每一種狀態怎麼看（啟動時也印出來）。
 // 參數可以一起給；回傳目前的情境（JSON）。
 /* global process, URL, URLSearchParams, setTimeout, Buffer, structuredClone */
 import { randomUUID } from "node:crypto";
@@ -274,6 +287,11 @@ const scenario = {
   uploadQuota: -1,
   uploadDeclare: 0,
   uploadFill: "",
+  myPdf: "none",
+  myPdfPick: "",
+  myPdfResult: "ok",
+  myPdfHang: -1,
+  myPdfIdentifying: 0,
   alwaysSignedIn: args.signedIn,
 };
 /** 每一篇的修正歷史（新的在前）與修正後的分類區塊（論文 ID → 那一篇的）。 */
@@ -498,8 +516,12 @@ async function api(req, res, path, query) {
   if (libraryMatch !== null) {
     return libraryChange(req, res, decodeURIComponent(libraryMatch[1]), libraryMatch[2] !== undefined);
   }
+  const content = /^\/api\/v1\/pdf-files\/([^/]+)\/content$/.exec(path);
+  if (req.method === "GET" && content !== null) return pdfContent(req, res, decodeURIComponent(content[1]));
+  const pdfMatch = /^\/api\/v1\/(pdf-files|manual-entries)\/([^/]+)$/.exec(path);
+  if (req.method === "DELETE" && pdfMatch !== null) return myPdfDelete(req, res, pdfMatch[1], decodeURIComponent(pdfMatch[2]));
   if (path === "/api/v1/upload-items" || path.startsWith("/api/v1/upload-items/") || path === "/api/v1/uploads" || path.startsWith("/api/v1/uploads/") || path === "/api/v1/me/storage") {
-    return upload(req, res, path);
+    return upload(req, res, path, query);
   }
   if (req.method === "POST" && path === "/api/v1/auth/logout") {
     const outcome = scenario.logout;
@@ -534,9 +556,10 @@ async function paper(res, id, member) {
     return json(res, 200, { ...base, paper: { ...base.paper, ...asked, doi_url: `https://doi.org/${asked.doi}` }, in_my_library: false });
   }
   const entry = PAPERS.papers[id];
-  return entry === undefined
-    ? problem(res, 404, "not_found")
-    : json(res, 200, { ...entry.page, classification: classificationOf(id), zh_summary: zhSummaryOf(id), in_my_library: libraryIdsOf(member).includes(entry.page.paper.id) });
+  if (entry === undefined || deletedManualEntries.has(id)) return problem(res, 404, "not_found");
+  myPdfsOf(id);
+  const page = { ...entry.page, classification: classificationOf(id), zh_summary: zhSummaryOf(id), in_my_library: libraryIdsOf(member).includes(entry.page.paper.id) };
+  return json(res, 200, withMyPdf(page, entry));
 }
 
 /** 問答：照問題挑一種回答，整份事件一次回（規則見檔頭）；有出處的回答少一題，其他不扣（同後端）。 */
@@ -752,6 +775,9 @@ async function libraryChange(req, res, id, restore) {
   }
   if (req.method === "DELETE" && !restore) {
     if (current === undefined) return problem(res, 404, "not_found");
+    // 有自己的 PDF、或是自己手填的書目：不移出（Story 6.7）。
+    if (PAPERS.papers[id]?.manualEntry !== undefined) return problem(res, 409, "library_item_manual_entry");
+    if (myPdfsOf(id).length > 0) return problem(res, 409, "library_item_has_pdf");
     library.items = library.items.filter((record) => record !== current);
     library.removed = [...library.removed, current];
     // 回移出前的那一筆，只有 in_my_library 是 false（和後端一樣，ADR-0053 更新 2026-11-21）。
@@ -990,13 +1016,19 @@ function unseenUploads(items) {
 }
 const UPLOAD_SETTLE_MS = 6000;
 
+/** 已用空間：normal、full，或 left12（只剩 12 MB，論文頁「空間不夠」照設計稿的數字）。 */
+function storageNow() {
+  if (scenario.uploadStorage === "left12") return { ...UPLOADS.storageFull, used_bytes: UPLOADS.storageFull.limit_bytes - 12 * 1024 * 1024 - 100 };
+  return scenario.uploadStorage === "full" ? UPLOADS.storageFull : UPLOADS.storage;
+}
+
 /** 這位成員的清單：收下的 PDF 到時間（或照 uploadIdentified）就換成假資料裡同名那一份的結果。 */
 function uploadItemsOf(member) {
   if (!uploadItems.has(member.member_id)) uploadItems.set(member.member_id, []);
   const items = uploadItems.get(member.member_id);
   for (const item of items) {
     const received = uploadReceived.get(item.id);
-    if (received === undefined || item.status !== "identifying") continue;
+    if (received === undefined || item.status !== "identifying" || item.target_paper !== null) continue;
     const ready = scenario.uploadIdentified >= 0 ? received.order < scenario.uploadIdentified : Date.now() - received.at >= UPLOAD_SETTLE_MS;
     if (!ready) continue;
     const same = UPLOADS.scenarios.done.find((candidate) => candidate.filename === item.filename);
@@ -1005,17 +1037,22 @@ function uploadItemsOf(member) {
   return items;
 }
 
-async function upload(req, res, path) {
+async function upload(req, res, path, query) {
   const member = currentMember(req);
   if (member === null) return problem(res, 401, "not_authenticated");
   if (rejectExpectedMember(req, res, member)) return undefined;
   const items = uploadItemsOf(member);
+  if (req.method === "GET" && path === "/api/v1/upload-items" && query.has("batch_id")) return targetBatch(res, member, items, query.get("batch_id"));
   if (req.method === "GET" && path === "/api/v1/upload-items") return json(res, 200, { items, total: items.length });
-  if (req.method === "GET" && path === "/api/v1/me/storage") return json(res, 200, scenario.uploadStorage === "full" ? UPLOADS.storageFull : UPLOADS.storage);
+  if (req.method === "GET" && path === "/api/v1/me/storage") return json(res, 200, storageNow());
   if (req.method === "POST" && path === "/api/v1/uploads") {
     const body = await readJson(req);
     if (typeof body.declared !== "boolean" || (body.declared && body.share_out_of_scope === true)) return problem(res, 422, "request_invalid");
-    return json(res, 201, { id: randomUUID(), declared: body.declared, share_out_of_scope: body.share_out_of_scope === true, created_at: new Date().toISOString() });
+    // 論文頁上傳（ADR-0013「2026-12-18 補」第 4 點）：要聲明、只放一個 PDF。
+    if (body.target_paper_id !== undefined && (body.declared !== true || body.file_count !== 1)) return problem(res, 422, "request_invalid");
+    const batch = randomUUID();
+    if (body.target_paper_id !== undefined) uploadTargets.set(batch, body.target_paper_id);
+    return json(res, 201, { id: batch, declared: body.declared, share_out_of_scope: body.share_out_of_scope === true, created_at: new Date().toISOString() });
   }
   const put = /^\/api\/v1\/uploads\/([^/]+)\/items$/.exec(path);
   if (req.method === "PUT" && put !== null) {
@@ -1031,9 +1068,13 @@ async function upload(req, res, path) {
     const order = uploadPuts;
     uploadPuts += 1;
     if (scenario.uploadQuota >= 0 && order >= scenario.uploadQuota) return problem(res, 409, "upload_quota_exceeded");
+    const target = uploadTargets.get(decodeURIComponent(put[1]));
+    if (target !== undefined && scenario.myPdfResult === "space") return problem(res, 409, "upload_quota_exceeded");
     const id = randomUUID();
     uploadReceived.set(id, { at: Date.now(), order: uploadReceived.size });
-    items.push({ id, batch_id: decodeURIComponent(put[1]), filename, status: "identifying", prior_status: "received", manual_reason: null, declared: true, size_bytes: size, page_count: null, created_at: new Date().toISOString(), paper: null, candidate: null, target_paper: null, replace: null });
+    const targetPaper = target === undefined ? null : paperRef(target);
+    if (target !== undefined) uploadReceived.delete(id);
+    items.push({ id, batch_id: decodeURIComponent(put[1]), filename, status: "identifying", prior_status: "received", manual_reason: null, declared: true, size_bytes: size, page_count: null, created_at: new Date().toISOString(), paper: null, candidate: null, target_paper: targetPaper, replace: null });
     return json(res, 201, { id, batch_id: decodeURIComponent(put[1]), status: "identifying", size_bytes: size });
   }
   const seen = /^\/api\/v1\/uploads\/([^/]+)\/seen$/.exec(path);
@@ -1060,6 +1101,15 @@ async function upload(req, res, path) {
     for (const item of items.filter((candidate) => ids.includes(candidate.id))) Object.assign(item, { prior_status: item.status, status: "declined" });
     return json(res, 200, { items: items.filter((item) => ids.includes(item.id)).map(({ id, status, prior_status }) => ({ id, status, prior_status })) });
   }
+  const place = /^\/api\/v1\/upload-items\/([^/]+)\/place-on-paper$/.exec(path);
+  if (req.method === "POST" && place !== null) {
+    const item = items.find((candidate) => candidate.id === decodeURIComponent(place[1]));
+    if (item === undefined) return problem(res, 404, "not_found");
+    if (item.status !== "mismatch_confirm") return problem(res, 409, "upload_item_status_changed");
+    placePdf(member, item);
+    Object.assign(item, { prior_status: item.status, status: "matched", paper: item.target_paper });
+    return json(res, 200, { id: item.id, status: item.status, prior_status: item.prior_status });
+  }
   // 第三段的決定（Story 6.9）：狀態不對回 409 upload_item_status_changed（另一個分頁先處理掉）。
   const decision = /^\/api\/v1\/upload-items\/([^/]+)\/(confirm-candidate|reject-candidate|manual-entry|confirm-replace)$/.exec(path);
   if (req.method === "POST" && decision !== null) {
@@ -1071,7 +1121,7 @@ async function upload(req, res, path) {
     if (decision[2] === "manual-entry" && (typeof body?.title !== "string" || body.title.trim() === "")) return problem(res, 422, "upload_manual_title_invalid");
     if (decision[2] === "confirm-replace") {
       // 換成新的：新的比原本的多的放不放得下（照這個替身的已用空間）。放不下兩份都不動。
-      const storage = scenario.uploadStorage === "full" ? UPLOADS.storageFull : UPLOADS.storage;
+      const storage = storageNow();
       const more = item.replace.incoming.size_bytes - (item.replace.current?.size_bytes ?? 0);
       if (more > storage.limit_bytes - storage.used_bytes) return problem(res, 409, "upload_quota_exceeded");
     }
@@ -1087,6 +1137,133 @@ async function upload(req, res, path) {
     return json(res, 200, { id: item.id, status: item.status, prior_status: item.prior_status });
   }
   return problem(res, 404, "not_found");
+}
+
+// --- 論文頁的我的 PDF（Story 6.10）----------------------------------------------------------------------
+/** 論文頁上傳的批次 → 目標論文 ID。 */
+const uploadTargets = new Map();
+/** 每一篇自己的 PDF（論文 ID → 清單）；第一次讀時照 myPdf 情境。 */
+let myPdfs = new Map();
+/** 刪掉了的手填書目（之後論文頁 404，同後端）。 */
+const deletedManualEntries = new Set();
+const MY_PDF_FILENAME = "Mixed_Signals_JMIS_2025.pdf";
+function resetMyPdfs() {
+  myPdfs = new Map();
+  deletedManualEntries.clear();
+}
+function myPdfsOf(paperId) {
+  if (!myPdfs.has(paperId)) {
+    const has = scenario.myPdf === "has" && PAPERS.papers[paperId] !== undefined && PAPERS.papers[paperId].manualEntry === undefined;
+    myPdfs.set(paperId, has ? [{ id: `00000000-0000-4000-8000-${paperId.slice(-12)}`, filename: MY_PDF_FILENAME, uploaded_at: "2026-12-01T09:00:00Z" }] : []);
+    // 有 PDF 的一定在文獻庫裡（放上 PDF 時就加進去，同後端）；刪掉 PDF 之後還在。
+    if (has) addToLibrary(MEMBERS[0], paperId);
+  }
+  return myPdfs.get(paperId);
+}
+/** 論文頁的資料加上這位成員自己的三欄。手填的書目一定在自己的文獻庫裡。 */
+function withMyPdf(page, entry) {
+  if (entry.manualEntry !== undefined) return { ...page, in_my_library: true, is_my_manual_entry: true, manual_entry: entry.manualEntry, my_pdfs: myPdfsOf(page.paper.id) };
+  // 有自己的 PDF 的一定在自己的文獻庫裡（放上 PDF 時就加進去，同後端）。
+  const pdfs = myPdfsOf(page.paper.id);
+  return { ...page, in_my_library: page.in_my_library || pdfs.length > 0, is_my_manual_entry: false, manual_entry: null, my_pdfs: pdfs };
+}
+function paperRef(paperId) {
+  const paper = PAPERS.papers[paperId]?.page.paper;
+  return { id: paperId, title: paper?.title ?? "", journal: paper?.journal ?? null, journal_issn_l: paper?.journal_issn_l ?? null, publication_year: paper?.publication_year ?? null };
+}
+function addToLibrary(member, paperId) {
+  const library = libraryOf(member);
+  if (library.items.some((record) => record.id === paperId)) return;
+  libraryClock += 1;
+  library.items = insertRecord(library.items, { id: paperId, addedAt: new Date(Date.parse("2026-11-10T00:00:00.000Z") + libraryClock * 1000).toISOString() });
+}
+/** 放上目標那一篇：換掉原本的 PDF（一篇一份）、算進這位成員的文獻庫。 */
+function placePdf(member, item) {
+  const paperId = item.target_paper.id;
+  myPdfs.set(paperId, [{ id: randomUUID(), filename: item.filename, uploaded_at: new Date().toISOString() }]);
+  addToLibrary(member, paperId);
+}
+/** 讀論文頁上傳的那一批：辨認中的照 myPdfResult 變成結果（myPdfIdentifying 時一直是辨認中）。 */
+function targetBatch(res, member, items, batchId) {
+  const mine = items.filter((item) => item.batch_id === batchId);
+  for (const item of mine) {
+    if (item.status !== "identifying" || item.target_paper === null || scenario.myPdfIdentifying > 0) continue;
+    if (scenario.myPdfResult === "fail") Object.assign(item, { prior_status: "identifying", status: "failed" });
+    else if (scenario.myPdfPick === "other") Object.assign(item, { prior_status: "identifying", status: "mismatch_confirm" });
+    else {
+      placePdf(member, item);
+      Object.assign(item, { prior_status: "identifying", status: "matched", paper: item.target_paper });
+    }
+  }
+  return json(res, 200, { items: mine, total: mine.length });
+}
+/** 刪 PDF、刪手填書目（Story 6.7）：要登入、預期成員要對；不是自己的回 404。 */
+async function myPdfDelete(req, res, kind, id) {
+  const member = currentMember(req);
+  if (member === null) return problem(res, 401, "not_authenticated");
+  if (rejectExpectedMember(req, res, member)) return undefined;
+  if (kind === "pdf-files") {
+    for (const [paperId, list] of myPdfs) {
+      const found = list.find((pdf) => pdf.id === id);
+      if (found === undefined) continue;
+      myPdfs.set(paperId, list.filter((pdf) => pdf !== found));
+      return json(res, 200, { id, paper_id: paperId, deleted_at: new Date().toISOString() });
+    }
+    return problem(res, 404, "not_found");
+  }
+  if (PAPERS.papers[id]?.manualEntry === undefined || deletedManualEntries.has(id)) return problem(res, 404, "not_found");
+  deletedManualEntries.add(id);
+  const library = libraryOf(member);
+  library.items = library.items.filter((record) => record.id !== id);
+  return json(res, 200, { paper_id: id });
+}
+/** 測試用的小 PDF（這支產生，不放進 repo）。 */
+const PDF_BYTES = Buffer.from("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n");
+/** 開啟 PDF：標頭照後端 radar/entrypoints/api/uploads.py 的 pdf_content_headers()（加上全站安全標頭）。 */
+function pdfContent(req, res, id) {
+  const member = currentMember(req);
+  if (member === null) {
+    const next = /^[0-9a-f-]{36}$/i.test(id) ? `?next=${encodeURIComponent(`/api/v1/pdf-files/${id.toLowerCase()}/content`)}` : "";
+    return send(res, 303, "", { Location: `/login${next}`, "Cache-Control": "no-store" });
+  }
+  // 還沒讀過的那幾篇先照 myPdf 情境補上（直接開網址時論文頁還沒打開過）。
+  for (const paperId of Object.keys(PAPERS.papers)) myPdfsOf(paperId);
+  const found = [...myPdfs.values()].flat().find((pdf) => pdf.id === id);
+  if (found === undefined) return send(res, 303, "", { Location: "/pdf-not-found", "Cache-Control": "no-store" });
+  const ascii = found.filename.replace(/[^A-Za-z0-9._-]/g, "_");
+  res.writeHead(200, {
+    ...SECURITY_HEADERS,
+    "Content-Type": "application/pdf",
+    "Content-Disposition": `inline; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(found.filename)}`,
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "private, no-store",
+    "Content-Length": String(PDF_BYTES.length),
+  });
+  return res.end(PDF_BYTES);
+}
+
+/** 論文頁我的 PDF 每一種狀態怎麼看：先打開 url，再開那一篇（手機一樣）。 */
+function myPdfIndex() {
+  const base = `http://127.0.0.1:${args.port}`;
+  const reset = "myPdf=none&myPdfPick=&myPdfResult=ok&myPdfHang=-1&myPdfIdentifying=0&uploadStorage=normal";
+  const rows = [
+    ["none", "", "還沒上傳（按「換成我自己下載的版本」出現表單）"],
+    ["has", "myPdf=has", "已上傳（按「刪除 PDF」再確認；按「移出」寫原因）"],
+    ["picked", "myPdfPick=ok", "選到的 PDF 是這一篇：按「換成我自己下載的版本」就自動選好（再勾聲明、按「上傳」是成功）"],
+    ["other", "myPdfPick=other", "選到的 PDF 是另一篇：勾聲明、按「上傳」"],
+    ["notpdf", "myPdfPick=notpdf", "選到的不是 PDF"],
+    ["big", "myPdfPick=big", "選到的超過 50 MB"],
+    ["uploading", "myPdfPick=ok&myPdfHang=40", "上傳中：勾聲明、按「上傳」，停在 40%"],
+    ["identifying", "myPdfPick=ok&myPdfIdentifying=1", "辨認中：勾聲明、按「上傳」"],
+    ["fail", "myPdfPick=ok&myPdfResult=fail", "沒有上傳成功：勾聲明、按「上傳」"],
+    ["space", "myPdfPick=ok&myPdfResult=space&uploadStorage=left12", "空間不夠：勾聲明、按「上傳」"],
+    ["reset", "", "我的 PDF 每個情境都回到預設"],
+  ];
+  const manual = Object.entries(PAPERS.papers).filter(([, entry]) => entry.manualEntry !== undefined).map(([id]) => `${base}/papers/${id}`);
+  return [
+    ...rows.map(([label, extra, note]) => ({ label, url: `${base}/__mock?${extra === "" ? reset : `${dropKeys(reset, extra)}&${extra}`}`, note })),
+    ...manual.map((url) => ({ label: "manual", url, note: "手填的書目（按「刪除這筆書目」再確認，刪完回到我的文獻庫）" })),
+  ];
 }
 
 /** 上傳頁每一種狀態怎麼看（給人看的清單）：先打開 url，再開 /upload（手機一樣）。 */
@@ -1260,6 +1437,45 @@ function injectScript() {
       });
     }, 50);
   }
+  const myPdfPick = ${JSON.stringify(String(scenario.myPdfPick))};
+  const myPdfHang = ${Number(scenario.myPdfHang)};
+  if (myPdfHang >= 0 && location.pathname.startsWith("/papers/")) {
+    // 論文頁送 PDF：停在固定的百分比（不真的送出：網路是安靜的）。
+    const sendXhr = XMLHttpRequest.prototype.send;
+    const open = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+      this.__mockPut = method === "PUT" && new RegExp("/uploads/[^/]+/items$").test(String(url));
+      return open.call(this, method, url, ...rest);
+    };
+    XMLHttpRequest.prototype.send = function (body) {
+      if (!this.__mockPut) return sendXhr.call(this, body);
+      return void setTimeout(() => this.upload.onprogress?.({ lengthComputable: true, loaded: myPdfHang, total: 100 }), 0);
+    };
+  }
+  if (myPdfPick !== "" && location.pathname.startsWith("/papers/")) {
+    // 論文頁的表單第一次出現時選一個假檔案（照 React 的寫法：換掉 input 的 files 再送 change 事件）；之後不再選
+    // （「換一個 PDF」回到表單時是空的）。檔名照設計稿。
+    const FILES = {
+      ok: ["Mixed_Signals_JMIS_2025.pdf", "application/pdf", 64 * 1024],
+      other: ["Mixed_Signals_JMIS_2025.pdf", "application/pdf", 64 * 1024],
+      notpdf: [decodeURIComponent("%E6%9C%83%E8%AD%B0%E7%B0%A1%E5%A0%B1_final.pptx"), "application/vnd.openxmlformats-officedocument.presentationml.presentation", 64 * 1024],
+      big: [decodeURIComponent("scan_%E5%85%A8%E6%9B%B8.pdf"), "application/pdf", 50 * 1024 * 1024 + 1],
+    };
+    const [name, type, size] = FILES[myPdfPick] ?? FILES.ok;
+    const observer = new MutationObserver(() => {
+      const inputs = document.querySelectorAll("[data-my-pdf='file']");
+      if (inputs.length > 0) observer.disconnect();
+      for (const input of inputs) {
+        const files = new DataTransfer();
+        const bytes = new Uint8Array(size);
+        bytes.set(new TextEncoder().encode("%PDF-1.4 "));
+        files.items.add(new File([bytes], name, { type }));
+        input.files = files.files;
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+  }
   const picks = ${JSON.stringify(picks)};
   const removeRow = ${Number(scenario.removeRow)};
   const openPicked = ${Number(scenario.openPicked) > 0};
@@ -1367,13 +1583,14 @@ function paperIndex() {
 }
 
 function control(res, query) {
-  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope", "qaHistory", "uploads", "uploadStorage", "uploadFill"]) {
+  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope", "qaHistory", "uploads", "uploadStorage", "uploadFill", "myPdf", "myPdfPick", "myPdfResult"]) {
     if (query.has(key)) scenario[key] = query.get(key);
   }
-  for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay", "qaHang", "qaRetrieval", "qaRemaining", "qaHistoryFail", "qaDeleteFail", "qaOpen", "qaConfirm", "qaDeleteAll", "uploadsUnseen", "uploadIdentified", "uploadPick", "uploadPickKb", "uploadStart", "uploadHang", "uploadCut", "uploadQuota", "uploadDeclare"]) {
+  for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay", "qaHang", "qaRetrieval", "qaRemaining", "qaHistoryFail", "qaDeleteFail", "qaOpen", "qaConfirm", "qaDeleteAll", "uploadsUnseen", "uploadIdentified", "uploadPick", "uploadPickKb", "uploadStart", "uploadHang", "uploadCut", "uploadQuota", "uploadDeclare", "myPdfHang", "myPdfIdentifying"]) {
     if (query.has(key)) scenario[key] = Number(query.get(key));
   }
   if (query.has("qaHistory")) qaRecords.clear();
+  if (query.has("myPdf")) resetMyPdfs();
   if (query.has("uploads") || query.has("uploadQuota")) resetUploads();
   else if (query.has("uploadsUnseen")) resetUploadUnseen();
   if (query.has("listDelayAfter") || query.has("listFailAfter")) listRequests = 0;
@@ -1414,7 +1631,7 @@ function staticFile(res, path) {
   const type = TYPES[extname(target)] ?? "application/octet-stream";
   let body = readFileSync(target);
   // select、blockPopups：頁面殼多載入 /__mock/inject.js（同源的檔案，安全標頭的 CSP 照樣放行），放在最前面。
-  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0 || scenario.qaOpen >= 0 || scenario.qaConfirm >= 0 || scenario.qaDeleteAll > 0 || scenario.uploadPick > 0 || scenario.uploadHang >= 0 || scenario.uploadCut >= 0 || scenario.uploadFill !== "")) {
+  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0 || scenario.qaOpen >= 0 || scenario.qaConfirm >= 0 || scenario.qaDeleteAll > 0 || scenario.uploadPick > 0 || scenario.uploadHang >= 0 || scenario.uploadCut >= 0 || scenario.uploadFill !== "" || scenario.myPdfPick !== "" || scenario.myPdfHang >= 0)) {
     body = Buffer.from(String(body).replace("<head>", '<head><script src="/__mock/inject.js"></script>'));
   }
   send(res, 200, body, { ...SECURITY_HEADERS, "Content-Type": type });
@@ -1432,6 +1649,7 @@ createServer((req, res) => {
   if (url.pathname === "/__mock/summary-report") return json(res, 200, summaryReportIndex());
   if (url.pathname === "/__mock/qa") return json(res, 200, qaIndex());
   if (url.pathname === "/__mock/upload") return json(res, 200, uploadIndex());
+  if (url.pathname === "/__mock/my-pdf") return json(res, 200, myPdfIndex());
   if (url.pathname === "/__mock/inject.js") return send(res, 200, injectScript(), { ...SECURITY_HEADERS, "Content-Type": TYPES[".js"] });
   if (url.pathname.startsWith("/api/")) {
     api(req, res, url.pathname, url.searchParams).catch((error) => {
@@ -1452,4 +1670,5 @@ createServer((req, res) => {
   for (const row of qaIndex()) process.stdout.write(`  qa ${row.label.padEnd(8)} ${row.url}\n`);
   for (const row of summaryReportIndex()) process.stdout.write(`  summary-report ${row.label.padEnd(8)} ${row.url}\n`);
   for (const row of uploadIndex()) process.stdout.write(`  upload ${row.label.padEnd(12)} ${row.url}\n`);
+  for (const row of myPdfIndex()) process.stdout.write(`  my-pdf ${row.label.padEnd(12)} ${row.url}\n`);
 });
