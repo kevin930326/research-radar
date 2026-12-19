@@ -610,6 +610,23 @@ test.describe("my PDF: focus after each keyboard step", () => {
 
   const onBody = (page: Page) => page.evaluate(() => document.activeElement === document.body);
 
+  test("focus on cancel while uploading stays with the block when the upload finishes on its own (Q7)", async ({ page, apiMock }) => {
+    // 對照組：焦點沒有被使用者移走，「取消」是這一塊換樣子（上傳完、辨認完，不是按鍵）才不見的，焦點要移到新樣子。
+    const [held, release] = gate();
+    apiMock.upload.send = "hold";
+    apiMock.upload.sendGate = held;
+    await open(page, apiMock);
+    await toForm(page);
+    await pick(page, pdfFile("test-paper.pdf"));
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await action(page, "upload").focus();
+    await page.keyboard.press("Enter");
+    await expect(state(page, "uploading").locator("[data-my-pdf-action='cancel']")).toBeFocused();
+    release();
+    await expect(state(page, "has")).toBeVisible();
+    await expect(action(page, "open")).toBeFocused();
+  });
+
   test("focus moved out of the block is not pulled back when the upload finishes later, even after the outside control disappears (Q7)", async ({ page, apiMock }) => {
     const [held, release] = gate();
     apiMock.upload.send = "hold";
