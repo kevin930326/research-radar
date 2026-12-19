@@ -12,6 +12,8 @@ export const datasource: DataSource = {
   library: null,
   // 示範站沒有問答（同上）。
   qa: null,
+  // 示範站沒有上傳（同上）。
+  uploads: null,
   // 示範站的論文清單（Story 3.14 示範站）：篩選在瀏覽器裡做，讀 preview/ 的索引與標題。
   // 論文頁（Story 3.9）：再讀這一篇所在的分片。
   demoPapers: {

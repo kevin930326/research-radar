@@ -120,8 +120,26 @@
 //   http://127.0.0.1:4180/__mock?qaConfirm=2             自動按第幾筆的「刪除」（停在再確認一次；-1 是不按）
 //   http://127.0.0.1:4180/__mock?qaDeleteAll=1           自動按「全部刪除」（停在視窗）
 // 問答：http://127.0.0.1:4180/__mock/qa 列出每一種狀態怎麼看（啟動時也印出來）。
+// Story 6.8 加上上傳頁（/upload）：上傳項目清單、已用空間、建一批、收一份 PDF、記成看過了、重試、刪除（假資料 e2e/fixtures/uploads.json）。
+// 每位成員各自一份清單；收下的 PDF 先是「辨認中」，6 秒後照假資料裡同名的那一份變成結果（沒有同名的是「查不到」）。
+//   http://127.0.0.1:4180/__mock?uploads=done            清單換成這一份：empty（沒有）／done（全部完成）／processing（辨認中）／overQuota（辨認完空間不夠）
+//   http://127.0.0.1:4180/__mock?uploadStorage=full      已用空間：normal（212 MB／1.5 GB）／full（1.46 GB／1.5 GB）
+//   http://127.0.0.1:4180/__mock?uploadsUnseen=1         我的狀態的「做完還沒看」（導覽列的小圓點）：算在假清單的第一批；記成看過了只扣那一批的，
+//                                                         這一次收下的 PDF 那一批做完了也算（還有在辨認的批次不算、記看過了回 409；
+//                                                         只能記自己清單上的批次，別人的回 404）
+//   http://127.0.0.1:4180/__mock?uploadIdentified=4      收下的前幾份馬上有結果、其餘一直是「辨認中」（-1 是照 6 秒）
+//   http://127.0.0.1:4180/__mock?uploadPick=12           打開上傳頁時自動選這幾個假 PDF（比對工具不能選檔；0 是不選）
+//   http://127.0.0.1:4180/__mock?uploadPickKb=4096       自動選的每個 PDF 多大（KB；預設 64）
+//   http://127.0.0.1:4180/__mock?uploadStart=1           自動選完再按「開始」
+//   http://127.0.0.1:4180/__mock?uploadHang=4            第幾份起（從 0 數）一直傳不完，停在 82%、64%、31%、8%、0%…（-1 是不停）
+//   http://127.0.0.1:4180/__mock?uploadCut=7             第幾份（從 0 數）網路中斷，同一批同時在傳的停在 0%，按「繼續上傳」（那一批再送）後照常傳；
+//                                                         別批的不停、取消的不送（-1 是不斷）
+//   http://127.0.0.1:4180/__mock?uploadQuota=0           第幾份（從 0 數）起收檔時回 409 空間不夠（upload_quota_exceeded；-1 是不回）
+//   http://127.0.0.1:4180/__mock?uploadDeclare=1         自動選完先勾「這是我自己用學校權限下載的」（再按「開始」）
+//   uploadPick、uploadStart、uploadHang、uploadCut 也是在頁面殼裡多載入 /__mock/inject.js。
+// 上傳頁：http://127.0.0.1:4180/__mock/upload 列出每一種狀態怎麼看（啟動時也印出來）。
 // 參數可以一起給；回傳目前的情境（JSON）。
-/* global process, URL, URLSearchParams, setTimeout, Buffer */
+/* global process, URL, URLSearchParams, setTimeout, Buffer, structuredClone */
 import { randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
@@ -156,6 +174,7 @@ function parseArgs(argv) {
     cubeFile: "e2e/fixtures/cube.json",
     qaFile: "e2e/fixtures/qa.json",
     qaHistoryFile: "e2e/fixtures/qa-history.json",
+    uploadsFile: "e2e/fixtures/uploads.json",
   };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
@@ -190,6 +209,7 @@ const CUBE = JSON.parse(readFileSync(resolve(WEB_ROOT, args.cubeFile), "utf-8"))
 if (CUBE.displayNames !== undefined) PAPERS.displayNames = CUBE.displayNames;
 const QA = JSON.parse(readFileSync(resolve(WEB_ROOT, args.qaFile), "utf-8"));
 const QA_HISTORY = JSON.parse(readFileSync(resolve(WEB_ROOT, args.qaHistoryFile), "utf-8"));
+const UPLOADS = JSON.parse(readFileSync(resolve(WEB_ROOT, args.uploadsFile), "utf-8"));
 /** 每位成員的問答紀錄（member_id → 新到舊）；第一次讀時從假資料來。 */
 const qaRecords = new Map();
 const QA_HISTORY_PAGE = 20;
@@ -239,6 +259,17 @@ const scenario = {
   qaOpen: -1,
   qaConfirm: -1,
   qaDeleteAll: 0,
+  uploads: "empty",
+  uploadStorage: "normal",
+  uploadsUnseen: 0,
+  uploadIdentified: -1,
+  uploadPick: 0,
+  uploadPickKb: 64,
+  uploadStart: 0,
+  uploadHang: -1,
+  uploadCut: -1,
+  uploadQuota: -1,
+  uploadDeclare: 0,
   alwaysSignedIn: args.signedIn,
 };
 /** 每一篇的修正歷史（新的在前）與修正後的分類區塊（論文 ID → 那一篇的）。 */
@@ -424,8 +455,17 @@ async function api(req, res, path, query) {
     const member = currentMember(req);
     if (member === null) return problem(res, 401, "not_authenticated");
     if (rejectExpectedMember(req, res, member)) return undefined;
-    // 上傳的三個數字（ADR-0013「2026-12-19 補：畫面要讀的端點」）：替身一律 0，上傳頁的情境在 PR 5 加。
-    return json(res, 200, { remaining_questions: scenario.qaRemaining, daily_question_limit: QA_DAILY_LIMIT, qa_retrieval_only: scenario.qaRetrieval > 0, processing_uploads: 0, unseen_uploads: 0, awaiting_confirmation: 0 });
+    // 上傳的三個數字（ADR-0013「2026-12-19 補：畫面要讀的端點」）：處理中、等確認照這位成員的清單算，做完還沒看照情境。
+    const items = uploadItemsOf(member);
+    const count = (statuses) => items.filter((item) => statuses.includes(item.status)).length;
+    return json(res, 200, {
+      remaining_questions: scenario.qaRemaining,
+      daily_question_limit: QA_DAILY_LIMIT,
+      qa_retrieval_only: scenario.qaRetrieval > 0,
+      processing_uploads: count(["received", "identifying"]),
+      unseen_uploads: unseenUploads(items),
+      awaiting_confirmation: count(["needs_confirm", "needs_manual", "replace_confirm", "mismatch_confirm"]),
+    });
   }
   if (req.method === "POST" && path === "/api/v1/qa") {
     return ask(req, res);
@@ -453,6 +493,9 @@ async function api(req, res, path, query) {
   const libraryMatch = /^\/api\/v1\/library\/([^/]+)(\/restore)?$/.exec(path);
   if (libraryMatch !== null) {
     return libraryChange(req, res, decodeURIComponent(libraryMatch[1]), libraryMatch[2] !== undefined);
+  }
+  if (path === "/api/v1/upload-items" || path.startsWith("/api/v1/upload-items/") || path === "/api/v1/uploads" || path.startsWith("/api/v1/uploads/") || path === "/api/v1/me/storage") {
+    return upload(req, res, path);
   }
   if (req.method === "POST" && path === "/api/v1/auth/logout") {
     const outcome = scenario.logout;
@@ -901,6 +944,142 @@ function libraryIndex() {
   ];
 }
 
+// --- 上傳（Story 6.8）-----------------------------------------------------------------------------------
+/** 每位成員的上傳項目（member_id → 舊到新）；第一位假成員一開始是情境的那一份。 */
+let uploadItems = new Map();
+/** 收下的 PDF：項目 ID → 收下的時間與第幾份（決定什麼時候有結果）。 */
+let uploadReceived = new Map();
+/** 收到第幾份 PDF（從 0 數；uploadQuota 用）。 */
+let uploadPuts = 0;
+/** 做完還沒看的（批次 ID → 個數；後端照批次記，記成看過了只扣那一批）：假清單的第一批是 uploadsUnseen 個。 */
+let uploadUnseen = new Map();
+/** 記成看過了的批次（這一次收下的 PDF 那一批做完時不再算）。 */
+let uploadSeen = new Set();
+function resetUploadUnseen() {
+  const first = uploadItems.get(MEMBERS[0].member_id)?.[0]?.batch_id;
+  uploadUnseen = first === undefined || scenario.uploadsUnseen <= 0 ? new Map() : new Map([[first, scenario.uploadsUnseen]]);
+  uploadSeen = new Set();
+}
+function resetUploads() {
+  uploadItems = new Map([[MEMBERS[0].member_id, structuredClone(UPLOADS.scenarios[scenario.uploads] ?? [])]]);
+  uploadReceived = new Map();
+  uploadPuts = 0;
+  resetUploadUnseen();
+}
+resetUploads();
+
+/** 批次裡還有在辨認的（後端的 received、identifying）。 */
+function busyBatches(items) {
+  return new Set(items.filter((item) => item.status === "received" || item.status === "identifying").map((item) => item.batch_id));
+}
+
+/** 我的狀態的「做完還沒看」：做完的批次才算（假清單的照 uploadUnseen，這一次收下的照個數），記成看過了的不算。 */
+function unseenUploads(items) {
+  const busy = busyBatches(items);
+  const batches = new Set(items.map((item) => item.batch_id));
+  let total = 0;
+  for (const batch of batches) {
+    if (busy.has(batch) || uploadSeen.has(batch)) continue;
+    total += uploadUnseen.get(batch) ?? items.filter((item) => item.batch_id === batch && uploadReceived.has(item.id)).length;
+  }
+  return total;
+}
+const UPLOAD_SETTLE_MS = 6000;
+
+/** 這位成員的清單：收下的 PDF 到時間（或照 uploadIdentified）就換成假資料裡同名那一份的結果。 */
+function uploadItemsOf(member) {
+  if (!uploadItems.has(member.member_id)) uploadItems.set(member.member_id, []);
+  const items = uploadItems.get(member.member_id);
+  for (const item of items) {
+    const received = uploadReceived.get(item.id);
+    if (received === undefined || item.status !== "identifying") continue;
+    const ready = scenario.uploadIdentified >= 0 ? received.order < scenario.uploadIdentified : Date.now() - received.at >= UPLOAD_SETTLE_MS;
+    if (!ready) continue;
+    const same = UPLOADS.scenarios.done.find((candidate) => candidate.filename === item.filename);
+    Object.assign(item, same === undefined ? { status: "needs_manual", prior_status: "identifying", manual_reason: "not_found" } : { status: same.status, prior_status: "identifying", paper: same.paper, manual_reason: same.manual_reason });
+  }
+  return items;
+}
+
+async function upload(req, res, path) {
+  const member = currentMember(req);
+  if (member === null) return problem(res, 401, "not_authenticated");
+  if (rejectExpectedMember(req, res, member)) return undefined;
+  const items = uploadItemsOf(member);
+  if (req.method === "GET" && path === "/api/v1/upload-items") return json(res, 200, { items, total: items.length });
+  if (req.method === "GET" && path === "/api/v1/me/storage") return json(res, 200, scenario.uploadStorage === "full" ? UPLOADS.storageFull : UPLOADS.storage);
+  if (req.method === "POST" && path === "/api/v1/uploads") {
+    const body = await readJson(req);
+    if (typeof body.declared !== "boolean" || (body.declared && body.share_out_of_scope === true)) return problem(res, 422, "request_invalid");
+    return json(res, 201, { id: randomUUID(), declared: body.declared, share_out_of_scope: body.share_out_of_scope === true, created_at: new Date().toISOString() });
+  }
+  const put = /^\/api\/v1\/uploads\/([^/]+)\/items$/.exec(path);
+  if (req.method === "PUT" && put !== null) {
+    // 內容讀完就丟（替身不存 PDF）。
+    let size = 0;
+    for await (const chunk of req) size += chunk.length;
+    let filename = "upload.pdf";
+    try {
+      filename = decodeURIComponent(String(req.headers["x-radar-filename"] ?? filename));
+    } catch {
+      // 檔名編碼壞掉時用預設的名字。
+    }
+    const order = uploadPuts;
+    uploadPuts += 1;
+    if (scenario.uploadQuota >= 0 && order >= scenario.uploadQuota) return problem(res, 409, "upload_quota_exceeded");
+    const id = randomUUID();
+    uploadReceived.set(id, { at: Date.now(), order: uploadReceived.size });
+    items.push({ id, batch_id: decodeURIComponent(put[1]), filename, status: "identifying", prior_status: "received", manual_reason: null, declared: true, size_bytes: size, page_count: null, created_at: new Date().toISOString(), paper: null, candidate: null, target_paper: null, replace: null });
+    return json(res, 201, { id, batch_id: decodeURIComponent(put[1]), status: "identifying", size_bytes: size });
+  }
+  const seen = /^\/api\/v1\/uploads\/([^/]+)\/seen$/.exec(path);
+  if (req.method === "POST" && seen !== null) {
+    // 還有項目在處理中的批次照後端回 409、不記（ADR-0013；Story 6.4）。
+    // 只准記目前這一位自己的批次（清單上有那一批的項目）；別人的、不存在的照後端回同一個 404，不動別人的未讀。
+    const batch = decodeURIComponent(seen[1]);
+    if (!items.some((item) => item.batch_id === batch)) return problem(res, 404, "not_found");
+    if (busyBatches(items).has(batch)) return problem(res, 409, "upload_batch_processing");
+    uploadSeen.add(batch);
+    uploadUnseen.delete(batch);
+    return json(res, 200, {});
+  }
+  const retry = /^\/api\/v1\/upload-items\/([^/]+)\/retry$/.exec(path);
+  if (req.method === "POST" && retry !== null) {
+    const item = items.find((candidate) => candidate.id === decodeURIComponent(retry[1]));
+    if (item === undefined) return problem(res, 404, "not_found");
+    Object.assign(item, { prior_status: item.status, status: "identifying" });
+    uploadReceived.set(item.id, { at: Date.now(), order: Number.MAX_SAFE_INTEGER });
+    return json(res, 200, {});
+  }
+  if (req.method === "POST" && path === "/api/v1/upload-items/decline") {
+    const ids = (await readJson(req)).item_ids ?? [];
+    for (const item of items.filter((candidate) => ids.includes(candidate.id))) Object.assign(item, { prior_status: item.status, status: "declined" });
+    return json(res, 200, {});
+  }
+  return problem(res, 404, "not_found");
+}
+
+/** 上傳頁每一種狀態怎麼看（給人看的清單）：先打開 url，再開 /upload（手機一樣）。 */
+function uploadIndex() {
+  const base = `http://127.0.0.1:${args.port}`;
+  const reset = "uploads=empty&uploadStorage=normal&uploadsUnseen=0&uploadIdentified=-1&uploadPick=0&uploadPickKb=64&uploadStart=0&uploadHang=-1&uploadCut=-1&uploadQuota=-1&uploadDeclare=0";
+  const rows = [
+    ["empty", "", "可以操作（只有第一段）"],
+    ["chosen", "uploadPick=12", "選好 PDF：已選 12 個（勾了聲明：再點「這是我自己用學校權限下載的」）"],
+    ["toomany", "uploadPick=132", "超過 100 個"],
+    ["nospace", "uploadStorage=full&uploadPick=12&uploadPickKb=4096&uploadDeclare=1&uploadStart=1&uploadQuota=0", "空間不夠：勾了聲明、按了「開始」，伺服器收檔時回 409（前端不先擋）"],
+    ["uploading", "uploadPick=12&uploadStart=1&uploadIdentified=0&uploadHang=4", "上傳中 4／12"],
+    ["processing", "uploads=processing", "處理中 5／12"],
+    ["cut", "uploadPick=12&uploadStart=1&uploadIdentified=4&uploadCut=7", "網路中斷（按「繼續上傳」會把停住的再傳一次）"],
+    ["done", "uploads=done", "全部完成"],
+    ["overquota", "uploads=overQuota&uploadStorage=full", "辨認完空間不夠"],
+    ["dot", "uploads=done&uploadsUnseen=1", "導覽列的小圓點：開 /notice 或首頁；進到上傳頁後消失"],
+    ["real", "uploadIdentified=-1", "自己選 PDF 上傳：6 秒後照檔名變成結果（沒有同名的是查不到）"],
+    ["reset", "", "上傳每個情境都回到預設"],
+  ];
+  return rows.map(([label, extra, note]) => ({ label, url: `${base}/__mock?${extra === "" ? reset : `${dropKeys(reset, extra)}&${extra}`}`, note }));
+}
+
 /** 頁面殼多載入的一支（select、openPicked、removeRow、blockPopups、fixReason、reportNote）：修正分類的表單自動填理由、回報錯誤的表單自動填說明、自動勾幾列（再按「開啟全文」）、按一列的「移出」、讓 window.open 回 null。只有這支替身會送。 */
 function injectScript() {
   const picks = String(scenario.select)
@@ -967,6 +1146,81 @@ function injectScript() {
       steps.shift();
       if (steps.length === 0) clearInterval(timer);
       target.click();
+    }, 50);
+  }
+  const uploadFiles = ${JSON.stringify(UPLOADS.scenarios.done.map((item) => item.filename))};
+  const uploadPick = ${Number(scenario.uploadPick)};
+  const uploadHang = ${Number(scenario.uploadHang)};
+  const uploadCut = ${Number(scenario.uploadCut)};
+  if ((uploadHang >= 0 || uploadCut >= 0) && location.pathname === "/upload") {
+    // 收一份 PDF 的請求：第 uploadCut 份網路中斷，同一批同時在傳的停住（別批的照常送），按「繼續上傳」（那一批再送一份）時
+    // 停住的接著送；停住期間取消的不送。第 uploadHang 份起停在固定的百分比（不真的送出：網路是安靜的）。
+    const HANG = [82, 64, 31, 8];
+    const open = XMLHttpRequest.prototype.open;
+    const sendXhr = XMLHttpRequest.prototype.send;
+    const abortXhr = XMLHttpRequest.prototype.abort;
+    let sent = 0;
+    let cutBatch = null;
+    const held = [];
+    const release = (batch) => {
+      for (const entry of held.filter(([xhr]) => batch === null || xhr.__mockBatch === batch)) {
+        held.splice(held.indexOf(entry), 1);
+        sendXhr.call(entry[0], entry[1]);
+      }
+    };
+    XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+      const put = method === "PUT" ? new RegExp("/uploads/([^/]+)/items$").exec(String(url)) : null;
+      this.__mockPut = put !== null;
+      this.__mockBatch = put?.[1] ?? null;
+      return open.call(this, method, url, ...rest);
+    };
+    XMLHttpRequest.prototype.abort = function () {
+      const index = held.findIndex(([xhr]) => xhr === this);
+      if (index < 0) return abortXhr.call(this);
+      // 停住的還沒真的送出：拿掉、照瀏覽器中止的樣子通知。
+      held.splice(index, 1);
+      setTimeout(() => this.onabort?.(), 0);
+    };
+    XMLHttpRequest.prototype.send = function (body) {
+      if (!this.__mockPut) return sendXhr.call(this, body);
+      const index = sent;
+      sent += 1;
+      if (uploadCut >= 0 && index === uploadCut) {
+        return void setTimeout(() => {
+          cutBatch = this.__mockBatch;
+          // 別批的不跟著停。
+          for (const entry of held.filter(([xhr]) => xhr.__mockBatch !== cutBatch)) release(entry[0].__mockBatch);
+          this.onerror?.();
+        }, 0);
+      }
+      if (uploadCut >= 0 && index > uploadCut && cutBatch === null) return void held.push([this, body]);
+      if (cutBatch !== null && this.__mockBatch === cutBatch) release(cutBatch);
+      if (uploadHang >= 0 && index >= uploadHang) {
+        const percent = HANG[index - uploadHang] ?? 0;
+        return void setTimeout(() => this.upload.onprogress?.({ lengthComputable: true, loaded: percent, total: 100 }), 0);
+      }
+      return sendXhr.call(this, body);
+    };
+  }
+  if (uploadPick > 0 && location.pathname === "/upload") {
+    // 等上傳區出來再選檔（照 React 的寫法：換掉 input 的 files 再送 change 事件），要的話再按「開始」。
+    const timer = setInterval(() => {
+      const input = document.querySelector("[data-upload-form] input[type=file]");
+      if (input === null) return;
+      clearInterval(timer);
+      const files = new DataTransfer();
+      for (let index = 0; index < uploadPick; index += 1) {
+        const name = uploadFiles[index] ?? \`extra-\${String(index + 1).padStart(3, "0")}.pdf\`;
+        files.items.add(new File([new Uint8Array(${Number(scenario.uploadPickKb)} * 1024)], name, { type: "application/pdf" }));
+      }
+      input.files = files.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      const declare = ${Number(scenario.uploadDeclare) > 0};
+      const startNow = ${Number(scenario.uploadStart) > 0};
+      requestAnimationFrame(() => {
+        if (declare) document.querySelector("[data-upload=declare]")?.click();
+        requestAnimationFrame(() => requestAnimationFrame(() => (startNow ? document.querySelector("[data-upload=start]")?.click() : undefined)));
+      });
     }, 50);
   }
   const picks = ${JSON.stringify(picks)};
@@ -1076,13 +1330,15 @@ function paperIndex() {
 }
 
 function control(res, query) {
-  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope", "qaHistory"]) {
+  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope", "qaHistory", "uploads", "uploadStorage"]) {
     if (query.has(key)) scenario[key] = query.get(key);
   }
-  for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay", "qaHang", "qaRetrieval", "qaRemaining", "qaHistoryFail", "qaDeleteFail", "qaOpen", "qaConfirm", "qaDeleteAll"]) {
+  for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay", "qaHang", "qaRetrieval", "qaRemaining", "qaHistoryFail", "qaDeleteFail", "qaOpen", "qaConfirm", "qaDeleteAll", "uploadsUnseen", "uploadIdentified", "uploadPick", "uploadPickKb", "uploadStart", "uploadHang", "uploadCut", "uploadQuota", "uploadDeclare"]) {
     if (query.has(key)) scenario[key] = Number(query.get(key));
   }
   if (query.has("qaHistory")) qaRecords.clear();
+  if (query.has("uploads") || query.has("uploadQuota")) resetUploads();
+  else if (query.has("uploadsUnseen")) resetUploadUnseen();
   if (query.has("listDelayAfter") || query.has("listFailAfter")) listRequests = 0;
   if (query.has("libraryEmpty")) {
     // 每位成員的文獻庫都回到一開始的樣子（第一位假成員是空的或一開始那幾篇，其他人是空的）。
@@ -1121,7 +1377,7 @@ function staticFile(res, path) {
   const type = TYPES[extname(target)] ?? "application/octet-stream";
   let body = readFileSync(target);
   // select、blockPopups：頁面殼多載入 /__mock/inject.js（同源的檔案，安全標頭的 CSP 照樣放行），放在最前面。
-  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0 || scenario.qaOpen >= 0 || scenario.qaConfirm >= 0 || scenario.qaDeleteAll > 0)) {
+  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0 || scenario.qaOpen >= 0 || scenario.qaConfirm >= 0 || scenario.qaDeleteAll > 0 || scenario.uploadPick > 0 || scenario.uploadHang >= 0 || scenario.uploadCut >= 0)) {
     body = Buffer.from(String(body).replace("<head>", '<head><script src="/__mock/inject.js"></script>'));
   }
   send(res, 200, body, { ...SECURITY_HEADERS, "Content-Type": type });
@@ -1138,6 +1394,7 @@ createServer((req, res) => {
   if (url.pathname === "/__mock/classification") return json(res, 200, classificationIndex());
   if (url.pathname === "/__mock/summary-report") return json(res, 200, summaryReportIndex());
   if (url.pathname === "/__mock/qa") return json(res, 200, qaIndex());
+  if (url.pathname === "/__mock/upload") return json(res, 200, uploadIndex());
   if (url.pathname === "/__mock/inject.js") return send(res, 200, injectScript(), { ...SECURITY_HEADERS, "Content-Type": TYPES[".js"] });
   if (url.pathname.startsWith("/api/")) {
     api(req, res, url.pathname, url.searchParams).catch((error) => {
@@ -1157,4 +1414,5 @@ createServer((req, res) => {
   for (const row of classificationIndex()) process.stdout.write(`  classification ${row.label.padEnd(8)} ${row.url}\n`);
   for (const row of qaIndex()) process.stdout.write(`  qa ${row.label.padEnd(8)} ${row.url}\n`);
   for (const row of summaryReportIndex()) process.stdout.write(`  summary-report ${row.label.padEnd(8)} ${row.url}\n`);
+  for (const row of uploadIndex()) process.stdout.write(`  upload ${row.label.padEnd(12)} ${row.url}\n`);
 });
