@@ -877,6 +877,7 @@ OTHER_SECRET_FIELDS = {
     "heartbeat_url_weekly_update": "監看服務的心跳網址",
     "heartbeat_url_poll_batches": "監看服務的心跳網址",
     "heartbeat_url_backup": "監看服務的心跳網址",
+    "heartbeat_url_purge_tmp": "監看服務的心跳網址",
 }
 # 名字看起來像金鑰、但不是秘密的欄位（逐欄寫理由；不准用前綴整批放過）。
 NOT_SECRET_KEYISH_FIELDS = {

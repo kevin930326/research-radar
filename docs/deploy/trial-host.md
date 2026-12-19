@@ -344,7 +344,7 @@ cd /opt/research-radar && ( umask 077; for name in RADAR_ADMIN_EMAIL RADAR_OPENA
 
   - 預期看到：每個名稱後面的數字都不是 0；`.env.db` 三個都是 64；`RADAR_BACKUP_AGE_RECIPIENT` 是 62（長很多、
     `age1pq` 開頭的是後量子版的公鑰，程式不收，api 起不來；照 `migrate-mac-to-trial.md` 事前準備第 1 點重產一般版）。
-    不用的選填名稱整行刪掉。四個心跳網址（`RADAR_HEARTBEAT_URL_…`）是**必填**，少一個 `release.sh` 就不換版：
+    不用的選填名稱整行刪掉。五個心跳網址（`RADAR_HEARTBEAT_URL_…`）是**必填**，少一個 `release.sh` 就不換版：
     照下面「設定心跳監看」拿到網址再補。
   - 出現「格式不對」：那一行貼錯了（可能是單獨貼了一個值），用 `nano` 修掉。這個檢查不會印出那一行的內容。
 - 寫錯了：重開 `nano` 改就好，這一步還沒有任何程式讀這些檔。
@@ -369,7 +369,9 @@ cd /opt/research-radar && ( umask 077; for name in RADAR_ADMIN_EMAIL RADAR_OPENA
      **team 網域**（Settings → Custom Pages 或 General 裡的 `<team>.cloudflareaccess.com`）→
      `RADAR_ACCESS_TEAM_DOMAIN`（不含 `https://`）；`RADAR_SITE_ORIGIN=https://<公開的主機名稱>`。
 4. **R2（AR-50）**：R2 → Create bucket → 試用用的 bucket（例如 `radar-trial`）→ 設 lifecycle：`tmp/` 1 天、
-   沒完成的分段上傳 1 天、`backup/` 30 天。→ Manage R2 API Tokens → Create API token → 權限
+   沒完成的分段上傳 1 天、`backup/` 30 天。**上傳 PDF 上線前一定要確認這兩條（`tmp/` 1 天、沒完成的分段上傳
+   1 天）已經設好**：這是「沒勾聲明的 PDF 一定會消失」的第 3 道防線（ADR-0013「三道防線」；第 2 道是 Story 6.6
+   的 `purge-tmp`，整台主機掛了時只剩這一道）。程式不改雲端設定，只有 Kevin 在後台設（Story 6.6）。→ Manage R2 API Tokens → Create API token → 權限
    Object Read & Write、只限這個 bucket。抄回 `.env.radar`：
    `RADAR_OBJECT_STORE_ENDPOINT_URL=https://<account id>.r2.cloudflarestorage.com`、
    `RADAR_OBJECT_STORE_REGION=auto`、`RADAR_OBJECT_STORE_BUCKET=<bucket 名稱>`、Access Key ID、Secret Access Key。
@@ -524,9 +526,9 @@ crontab -l
 crontab /opt/research-radar/crontab && crontab -l | grep --invert-match -e '^#' -e '^[[:space:]]*$' | grep -c 'radar enqueue'
 ```
 
-- 預期看到：`4`（sweep、weekly-update、poll-batches、backup；先去掉註解與空行再數，和 `smoke.sh` 第 5 段的
-  比法一樣；直接數會把註解裡的 `radar enqueue` 也算進去，印 `5`）。
-- 要退回：`crontab -r`（只有這四行，刪掉就回到沒有排程）。
+- 預期看到：`5`（sweep、weekly-update、poll-batches、purge-tmp、backup；先去掉註解與空行再數，和 `smoke.sh`
+  第 5 段的比法一樣；直接數會把註解裡的 `radar enqueue` 也算進去，印 `6`）。
+- 要退回：`crontab -r`（只有這五行，刪掉就回到沒有排程）。
 - 每一行的輸出都接到系統日誌（`logger -t radar-cron`），看法見下面「設定心跳監看」的「排程的紀錄」。
 
 等到**下一次 sweep 跑過之後**（sweep 在每小時的 5、20、35、50 分啟動；例如 10:20 過了一兩分鐘），在瀏覽器打開 `https://<公開的主機名稱>`，登入
@@ -558,7 +560,7 @@ Access，然後在開發者工具 → Application（或「儲存空間」）→ 
 | 4 | 收到 SIGTERM 時工作做完或放回佇列 | 照表格下面「第 4 項：worker 正常關機」做；工作「做完或放回佇列」的行為由既有的整合測試守著（ADR-0004） |
 | 5 | 日誌只寫 stdout | `docker compose logs --tail 5 api` 看得到日誌；容器裡沒有日誌檔 |
 | 6 | 遷移與排程是獨立的 `radar` 指令，服務啟動時不自動跑 | `release.sh` 第 4 步另外跑 `radar migrate`；排程在 crontab |
-| 7 | 排程只經外部的 `radar enqueue` | `crontab -l` 去掉註解與空行後四行，都是 `radar enqueue`（輸出接 `logger -t radar-cron`） |
+| 7 | 排程只經外部的 `radar enqueue` | `crontab -l` 去掉註解與空行後五行，都是 `radar enqueue`（輸出接 `logger -t radar-cron`） |
 | 8 | CI 每個 commit 建出 amd64 與 arm64 的映像 | `docker buildx imagetools inspect "ghcr.io/kevin930326/research-radar:$SHA"` 列出 `linux/amd64` 與 `linux/arm64` |
 | 9 | 資料庫在叢集外，只靠連線字串 | `DATABASE_URL` 指向 compose 的 `db`，不是 k3s 裡那一個；k3s 沒有動 |
 
@@ -649,17 +651,18 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
 
 ## 設定心跳監看（Kevin 手動；Healthchecks.io）
 
-每個排程跑成功才向監看服務報到一次（心跳）；該報到卻沒報到，監看服務寄信通知 Kevin。試用主機上四個心跳網址
+每個排程跑成功才向監看服務報到一次（心跳）；該報到卻沒報到，監看服務寄信通知 Kevin。試用主機上五個心跳網址
 都是必填（ADR-0073）：少一個 `release.sh` 第 1 步就停下、什麼都不動。程式不建也不改監看服務的設定，這一段
 全部由 Kevin 在瀏覽器裡做。網址本身就是通行證：只放進主機的 `.env.radar`，不貼到任何地方（包括對話）。
 
-1. 在 Healthchecks.io 建四個檢查（Kevin 自己的帳號），週期與寬限時間：
+1. 在 Healthchecks.io 建五個檢查（Kevin 自己的帳號），週期與寬限時間：
 
    | 檢查名稱 | 週期（Period） | 寬限（Grace） | 對應的設定名稱 |
    |---|---|---|---|
    | `backup` | 1 天 | 2 小時 | `RADAR_HEARTBEAT_URL_BACKUP` |
    | `sweep` | 15 分鐘 | 15 分鐘 | `RADAR_HEARTBEAT_URL_SWEEP` |
    | `poll-batches` | 15 分鐘 | 15 分鐘 | `RADAR_HEARTBEAT_URL_POLL_BATCHES` |
+   | `purge-tmp` | 15 分鐘 | 15 分鐘 | `RADAR_HEARTBEAT_URL_PURGE_TMP` |
    | `weekly-update` | 7 天 | 6 小時 | `RADAR_HEARTBEAT_URL_WEEKLY_UPDATE` |
 
    - `poll-batches` 遇到有批次卡在「需要處理」，或有論文的 AI 結果已付費、還沒寫進去時，每一輪都不報到
@@ -687,17 +690,21 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
    - 通知有時間窗：超過「週期＋寬限」沒報到才寄信。sweep、poll-batches 漏一次、下一次成功不會通知（漏一次
      沒有關係），只要下一次在上一次報到後 30 分鐘內報到，就不會通知；backup 漏一晚，大約在那天台北 04:00
      （上一次報到再過 1 天又 2 小時）通知。
-   - 帳號記進 FR-46 的帳號與秘密清單：只記「有這個帳號、四個網址放在主機的 `.env.radar`」，不記網址。
+   - `purge-tmp`（Story 6.6，定時清理上傳的 PDF）有物件刪不掉，或 `pdf/` 底下沒人要的 PDF 一次超過 20 個而
+     整輪不清時不報到（ADR-0013「2026-12-19 補」）。後者比較可能是資料庫被還原到舊的時間點或接錯了資料庫：
+     先不要自己處理，回報 Kevin。看原因：`docker compose logs --since 1h worker | grep purge-tmp`（日誌只有
+     ID 與個數，不帶檔名）。
+   - 帳號記進 FR-46 的帳號與秘密清單：只記「有這個帳號、五個網址放在主機的 `.env.radar`」，不記網址。
 
-2. 把四個網址放進主機的 `.env.radar`（在主機上；用不顯示的提示輸入，和第 5 步同一種寫法）：
+2. 把五個網址放進主機的 `.env.radar`（在主機上；用不顯示的提示輸入，和第 5 步同一種寫法）：
 
    ```sh
-   cd /opt/research-radar && ( umask 077; for name in RADAR_HEARTBEAT_URL_BACKUP RADAR_HEARTBEAT_URL_SWEEP RADAR_HEARTBEAT_URL_POLL_BATCHES RADAR_HEARTBEAT_URL_WEEKLY_UPDATE; do if grep -q "^$name=." .env.radar; then echo "$name 已經有了，跳過"; elif grep -q "^$name=" .env.radar; then echo "$name 那一行的值是空的，用 nano .env.radar 補"; else read -r -s -p "$name（不會顯示）：" value; echo; [ -z "$value" ] || { { [ ! -s .env.radar ] || [ -z "$(tail -c 1 .env.radar)" ] || echo >> .env.radar; } && printf '%s=%s\n' "$name" "$value" >> .env.radar; }; fi; done ) && chmod 600 .env.radar && ls -l .env.radar
+   cd /opt/research-radar && ( umask 077; for name in RADAR_HEARTBEAT_URL_BACKUP RADAR_HEARTBEAT_URL_SWEEP RADAR_HEARTBEAT_URL_POLL_BATCHES RADAR_HEARTBEAT_URL_WEEKLY_UPDATE RADAR_HEARTBEAT_URL_PURGE_TMP; do if grep -q "^$name=." .env.radar; then echo "$name 已經有了，跳過"; elif grep -q "^$name=" .env.radar; then echo "$name 那一行的值是空的，用 nano .env.radar 補"; else read -r -s -p "$name（不會顯示）：" value; echo; [ -z "$value" ] || { { [ ! -s .env.radar ] || [ -z "$(tail -c 1 .env.radar)" ] || echo >> .env.radar; } && printf '%s=%s\n' "$name" "$value" >> .env.radar; }; fi; done ) && chmod 600 .env.radar && ls -l .env.radar
    ```
 
    - 預期看到：每個名稱問一次，貼上網址按 Enter（畫面不顯示）；最後 `.env.radar` 是 `-rw-------`。
    - 檢查（只印名稱與長度）：`awk -F= '/^RADAR_HEARTBEAT_URL_/ {print $1, length($0) - length($1) - 1}' .env.radar`，
-     四個名稱都在、長度都不是 0。
+     五個名稱都在、長度都不是 0。
    - 網址要到下一次換版（`release.sh` 會重建 api、worker）才會被讀到；不換版時用
      `docker compose up -d --no-build --no-deps --force-recreate api worker` 讓它們重讀設定（`--no-deps`：只處理 api、worker，不動資料庫；見第 11 步第 2 項）。
 
@@ -707,8 +714,8 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
    journalctl -t radar-cron --since "1 hour ago" --no-pager | tail -20
    ```
 
-   - 預期看到：sweep 在每小時的 5、20、35、50 分，poll-batches 在 10、25、40、55 分，各一兩行（`radar enqueue`
-     印的「已排入」之類）。兩個預定在不同的分鐘啟動；紀錄的時間是指令印出那一刻，可能比啟動晚幾秒。
+   - 預期看到：sweep 在每小時的 5、20、35、50 分，poll-batches 在 10、25、40、55 分，purge-tmp 在 2、17、32、
+     47 分，各一兩行（`radar enqueue` 印的「已排入」之類）。三個預定在不同的分鐘啟動；紀錄的時間是指令印出那一刻，可能比啟動晚幾秒。
    - 接了 logger 之後，cron 看到的是 logger 的結果：**排程指令本身失敗，cron 不會知道**。失敗要靠「心跳沒到」
      （Healthchecks.io 寄信）來發現；這裡的紀錄只是讓你回頭看失敗的原因（例如 worker 沒在跑時，
      `docker compose exec` 會印 `service "worker" is not running`）。
@@ -819,6 +826,11 @@ crontab /opt/research-radar/crontab
 
 預期看到：沒有輸出。退回：`crontab previous/crontab.installed`。
 
+**多一個排程與心跳的版本**（例如 Story 6.6 加的 `purge-tmp`）：換版**之前**先照「設定心跳監看」在
+Healthchecks.io 建那個檢查、把網址加進主機的 `.env.radar`（少一個 `release.sh` 第 1 步就停下、什麼都不動）；
+`purge-tmp` 那一版另外先確認 R2 的兩條 lifecycle 規則（`tmp/` 1 天、沒完成的分段上傳 1 天，第 6 步第 4 點）
+已經設好。換版後照下一段重裝排程表。
+
 **排程表有變的版本**（例如 2026-12-10 把 sweep、poll-batches 錯開的那一版）：換版後一定要照上面那一條（或第 10 步）
 重裝一次排程表，不然主機還是照舊的時間跑。裝完確認（只印每一行的時間欄）：
 
@@ -826,10 +838,10 @@ crontab /opt/research-radar/crontab
 crontab -l | grep --invert-match -e '^#' -e '^[[:space:]]*$' | cut -d ' ' -f 1-5
 ```
 
-預期看到四行（順序照檔案）：`5-59/15 * * * *`（sweep）、`0 19 * * 0`（weekly-update）、`10-59/15 * * * *`
-（poll-batches）、`0 18 * * *`（backup）。看到 `*/15` 時先確認部署目錄裡的檔是新版：
-`grep -c -e '^5-59/15 ' -e '^10-59/15 ' /opt/research-radar/crontab` 應該印 `2`；是 `2` 就再貼一次上面那一條；
-是 `0` 或 `1` 表示換進來的 `crontab` 不是這一版（下載的 SHA 不對或檔被改過），不要重裝，先找顧問。
+預期看到五行（順序照檔案）：`5-59/15 * * * *`（sweep）、`0 19 * * 0`（weekly-update）、`10-59/15 * * * *`
+（poll-batches）、`2-59/15 * * * *`（purge-tmp）、`0 18 * * *`（backup）。看到 `*/15` 時先確認部署目錄裡的檔
+是新版：`grep -c -e '^5-59/15 ' -e '^10-59/15 ' -e '^2-59/15 ' /opt/research-radar/crontab` 應該印 `3`；是 `3`
+就再貼一次上面那一條；是 `0`、`1` 或 `2` 表示換進來的 `crontab` 不是這一版（下載的 SHA 不對或檔被改過），不要重裝，先找顧問。
 
 ```sh
 ./smoke.sh https://<公開的主機名稱>

@@ -18,6 +18,7 @@ from radar.domain.llm import (
 )
 from radar.domain.policy import CloudSafeText
 from radar.domain.raw_records import JournalQuery, RawSource, SourcePage
+from radar.domain.storage_keys import ListedObject, PendingUpload
 
 
 class PaperSource(Protocol):
@@ -262,4 +263,49 @@ class ObjectStore(Protocol):
         Raises:
             ValueError: `key` 不是暫存區的鍵。
         """
+        ...
+
+    def list_objects(self, area: str) -> list[ListedObject]:
+        """列出 `area` 底下的每一個物件（鍵與最後修改時間，照鍵排序；Story 6.6 定時清理）。只收
+        `domain/storage_keys.is_upload_area` 認得的兩區（`<前綴>tmp/`、`<前綴>pdf/`），其他丟
+        `ValueError`、不送請求：別的前綴（量測環境的 `bench/`、試用環境的空前綴）互相列不到。
+
+        Raises:
+            ValueError: `area` 不是上傳的兩區之一。
+        """
+        ...
+
+    def list_pending_uploads(self, area: str) -> list[PendingUpload]:
+        """列出 `area` 底下還沒完成的分段上傳（Story 6.6）。只收暫存區（`<前綴>tmp/`），其他丟
+        `ValueError`、不送請求。
+
+        Raises:
+            ValueError: `area` 不是暫存區。
+        """
+        ...
+
+    def abort_pending_upload(self, key: str, upload_id: str) -> None:
+        """中止一個還沒完成的分段上傳（Story 6.6）。只收 `is_upload_tmp_area_key` 認得的鍵（暫存區
+        底下的，含檔名不合格式的），其他丟 `ValueError`、不送請求（備份的分段上傳在 `backup/`，
+        碰不到）。已經不在不算錯。
+
+        Raises:
+            ValueError: `key` 不在暫存區底下。
+        """
+        ...
+
+    def discard_tmp_leftover(self, key: str) -> None:
+        """刪掉暫存區底下一個檔名不合格式的物件（Story 6.6 定時清理；只有
+        `services/uploads.discard_upload_tmp` 用）。只收 `is_upload_tmp_area_key` 認得的鍵，其他丟
+        `ValueError`、不送請求（`pdf/` 底下保存的 PDF 刪不到）。刪不存在的不算錯。
+
+        Raises:
+            ValueError: `key` 不在暫存區底下。
+        """
+        ...
+
+    def is_store_error(self, error: BaseException) -> bool:
+        """`error` 是不是這個物件儲存自己的存取錯誤（連不上、重試用完、錯誤回應）。給定時清理分辨
+        「物件儲存暫時出錯：記一筆、接著做」和「其他錯誤（程式錯誤、資料庫）：整輪停下」用
+        （Story 6.6 第二輪修正）：服務層不 import 各實作的例外類別。不送請求。"""
         ...

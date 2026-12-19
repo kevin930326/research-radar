@@ -157,6 +157,12 @@ PROCESS_IMPORTED_PAPER = JobSpec(
     "process_imported_paper", Queue.AI, lock="process_imported_paper", priority=-1
 )
 
+# 定時清理上傳的 PDF（Story 6.6、ADR-0013「保存的 PDF」第 6 點、「三道防線」、「保留 7 天」）：
+# cron 每 15 分鐘排入 `purge_tmp`（2、17、32、47 分，和其他排程錯開）。清暫存區放滿 60 分鐘的、
+# 中止沒完成的分段上傳、保留期到了的標成 `expired`、補刪 `pdf/` 底下沒人要的。帶 `purge_tmp`
+# 這把鎖，同時只跑一個。有物件刪不掉、或 `pdf/` 沒人要的太多而整輪不清時不送 `purge-tmp` 心跳。
+PURGE_TMP = JobSpec("purge_tmp", Queue.MAINTENANCE, schedule="purge-tmp", lock="purge_tmp")
+
 JOBS: tuple[JobSpec, ...] = (
     SWEEP,
     WEEKLY_UPDATE,
@@ -170,6 +176,7 @@ JOBS: tuple[JobSpec, ...] = (
     IDENTIFY_UPLOAD,
     MATCH_UPLOAD,
     PROCESS_IMPORTED_PAPER,
+    PURGE_TMP,
 )
 
 
