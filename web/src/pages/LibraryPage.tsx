@@ -135,6 +135,14 @@ export function LibraryPage({
   const [hadList, setHadList] = useState(false);
   // 畫面算的當下就記（React 的「渲染時調整狀態」寫法），不另外用 effect 多畫一次。
   if (list.data?.kind === "found" && !hadList) setHadList(true);
+  // 從有篩選換成沒有篩選（清除篩選、關掉最後一個）：回到的是真正空的文獻庫時篩選列不畫了，原本在篩選列（或手機滿版篩選）
+  // 上的焦點會掉到頁首；「空的」畫出來時把焦點交給主要按鈕「上傳或匯入」（審查 U4）。
+  const [lastFilters, setLastFilters] = useState(filtersKey);
+  const [unfiltered, setUnfiltered] = useState(false);
+  if (lastFilters !== filtersKey) {
+    setLastFilters(filtersKey);
+    setUnfiltered(filtersKey === "" && lastFilters !== "");
+  }
   // 移出被拒的原因（那一列下面那一句；Story 6.11）：論文 ID → 原因。再按一次「移出」收起來。
   const [refusals, setRefusals] = useState<ReadonlyMap<string, LibraryRemoveRefusal>>(new Map());
   const onRefused = useCallback((reason: LibraryRemoveRefusal, paperId: string) => {
@@ -156,8 +164,9 @@ export function LibraryPage({
   const sending = useRef(new Set<string>());
   const goneNow = useRef(new Set<string>());
   // 篇數＝API 的 total 加上「讀到清單之後」在同一組篩選移出（−1）與復原（+1）的篇數；更早的已經算在 total 裡。
-  // 別組篩選的清單不知道有沒有那一篇，不拿來加減：移出、復原之後把別組的快取丟掉（切過去時重讀；審查 T1）。
-  const [changes, setChanges] = useState<{ at: number; delta: number; filters: string }[]>([]);
+  // 別組篩選的清單不知道有沒有那一篇，只在讀到的列裡有那一篇時加減：移出、復原之後把別組的快取丟掉（切過去時重讀；
+  // 審查 T1）；送出途中換到的那一組重讀失敗、留著舊清單時，列寫「已移出」，篇數也要跟著扣（審查 U1）。
+  const [changes, setChanges] = useState<{ at: number; delta: number; filters: string; id: string }[]>([]);
   const [notes, setNotes] = useState<Note[]>([]);
   const [opened, setOpened] = useState<number | null>(null);
   const [focus, setFocus] = useState<{ id: string; target: "remove" | "restore" | "gone" } | null>(null);
@@ -271,7 +280,7 @@ export function LibraryPage({
         return next;
       });
       if (changed) {
-        setChanges((current) => [...current, { at: Date.now(), delta: action === "remove" ? -1 : 1, filters: madeIn }]);
+        setChanges((current) => [...current, { at: Date.now(), delta: action === "remove" ? -1 : 1, filters: madeIn, id }]);
         // 別組篩選的清單（快取）：沒在看的丟掉，切過去時重讀；正在看的（送出途中換了篩選）重讀。
         const others = (query: Query) => !sameFilters(query.queryKey, memberId, madeIn);
         queryClient.removeQueries({ queryKey: ["library"], type: "inactive", predicate: others });
@@ -317,7 +326,7 @@ export function LibraryPage({
       rail = <RailSkeleton />;
     }
   } else if (found.total === 0 && found.items.length === 0 && !filtered) {
-    body = <EmptyLibrary />;
+    body = <EmptyLibrary takeFocus={unfiltered} />;
     rail = (
       <aside data-library-rail className={RAIL_CLASS}>
         {storageFound === null ? null : <Storage usage={storageFound} withPdf={null} />}
@@ -331,9 +340,12 @@ export function LibraryPage({
     bottom = storageFound === null ? null : <Storage usage={storageFound} withPdf={withPdf} mobile />;
   } else {
     const items = found.items.slice(0, limit);
+    const read = new Set([...found.items, ...found.pending].map((item) => item.paper.id));
     const count =
       found.total +
-      changes.filter((entry) => entry.filters === filtersKey && entry.at > list.dataUpdatedAt).reduce((sum, entry) => sum + entry.delta, 0);
+      changes
+        .filter((entry) => entry.at > list.dataUpdatedAt && (entry.filters === filtersKey || read.has(entry.id)))
+        .reduce((sum, entry) => sum + entry.delta, 0);
     const goneShown = items.filter((item) => gone.has(item.paper.id)).length;
     const picked = items.filter((item) => selected.has(item.paper.id) && !gone.has(item.paper.id));
     const over = picked.length > MAX_OPEN;
@@ -1146,10 +1158,16 @@ function NoMatch({ onClear }: { onClear: () => void }) {
  * 空的（State Patterns「13. 我的文獻庫」）：訊息條「還沒有論文」、三種加入方法各一行、主要按鈕「上傳或匯入」（上 32；
  * 手機滿寬）。右欄只有儲存空間、沒有「看有 PDF 的論文」（LibraryPage）。
  */
-function EmptyLibrary() {
+function EmptyLibrary({ takeFocus }: { takeFocus: boolean }) {
   const { t } = useTranslation("library");
+  const ref = useRef<HTMLDivElement>(null);
+  // 剛清掉篩選、焦點跟著篩選列一起不見（落在 body）時才移；其他時候（直接打開、焦點還在別處）不搶。
+  useEffect(() => {
+    if (!takeFocus || (document.activeElement !== null && document.activeElement !== document.body)) return;
+    ref.current?.querySelector<HTMLElement>("[data-library-upload]")?.focus();
+  }, [takeFocus]);
   return (
-    <div data-state="empty">
+    <div ref={ref} data-state="empty">
       <div role="status" className="mt-[36px] flex items-center gap-[14px] split:mt-12">
         <span className="flex text-text-secondary">
           <NoticeIcon />

@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { AiLabel } from "../components/AiBadge";
@@ -561,9 +561,10 @@ function HomeDrop({ memberId }: { memberId: string }) {
   const navigate = useNavigate();
   const [over, setOver] = useState(false);
   const desktop = useDesktop();
-  // 第幾次拖放；卸載時也加一，之前那幾次讀完時就不算數。
+  // 第幾次拖放；卸載時也加一，之前那幾次讀完時就不算數。卸載時在畫面移除的同一刻加（layout effect 的清理和移除 DOM
+  // 同步；一般 effect 的清理可能晚一點，中間讀完的那一次會帶檔換頁；審查 U3）。
   const drops = useRef(0);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const current = drops;
     return () => {
       current.current += 1;
