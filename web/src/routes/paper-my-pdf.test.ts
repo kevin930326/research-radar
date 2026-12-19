@@ -12,6 +12,8 @@ import {
   pickProblem,
   removeBlockedBy,
   sendPaperUpload,
+  uploadFromForm,
+  type Mode,
 } from "./paper-my-pdf";
 import { declarationFromCheckbox, type Declaration } from "./upload-session";
 
@@ -173,6 +175,38 @@ describe("sendPaperUpload: outcomes", () => {
     });
   });
 
+  // 第三輪修正 R1：讀那一批的請求已經送出、還沒回來時離開這一頁（取消）。之後才回來的回應一律不管：不把 401 交給呼叫端
+  // （不回登入頁）、不跑換人、不當成辨認完，也不再讀。
+  it.each([
+    ["401", { kind: "signedOut" }],
+    ["409 member_changed", { kind: "memberChanged" }],
+    ["identified", { kind: "found", data: { items: [{ id: "i-1", status: "matched" }], total: 1 } }],
+    ["still identifying", { kind: "found", data: { items: [{ id: "i-1", status: "identifying" }], total: 1 } }],
+  ])("a read already sent when the page is left, answered afterwards (%s): aborted, nothing more is read", async (_label, answer) => {
+    vi.useFakeTimers();
+    try {
+      const source = fakeSource();
+      let answerRead: (value: unknown) => void = () => {};
+      source.batchItems.mockImplementationOnce(() => new Promise((resolve) => (answerRead = resolve)) as never);
+      const controller = new AbortController();
+      let settled: unknown = null;
+      void run(source, ticked(), controller.signal, 5000).then((result) => {
+        settled = result;
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(source.batchItems).toHaveBeenCalledTimes(1);
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBeNull();
+      answerRead(answer);
+      await vi.advanceTimersByTimeAsync(5000 * 3);
+      expect(settled).toEqual({ kind: "aborted" });
+      expect(source.batchItems).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("cancelled while sending: aborted, nothing more is read", async () => {
     const controller = new AbortController();
     const source = fakeSource({ sent: { kind: "aborted" } });
@@ -210,6 +244,54 @@ describe("formDeclaration", () => {
     await expect(run(source, formDeclaration({ declared: false }))).rejects.toThrow();
     expect(source.createBatch).not.toHaveBeenCalled();
     expect(await run(source, formDeclaration({ declared: true }))).toEqual({ kind: "done", outcome: { kind: "placed" } });
+  });
+});
+
+// 第三輪修正 R2：直接叫「上傳」實際的處理函式（MyPdfControl.onUpload 就是叫它），送出接到真的 sendPaperUpload。
+// 沒勾聲明：不建批次、不收檔（處理函式的擋萬一漏了，送出的聲明照勾選框做，sendPaperUpload 也擋）；勾了：同一個處理函式送出一批。
+describe("uploadFromForm (the upload handler)", () => {
+  const form = (declared: boolean): Mode => ({ kind: "form", file: FILE, picked: { name: FILE.name, problem: null }, declared, noSpaceMb: null });
+
+  function sender(source: UploadSource) {
+    const sent: Promise<unknown>[] = [];
+    const send = (file: File, declaration: Declaration) => {
+      sent.push(
+        sendPaperUpload(source, {
+          memberId: MEMBER,
+          paperId: PAPER,
+          file,
+          declaration,
+          signal: new AbortController().signal,
+          pollMs: () => 1,
+          onProgress: () => {},
+          onIdentifying: () => {},
+        }).catch(() => "refused"),
+      );
+    };
+    return { send, settled: () => Promise.all(sent) };
+  }
+
+  it("unticked: no batch is created and no file is sent; ticked: the same handler sends one declared batch", async () => {
+    const source = fakeSource({ later: ["matched"] });
+    const { send, settled } = sender(source);
+    uploadFromForm(form(false), send);
+    await settled();
+    expect(source.createBatch).not.toHaveBeenCalled();
+    expect(source.sendFile).not.toHaveBeenCalled();
+    uploadFromForm(form(true), send);
+    expect(await settled()).toEqual([{ kind: "done", outcome: { kind: "placed" } }]);
+    expect(source.createBatch).toHaveBeenCalledTimes(1);
+    expect(source.createBatch).toHaveBeenCalledWith({ declared: true, share_out_of_scope: false, file_count: 1, target_paper_id: PAPER }, MEMBER);
+  });
+
+  it("nothing is sent without a usable PDF, or outside the form", async () => {
+    const source = fakeSource();
+    const { send, settled } = sender(source);
+    uploadFromForm({ ...form(true), file: null, picked: null } as Mode, send);
+    uploadFromForm({ ...form(true), picked: { name: FILE.name, problem: "notPdf" } } as Mode, send);
+    uploadFromForm({ kind: "idle" }, send);
+    await settled();
+    expect(source.createBatch).not.toHaveBeenCalled();
   });
 });
 

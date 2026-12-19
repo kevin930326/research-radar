@@ -7,7 +7,10 @@
 // 文獻庫與論文頁都反映（P8）、每個樣子的可點範圍 44×44（P11）、焦點（P12、P14）、「已刪除 PDF」的報讀區一直都在（P13）、
 // 「是另一篇」的兩顆按鈕指到那兩句（P16）、辨認中…、換一個 PDF 沒有復原。
 // 第二輪修正另外加：再確認的那一份消失又出現不會自己回到再確認（Q1）、重讀之後才送出（Q2）、讀那一批一直失敗也不放棄（Q3）、
-// 越過停用的按鈕直接走「上傳」的處理函式也不會建立批次（Q4）、焦點被使用者移出這一塊之後不被拉回（Q7）、報讀區是同一個節點（Q8）。
+// 焦點被使用者移出這一塊之後不被拉回（Q7）、報讀區是同一個節點（Q8）。「上傳」的處理函式越過畫面的擋也不建立批次（Q4）改在
+// 單元測試 src/routes/paper-my-pdf.test.ts 直接叫處理函式（第三輪修正 R2）。
+// 第三輪修正另外加：焦點移到這一塊外面、同一次更新裡原本的按鈕停用，也不被拉回（R3）；焦點的負向斷言等這一塊的焦點判斷
+// 做完（data-my-pdf-focus-checked 跟上 data-my-pdf-view）才看（R4）。
 import { writeFileSync } from "node:fs";
 
 import type { Locator, Page } from "@playwright/test";
@@ -124,28 +127,6 @@ test.describe("my PDF on the paper page", () => {
     await expect(page.locator("aside [data-library='in']")).toBeVisible();
     // 按「開啟 PDF」不用程式先把 PDF 抓下來（ADR-0013「開啟 PDF」第 5 點）：按下去之後的請求由 pdf-open.spec.ts 量
     // （這裡還沒按，量不到；審查 C6）。
-  });
-
-  test("an unticked form creates no batch even when the upload handler itself is reached past the disabled button (Q4)", async ({ page, apiMock }) => {
-    await open(page, apiMock);
-    await toForm(page);
-    await pick(page, pdfFile("test-paper.pdf"));
-    const upload = action(page, "upload");
-    await expect(upload).toBeDisabled();
-    // 越過停用的按鈕，讓「上傳」真的叫到處理函式（React 看的是元件的 props：把那一份的 disabled 改成 false、拿掉屬性再按）。
-    // 處理函式那一層的擋萬一漏了，送出的聲明照勾選框做（沒勾），送出函式也會擋下來（第一輪修正 P6、第二輪修正 Q4）。
-    await upload.evaluate((button) => {
-      const holder = button as unknown as Record<string, Record<string, unknown>>;
-      const key = Object.keys(button).find((name) => name.startsWith("__reactProps$"));
-      if (key === undefined) throw new Error("no React props on the upload button");
-      holder[key] = { ...holder[key], disabled: false };
-      button.removeAttribute("disabled");
-      (button as HTMLButtonElement).click();
-    });
-    // 按下去的那一次已經畫完（React 在同一個事件裡就畫）；有送出的話會先變成上傳中，等它結束再看。
-    await expect(state(page, "uploading")).toHaveCount(0);
-    expect(apiMock.upload.batches).toEqual([]);
-    expect(apiMock.upload.received).toEqual([]);
   });
 
   test("State Patterns: not a PDF, or over 50 MB — said under the picker and not uploaded", async ({ page, apiMock }) => {
@@ -601,11 +582,15 @@ test.describe("my PDF: focus after each keyboard step", () => {
   });
 
   /**
-   * 這一次更新的 effect 已經跑過：React 在畫完之後才跑 effect，等兩個畫格（同步點：等的是畫格，不是幾秒）。
+   * 這一塊最後一次畫完的焦點判斷已經做完：MyPdfBlock 的 effect 判斷完要不要移焦點，才把這一次畫的樣子（data-my-pdf-view）
+   * 抄到 data-my-pdf-focus-checked（第三輪修正 R4）。在畫面已經換成新樣子之後叫：讀到的是新樣子，等兩個一樣。
    * 「焦點沒有被拉回」是負向的斷言，要先確定會拉焦點的那一段已經跑過。
    */
-  async function afterEffects(page: Page) {
-    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  async function focusChecked(page: Page) {
+    const box = block(page).locator("[data-my-pdf-view]");
+    const view = await box.getAttribute("data-my-pdf-view");
+    expect(view).not.toBeNull();
+    await expect(box).toHaveAttribute("data-my-pdf-focus-checked", view!);
   }
 
   const onBody = (page: Page) => page.evaluate(() => document.activeElement === document.body);
@@ -653,7 +638,39 @@ test.describe("my PDF: focus after each keyboard step", () => {
     // 之後上傳完、辨認完，這一塊換了樣子（原本有焦點的「取消」不見了）：焦點不被拉回這一塊。
     release();
     await expect(state(page, "has")).toBeVisible();
-    await afterEffects(page);
+    await focusChecked(page);
+    expect(await onBody(page)).toBe(true);
+  });
+
+  test("focus moved out of the block in the same update that disables the focused control is not pulled back (R3)", async ({ page, apiMock }) => {
+    const [held, release] = gate();
+    apiMock.upload.send = "hold";
+    apiMock.upload.sendGate = held;
+    await open(page, apiMock);
+    await toForm(page);
+    await pick(page, pdfFile("test-paper.pdf"));
+    await block(page).locator("[data-my-pdf='declare']").check();
+    await action(page, "upload").focus();
+    await page.keyboard.press("Enter");
+    const cancel = state(page, "uploading").locator("[data-my-pdf-action='cancel']");
+    await expect(cancel).toBeFocused();
+    // 焦點移到外面的控制項（測試自己放的），同一段程式裡原本有焦點的「取消」停用（拿不住焦點了）：下一個焦點已知、在外面，
+    // 照樣算使用者移走（第三輪修正 R3）。之後外面的控制項不見了、焦點掉到 body。
+    await page.evaluate(() => {
+      const outside = document.createElement("button");
+      outside.id = "test-outside";
+      outside.textContent = "outside";
+      document.body.append(outside);
+      outside.focus();
+      document.querySelector<HTMLButtonElement>("[data-my-pdf-block='rail'] [data-my-pdf-state='uploading'] [data-my-pdf-action='cancel']")!.disabled = true;
+    });
+    await expect(page.locator("#test-outside")).toBeFocused();
+    await expect(cancel).toBeDisabled();
+    await page.evaluate(() => document.getElementById("test-outside")!.remove());
+    expect(await onBody(page)).toBe(true);
+    release();
+    await expect(state(page, "has")).toBeVisible();
+    await focusChecked(page);
     expect(await onBody(page)).toBe(true);
   });
 
@@ -668,7 +685,7 @@ test.describe("my PDF: focus after each keyboard step", () => {
     // 之後這一塊換了樣子（PDF 放進來，「選擇 PDF」不見了）：焦點不被拉回來。
     await pick(page, pdfFile("test-paper.pdf"));
     await expect(block(page).locator("[data-my-pdf='filename']")).toHaveText("test-paper.pdf");
-    await afterEffects(page);
+    await focusChecked(page);
     expect(await onBody(page)).toBe(true);
   });
 

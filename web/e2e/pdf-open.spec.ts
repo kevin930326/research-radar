@@ -24,6 +24,8 @@ const member = SITES[0]!;
 const NORMAL = paperId("normal");
 const PDF_ID = "00000000-0000-4000-8000-0000000006aa";
 const CONTENT = `/api/v1/pdf-files/${PDF_ID}/content`;
+/** 是不是這一份 PDF 的網址：比解析後的路徑，帶查詢參數的也算（第三輪修正 R5）。 */
+const isContent = (url: string | URL): boolean => new URL(url).pathname === CONTENT;
 const MIB = 1024 * 1024;
 const SIZES = [{ name: "small", total: 4 * 1024 }, { name: "50 MB", total: 50 * MIB }];
 
@@ -135,7 +137,7 @@ type Served = { requests: Request[] };
 /** PDF 的網址由整個瀏覽器環境接手（新分頁也算），回後端那組標頭；記下每一次請求。 */
 async function servePdf(page: Page, filename: string, bytes: Buffer): Promise<Served> {
   const served: Served = { requests: [] };
-  await page.context().route(`**${CONTENT}`, async (route) => {
+  await page.context().route((url) => isContent(url), async (route) => {
     served.requests.push(route.request());
     await route.fulfill({ status: 200, body: bytes, headers: backendHeaders(filename, bytes.length) });
   });
@@ -169,7 +171,7 @@ async function navigateToPdf(page: Page, engine: string): Promise<{ response: Re
   const download = engine === "webkit" ? Promise.resolve(null) : page.waitForEvent("download");
   const [saved, response, outcome] = await Promise.all([
     download,
-    page.waitForResponse((answer) => answer.url().endsWith(CONTENT)),
+    page.waitForResponse((answer) => isContent(answer.url())),
     page.goto(`${member.baseURL}${CONTENT}`).then(
       () => "loaded",
       (error: Error) => error.message,
@@ -222,11 +224,11 @@ for (const size of SIZES) {
       // （第二輪修正 Q6）。新分頁收到的 PDF 回應另外記（整個瀏覽器環境的，看是哪一頁）。
       const fromPaper: Request[] = [];
       page.on("request", (request) => {
-        if (request.url().endsWith(CONTENT)) fromPaper.push(request);
+        if (isContent(request.url())) fromPaper.push(request);
       });
       const answered: Response[] = [];
       page.context().on("response", (response) => {
-        if (response.url().endsWith(CONTENT)) answered.push(response);
+        if (isContent(response.url())) answered.push(response);
       });
       await page.goto(paper);
       const link = page.locator("[data-my-pdf-block='rail'] [data-my-pdf-action='open']");

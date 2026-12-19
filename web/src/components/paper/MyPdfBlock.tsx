@@ -473,11 +473,16 @@ function focusTarget(box: HTMLElement, from: MyPdfView["kind"], to: MyPdfView["k
 }
 
 /**
- * 還能拿著焦點：在文件裡、看得到（被藏起來的 getClientRects 是空的）、沒有停用（送出中停用的按鈕會掉焦點）。
- * 不是的話算「原本有焦點的元素不見了」（第二輪修正 Q7）。
+ * 還能拿著焦點：在文件裡、看得到（`display: none` 的 getClientRects 是空的；`visibility: hidden` 還有矩形，另外看
+ * computed style）、沒有停用（送出中停用的按鈕會掉焦點）。不是的話算「原本有焦點的元素不見了」（第二輪修正 Q7、第三輪修正 R3）。
  */
-function holdsFocus(element: HTMLElement): boolean {
-  return element.isConnected && element.getClientRects().length > 0 && !element.matches(":disabled");
+export function holdsFocus(element: HTMLElement): boolean {
+  return (
+    element.isConnected &&
+    element.getClientRects().length > 0 &&
+    getComputedStyle(element).visibility === "visible" &&
+    !element.matches(":disabled")
+  );
 }
 
 /** 輔助欄（900px 以上）與手機版（899px 以下）共用的一塊；`placement` 只決定標題的 ID 與給測試認的標記。 */
@@ -494,10 +499,14 @@ export function MyPdfBlock({ control, placement }: { control: MyPdfControl; plac
   useEffect(() => {
     const last = focused.current;
     const element = box.current;
-    if (last === null || element === null || holdsFocus(last.element) || element.offsetParent === null) return;
+    if (element === null) return;
     const active = document.activeElement;
-    if (active !== null && active !== document.body) return;
-    focusTarget(element, last.kind, kind)?.focus();
+    if (last !== null && !holdsFocus(last.element) && element.offsetParent !== null && (active === null || active === document.body)) {
+      focusTarget(element, last.kind, kind)?.focus();
+    }
+    // 這一次畫完的焦點判斷做完了：把這一次畫的樣子（data-my-pdf-view）抄到 data-my-pdf-focus-checked。e2e 等兩個一樣
+    // 才看焦點有沒有被拉回（看得到的同步點；第三輪修正 R4）。
+    element.dataset.myPdfFocusChecked = element.dataset.myPdfView;
   });
   const deleted = view.kind === "none" && view.gone;
   return (
@@ -508,15 +517,22 @@ export function MyPdfBlock({ control, placement }: { control: MyPdfControl; plac
       <div
         ref={box}
         className="mt-[14px]"
+        data-my-pdf-view={JSON.stringify(view)}
         onFocus={(event) => {
           focused.current = { element: event.target, kind };
         }}
         onBlur={(event) => {
           const next = event.relatedTarget;
           if (next instanceof Node && box.current?.contains(next) === true) return;
-          // 焦點離開這一塊：等這一次更新做完再看離開的那一個。還能拿著焦點，是使用者自己移走（Tab、點了別處或空白處），
-          // 不再記著；被拿掉、藏起來或停用的（換了樣子、送出中；Chromium 拿掉有焦點的元素時也會發 focusout）留給上面的 effect。
           const left = event.target;
+          // 下一個焦點已知、在這一塊外面：使用者自己移走（Tab、點了別處），馬上不再記著；同一次更新裡離開的那一個被拿掉或
+          // 停用也一樣（第三輪修正 R3）。
+          if (next instanceof Node) {
+            if (focused.current?.element === left) focused.current = null;
+            return;
+          }
+          // 沒有下一個（焦點回到頁面）：等這一次更新做完再看離開的那一個。還能拿著焦點，是使用者自己移走（點了空白處），
+          // 不再記著；被拿掉、藏起來或停用的（換了樣子、送出中；Chromium 拿掉有焦點的元素時也會發 focusout）留給上面的 effect。
           queueMicrotask(() => {
             if (focused.current?.element === left && holdsFocus(left)) focused.current = null;
           });

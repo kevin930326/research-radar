@@ -120,6 +120,9 @@ export async function sendPaperUpload(source: UploadSource, options: PaperUpload
         if (signal.aborted) return { kind: "aborted" };
         continue;
       }
+      // 讀取送出之後才離開這一頁：資料來源不收取消訊號，回應回來時先看取消了沒有，取消了就不管它（401、409、辨認完都一樣；
+      // 不然離頁之後還會回登入頁、跑換人流程；第三輪修正 R1）。
+      if (signal.aborted) return { kind: "aborted" };
       if (read.kind !== "found") return read;
       const item = read.data.items.find((entry) => entry.id === itemId);
       if (item === undefined) return failed;
@@ -163,7 +166,7 @@ export function confirmTargetListed(pdfs: readonly { id: string }[] | null | und
   return (pdfs ?? []).some((entry) => entry.id === targetId);
 }
 
-type Mode =
+export type Mode =
   | { kind: "idle" }
   | { kind: "form"; file: File | null; picked: PickedPdf | null; declared: boolean; noSpaceMb: number | null }
   | { kind: "uploading"; file: File; declared: boolean; percent: number; identifying: boolean }
@@ -172,6 +175,16 @@ type Mode =
   /** 按「刪除 PDF」時記下的那一份（確認畫面與送出都用它，不取當下的資料；第一輪修正 P1）。 */
   | { kind: "confirmDelete"; id: string; filename: string; busy: boolean }
   | { kind: "deleteEntry"; busy: boolean };
+
+/**
+ * 「上傳」的處理函式（MyPdfControl.onUpload 叫它）：只在選了能傳的 PDF、勾了聲明時送出（畫面上的按鈕也停用；`declared` 只由
+ * 勾選框的 onChange 改）。送出的聲明照勾選框做（formDeclaration），這裡的擋萬一漏了，sendPaperUpload 也擋（第三輪修正 R2：
+ * 單元測試直接叫它）。
+ */
+export function uploadFromForm(mode: Mode, send: (file: File, declaration: Declaration) => void): void {
+  if (mode.kind !== "form" || mode.file === null || mode.picked?.problem !== null || !mode.declared) return;
+  send(mode.file, formDeclaration(mode));
+}
 
 type UploadWriteResult = { kind: "done"; data: unknown } | { kind: "signedOut" } | { kind: "memberChanged" } | { kind: "failed" };
 
@@ -360,12 +373,7 @@ export function usePaperMyPdf(page: PaperPage, readAs: ReadAs): { control: MyPdf
     },
     onRepick: () => setMode((current) => (current.kind === "form" ? { ...current, file: null, picked: null, noSpaceMb: null } : current)),
     onDeclared: (checked) => setMode((current) => (current.kind === "form" ? { ...current, declared: checked } : current)),
-    onUpload: () => {
-      // 「上傳」只在選了能傳的 PDF、勾了聲明時能按（畫面）；這裡再擋一次，sendPaperUpload 也擋。
-      // `mode.declared` 只由勾選框的 onChange 改（onDeclared）。
-      if (mode.kind !== "form" || mode.file === null || mode.picked?.problem !== null || !mode.declared) return;
-      void upload(mode.file, formDeclaration(mode));
-    },
+    onUpload: () => uploadFromForm(mode, (file, declaration) => void upload(file, declaration)),
     onCancelForm: () => setMode({ kind: "idle" }),
     onCancelUpload: () => {
       if (mode.kind !== "uploading" || mode.identifying) return;
