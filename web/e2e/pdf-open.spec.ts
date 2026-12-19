@@ -164,7 +164,7 @@ function expectHeaders(response: Response, filename: string, size: number) {
 
 /**
  * 直接開 PDF 的網址：無頭瀏覽器把它當下載，導覽本身會被 Playwright 回報成「開始下載」。
- * WebKit（Playwright 的 macOS 版）這時不發下載事件、拿不到存下來的檔案：檔名看標頭、內容看回應本文，
+ * WebKit（Playwright 的 macOS 版）這時不發下載事件、拿不到存下來的檔案：檔名與宣告的大小看回應標頭，
  * 實際另存留給正式主機上的 Safari 手動確認（pr7-decisions.md 的 AR-43 表）。
  */
 async function navigateToPdf(page: Page, engine: string): Promise<{ response: Response; download: Download | null }> {
@@ -280,14 +280,17 @@ for (const size of SIZES) {
     test("back then forward after opening in the same tab returns to a working paper page", async ({ page, apiMock, browserName }) => {
       apiMock.myPdf.pdfs[NORMAL] = [{ id: PDF_ID, filename: "test-paper.pdf", uploaded_at: "2026-12-01T00:00:00Z" }];
       await servePdf(page, "test-paper.pdf", bytes);
+      const before = `${member.baseURL}/library`;
       const paper = `${member.baseURL}/papers/${NORMAL}`;
+      // 先開另一頁再進論文頁，上一頁才有地方回去（Firefox 分頁的第一次載入會取代一開始的空白頁，不留上一頁）。
+      await page.goto(before);
       await page.goto(paper);
       await expect(page.locator("main h1")).toBeVisible();
       await expectReceived(await navigateToPdf(page, browserName), "test-paper.pdf", bytes);
-      // 下載不留下一頁：還在論文頁，上一頁離開、下一頁回來，畫面照常。
+      // 開 PDF 之後還在論文頁；上一頁回到前一頁、下一頁回到論文頁，標題與「開啟 PDF」的連結照常。
       expect(page.url()).toBe(paper);
       await page.goBack();
-      expect(page.url()).not.toBe(paper);
+      expect(page.url()).toBe(before);
       await page.goForward();
       expect(page.url()).toBe(paper);
       await expect(page.locator("main h1")).toBeVisible();
