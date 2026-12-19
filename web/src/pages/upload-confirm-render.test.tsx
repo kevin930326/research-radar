@@ -114,9 +114,11 @@ describe("cards", () => {
   });
 
   it("manual entry: five fields, save, only you see it, not added; two or more get 'save all (N)'", () => {
-    const one = text(render([item(8, "needs_manual")], 1));
-    expect(one).toContain(["title", "authors", "year", "venue", "doi", "save", "saveNote", "decline"].map((key) => say(`confirm.${key}`)).join(" "));
-    expect(one).not.toContain("data-confirm=\"save-all\"");
+    const oneHtml = render([item(8, "needs_manual")], 1);
+    expect(text(oneHtml)).toContain(["title", "authors", "year", "venue", "doi", "save", "saveNote", "decline"].map((key) => say(`confirm.${key}`)).join(" "));
+    // 只有一張：沒有「全部儲存」（看原始的 HTML，不是拿掉標籤之後的字）。
+    expect(oneHtml).toContain('data-confirm="save"');
+    expect(oneHtml).not.toContain('data-confirm="save-all"');
     const two = render([item(8, "needs_manual"), item(9, "needs_manual")], 2);
     expect(text(two.slice(two.indexOf("data-confirm=\"save-all\""))).replace(/ /g, "")).toContain(say("confirm.saveAll", { count: 2 }).replace(/ /g, ""));
   });
@@ -160,10 +162,18 @@ describe("one count for the whole site", () => {
     expect(readFileSync(join(src, "pages/UploadPage.tsx"), "utf-8")).toContain("useAwaitingConfirmation(memberId)");
   });
 
-  it("leaving is caught with pagehide only, never unload / beforeunload (they break the back-forward cache)", () => {
+  it("leaving is caught with pagehide only, never unload / beforeunload anywhere in src (they break the back-forward cache)", () => {
     const src = fileURLToPath(new URL("..", import.meta.url));
-    const session = readFileSync(join(src, "routes/upload-session.ts"), "utf-8").replace(/^\s*\/\/.*$/gm, "");
-    expect(session).toContain('addEventListener("pagehide"');
-    expect(session).not.toMatch(/["'](before)?unload["']/);
+    const files = (dir: string): string[] =>
+      readdirSync(dir).flatMap((name) => {
+        const path = join(dir, name);
+        if (statSync(path).isDirectory()) return name === "generated" ? [] : files(path);
+        return /\.(ts|tsx)$/.test(name) && !name.includes(".test.") ? [path] : [];
+      });
+    const code = (path: string) => readFileSync(path, "utf-8").replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
+    const all = files(src);
+    expect(all.length).toBeGreaterThan(50);
+    expect(all.filter((path) => /["'`](before)?unload["'`]/.test(code(path))).map((path) => path.slice(src.length))).toEqual([]);
+    expect(code(join(src, "routes/upload-session.ts"))).toContain('addEventListener("pagehide"');
   });
 });

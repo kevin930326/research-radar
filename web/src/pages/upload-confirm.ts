@@ -55,7 +55,7 @@ export interface ManualDraft {
 export const EMPTY_DRAFT: ManualDraft = { title: "", authors: "", year: "", venue: "", doi: "" };
 
 /**
- * 作者欄的字拆成一位一位：有「、」「；」「;」或換行就照它們拆（「Smith, J.; Lee, K.」不會拆壞名字裡的逗號），
+ * 作者欄的字拆成一位一位：有「、」「；」「;」或換行就照它們拆（「Author, A.; Author, B.」不會拆壞名字裡的逗號），
  * 都沒有才照逗號拆。前後空白拿掉、空的不算。
  */
 export function splitAuthors(text: string): string[] {

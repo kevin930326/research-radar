@@ -71,14 +71,14 @@ describe("cardView", () => {
 describe("manual entry body", () => {
   it("a blank title (spaces too) is not sent", () => {
     expect(manualBody(EMPTY_DRAFT)).toBeNull();
-    expect(manualBody({ ...EMPTY_DRAFT, title: "   ", authors: "Wang" })).toBeNull();
+    expect(manualBody({ ...EMPTY_DRAFT, title: "   ", authors: "Author A" })).toBeNull();
   });
 
   it("only the title is required; blank fields are null and no authors are sent when blank", () => {
     expect(manualBody({ ...EMPTY_DRAFT, title: "  Platform trust  " })).toEqual({ title: "Platform trust", year: null, venue: null, doi: null });
-    expect(manualBody({ title: "T", authors: `Wang${COMMA}Li`, year: "2024", venue: " Thesis ", doi: "10.1000/test" })).toEqual({
+    expect(manualBody({ title: "T", authors: `Author A${COMMA}Author B`, year: "2024", venue: " Thesis ", doi: "10.1000/test" })).toEqual({
       title: "T",
-      authors: ["Wang", "Li"],
+      authors: ["Author A", "Author B"],
       year: 2024,
       venue: "Thesis",
       doi: "10.1000/test",
@@ -86,10 +86,10 @@ describe("manual entry body", () => {
   });
 
   it("authors split on the ideographic comma, full-width or ASCII semicolons or new lines first (commas inside names stay), commas only when nothing else", () => {
-    expect(splitAuthors("Smith, J.; Lee, K.")).toEqual(["Smith, J.", "Lee, K."]);
-    expect(splitAuthors("Wang\nLi")).toEqual(["Wang", "Li"]);
-    expect(splitAuthors(`Wang${SEMICOLON}Li, K.`)).toEqual(["Wang", "Li, K."]);
-    expect(splitAuthors(`Ann, Bob ,${FULL_COMMA}Cy`)).toEqual(["Ann", "Bob", "Cy"]);
+    expect(splitAuthors("Author, A.; Author, B.")).toEqual(["Author, A.", "Author, B."]);
+    expect(splitAuthors("Author A\nAuthor B")).toEqual(["Author A", "Author B"]);
+    expect(splitAuthors(`Author A${SEMICOLON}Author, B.`)).toEqual(["Author A", "Author, B."]);
+    expect(splitAuthors(`Author A, Author B ,${FULL_COMMA}Author C`)).toEqual(["Author A", "Author B", "Author C"]);
     expect(splitAuthors(" , ")).toEqual([]);
   });
 

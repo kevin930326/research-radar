@@ -47,19 +47,27 @@ interface UploadConfirmProps {
   onNoSpace: (shown: boolean) => void;
 }
 
-const SM_BUTTON = "group -my-[5px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] disabled:cursor-default";
+// 鎖住（送出中、換人途中）時用 aria-disabled，不用原生 disabled：焦點留在按的那一顆（原生 disabled 會把焦點丟到頁面最上面），
+// 按了照樣叫 onClick，由 decide、saveAll 在事件裡擋掉（PR 5 同樣的做法；PR 6 第一輪修正 I9）。
+const SM_BUTTON = "group -my-[5px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] aria-disabled:cursor-default";
 // whitespace-pre：face 是 flex，「全部儲存（4 篇）」數字後面的空白不這樣會被吃掉（字裡沒有換行）。
 const SM_FACE = "inline-flex items-center rounded-full border text-s13 leading-normal tracking-006 whitespace-pre transition-[border-color] duration-200";
 // 「不加入」「復原」字寬不到 44：可點範圍撐到 44×44、置中，負外距抵掉，看得到的字照設計稿的位置（ADR-0037）。
 // 左右的負外距是 (44 − 字寬) ÷ 2：「不加入」約 41px、「復原」約 27px。
 const TXT_BUTTON =
-  "-my-[8px] inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center justify-center bg-transparent p-[0px] text-s13 leading-normal tracking-004 whitespace-nowrap text-text-secondary transition-[color] duration-200 hover:text-text-primary disabled:cursor-default";
+  "-my-[8px] inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center justify-center bg-transparent p-[0px] text-s13 leading-normal tracking-004 whitespace-nowrap text-text-secondary transition-[color] duration-200 hover:text-text-primary aria-disabled:cursor-default";
 const MONO_LABEL = "font-mono text-s12 leading-normal tracking-008 text-text-secondary";
 const MONO_NOTE = "font-mono text-s12 leading-normal tracking-006 text-text-secondary";
 
 function SmButton({ fill = false, tall = false, data, disabled, onClick, children }: { fill?: boolean; tall?: boolean; data: string; disabled: boolean; onClick: () => void; children: ReactNode }) {
   return (
-    <button type="button" data-confirm={data} disabled={disabled} onClick={onClick} className={`${SM_BUTTON} ${tall ? "-my-[3px]" : ""}`}>
+    <button
+      type="button"
+      data-confirm={data}
+      aria-disabled={disabled || undefined}
+      onClick={onClick}
+      className={`${SM_BUTTON} ${tall ? "-my-[3px]" : ""}`}
+    >
       <span
         className={`${SM_FACE} ${tall ? "h-[38px] px-[20px]" : "h-[34px] px-[18px]"} ${
           fill ? "text-button text-s13 tracking-006 border-text-primary bg-text-primary text-on-button" : "border-border text-text-primary group-hover:border-text-primary"
@@ -76,26 +84,34 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
   const [drafts, setDrafts] = useState<ReadonlyMap<string, ManualDraft>>(new Map());
   const [missingTitle, setMissingTitle] = useState<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
+  // 正在送的卡片（同一次畫面更新裡連按兩下，busy 還沒畫出來也擋得住）。
+  const sending = useRef(new Set<string>());
   const [failed, setFailed] = useState<ReadonlySet<string>>(new Set());
   const [noSpace, setNoSpace] = useState<ReadonlySet<string>>(new Set());
-  const noSpaceShown = noSpace.size > 0;
-  useEffect(() => onNoSpace(noSpaceShown), [noSpaceShown, onNoSpace]);
 
-  // 動作之後焦點移到哪裡（按的那一顆不見了時；ADR-0037）：下一次畫完移過去。
-  const focusNext = useRef<string | null>(null);
+  // 動作之後焦點移到哪裡（按的那一顆不見了時；ADR-0037）：下一次畫完移過去。依序候補，第一個找得到的拿焦點；都找不到
+  // （例如重讀之後那一張不畫了）就到「要你確認的」標題（PR 5 G6 同樣的做法；PR 6 第一輪修正 I12）。
+  const focusNext = useRef<readonly string[] | null>(null);
   const [, setFocusTick] = useState(0);
   useEffect(() => {
     const wanted = focusNext.current;
     if (wanted === null) return;
     focusNext.current = null;
-    document.querySelector<HTMLElement>(wanted)?.focus();
+    for (const selector of [...wanted, "#upload-confirm"]) {
+      const target = document.querySelector<HTMLElement>(selector);
+      if (target !== null) {
+        target.focus();
+        return;
+      }
+    }
   });
-  const focus = (selector: string) => {
-    focusNext.current = selector;
+  const focus = (...selectors: string[]) => {
+    focusNext.current = selectors;
     setFocusTick((count) => count + 1);
   };
   const titleField = (id: string) => `#${cardAnchor(id)} [data-confirm-field=title]`;
   const cardFile = (id: string) => `#${cardAnchor(id)} [data-confirm-file]`;
+  const button = (id: string, name: string) => `#${cardAnchor(id)} [data-confirm=${name}]`;
 
   const toggle = (set: (change: (current: ReadonlySet<string>) => ReadonlySet<string>) => void, id: string, on: boolean) =>
     set((current) => {
@@ -107,72 +123,115 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
 
   const views = cards.map((card) => ({ ...card, view: cardView(card.item, declines.get(card.item.id), saved.has(card.item.id), readAt) })).filter((card) => card.view.kind !== "gone");
   const openManual = views.filter((card) => card.view.kind === "manual");
+  // 右欄的金色只看現在還畫成「要不要換」、而且寫著空間不夠的那幾張（按了「不換」、別的分頁處理掉之後就恢復；PR 6 第一輪修正 I3）。
+  const noSpaceShown = views.some((card) => card.view.kind === "replace" && noSpace.has(card.item.id));
+  useEffect(() => onNoSpace(noSpaceShown), [noSpaceShown, onNoSpace]);
 
-  /** 送一個決定；成功之後重讀清單（那一張照新的狀態畫），焦點移到 `focusTo`。 */
+  /**
+   * 送一個決定；成功之後重讀清單（那一張照新的狀態畫），焦點移到 `focusTo`。沒有送成：焦點回到按的那一顆（`from`；重讀之後
+   * 那一顆不在了就到那一張的檔名、再不在就到標題；`from` 是 null 時由呼叫的人移）。同一張卡片的請求還沒回來時，再按哪一顆都不送。
+   * 回傳送成了沒有（沒有送出去也是 false）。
+   */
   const decide = (
     item: UploadListItemResponse,
     send: () => Promise<UploadWrite<unknown>>,
-    { focusTo, onDone, onFailed }: { focusTo: string | null; onDone?: () => void; onFailed?: (code: string | null) => Promise<boolean> | boolean },
-  ) => {
-    if (paused || busy.has(item.id)) return;
+    { from, focusTo, onDone, onFailed }: { from: string | null; focusTo: string | null; onDone?: () => void; onFailed?: (code: string | null) => Promise<boolean> | boolean },
+  ): Promise<boolean> => {
+    if (paused || busy.has(item.id) || sending.current.has(item.id)) return Promise.resolve(false);
+    sending.current.add(item.id);
     toggle(setBusy, item.id, true);
     toggle(setFailed, item.id, false);
-    void send()
+    const back = () => {
+      if (from !== null) focus(from, cardFile(item.id));
+    };
+    const failedHere = () => {
+      toggle(setFailed, item.id, true);
+      back();
+      return false;
+    };
+    return send()
       .then(async (result) => {
-        if (result.kind === "signedOut") return onSignedOut();
-        if (result.kind === "memberChanged") return void onMemberChanged();
+        if (result.kind === "signedOut") {
+          onSignedOut();
+          return false;
+        }
+        if (result.kind === "memberChanged") {
+          void onMemberChanged();
+          return false;
+        }
         if (result.kind === "failed") {
           const handled = (await onFailed?.(result.code)) ?? false;
-          if (!handled) toggle(setFailed, item.id, true);
           // 另一個分頁先處理掉、候選變了：重讀，那一張照伺服器現在的狀態畫。
           if (result.code === "upload_item_status_changed" || result.code === "upload_candidate_changed") await refresh();
-          return undefined;
+          if (!handled) return failedHere();
+          back();
+          return false;
         }
         onDone?.();
         await refresh();
         if (focusTo !== null) focus(focusTo);
-        return undefined;
+        return true;
       })
-      .catch(() => toggle(setFailed, item.id, true))
-      .finally(() => toggle(setBusy, item.id, false));
+      .catch(failedHere)
+      .finally(() => {
+        sending.current.delete(item.id);
+        toggle(setBusy, item.id, false);
+      });
   };
 
   const confirm = (item: UploadListItemResponse, candidate: UploadListPaperResponse) =>
-    decide(item, () => uploadSource().confirmCandidate(item.id, candidate.id, memberId), {
+    void decide(item, () => uploadSource().confirmCandidate(item.id, candidate.id, memberId), {
+      from: button(item.id, "yes"),
       focusTo: cardFile(item.id),
       onDone: () => void refreshStorage(),
     });
-  const reject = (item: UploadListItemResponse) => decide(item, () => uploadSource().rejectCandidate(item.id, memberId), { focusTo: titleField(item.id) });
+  const reject = (item: UploadListItemResponse) =>
+    void decide(item, () => uploadSource().rejectCandidate(item.id, memberId), { from: button(item.id, "no"), focusTo: titleField(item.id) });
 
-  /** 存一張手填書目；沒填標題的不送，回 false。`focusAfter`：存好之後焦點移到那一張（全部儲存而有沒填標題的時候不移）。 */
-  const save = (item: UploadListItemResponse, focusAfter: boolean): boolean => {
+  /**
+   * 存一張手填書目；沒填標題的不送，回 null（畫面寫「請填標題」）。`alone`：只按了這一張的「儲存」——存好之後焦點到那一張的檔名、
+   * 沒有送成時回到那一張的「儲存」；全部儲存時焦點由 saveAll 等全部回來之後再移。
+   */
+  const save = (item: UploadListItemResponse, alone: boolean): Promise<boolean> | null => {
     const draft = drafts.get(item.id) ?? EMPTY_DRAFT;
     const body = manualBody(draft);
     toggle(setMissingTitle, item.id, body === null);
-    if (body === null) return false;
-    decide(item, () => uploadSource().saveManual(item.id, body, memberId), {
-      focusTo: focusAfter ? cardFile(item.id) : null,
+    if (body === null) return null;
+    return decide(item, () => uploadSource().saveManual(item.id, body, memberId), {
+      from: alone ? button(item.id, "save") : null,
+      focusTo: alone ? cardFile(item.id) : null,
       onDone: () => {
         onSaved(item.id, body.title);
         void refreshStorage();
       },
     });
-    return true;
   };
   const saveOne = (item: UploadListItemResponse) => {
     if (paused) return;
-    if (!save(item, true)) focus(titleField(item.id));
+    if (save(item, true) === null) focus(titleField(item.id));
   };
   // 全部儲存：沒填標題的不存、各自寫「請填標題」，焦點到第一張沒填標題的標題欄；其餘照常存。按了「不加入」的不動。
+  // 都有填標題時，等全部回來再移焦點：有沒送成的就到第一張沒送成的「儲存」（要再按的是它；「全部儲存」可能跟著不見），
+  // 都存好了到第一張的檔名。
   const saveAll = () => {
     if (paused) return;
-    const missing = openManual.filter((card) => manualBody(drafts.get(card.item.id) ?? EMPTY_DRAFT) === null);
-    openManual.forEach((card, index) => save(card.item, missing.length === 0 && index === 0));
-    if (missing[0] !== undefined) focus(titleField(missing[0].item.id));
+    const sends = openManual.map((card) => ({ id: card.item.id, sent: save(card.item, false) }));
+    const missing = sends.find((entry) => entry.sent === null);
+    if (missing !== undefined) {
+      focus(titleField(missing.id));
+      return;
+    }
+    void Promise.all(sends.map((entry) => entry.sent)).then((results) => {
+      const failedAt = results.findIndex((done) => done === false);
+      const first = sends[0];
+      if (failedAt >= 0) focus(button(sends[failedAt]!.id, "save"), cardFile(sends[failedAt]!.id));
+      else if (first !== undefined) focus(cardFile(first.id));
+    });
   };
 
   const swap = (item: UploadListItemResponse) =>
-    decide(item, () => uploadSource().confirmReplace(item.id, memberId), {
+    void decide(item, () => uploadSource().confirmReplace(item.id, memberId), {
+      from: button(item.id, "swap"),
       focusTo: cardFile(item.id),
       onDone: () => {
         toggle(setNoSpace, item.id, false);
@@ -187,7 +246,11 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
       },
     });
   // 不換：按下去就送（ADR-0013「同一篇的第二份 PDF」第 5 點），沒有復原。
-  const keep = (item: UploadListItemResponse) => decide(item, () => uploadSource().decline([item.id], memberId), { focusTo: cardFile(item.id) });
+  const keep = (item: UploadListItemResponse) =>
+    void decide(item, () => uploadSource().decline([item.id], memberId), {
+      from: button(item.id, "keep"),
+      focusTo: cardFile(item.id),
+    });
 
   const decline = (item: UploadListItemResponse) => {
     if (paused) return;
@@ -207,7 +270,7 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
 
   return (
     <section aria-labelledby="upload-confirm" data-upload-confirm className="mt-16 border-t border-hairline pt-[44px]">
-      <h2 id="upload-confirm" className="font-title-zh text-section-title-zh text-text-primary">
+      <h2 id="upload-confirm" tabIndex={-1} className="font-title-zh text-section-title-zh text-text-primary">
         {t("upload.confirm.heading")}
         {awaiting === null ? null : (
           <span className="ml-3">
@@ -227,8 +290,15 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
       ) : null}
       <div className="mt-[20px] border-b border-hairline">
         {views.map(({ key, item, view }) => (
-          <div key={key} id={cardAnchor(item.id)} data-confirm-card={view.kind} className="border-t border-hairline py-6">
-            <div data-confirm-file tabIndex={-1} title={item.filename} className="truncate pb-[14px] font-mono text-s13 leading-170 tracking-002 text-text-secondary">
+          // 每一張是一組，名稱是檔名（幾張卡片的欄位都叫「標題」，報讀器才分得出是哪一份 PDF；PR 6 第一輪修正 I13）。
+          <div key={key} id={cardAnchor(item.id)} role="group" aria-labelledby={`${cardAnchor(item.id)}-file`} data-confirm-card={view.kind} className="border-t border-hairline py-6">
+            <div
+              id={`${cardAnchor(item.id)}-file`}
+              data-confirm-file
+              tabIndex={-1}
+              title={item.filename}
+              className="truncate pb-[14px] font-mono text-s13 leading-170 tracking-002 text-text-secondary"
+            >
               {item.filename}
             </div>
             <CardBody
@@ -362,7 +432,15 @@ function CardBody({
             </SmButton>
             <span className={MONO_NOTE}>{t("upload.confirm.saveNote")}</span>
             <span className="ml-auto inline-flex">
-              <button type="button" data-confirm="decline" disabled={busy} onClick={() => actions.decline(item)} className={`-mx-[1.5px] ${TXT_BUTTON}`}>
+              <button
+                type="button"
+                data-confirm="decline"
+                aria-disabled={busy || undefined}
+                onClick={() => {
+                  if (!busy) actions.decline(item);
+                }}
+                className={`-mx-[1.5px] ${TXT_BUTTON}`}
+              >
                 {t("upload.confirm.decline")}
               </button>
             </span>
