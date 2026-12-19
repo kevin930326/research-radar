@@ -101,10 +101,19 @@ export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 
-/** 空間的數字：1 GB 以下寫整數 MB（無條件捨去），以上寫 GB 到小數兩位（去掉尾巴的 0）。 */
+/**
+ * 空間的數字與單位：1 GB 以下寫整數 MB（無條件捨去），以上寫 GB 到小數兩位（去掉尾巴的 0）。
+ * 上傳頁與我的文獻庫右欄共用（全站只有這一個寫法；我的文獻庫要把數字和單位分開放進句子，Story 6.11）。
+ */
+export function bytesParts(bytes: number): { value: string; unit: "MB" | "GB" } {
+  if (bytes < GIB) return { value: String(Math.floor(bytes / MIB)), unit: "MB" };
+  return { value: String(Number((bytes / GIB).toFixed(2))), unit: "GB" };
+}
+
+/** 空間的數字（bytesParts 的數字＋空格＋單位）。 */
 export function formatBytes(bytes: number): string {
-  if (bytes < GIB) return `${String(Math.floor(bytes / MIB))} MB`;
-  return `${String(Number((bytes / GIB).toFixed(2)))} GB`;
+  const { value, unit } = bytesParts(bytes);
+  return `${value} ${unit}`;
 }
 
 /** 剩幾 MB（無條件捨去，不會是負的）。 */

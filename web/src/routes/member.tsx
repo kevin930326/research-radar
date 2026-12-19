@@ -17,6 +17,7 @@ import type { LibraryRemoveRefusal, PaperPage as PaperPageData } from "../dataso
 import { CoveragePage, NUMBER_LINK_CLASS } from "../pages/CoveragePage";
 import { HomePage } from "../pages/HomePage";
 import { LibraryPage } from "../pages/LibraryPage";
+import { libraryFiltersOf, validateLibrarySearch } from "../pages/library-filters";
 import { LoginPage } from "../pages/LoginPage";
 import { NoticePage } from "../pages/NoticePage";
 import { PaperPage } from "../pages/PaperPage";
@@ -66,8 +67,8 @@ import {
 // - /papers/$paperId：論文頁（Story 3.8）。ID 不是 UUID 時不送請求；看不到或不存在（404）時在導覽列下方顯示
 //   全站共用的「找不到這一頁」；論文或顯示名稱任一個 API 回 401 時照登入過期處理（清快取、回登入頁）。
 //   論文讀到就顯示整頁；顯示名稱沒讀到只有分類那一行顯示訊息條與「重試」（Codex 審查 3.8 中 3、中 6）。
-// - /library：我的文獻庫（Story 3.17）。「目前顯示幾篇」寫進網址（AD-21）；資料在頁面裡讀，任何一個 API 回 401
-//   時照登入過期處理。
+// - /library：我的文獻庫（Story 3.17、6.11）。篩選與「目前顯示幾篇」寫進網址（AD-21、AR-24；library-filters.ts），
+//   換篩選回到只列一頁；資料在頁面裡讀，任何一個 API 回 401 時照登入過期處理。
 // - /trend：趨勢（Story 9.3、9.4）。看的狀態寫進網址（trend-params.ts）；計數方塊與顯示名稱在路由讀，頁面吃 props；
 //   任何一個 API 回 401 時照登入過期處理。示範站沒有這一頁（9.6 再接）。
 // - /qa：問答（Story 5.4）。網址只記現在看的是哪一筆紀錄的編號（`entry`，2026-12-16），問題與回答的文字不進網址；任何一個 API（含送出的那一題）回 401 時照登入過期處理，
@@ -674,18 +675,12 @@ export function memberCheckOnReturn(
   };
 }
 
-/** 我的文獻庫的網址參數：只有「目前顯示幾篇」（按過「再載入」才有；正整數）。 */
-export function validateLibrarySearch(search: Record<string, unknown>): { shown?: number } {
-  const shown = search.shown;
-  return typeof shown === "number" && Number.isInteger(shown) && shown > 0 ? { shown } : {};
-}
-
 const libraryRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/library",
   validateSearch: validateLibrarySearch,
   component: function LibraryRoute() {
-    const { shown } = libraryRoute.useSearch();
+    const search = libraryRoute.useSearch();
     const navigate = libraryRoute.useNavigate();
     const queryClient = useQueryClient();
     const href = useLocation({ select: (location) => location.href });
@@ -701,8 +696,10 @@ const libraryRoute = createRoute({
         memberId={member.member_id}
         paused={paused}
         onMemberChanged={follow}
-        shown={shown}
-        onMore={(next) => void navigate({ search: { shown: next }, replace: true, resetScroll: false })}
+        shown={search.shown}
+        onMore={(next) => void navigate({ search: { ...search, shown: next }, replace: true, resetScroll: false })}
+        filters={libraryFiltersOf(search)}
+        onFilters={(filters) => void navigate({ search: filters, replace: true, resetScroll: false })}
         onSignedOut={() =>
           void (async () => {
             await clearMemberQueries(queryClient);

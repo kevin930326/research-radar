@@ -142,6 +142,34 @@ export function carryFiles(memberId: string, files: readonly File[]): void {
   set({ carried: { memberId, files: [...files] } });
 }
 
+/**
+ * 拖進來的東西裡的檔案：資料夾一層一層打開（看不到的檔，名字以 . 開頭的，不算）。
+ * 上傳頁的上傳區與首頁的上傳區（Story 6.11，拖上去帶到上傳頁）共用。
+ */
+export async function droppedFiles(transfer: DataTransfer): Promise<File[]> {
+  const entries = [...transfer.items].flatMap((item) => {
+    const entry = item.webkitGetAsEntry();
+    return entry === null ? [] : [entry];
+  });
+  if (entries.length === 0) return [...transfer.files];
+  const files: File[] = [];
+  const walk = async (entry: FileSystemEntry): Promise<void> => {
+    if (entry.name.startsWith(".")) return;
+    if (entry.isFile) {
+      files.push(await new Promise<File>((resolve, reject) => (entry as FileSystemFileEntry).file(resolve, reject)));
+      return;
+    }
+    const reader = (entry as FileSystemDirectoryEntry).createReader();
+    for (;;) {
+      const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject));
+      if (batch.length === 0) break;
+      for (const child of batch) await walk(child);
+    }
+  };
+  for (const entry of entries) await walk(entry);
+  return files;
+}
+
 /** 帶過來、還沒拿走的 PDF（只看不拿；上傳頁第一次畫的時候用）：不是這一位帶的回 null。 */
 export function peekCarriedFiles(memberId: string): readonly File[] | null {
   const carried = state.carried;

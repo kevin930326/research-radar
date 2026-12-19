@@ -204,11 +204,12 @@ export function useFollowMemberChange(): () => Promise<void> {
  * Kevin 選 D3 的 A）：論文頁換人後背景重讀失敗時，畫面停在上一位的資料、路由已經是下一位，每次按都會被當成舊 409，
  * 要換頁才恢復；不套用就是每次收到 409 member_changed 都照常跑換人流程（`alwaysFollow`：送出之後世代號變了也一樣；
  * epic-3l C 審查 X5）。後端照樣擋，不會寫錯人。
- * `onRefused`：移出被拒時叫（見 sendLibraryChange）；論文頁給（Story 6.10），其他畫面不給、照舊只回 "failed"。
+ * `onRefused`：移出被拒時叫（見 sendLibraryChange），多帶那一篇的 ID（我的文獻庫一頁有很多列，Story 6.11）；論文頁（Story 6.10）、
+ * 我的文獻庫給，其他畫面不給、照舊只回 "failed"。
  */
 export function useLibraryChange(
   readAs: ReadAs,
-  { skipOld409 = true, onRefused }: { skipOld409?: boolean; onRefused?: (reason: LibraryRemoveRefusal) => void } = {},
+  { skipOld409 = true, onRefused }: { skipOld409?: boolean; onRefused?: (reason: LibraryRemoveRefusal, paperId: string) => void } = {},
 ): (paperId: string, action: LibraryAction) => Promise<LibraryChangeOutcome> {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -229,7 +230,7 @@ export function useLibraryChange(
           : undefined,
         onMemberChanged: follow,
         alwaysFollow: !skipOld409,
-        onRefused,
+        onRefused: onRefused === undefined ? undefined : (reason) => onRefused(reason, paperId),
       });
     },
     [queryClient, navigate, router, href, readAs, follow, skipOld409, onRefused],

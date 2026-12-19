@@ -31,6 +31,8 @@
       "recent": "最近加入",
       "seeAll": "看全部",
       "empty": "你的文獻庫還沒有論文。",
+      "drop": "把 PDF 或整個資料夾拖進來",
+      "dropMobile": "選 PDF",
       "unit": "篇"
     },
     "data": {

@@ -20,7 +20,8 @@ import { journalName } from "./filters";
 // 900px 以上兩欄（文字最寬 760、右側動作）；899px 以下動作移到標題下方（EXPERIENCE.md Responsive）。
 // 目前不做的：每列第三行的「AI 整理」＋研究問題（Kevin 2026-11-20 決定目前不顯示，之後另開 Story）；
 // 期刊縮寫（EXPERIENCE 決定第 92 項：先顯示全名，太長換行）。
-// 有自己上傳的 PDF、手填書目的論文在找論文按「移出」怎麼呈現還沒決定（設計稿沒畫，等 Epic 6），這裡不寫那個分支。
+// 有自己上傳的 PDF、手填書目的論文在找論文按「移出」：設計稿沒畫、EXPERIENCE 沒寫（README「2026-11-20 第二版的兩張」：做到時先問 Kevin；
+// Story 6.11 列給 Kevin 決定，PR 8 決定紀錄）。現在照「移出失敗」：後端回 409 時不顯示訊息、按鈕退回原樣。
 // 和設計稿不同的地方：
 // - 沒有摘要的標「沒有摘要」（EXPERIENCE.md 第 4 點；900px 以上接在期刊 · 年份那一行後面，899px 以下自己一行、前面沒有「·」，設計稿同）。
 // - 可點範圍至少 44px（ADR-0037）：用透明的內距補，負外距讓版面和設計稿一樣（設計稿用 ::after 外擴，效果相同）。
@@ -50,7 +51,18 @@ export function RowTitle({ id, title }: { id: string; title: string }) {
  * home-member-two-step.html 沒有）。排法只有一種（找論文、我的文獻庫、系統首頁第三步都用；首頁 Kevin 2026-12-10 定案）：
  * 一般的行內文字，期刊全名換行時各行長度平均、「· 年份」綁在一起。
  */
-export function Meta({ row, names, noAbstract = true }: { row: PaperRow; names: DisplayNames | null; noAbstract?: boolean }) {
+export function Meta({
+  row,
+  names,
+  noAbstract = true,
+  extra,
+}: {
+  row: PaperRow;
+  names: DisplayNames | null;
+  noAbstract?: boolean;
+  /** 接在最後面的標記（我的文獻庫的「● 有我的 PDF」「追蹤範圍外」「使用者輸入」，Story 6.11）。 */
+  extra?: ReactNode;
+}) {
   const { t } = useTranslation("paper");
   const parts: { key: string; node: ReactNode }[] = [];
   if (row.journal !== null) {
@@ -71,7 +83,7 @@ export function Meta({ row, names, noAbstract = true }: { row: PaperRow; names: 
       ),
     });
   }
-  if (parts.length === 0) return null;
+  if (parts.length === 0 && extra === undefined) return null;
   return (
     // 一般的行內文字（不是 flex）：期刊全名太長時在字之間換行（換行時各行長度平均，設計稿 text-wrap: balance），
     // 「· 年份」接在一個空白後面、和分隔點綁在一起不拆開（設計稿 .meta .nw）。行高 1.55 是設計稿的 .meta（Kevin 2026-11-21 決定加代幣）。
@@ -99,6 +111,7 @@ export function Meta({ row, names, noAbstract = true }: { row: PaperRow; names: 
           </Fragment>
         ),
       )}
+      {extra}
     </div>
   );
 }

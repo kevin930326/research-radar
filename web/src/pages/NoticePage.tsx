@@ -4,8 +4,9 @@ import { useTranslation } from "react-i18next";
 
 import { BackButton } from "../components/BackButton";
 
-// 畫面 17「使用須知」：一頁靜態文字。第 1 段（問答，Story 5.5）、第 3、4 段（Story 3.1）；第 2 段（PDF）在 Epic 6
-// 才出現（AR-67）。第 1 段第四行的「我的問答紀錄」與第 4 段最後一行的「資料涵蓋範圍」（3.15）是連結。
+// 畫面 17「使用須知」：一頁靜態文字，四段。第 1 段（問答，Story 5.5）、第 2 段（上傳的 PDF，Story 6.11）、第 3、4 段（Story 3.1）。
+// 第 2 段的字照 EXPERIENCE.md 畫面 17 第 2 點，一句一行（同一段的句子各一行）。
+// 第 1 段第四行的「我的問答紀錄」與第 4 段最後一行的「資料涵蓋範圍」（3.15）是連結。
 // 載入中與錯誤用全站共用的狀態（路由的 defaultPendingComponent／defaultErrorComponent）。
 //
 // 版面（EXPERIENCE.md Responsive「使用須知」）：899px 以下段落標題在上、內文在下；
@@ -29,6 +30,8 @@ const HEADING_CLASS =
 const PARAGRAPH_CLASS = "text-s15 leading-190 tracking-002 text-pretty text-text-reading split:text-s16";
 // 第 1 段：設計稿一句一行，共六行。
 const QA_LINES = ["private", "admin", "anthropic", "delete", "backup", "evaluation"] as const;
+// 第 2 段：EXPERIENCE.md 的兩句各一行。
+const UPLOAD_LINES = ["kept", "noDownload"] as const;
 const LIMITS = ["noQuestions", "noPasteable", "screeningOnly"] as const;
 // 第 4 段的小段：小段之間一條髮線、上下各留 20px。
 const CAVEAT_CLASS = "border-t border-hairline py-[20px] first:border-t-0 first:pt-[0px]";
@@ -69,6 +72,19 @@ export function NoticePage() {
                     </Link>
                   )}
                 />
+              </p>
+            ))}
+          </div>
+        </section>
+
+        <section aria-labelledby="notice-upload" className={SECTION_CLASS}>
+          <h2 id="notice-upload" className={HEADING_CLASS}>
+            {t("notice:notice.upload.heading")}
+          </h2>
+          <div className="flex flex-col gap-2 split:gap-[10px]">
+            {UPLOAD_LINES.map((key) => (
+              <p key={key} className={PARAGRAPH_CLASS}>
+                {t(`notice:notice.upload.${key}`)}
               </p>
             ))}
           </div>

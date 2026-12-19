@@ -2,7 +2,8 @@
 import { queryOptions, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
 
 import { datasource } from "../datasource";
-import type { LibraryList, LibrarySource, PaperList, PaperListFilters, PaperResult, PaperSource, ReadAs } from "../datasource/types";
+import type { LibraryFilters, LibraryList, LibrarySource, PaperList, PaperListFilters, PaperResult, PaperSource, ReadAs } from "../datasource/types";
+import { libraryFiltersKey } from "../pages/library-filters";
 import { MAX_SHOWN } from "../pages/search-filters";
 
 /** 成員版才有的論文讀取函式；示範站的論文頁是 Story 3.9。 */
@@ -51,9 +52,18 @@ export function paperListKey(filters: string, limit: number, memberId?: string):
   return ["paper-list", filters, limit, ...memberKey(memberId)];
 }
 
-/** 我的文獻庫清單的查詢鍵。 */
-export function libraryListKey(limit: number, memberId?: string): QueryKey {
-  return ["library", limit, ...memberKey(memberId)];
+/**
+ * 我的文獻庫清單的查詢鍵。`filters`（Story 6.11）是 libraryFiltersKey 的結果，放在最後：沒有篩選（空字串、沒給）時不加這一段，
+ * 鍵和 6.11 之前一樣（INVENTORY F22）。
+ */
+export function libraryListKey(limit: number, memberId?: string, filters = ""): QueryKey {
+  return ["library", limit, ...memberKey(memberId), ...(filters === "" ? [] : [filters])];
+}
+
+/** 這個文獻庫清單的鍵是哪一組篩選（libraryListKey 的反過來）；沒有那一段是空字串。 */
+function libraryKeyFilters(queryKey: QueryKey, memberId: string | undefined): string {
+  const at = memberId === undefined ? 2 : 3;
+  return typeof queryKey[at] === "string" ? (queryKey[at] as string) : "";
 }
 
 /** 論文頁的查詢鍵。 */
@@ -216,19 +226,24 @@ export function librarySource(): LibrarySource {
  * 移出的那一列要留在原地顯示「已移出」＋「復原」，離開頁面後才消失（State Patterns「13. 我的文獻庫」）。
  * `memberId`：同 `paperListQuery`（讀取帶預期成員、只接同一位讀的那一份、鍵最後一段是這一位；ADR-0055）。
  */
-export function libraryListQuery(queryClient: QueryClient, limit: number, memberId?: string) {
+export function libraryListQuery(queryClient: QueryClient, limit: number, memberId?: string, filters: LibraryFilters = {}) {
+  const filtersKey = libraryFiltersKey(filters);
   return queryOptions({
-    queryKey: libraryListKey(limit, memberId),
+    queryKey: libraryListKey(limit, memberId, filtersKey),
     queryFn: () => {
       let previous: LibraryList | null = null;
       const size = (list: LibraryList) => list.items.length + list.pending.length;
       for (const [queryKey, data] of queryClient.getQueriesData<{ kind: string; list?: LibraryList; readAs?: ReadAs }>({
         queryKey: ["library"],
       })) {
+        // 只接同一位、同一組篩選讀的那一份（篩選不同的清單不能接著讀；Story 6.11）。
         if (queryKey[1] === limit || data?.kind !== "found" || data.list === undefined || data.readAs !== memberId) continue;
+        if (libraryKeyFilters(queryKey, memberId) !== filtersKey) continue;
         if (previous === null || size(data.list) > size(previous)) previous = data.list;
       }
-      return librarySource().list(previous === null ? Math.min(limit, MAX_SHOWN) : limit, previous, memberId);
+      const want = previous === null ? Math.min(limit, MAX_SHOWN) : limit;
+      // 沒有篩選時照舊只傳三個參數（請求與呼叫都和 6.11 之前一樣）。
+      return filtersKey === "" ? librarySource().list(want, previous, memberId) : librarySource().list(want, previous, memberId, filters);
     },
     retry: false,
     staleTime: Infinity,

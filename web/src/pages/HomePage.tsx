@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { AiLabel } from "../components/AiBadge";
@@ -16,6 +16,7 @@ import type { CubeResult, DisplayNames, DisplayNamesResult, LibraryListResult, P
 import type { PaperRow } from "../generated/model";
 import { RowsReadAs } from "../routes/library-change";
 import { cubeQuery, displayNamesQuery, homeLibraryQuery, paperListQuery, thisWeekQuery } from "../routes/paper-queries";
+import { carryFiles, droppedFiles } from "../routes/upload-session";
 import { coverageTable } from "../stats/coverage";
 import { journalAbbreviation } from "./CoveragePage";
 import { FOCUS_TOPICS as HOME_TOPICS } from "./focus-topics";
@@ -49,7 +50,10 @@ import { trendModel } from "./trend-model";
 // - 任何一個 API 回 401：照登入過期處理（路由清快取、回登入頁）；成員專屬的讀取回 409：照「發現換人」處理（ADR-0055）。
 //   換人進行中（paused）或這一頁看過成員專屬的讀取回 409（到重新掛上為止）：「我的文獻庫」與第三步都畫骨架，不留上一位的資料
 //   （ADR-0055「讀取 409 期間清單是骨架」；審查 G-s1-H、D 補審 #1）。
-// 上傳區、關係排行表照 AR-67 不放；問答在導覽列（Story 5.5），設計稿的首頁沒有它的入口。
+// - 文獻庫是空的時：一句「你的文獻庫還沒有論文。」＋上傳區（Story 6.11；EXPERIENCE.md 畫面 11 第 3 點、決定第 182～184 項）。
+//   按了到上傳頁；拖 PDF 上去也到上傳頁，帶著已選的 PDF（carryFiles，記下是哪一位帶的），停在「已選 N 個 PDF」。首頁不開始上傳、
+//   不做下載聲明；帶過去的 PDF 只在記憶體裡（upload-session.ts）。首頁是成員版才有的頁面（示範站的首頁是 DemoHomePage）。
+// 關係排行表照 AR-67 不放；問答在導覽列（Story 5.5），設計稿的首頁沒有它的入口。
 
 /** 第三步最多幾篇（EXPERIENCE.md 畫面 11）。 */
 export const HOME_TOPIC_ROWS = 5;
@@ -159,7 +163,7 @@ export function HomePage({ memberId, paused = false, onSearch, onSignedOut, onMe
       onTopic={(key) => setTopic((current) => (current === key ? null : key))}
     />
   );
-  const mine = <LibraryBlock key="library" query={library} switching={switching} />;
+  const mine = <LibraryBlock key="library" query={library} switching={switching} memberId={memberId} />;
   return (
     <div data-page="home" className="mt-2 flex flex-col gap-12 text-s14 leading-normal tracking-0 text-text-primary split:mt-4 split:gap-16">
       {/* 整頁的 h1 放在最外層，不放在「找論文」那一區裡（審查 O-L4）。 */}
@@ -482,7 +486,7 @@ function TopicRow({ row, names, first }: { row: PaperRow; names: DisplayNames; f
 
 // --- 我的文獻庫 -------------------------------------------------------------------------------------
 
-function LibraryBlock({ query, switching }: { query: UseQueryResult<LibraryListResult>; switching: boolean }) {
+function LibraryBlock({ query, switching, memberId }: { query: UseQueryResult<LibraryListResult>; switching: boolean; memberId: string }) {
   const { t } = useTranslation("home");
   const data = !switching && query.data?.kind === "found" ? query.data.list : null;
   let body: ReactNode;
@@ -497,7 +501,14 @@ function LibraryBlock({ query, switching }: { query: UseQueryResult<LibraryListR
   } else if (data === null) {
     body = <Skeleton bars={LIBRARY_SKELETON} />;
   } else if (data.total === 0) {
-    body = <p data-library-empty className="text-s15 leading-180 tracking-002 text-text-reading split:text-s16">{t("home.library.empty")}</p>;
+    body = (
+      <div>
+        <p data-library-empty className="text-s15 leading-180 tracking-002 text-text-reading split:text-s16">
+          {t("home.library.empty")}
+        </p>
+        <HomeDrop memberId={memberId} />
+      </div>
+    );
   } else {
     aside = (
       <span data-library-count>
@@ -532,6 +543,48 @@ function LibraryBlock({ query, switching }: { query: UseQueryResult<LibraryListR
     <Block name="library" title={t("home.library.title")} aside={aside}>
       {body}
     </Block>
+  );
+}
+
+/**
+ * 文獻庫是空的時的上傳區（設計稿 home-member-three-step.html「文獻庫：空的」的 .drop：上 18、滿寬、上下 34 左右 24、虛線細框、
+ * 閱讀字色 16px／1.7／0.02em、置中；滑過時框與字變主要字色）。它是換頁，所以是連結（同決定 10）。
+ * 拖 PDF 上去時：不在首頁上傳，帶著這幾份到上傳頁（carryFiles 綁這一位；上傳頁的勾選框照預設不勾，要按「開始」才傳）。
+ * 拖著經過時和滑過同一個樣子（設計稿沒有畫拖著經過的樣子，列進決定紀錄）。
+ */
+function HomeDrop({ memberId }: { memberId: string }) {
+  const { t } = useTranslation("home");
+  const navigate = useNavigate();
+  const [over, setOver] = useState(false);
+  const carrying = (event: DragEvent) => event.dataTransfer.types.includes("Files");
+  return (
+    <div className="mt-[18px]">
+      <Link
+        to="/upload"
+        data-home-drop
+        data-over={over || undefined}
+        onDragOver={(event) => {
+          if (!carrying(event)) return;
+          event.preventDefault();
+          setOver(true);
+        }}
+        onDragLeave={() => setOver(false)}
+        onDrop={(event) => {
+          if (!carrying(event)) return;
+          event.preventDefault();
+          setOver(false);
+          void droppedFiles(event.dataTransfer).then((files) => {
+            if (files.length === 0) return;
+            carryFiles(memberId, files);
+            void navigate({ to: "/upload" });
+          });
+        }}
+        className="box-border block w-full border border-dashed border-border bg-transparent px-6 py-[34px] text-center text-s16 leading-170 tracking-002 text-text-reading no-underline transition-[border-color,color] duration-200 hover:border-text-primary hover:text-text-primary data-over:border-text-primary data-over:text-text-primary"
+      >
+        <span className="hidden split:inline">{t("home.library.drop")}</span>
+        <span className="split:hidden">{t("home.library.dropMobile")}</span>
+      </Link>
+    </div>
   );
 }
 

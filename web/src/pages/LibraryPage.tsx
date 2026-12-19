@@ -1,26 +1,42 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { Link } from "@tanstack/react-router";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { NEW_TAB_NOTE_ID, NewTabNote } from "../components/ExternalArrow";
+import { FilterSheet } from "../components/search/MobileFilters";
 import { ErrorBar, More } from "../components/search/ListParts";
 import { Meta, OpenFullText, RemoveText, RowTitle } from "../components/search/PaperRows";
-import { NoticeIcon } from "../components/search/parts";
+import { FilterOption, NoticeIcon } from "../components/search/parts";
 import { DESKTOP_QUERY } from "../hooks/use-close-across-breakpoint";
-import type { LibraryItem } from "../datasource/types";
+import type { LibraryFilters, LibraryItem, LibraryRemoveRefusal } from "../datasource/types";
+import type { AddedVia, StorageUsageResponse } from "../generated/model";
 import { useLibraryChange, type LibraryAction } from "../routes/library-change";
 import { clientConfigQuery, displayNamesQuery, libraryListKey, libraryListQuery } from "../routes/paper-queries";
+import { uploadStorageQuery, useAwaitingConfirmation } from "../routes/upload-queries";
+import { LIBRARY_VIAS, hasLibraryFilters, libraryFiltersKey } from "./library-filters";
 import { externalUrl, formatCount, splitTemplate } from "./paper-format";
+import { bytesParts } from "./upload-rows";
 
 // 我的文獻庫（Story 3.17；EXPERIENCE.md 畫面 13、State Patterns「13. 我的文獻庫」；設計稿 docs/ux/reference/screens/library.html）。
-// 照 AR-67 的基本版：標題、篇數、論文列（勾選框、標題、期刊 · 年份、「移出」＋「開啟全文」）、勾選後的選取列、再載入。
+// 標題、篇數、論文列（勾選框、標題、期刊 · 年份、「移出」＋「開啟全文」）、勾選後的選取列、再載入。
 // 2026-11-20 第二版（EXPERIENCE.md「Kevin 的決定」第 86～91 項；設計稿 library.html 第二版）：每列自己有「開啟全文」（不用勾；
 // 沒有 DOI 的沒有）；勾選框平常暗一階；選取列是「已選 N 篇」＋「開啟全文」＋「取消」；批次開啟的結果與說明桌機跟著選取列
 // 黏在上緣，手機在底部選取列的正上方。
-// 不做（AR-67，Epic 6）：右欄（上傳或匯入、儲存空間）、「怎麼加入的」篩選、「有我的 PDF」「追蹤範圍外」兩個開關、
-// 「有 N 篇等你確認」、「● 有我的 PDF」、不能直接移出的原因；每列第三行「AI 整理」不做（D1，Kevin 2026-11-20 決定）。
+// Story 6.11 接上（AR-67「我的文獻庫」那幾列）：
+// - 篩選：「全部／我上傳的／別人分享的／我自己加入的」一次選一個，「有我的 PDF」「追蹤範圍外」兩個獨立的開關；寫進網址
+//   （library-filters.ts）。手機收成一個「篩選」按鈕，點開是滿版（找論文的外殼，選了立刻套用）。篩到 0 篇是「沒有符合的論文」＋
+//   「清除篩選」，寫篇數的那一行不顯示；有篩選時寫篇數那一行後面多一個「清除篩選」（設計稿）。
+// - 每列的標記：「● 有我的 PDF」（`has_my_pdf`）、「追蹤範圍外」（`in_scope` 是假）、「使用者輸入」（`is_manual_entry`）。
+// - 有自己的 PDF 或手填書目的論文按「移出」不送出，在那一列下面寫原因與到論文頁的連結，再按一次收起來（兩種都符合時先刪 PDF）；
+//   畫面以為可以移出、後端卻拒絕（例如別的分頁剛上傳了 PDF）時也寫同一句。
+// - 清單上方「有 N 篇等你確認」（N＝useAwaitingConfirmation，全站只有一個算法），連到上傳頁第三段。
+// - 右欄（手機：「上傳或匯入」在標題下面、儲存空間在頁面下方，照設計稿）：「上傳或匯入」、儲存空間「已用 N MB，上限 1.5 GB」
+//   （數字只用 /me/storage，寫法是上傳頁同一個 bytesParts）、超過九成變金色＋「快滿了…」、「看有 PDF 的論文」（打開「有我的 PDF」；
+//   已用空間是 0 時不放）。
+// 每列第三行「AI 整理」不做（D1，Kevin 2026-11-20 決定）。
 // - 一次列 client-config 的 library_page_size 篇（50）；「再載入 N 篇」「已顯示 n／N」，剩下不到一頁時寫實際的篇數，
-//   全部列出來以後不顯示。目前顯示幾篇寫進網址（shown，AD-21）。
+//   全部列出來以後不顯示。目前顯示幾篇寫進網址（shown，AD-21）；換篩選回到只列一頁。
 // - 勾選後：900px 以上，寫篇數的那一行原地換成選取列（黏在視窗上緣）；899px 以下選取列固定在畫面底部（寫篇數那一行照留著）。
 //   「開啟全文」：一次最多 10 篇（超過時停用，旁邊「最多 10 篇」）；每篇開一個新分頁（DOI 連結），
 //   沒有 DOI 的跳過（「N 篇沒有全文連結，已跳過」）；開了之後按鈕原地顯示「已開啟 N 篇」2 秒；
@@ -30,11 +46,15 @@ import { externalUrl, formatCount, splitTemplate } from "./paper-format";
 // - 「移出」：那一列原地變成「已移出」＋「復原」，不跳確認；離開這一頁後消失（離開時丟掉文獻庫清單的快取）。
 //   後端回 404（已經不在，例如另一個分頁移出了）時只顯示「已移出」、不給「復原」：這一次沒有真的移出，
 //   復原會拿到別次移出的封存（ADR-0049 復原取最新一筆；審查 F3）。
-// - 空的：「還沒有論文」＋一行「在論文頁按『加入我的文獻庫』」（AR-67 過渡做法，Kevin 2026-11-14 決定；
-//   上傳、匯入兩行與「上傳或匯入」按鈕是 Epic 6）。
-// - 載入中：論文列的骨架；錯誤：「沒有載入成功」＋「重新整理」（照設計稿的字，列給 Kevin 決定）。
-// - 任何一個 API 回 401：照登入過期處理（路由清快取、回登入頁）。
+// - 空的：「還沒有論文」＋三種加入方法各一行＋主要按鈕「上傳或匯入」；右欄只有儲存空間。
+// - 載入中：論文列的骨架（右欄是骨架）；錯誤：「沒有載入成功」＋「重新整理」（照設計稿的字，列給 Kevin 決定）。
+// - 任何一個 API 回 401：照登入過期處理（路由清快取、回登入頁）。已用空間的 401、409 不另外處理（清單的讀取同時會收到）。
 // 頁面最外層把字級、行高、字距設成設計稿 .pp 的樣子，區塊只寫不一樣的地方。
+
+/** 上一份清單（換鍵之前的查詢鍵）是不是同一位、同一組篩選讀的（libraryListKey 的最後一段；沒有篩選時那一段是成員 ID）。 */
+function sameFilters(previousKey: readonly unknown[], memberId: string, filtersKey: string): boolean {
+  return previousKey.at(-1) === (filtersKey === "" ? memberId : filtersKey);
+}
 
 /** 一次最多開幾篇全文（EXPERIENCE.md 畫面 13 第 4 點）。 */
 export const MAX_OPEN = 10;
@@ -53,6 +73,10 @@ interface LibraryPageProps {
   /** 網址上的「目前顯示幾篇」（按過「再載入」才有）。 */
   shown: number | undefined;
   onMore: (shown: number) => void;
+  /** 網址上的篩選（Story 6.11）。 */
+  filters?: LibraryFilters;
+  /** 換篩選（寫進網址；回到只列一頁）。 */
+  onFilters?: (filters: LibraryFilters) => void;
   onSignedOut: () => void;
   /** 這一頁認定的成員（路由的 context）：清單的讀取帶它當預期成員（ADR-0055）。 */
   memberId: string;
@@ -76,7 +100,18 @@ function openTab(url: string): boolean {
   return true;
 }
 
-export function LibraryPage({ shown, onMore, onSignedOut, memberId, onMemberChanged, paused = false }: LibraryPageProps) {
+const NO_FILTERS: LibraryFilters = {};
+
+export function LibraryPage({
+  shown,
+  onMore,
+  filters = NO_FILTERS,
+  onFilters = () => {},
+  onSignedOut,
+  memberId,
+  onMemberChanged,
+  paused = false,
+}: LibraryPageProps) {
   const { t } = useTranslation("library");
   const { t: tc } = useTranslation("common");
   const queryClient = useQueryClient();
@@ -84,13 +119,23 @@ export function LibraryPage({ shown, onMore, onSignedOut, memberId, onMemberChan
   const names = useQuery(displayNamesQuery);
   const pageSize = config.data?.kind === "found" ? config.data.config.library_page_size : null;
   const limit = pageSize === null ? null : Math.max(shown ?? pageSize, pageSize);
+  const filtersKey = libraryFiltersKey(filters);
   const list = useQuery({
-    ...libraryListQuery(queryClient, limit ?? 0, memberId),
+    ...libraryListQuery(queryClient, limit ?? 0, memberId, filters),
     enabled: limit !== null && !paused,
-    placeholderData: (previous) => previous,
+    // 換篩選時不拿上一組篩選的清單先頂著（數字和列都不對）：只有「再載入」（同一組篩選）沿用上一份。
+    placeholderData: (previous, previousQuery) =>
+      previousQuery === undefined || sameFilters(previousQuery.queryKey, memberId, filtersKey) ? previous : undefined,
   });
+  const storage = useQuery({ ...uploadStorageQuery(memberId), enabled: !paused });
+  const awaiting = useAwaitingConfirmation(memberId);
+  // 移出被拒的原因（那一列下面那一句；Story 6.11）：論文 ID → 原因。再按一次「移出」收起來。
+  const [refusals, setRefusals] = useState<ReadonlyMap<string, LibraryRemoveRefusal>>(new Map());
+  const onRefused = useCallback((reason: LibraryRemoveRefusal, paperId: string) => {
+    setRefusals((current) => new Map(current).set(paperId, reason));
+  }, []);
   // 移出、復原帶「這份清單是用誰的身分讀的」（ADR-0055）。
-  const change = useLibraryChange(list.data?.kind === "found" ? list.data.readAs : undefined);
+  const change = useLibraryChange(list.data?.kind === "found" ? list.data.readAs : undefined, { onRefused });
   const desktop = useSyncExternalStore(subscribeDesktop, isDesktop, () => true);
 
   // 離開這一頁就丟掉清單的快取：再回來時重讀，移出的那幾篇不再出現（State Patterns「離開頁面後消失」）。
@@ -137,9 +182,9 @@ export function LibraryPage({ shown, onMore, onSignedOut, memberId, onMemberChan
   const alignedFrom = useRef<number | null>(null);
   useEffect(() => {
     if (alignedFrom.current === null || limit === alignedFrom.current) return;
-    queryClient.removeQueries({ queryKey: libraryListKey(alignedFrom.current, memberId), exact: true });
+    queryClient.removeQueries({ queryKey: libraryListKey(alignedFrom.current, memberId, filtersKey), exact: true });
     alignedFrom.current = null;
-  }, [limit, queryClient, memberId]);
+  }, [limit, queryClient, memberId, filtersKey]);
   const capped =
     list.data?.kind === "found" &&
     !list.isPlaceholderData &&
@@ -187,6 +232,17 @@ export function LibraryPage({ shown, onMore, onSignedOut, memberId, onMemberChan
 
   const run = (item: LibraryItem, action: Extract<LibraryAction, "remove" | "restore">) => {
     const id = item.paper.id;
+    // 有自己的 PDF、或是自己手填的書目：不送出，那一列下面寫原因；已經寫著就收起來（EXPERIENCE.md 畫面 13 第 3 點）。
+    const blocked = removeBlocked(item);
+    if (action === "remove" && (blocked !== null || refusals.has(id))) {
+      setRefusals((current) => {
+        const next = new Map(current);
+        if (current.has(id)) next.delete(id);
+        else if (blocked !== null) next.set(id, blocked);
+        return next;
+      });
+      return;
+    }
     if (sending.current.has(id)) return;
     sending.current.add(id);
     setBusy((current) => setOf(current, id, true));
@@ -216,6 +272,12 @@ export function LibraryPage({ shown, onMore, onSignedOut, memberId, onMemberChan
   let body: ReactNode;
   // 899px 以下勾了論文時的底部選取列（放在內容外面，見下面的 return）。
   let dock: ReactNode = null;
+  // 清單上面（等確認、篩選、手機的「上傳或匯入」）與右欄：有讀到論文才有（設計稿「載入中」「錯誤」「空的」沒有）。
+  let top: ReactNode = null;
+  let rail: ReactNode = <aside data-library-rail className={RAIL_CLASS} />;
+  let bottom: ReactNode = null;
+  const storageFound = storage.data?.kind === "found" ? storage.data.data : null;
+  const filtered = hasLibraryFilters(filters);
   if (failed) {
     body = (
       <ErrorBar
@@ -230,8 +292,20 @@ export function LibraryPage({ shown, onMore, onSignedOut, memberId, onMemberChan
     );
   } else if (found === null || limit === null || namesData === null) {
     body = <LibrarySkeleton label={t("library.list.loading")} />;
-  } else if (found.total === 0 && found.items.length === 0) {
+    rail = <RailSkeleton />;
+  } else if (found.total === 0 && found.items.length === 0 && !filtered) {
     body = <EmptyLibrary />;
+    rail = (
+      <aside data-library-rail className={RAIL_CLASS}>
+        {storageFound === null ? null : <Storage usage={storageFound} withPdfLink={null} />}
+      </aside>
+    );
+    bottom = storageFound === null ? null : <Storage usage={storageFound} withPdfLink={null} mobile />;
+  } else if (found.total === 0 && found.items.length === 0) {
+    top = <TopBar awaiting={awaiting} filters={filters} onFilters={onFilters} total={0} />;
+    body = <NoMatch onClear={() => onFilters({})} />;
+    rail = <Rail usage={storageFound} onWithPdf={() => onFilters({ has_my_pdf: true })} />;
+    bottom = storageFound === null ? null : <Storage usage={storageFound} withPdfLink={() => onFilters({ has_my_pdf: true })} mobile />;
   } else {
     const items = found.items.slice(0, limit);
     const count = found.total + changes.filter((entry) => entry.at > list.dataUpdatedAt).reduce((sum, entry) => sum + entry.delta, 0);
@@ -276,6 +350,9 @@ export function LibraryPage({ shown, onMore, onSignedOut, memberId, onMemberChan
     // 批次開啟的結果與說明（設計稿 .notes）：桌機在選取列下面、一起黏在上緣；手機在底部選取列的最上面（決定第 90、91 項）。
     const notesBlock = <Notes notes={notes} mobile={!desktop} />;
     if (picked.length > 0 && !desktop) dock = <Dock {...actions} notes={notesBlock} />;
+    top = <TopBar awaiting={awaiting} filters={filters} onFilters={onFilters} total={count} />;
+    rail = <Rail usage={storageFound} onWithPdf={() => onFilters({ has_my_pdf: true })} />;
+    bottom = storageFound === null ? null : <Storage usage={storageFound} withPdfLink={() => onFilters({ has_my_pdf: true })} mobile />;
 
     body = (
       <>
@@ -288,6 +365,17 @@ export function LibraryPage({ shown, onMore, onSignedOut, memberId, onMemberChan
                 part.slot === null ? part.text : <span key={index}>{formatCount(count)}</span>,
               )}
             </h2>
+            {/* 有篩選時：寫篇數那一行後面的「清除篩選」（設計稿 button.txt.clr：13px、第三層字色、左邊 20px）。 */}
+            {filtered ? (
+              <button
+                type="button"
+                data-library-clear
+                onClick={() => onFilters({})}
+                className="-my-[2px] ml-[11px] inline-flex h-tap-target cursor-pointer items-center bg-transparent px-[9px] py-[0px] text-s13 tracking-004 whitespace-nowrap text-text-tertiary transition-[color] duration-200 hover:text-text-primary"
+              >
+                {t("library.filters.clear")}
+              </button>
+            ) : null}
           </div>
           {picked.length > 0 && desktop ? (
             <>
@@ -304,6 +392,7 @@ export function LibraryPage({ shown, onMore, onSignedOut, memberId, onMemberChan
               first={index === 0}
               names={namesData}
               selected={selected.has(item.paper.id)}
+              refusal={refusals.get(item.paper.id) ?? null}
               gone={gone.has(item.paper.id)}
               restorable={gone.get(item.paper.id) === true}
               busy={busy.has(item.paper.id)}
@@ -334,15 +423,21 @@ export function LibraryPage({ shown, onMore, onSignedOut, memberId, onMemberChan
   // 清單很短時選取列也在視窗最下面；有選取列時往下吃掉 main 的下內距（899px 以下 64px、900px 以上 96px），選取列貼齊
   // 全站頁尾的上緣（設計稿 library.html 390：.pp 至少一個視窗高、main flex:1、.dock 接在 main 後面；審查 R9）。
   // 選取列是 sticky，只在這一頁的範圍內移動：捲到最底時停在頁尾上面，不會蓋住頁尾（Story 3.15）。
+  // 900px 以上兩欄：左邊清單（最寬 760）、右欄 248（設計稿 main 兩端對齊）；899px 以下一欄，右欄的東西分到標題下面與頁面下方。
   return (
     <div
       data-page="library"
-      className={`flex flex-1 flex-col text-s14 leading-normal tracking-0 text-text-primary split:max-w-reading-width ${dock === null ? "" : "-mb-[64px] split:-mb-24"}`}
+      className={`flex flex-1 flex-col text-s14 leading-normal tracking-0 text-text-primary ${dock === null ? "" : "-mb-[64px] split:-mb-24"}`}
     >
-      <div>
-        <h1 className="font-title-zh text-page-title-zh text-text-primary">{t("library.page.title")}</h1>
-        {body}
-        <NewTabNote />
+      <div className="split:flex split:items-start split:justify-between">
+        <div className="min-w-[0px] split:max-w-reading-width split:flex-1">
+          <h1 className="font-title-zh text-page-title-zh text-text-primary">{t("library.page.title")}</h1>
+          {top}
+          {body}
+          <NewTabNote />
+          {bottom}
+        </div>
+        {rail}
       </div>
       {dock === null ? null : (
         <>
@@ -534,6 +629,8 @@ interface RowProps {
   first: boolean;
   names: Parameters<typeof Meta>[0]["names"];
   selected: boolean;
+  /** 按了「移出」、不能直接移出的原因（那一列下面那一句）；沒有是 null。 */
+  refusal: LibraryRemoveRefusal | null;
   gone: boolean;
   /** 移出了而且能復原（這一次真的移出了）。 */
   restorable: boolean;
@@ -549,7 +646,7 @@ interface RowProps {
  * 「開啟全文」靠右）。
  * 移出後是「已移出」＋標題＋「復原」。
  */
-function LibraryRow({ item, first, names, selected, gone, restorable, busy, onSelect, onRemove, onRestore }: RowProps) {
+function LibraryRow({ item, first, names, selected, refusal, gone, restorable, busy, onSelect, onRemove, onRestore }: RowProps) {
   const { t } = useTranslation("library");
   const paper = item.paper;
   const doiUrl = externalUrl(paper.doi_url);
@@ -612,12 +709,13 @@ function LibraryRow({ item, first, names, selected, gone, restorable, busy, onSe
           </label>
           <div className="min-w-[0px] flex-1">
             <RowTitle id={paper.id} title={paper.title} />
-            <Meta row={paper} names={names} noAbstract={false} />
+            <Meta row={paper} names={names} noAbstract={false} extra={<RowMarks item={item} />} />
             {/* 兩端對齊：「移出」靠左、「開啟全文」固定靠右（設計稿 2026-11-21 的小修改）。 */}
             <div className="mt-2 flex items-center justify-between gap-6 split:hidden">
               {remove("-ml-[9px]")}
               {doiUrl === null ? null : <OpenFullText href={doiUrl} size="compact" />}
             </div>
+            {refusal === null ? null : <RemoveReason paperId={paper.id} refusal={refusal} />}
           </div>
           <div className="hidden min-h-[28px] w-[120px] shrink-0 items-center justify-between split:flex">
             {remove("-ml-[9px]")}
@@ -629,7 +727,357 @@ function LibraryRow({ item, first, names, selected, gone, restorable, busy, onSe
   );
 }
 
-/** 空的（AR-67 過渡做法，Kevin 2026-11-14 決定）：訊息條＋一行「在論文頁按『加入我的文獻庫』」。 */
+/**
+ * 有自己的 PDF、或是自己手填的書目：不能直接移出（EXPERIENCE.md 畫面 13 第 3 點；兩種都符合時先刪 PDF）。
+ * 用清單每一列的 `has_my_pdf`、`is_manual_entry`（只有自己的資料）；可以移出是 null。
+ */
+function removeBlocked(item: LibraryItem): LibraryRemoveRefusal | null {
+  if (item.has_my_pdf === true) return "hasPdf";
+  if (item.is_manual_entry === true) return "manualEntry";
+  return null;
+}
+
+/**
+ * 不能直接移出的原因（設計稿 .why：上 12、圖示＋14px／1.7 的閱讀字色；後半句是到論文頁的金色連結）。
+ * 讀得到（role=status）；900px 以上在期刊 · 年份下面，899px 以下在「移出」那一行下面（設計稿）。
+ */
+function RemoveReason({ paperId, refusal }: { paperId: string; refusal: LibraryRemoveRefusal }) {
+  const { t } = useTranslation("library");
+  const sentence = t(refusal === "hasPdf" ? "library.why.hasPdf" : "library.why.manualEntry");
+  const linkText = t(refusal === "hasPdf" ? "library.why.hasPdfLink" : "library.why.manualEntryLink");
+  const at = sentence.indexOf(linkText);
+  return (
+    <div role="status" data-library-why={refusal} className="mt-3 flex items-start gap-[10px] text-s14 leading-170 text-text-reading">
+      <span className="flex text-text-secondary">
+        <NoticeIcon className="mt-[6px]" />
+      </span>
+      <span>
+        {at < 0 ? (
+          sentence
+        ) : (
+          <>
+            {sentence.slice(0, at)}
+            {/* 行內連結：上下各補 13px 透明的可點範圍（ADR-0037，同使用須知的句中連結），不影響排版。 */}
+            <Link to="/papers/$paperId" params={{ paperId }} className="py-[13px] text-accent-gold no-underline decoration-1 underline-offset-4 hover:underline">
+              <span>{linkText}</span>
+            </Link>
+            {sentence.slice(at + linkText.length)}
+          </>
+        )}
+      </span>
+    </div>
+  );
+}
+
+/**
+ * 期刊 · 年份後面的標記（設計稿 .meta 裡的三種）：「● 有我的 PDF」（閱讀字色、前面 5px 金色圓點；900px 以上接在同一行、左邊 10px，
+ * 899px 以下自己換一行）、「追蹤範圍外」「使用者輸入」（.stag：22px 高的細框、DM Mono 12px）。
+ */
+function RowMarks({ item }: { item: LibraryItem }) {
+  const { t } = useTranslation("library");
+  const pdf = item.has_my_pdf === true;
+  const out = !item.paper.in_scope;
+  const manual = item.is_manual_entry === true;
+  if (!pdf && !out && !manual) return null;
+  return (
+    <>
+      {pdf ? (
+        <>
+          {" "}
+          <br className="split:hidden" />
+          <span data-library-mark="pdf" className="inline-flex items-center whitespace-nowrap text-text-reading split:ml-[10px]">
+            <span aria-hidden="true" className="mr-[7px] size-[5px] rounded-full bg-accent-gold" />
+            {t("library.row.hasPdf")}
+          </span>
+        </>
+      ) : null}
+      {out ? (
+        <span data-library-mark="out" className={`${TAG_CLASS} ml-3`}>
+          {t("library.filters.outOfScope")}
+        </span>
+      ) : null}
+      {manual ? (
+        <span data-library-mark="manual" className={`${TAG_CLASS} ${out ? "ml-2" : "ml-3"}`}>
+          {t("library.row.manual")}
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+/** 設計稿 .stag：22px 高、左右 8px、細框、DM Mono 12px、字距 0.04em、閱讀字色。 */
+const TAG_CLASS = "box-border inline-flex h-[22px] items-center border border-border px-2 font-mono text-s12 tracking-004 whitespace-nowrap text-text-reading";
+
+/** 金色的文字連結（設計稿 .pp a：金色、滑到有底線）。 */
+const GOLD_LINK_CLASS = "text-accent-gold no-underline decoration-1 underline-offset-4 hover:underline";
+
+/**
+ * 「上傳或匯入」（設計稿 button.up：暖白底的膠囊、15px／500／0.08em；它是換頁，所以是長得像按鈕的連結，同決定 10）。
+ * 右欄與手機標題下面 46px 高、滿寬；空的時候的主要按鈕 50px 高、左右 32（手機滿寬）。
+ */
+function UploadButton({ size }: { size: "rail" | "main" }) {
+  const { t } = useTranslation("library");
+  return (
+    <Link
+      to="/upload"
+      data-library-upload
+      className={`inline-flex w-full items-center justify-center rounded-full bg-text-primary text-button text-s15 tracking-008 text-on-button no-underline transition-transform duration-250 hover:-translate-y-px ${
+        size === "rail" ? "h-[46px] px-6" : "h-[50px] px-8 split:w-auto"
+      }`}
+    >
+      {t("library.rail.upload")}
+    </Link>
+  );
+}
+
+/** 右欄（設計稿 aside：寬 248、左邊一條髮線、左內距 32、上 8、捲動時停在上方 32px）。只在 900px 以上。 */
+const RAIL_CLASS = "sticky top-8 mt-2 ml-[40px] hidden box-content w-rail-width shrink-0 self-start border-l border-hairline pl-8 split:block";
+
+/** 有論文時的右欄：「上傳或匯入」＋儲存空間（上面一條髮線、上下各 28）。讀不到已用空間時只有按鈕。 */
+function Rail({ usage, onWithPdf }: { usage: StorageUsageResponse | null; onWithPdf: () => void }) {
+  return (
+    <aside data-library-rail className={RAIL_CLASS}>
+      <UploadButton size="rail" />
+      {usage === null ? null : (
+        <div className="mt-[28px] border-t border-hairline pt-[28px]">
+          <Storage usage={usage} withPdfLink={onWithPdf} />
+        </div>
+      )}
+    </aside>
+  );
+}
+
+/** 已用空間超過上限的九成：用量那一行與條變金色、加一句「快滿了…」（State Patterns「13. 我的文獻庫」）。 */
+function nearlyFull(usage: StorageUsageResponse): boolean {
+  return usage.limit_bytes > 0 && usage.used_bytes / usage.limit_bytes > 0.9;
+}
+
+/**
+ * 儲存空間（設計稿 .stor）：小標「儲存空間」、「已用 N MB，上限 1.5 GB」（數字只用 /me/storage，寫法同上傳頁）、用量條、
+ * 快滿時的那一句、「看有 PDF 的論文」（打開「有我的 PDF」；`withPdfLink` 是 null 或已用空間是 0 時不放）。
+ * `mobile`：899px 以下放在頁面下方（上 40）。
+ */
+function Storage({ usage, withPdfLink, mobile = false }: { usage: StorageUsageResponse; withPdfLink: (() => void) | null; mobile?: boolean }) {
+  const { t } = useTranslation("library");
+  const full = nearlyFull(usage);
+  const ratio = usage.limit_bytes > 0 ? Math.min(1, usage.used_bytes / usage.limit_bytes) : 1;
+  const used = bytesParts(usage.used_bytes);
+  const limit = bytesParts(usage.limit_bytes);
+  return (
+    <div data-library-storage data-full={full || undefined} className={mobile ? "mt-[40px] split:hidden" : ""}>
+      <h2 className="font-mono text-s13 leading-normal tracking-008 text-text-secondary">{t("library.rail.storage")}</h2>
+      <p data-library-used className={`mt-[14px] text-s15 leading-160 ${full ? "text-accent-gold" : "text-text-reading"}`}>
+        {t("library.rail.used", { used: used.value, usedUnit: used.unit, limit: limit.value, limitUnit: limit.unit })}
+      </p>
+      <div aria-hidden="true" className="mt-3 h-[2px] bg-hairline">
+        <div className={`h-[2px] ${full ? "bg-accent-gold" : "bg-text-secondary"}`} style={{ width: `${String(Math.round(ratio * 100))}%` }} />
+      </div>
+      {full ? <p className="mt-[10px] text-s14 leading-170 text-text-reading">{t("library.rail.full")}</p> : null}
+      {withPdfLink === null || usage.used_bytes === 0 ? null : (
+        <div className="mt-[14px]">
+          {/* 打開「有我的 PDF」（不是套用「我上傳的」）。看得到的 28px，按鈕本身 44px（ADR-0037），負外距抵掉。 */}
+          <button
+            type="button"
+            data-library-with-pdf
+            onClick={withPdfLink}
+            className={`-my-2 inline-flex min-h-tap-target cursor-pointer items-center bg-transparent p-[0px] text-s14 tracking-004 ${GOLD_LINK_CLASS}`}
+          >
+            {t("library.rail.withPdf")}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 載入中的右欄（設計稿「載入中」）：按鈕的膠囊、小標與用量條。 */
+function RailSkeleton() {
+  return (
+    <aside data-library-rail aria-hidden="true" className={RAIL_CLASS}>
+      <div className="h-[46px] rounded-full bg-hairline" />
+      <div className="mt-[28px] border-t border-hairline pt-[28px]">
+        <div className="h-[10px] w-[64px] bg-hairline" />
+        <div className="mt-4 h-[2px] bg-hairline" />
+      </div>
+    </aside>
+  );
+}
+
+/**
+ * 清單上面：手機的「上傳或匯入」（標題下面 20px，設計稿 390）、「有 N 篇等你確認」（有才放）、篩選列。
+ * `total`：目前條件的篇數（手機滿版篩選的「看 N 篇」）。
+ */
+function TopBar({
+  awaiting,
+  filters,
+  onFilters,
+  total,
+}: {
+  awaiting: number | null;
+  filters: LibraryFilters;
+  onFilters: (filters: LibraryFilters) => void;
+  total: number;
+}) {
+  const { t } = useTranslation("library");
+  return (
+    <>
+      <div className="mt-[20px] split:hidden">
+        <UploadButton size="rail" />
+      </div>
+      {awaiting === null || awaiting <= 0 ? null : (
+        <div className="mt-[20px] split:mt-6">
+          {/* 看得到的 32px（設計稿 .pend），連結本身 44px（ADR-0037），負外距抵掉。 */}
+          <Link
+            to="/upload"
+            hash="upload-confirm"
+            data-library-awaiting
+            className={`-my-[6px] inline-flex min-h-tap-target items-center text-s15 tracking-002 ${GOLD_LINK_CLASS}`}
+          >
+            <span aria-hidden="true" className="mr-[10px] size-[5px] shrink-0 rounded-full bg-accent-gold" />
+            {splitTemplate(t("library.awaiting.count")).map((part, index) =>
+              part.slot === null ? part.text : <span key={index}>{formatCount(awaiting)}</span>,
+            )}
+            <svg width="16" height="8" viewBox="0 0 16 8" fill="none" aria-hidden="true" className="ml-2 shrink-0">
+              <path d="M0 4h14M11 1l3 3-3 3" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </Link>
+        </div>
+      )}
+      <Filters filters={filters} onFilters={onFilters} total={total} pending={awaiting !== null && awaiting > 0} />
+    </>
+  );
+}
+
+const VIA_LABELS: Record<AddedVia | "all", string> = {
+  all: "library.filters.all",
+  upload: "library.filters.upload",
+  shared_list: "library.filters.shared",
+  manual: "library.filters.manual",
+};
+
+/**
+ * 篩選列（設計稿 .filters）。900px 以上：左邊「怎麼加入的」四個文字切換（.seg：14px、0.04em，選中的那個主要字色＋金色底線；間距 24），
+ * 右邊兩個開關（.chip.f：32px 高的膠囊，打開時暖白底；間距 10）。上面有「有 N 篇等你確認」時上 28，沒有時上 36（設計稿）。
+ * 899px 以下：一個「篩選」按鈕，點開是滿版（找論文的外殼 FilterSheet；選了立刻套用，「看 N 篇」是目前條件的篇數）。
+ * 切換與開關都是按鈕（aria-pressed）；可點範圍 44px（ADR-0037），負外距讓這一排和設計稿一樣高。
+ */
+function Filters({ filters, onFilters, total, pending }: { filters: LibraryFilters; onFilters: (filters: LibraryFilters) => void; total: number; pending: boolean }) {
+  const { t } = useTranslation("library");
+  const via = filters.added_via;
+  const toggles = [
+    { key: "has_my_pdf", label: t("library.filters.hasPdf"), on: filters.has_my_pdf === true },
+    { key: "out_of_scope", label: t("library.filters.outOfScope"), on: filters.out_of_scope === true },
+  ] as const;
+  const toggle = (key: "has_my_pdf" | "out_of_scope", on: boolean) => {
+    const next: LibraryFilters = { ...filters };
+    if (on) delete next[key];
+    else next[key] = true;
+    onFilters(next);
+  };
+  const count = (via === undefined ? 0 : 1) + toggles.filter((item) => item.on).length;
+  return (
+    <div data-library-filters>
+      <div className={`hidden flex-wrap items-center justify-between gap-x-8 gap-y-3 split:flex ${pending ? "mt-[28px]" : "mt-[36px]"}`}>
+        <div className="flex flex-wrap gap-x-6">
+          {LIBRARY_VIAS.map((value) => {
+            const on = value === via;
+            return (
+              <button
+                key={value ?? "all"}
+                type="button"
+                aria-pressed={on}
+                data-library-via={value ?? "all"}
+                onClick={() => onFilters({ ...filters, added_via: value })}
+                className={`group -my-[6px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] text-s14 tracking-004 transition-[color] duration-200 hover:text-text-primary ${
+                  on ? "text-text-primary" : "text-text-secondary"
+                }`}
+              >
+                <span className={`border-b py-[5px] transition-[border-color] duration-200 ${on ? "border-accent-gold" : "border-transparent"}`}>
+                  {t(VIA_LABELS[value ?? "all"])}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex gap-[10px]">
+          {toggles.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              aria-pressed={item.on}
+              data-library-toggle={item.key}
+              onClick={() => toggle(item.key, item.on)}
+              className="group -my-[6px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px]"
+            >
+              <span
+                className={`inline-flex h-[32px] items-center rounded-full border px-[14px] text-s13 tracking-004 whitespace-nowrap transition-[border-color,color,background-color] duration-200 ${
+                  item.on ? "border-text-primary bg-text-primary text-on-button" : "border-border text-text-reading group-hover:border-text-primary"
+                }`}
+              >
+                {item.label}
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+      <FilterSheet
+        count={count}
+        total={total}
+        sections={[]}
+        rowMarginClass="mt-6"
+        clear={{ to: "/library", search: {} }}
+        extra={
+          <>
+            <div className="border-b border-hairline py-2">
+              {LIBRARY_VIAS.map((value) => (
+                <FilterOption
+                  key={value ?? "all"}
+                  type="radio"
+                  name="library-via"
+                  checked={value === via}
+                  onChange={() => onFilters({ ...filters, added_via: value })}
+                  size="sheet"
+                  label={t(VIA_LABELS[value ?? "all"])}
+                />
+              ))}
+            </div>
+            <div className="border-b border-hairline py-2">
+              {toggles.map((item) => (
+                <FilterOption key={item.key} type="checkbox" name={item.key} checked={item.on} onChange={() => toggle(item.key, item.on)} size="sheet" label={item.label} />
+              ))}
+            </div>
+          </>
+        }
+      />
+    </div>
+  );
+}
+
+/** 篩到 0 篇（State Patterns「13. 我的文獻庫」）：「沒有符合的論文」＋「清除篩選」，緊接在篩選列下面（設計稿 .none）。 */
+function NoMatch({ onClear }: { onClear: () => void }) {
+  const { t } = useTranslation("library");
+  return (
+    <div role="status" data-state="no-match" className="mt-[36px] flex max-w-reading-width flex-wrap items-center gap-[14px]">
+      <span className="flex text-text-secondary">
+        <NoticeIcon />
+      </span>
+      <p className="text-s17 leading-170 text-text-primary">{t("library.filters.noMatch")}</p>
+      <div className="ml-[10px]">
+        {/* 看得到的按鈕 36px 高（設計稿），按鈕本身 44px（ADR-0037），負外距抵掉。 */}
+        <button type="button" data-library-clear onClick={onClear} className="group -my-1 inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px]">
+          <span className="inline-flex h-[36px] items-center rounded-full border border-border px-[20px] text-s14 tracking-006 text-text-primary transition-[border-color] duration-250 group-hover:border-text-primary">
+            {t("library.filters.clear")}
+          </span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 空的（State Patterns「13. 我的文獻庫」）：訊息條「還沒有論文」、三種加入方法各一行、主要按鈕「上傳或匯入」（上 32；
+ * 手機滿寬）。右欄只有儲存空間、沒有「看有 PDF 的論文」（LibraryPage）。
+ */
 function EmptyLibrary() {
   const { t } = useTranslation("library");
   return (
@@ -641,7 +1089,14 @@ function EmptyLibrary() {
         <p className="text-s17 leading-170 text-text-primary">{t("library.empty.message")}</p>
       </div>
       <div className="mt-6 max-w-[520px] border-b border-hairline">
-        <p className="border-t border-hairline py-3 text-s16 leading-160 text-text-reading">{t("library.empty.fromPaper")}</p>
+        {(["upload", "import", "fromPaper"] as const).map((key) => (
+          <p key={key} className="border-t border-hairline py-3 text-s16 leading-160 text-text-reading">
+            {t(`library.empty.${key}`)}
+          </p>
+        ))}
+      </div>
+      <div className="mt-8">
+        <UploadButton size="main" />
       </div>
     </div>
   );
