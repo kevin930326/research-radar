@@ -155,6 +155,11 @@ describe("paper page: three AI blocks with content", () => {
     for (const text of LATER_STORIES) {
       expect(segments).not.toContain(text);
     }
+    // 我的 PDF（Story 6.10）只在成員版給了 `myPdf` 時才有（F11：沒給的時候一個字都不出現）。
+    for (const key of ["paper:paper.myPdf.heading", "paper:paper.myPdf.none", "paper:paper.myPdf.replace", "paper:paper.myPdf.open"]) {
+      expect(html, key).not.toContain(TEXT[key]!);
+    }
+    expect(html).not.toContain("data-my-pdf-block");
   });
 
   it("averages citations per year up to the snapshot year", () => {

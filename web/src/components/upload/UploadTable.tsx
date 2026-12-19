@@ -6,7 +6,7 @@ import type { UploadListItemResponse } from "../../generated/model";
 import { prefersReducedMotion } from "../../hooks/use-reduced-motion";
 import type { LocalRow } from "../../routes/upload-session";
 import type { RowCategory, RowView } from "../../pages/upload-rows";
-import { PaperTitle } from "../PaperText";
+import { PaperTitle, titleLang } from "../PaperText";
 import { GoArrow } from "../qa/parts";
 
 // 上傳頁第二段的表格（Story 6.8；設計稿 docs/ux/reference/screens/upload.html 的 .ftable、.frow）：每個 PDF 一列，
@@ -196,9 +196,6 @@ function goToCard(event: MouseEvent<HTMLAnchorElement>, itemId: string): void {
   card.querySelector<HTMLElement>("button, input")?.focus({ preventScroll: true });
 }
 
-/** 有中日韓文字的標題是中文（手填的中文論文）；其他當英文（a11y-floor 的語言檢查同一個判斷）。 */
-const CJK = /[\u3400-\u9fff\uf900-\ufaff]/;
-
 /**
  * 論文標題（連到論文頁；表格與第三段的卡片共用）。`large`：第三段候選與要不要換那一張的 19px。
  * 經全站的 PaperTitle 加 `lang` 與 `data-paper-text`（ADR-0010 第 17 點、ADR-0037 第 5 項；PR 6 第一輪修正 I10）：
@@ -206,7 +203,7 @@ const CJK = /[\u3400-\u9fff\uf900-\ufaff]/;
  */
 export function TitleLink({ paperId, title, large = false }: { paperId: string; title: string; large?: boolean }) {
   return (
-    <PaperTitle as="p" size="row" wrap="pretty" lang={CJK.test(title) ? "zh-Hant" : "en"}>
+    <PaperTitle as="p" size="row" wrap="pretty" lang={titleLang(title)}>
       {/* 標題一行 24px 高：上下各補 10px 透明的可點範圍（ADR-0037，同找論文的 RowTitle），負外距抵掉。 */}
       <Link
         to="/papers/$paperId"

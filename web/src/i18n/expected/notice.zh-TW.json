@@ -22,7 +22,8 @@
     "11. 系統首頁第二步（Story 9.6，2026-12-12 三步版：步驟標題「看它這幾年的變化」、讀數的小標與「198／1,083 篇」、當年度那一行的首頁三種寫法、「看完整趨勢」）",
     "16. 問答（畫面 16 與 State Patterns「16. 問答」；我的問答紀錄與刪除是 Story 5.5）、12. 找論文第 7 點的入口",
     "14. 上傳與匯入（Story 6.8：第一段放 PDF、第二段處理進度；State Patterns「14. 上傳與匯入」）與 Interaction Primitives「背景工作」的導覽列小圓點（報讀的字「有上傳做完了」）。表格切換的報讀名稱、上傳百分比、儲存空間的「已用／上限」只在設計稿（docs/ux/reference/screens/upload.html），放 otherSources；「沒有送出成功，再試一次」沿用論文頁的句子",
-    "14. 上傳與匯入第三段「要你確認的」（Story 6.9：候選比對、手填書目、不加入與復原、全部儲存、要不要換 PDF、換的時候空間不夠；State Patterns「14. 上傳與匯入」）。標題下面那一句、取代確認每一份的「N 頁 · 日期 上傳」只在設計稿（docs/ux/reference/screens/upload.html），放 otherSources；「沒有加入」「已加入」「重複」「已換成新的 PDF」「沒有換，原本的 PDF 還在」「空間不夠，沒有加入」「沒有送出成功，再試一次」沿用第二段的句子"
+    "14. 上傳與匯入第三段「要你確認的」（Story 6.9：候選比對、手填書目、不加入與復原、全部儲存、要不要換 PDF、換的時候空間不夠；State Patterns「14. 上傳與匯入」）。標題下面那一句、取代確認每一份的「N 頁 · 日期 上傳」只在設計稿（docs/ux/reference/screens/upload.html），放 otherSources；「沒有加入」「已加入」「重複」「已換成新的 PDF」「沒有換，原本的 PDF 還在」「空間不夠，沒有加入」「沒有送出成功，再試一次」沿用第二段的句子",
+    "8. 論文頁成員版的「我的 PDF」、狀態標記、手填書目（State Patterns「8. 論文頁」，Story 6.10）與「找不到這份 PDF」頁"
   ],
   "strings": {
     "notice:notice.page.title": "使用須知",
@@ -524,7 +525,45 @@
     "upload:upload.confirm.swapNote": "原本的會刪除，無法復原",
     "upload:upload.confirm.noSpace": "空間不夠：新的比原本的多 {{more}} MB，你剩 {{left}} MB",
     "nav:nav.uploads.done": "有上傳做完了",
-    "home:home.library.empty": "你的文獻庫還沒有論文。"
+    "home:home.library.empty": "你的文獻庫還沒有論文。",
+    "paper:paper.library.hasPdf": "這篇有你上傳的 PDF。要移出，請先刪除 PDF",
+    "paper:paper.library.manualEntry": "這篇是你手動輸入的。要移出，請刪除這筆書目",
+    "paper:paper.badge.manual": "使用者輸入",
+    "paper:paper.badge.unverified": "未經 OpenAlex 驗證",
+    "paper:paper.badge.onlyYou": "只有你看得到",
+    "paper:paper.badge.outOfScope": "追蹤範圍外",
+    "paper:paper.badge.outOfScopeInfo": "不在 14 本追蹤期刊或 2016 年以前，不計入趨勢與關係排行表",
+    "paper:paper.manualEntry.noAbstract": "手填的書目沒有摘要，也沒有中文重點",
+    "paper:paper.myPdf.heading": "我的 PDF",
+    "paper:paper.myPdf.deleted": "已刪除 PDF",
+    "paper:paper.myPdf.replace": "換成我自己下載的版本",
+    "paper:paper.myPdf.pick": "選一個 PDF",
+    "paper:paper.myPdf.accepts": "只接受 PDF，50 MB 以內",
+    "paper:paper.myPdf.notPdf": "不是 PDF",
+    "paper:paper.myPdf.tooLarge": "超過 50 MB，壓縮後再上傳",
+    "paper:paper.myPdf.declare": "這是我自己用學校權限下載的",
+    "paper:paper.myPdf.declareNote": "會保存，只有你看得到。研究模型仍然只根據摘要。",
+    "paper:paper.myPdf.noSpace": "空間剩 {{mb}} MB，這個 PDF 放不下",
+    "paper:paper.myPdf.toLibrary": "到我的文獻庫刪 PDF",
+    "paper:paper.myPdf.upload": "上傳",
+    "paper:paper.myPdf.cancel": "取消",
+    "paper:paper.myPdf.uploading": "上傳中",
+    "paper:paper.myPdf.identifying": "辨認中…",
+    "paper:paper.myPdf.failed": "沒有上傳成功",
+    "paper:paper.myPdf.retry": "重試",
+    "paper:paper.myPdf.mismatch": "這個 PDF 看起來是另一篇：",
+    "paper:paper.myPdf.keep": "放在這一篇",
+    "paper:paper.myPdf.other": "換一個 PDF",
+    "paper:paper.myPdf.open": "開啟 PDF",
+    "paper:paper.myPdf.onlyYou": "只有你看得到",
+    "paper:paper.myPdf.storedOnly": "只保存，不擷取",
+    "paper:paper.myPdf.delete": "刪除 PDF",
+    "paper:paper.myPdf.deleteEntry": "刪除這筆書目",
+    "paper:paper.myPdf.cannotUndo": "刪除後無法復原",
+    "paper:paper.myPdf.confirmDelete": "確定刪除",
+    "upload:upload.pdfNotFound.title": "找不到這份 PDF",
+    "upload:upload.pdfNotFound.message": "可能已經刪除，或不是你上傳的。",
+    "upload:upload.pdfNotFound.toLibrary": "到我的文獻庫"
   },
   "absent": [
     "上傳的 PDF 怎麼處理",
@@ -780,6 +819,26 @@
       "text": "{{date}} 上傳",
       "source": "docs/ux/reference/screens/upload.html",
       "note": "不是設計稿或 EXPERIENCE 的原句：依設計稿「N 頁 · 日期 上傳」在讀不到頁數時去掉頁數（待 Kevin 決定；PR 6 決定紀錄）"
+    },
+    "paper:paper.myPdf.none": {
+      "text": "還沒有上傳 PDF",
+      "source": "docs/ux/reference/screens/paper-my-pdf.html"
+    },
+    "paper:paper.myPdf.repick": {
+      "text": "換一個",
+      "source": "docs/ux/reference/screens/paper-my-pdf.html"
+    },
+    "paper:paper.myPdf.progress": {
+      "text": "上傳進度",
+      "source": "docs/ux/reference/screens/paper-my-pdf.html"
+    },
+    "paper:paper.myPdf.percent": {
+      "text": "{{percent}}%",
+      "source": "docs/ux/reference/screens/upload.html"
+    },
+    "paper:paper.myPdf.mismatchAsk": {
+      "text": "還是要放在這一篇嗎？",
+      "source": "docs/ux/reference/screens/paper-my-pdf.html"
     }
   }
 }

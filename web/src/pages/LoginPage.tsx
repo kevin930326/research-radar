@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import { BrandName, RadarIcon } from "../components/Brand";
 import { Offline } from "../components/states/Offline";
 import { announceMemberChange } from "../routes/member-broadcast";
-import { FIRST_PAGE, clearMemberQueries, memberSession, safeNextPath, type LoginSearch } from "../routes/session";
+import { clearMemberQueries, loginDestination, memberSession, type LoginSearch } from "../routes/session";
 
 // 畫面 10「登入」（State Patterns「10. 登入」、Story 3.5）：開發與試用期間是假登入頁（AR-67、ADR-0046）。
 // 沒有導覽列。品牌、一句說明、主要按鈕「用 Google 帳號登入」。按下去變「登入中…」並停用；
@@ -72,8 +72,13 @@ export function LoginPage({ search }: { search: LoginSearch }) {
         announceMemberChange();
         // 可能換了一個人（已登入時用 ?member= 換測試成員）：先清掉上一位的查詢快取。
         await clearMemberQueries(queryClient);
-        // 後端已經只收站內路徑；這裡再檢查一次（也不回登入頁自己）。
-        await navigate({ href: safeNextPath(outcome.next) ?? FIRST_PAGE, replace: true });
+        // 後端已經只收站內路徑；這裡再檢查一次（也不回登入頁自己）。「開啟 PDF」的網址整頁換過去（Story 6.10）。
+        const destination = loginDestination(outcome.next);
+        if (destination.fullPage) {
+          window.location.replace(destination.href);
+          return;
+        }
+        await navigate({ href: destination.href, replace: true });
         // 換頁後又被送回登入頁（例如 cookie 沒存進去）時，按鈕不能停在「登入中…」。
         login.reset();
       }

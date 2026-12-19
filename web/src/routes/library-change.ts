@@ -4,6 +4,8 @@
 //   快取照樣改成「不在」，但回 "alreadyGone"：這一次沒有真的移出，不能給「復原」（復原會拿到別次移出的封存，
 //   ADR-0049 復原取最新一筆；審查 F3）。
 // - 401：照登入過期處理（清快取、回登入頁），回 "failed"。清快取前後都再確認還是同一位（審查 G1）。
+// - 移出被拒（409 `library_item_has_pdf`／`library_item_manual_entry`，Story 6.7）：什麼都沒改、回 "failed"，原因交給 `onRefused`
+//   （論文頁照 State Patterns「8. 論文頁」最後兩列在「移出」下面寫原因，Story 6.10；沒給的畫面照舊回到按之前的樣子）。
 // - 其他失敗（加入／復原的 404、網路、伺服器錯誤）：回 "failed"，畫面回到按之前的樣子。
 //   State Patterns 沒有「加入／移出失敗」的句子，這一輪不顯示新的文字（列給 Kevin 決定，3.17 決定紀錄）。
 // - 送出之後才登出、登入過期或換了人（快取清過，世代號不同）：回應是上一位的，不改快取、回 "failed"（審查 F2）。
@@ -17,7 +19,7 @@ import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import { createContext, useCallback } from "react";
 import { flushSync } from "react-dom";
 
-import type { LibrarySource, Member, PaperPage, ReadAs } from "../datasource/types";
+import type { LibraryRemoveRefusal, LibrarySource, Member, PaperPage, ReadAs } from "../datasource/types";
 import { librarySource, markInLibrary } from "./paper-queries";
 import { clearMemberQueries, loadMember, meQuery, memberGeneration, noteMemberSwap, pendingMemberCheck } from "./session";
 
@@ -37,6 +39,7 @@ export type LibraryChangeOutcome = "done" | "alreadyGone" | "failed";
  * `member.alwaysFollow`（論文頁，#114 收尾 R3-3）：409 member_changed 一律呼叫 `onMemberChanged`，不判斷舊回應、也不先比對
  * 世代號（送出之後別的流程換過人也照樣跑：同時有一輪在跑就併進那一輪，followMemberChange；epic-3l C 審查 X5）。
  * 成功與 401 的世代號比對不變。
+ * `member.onRefused`：移出被拒（還是同一代）時叫，帶原因；回 "failed"、不改快取。
  */
 export async function sendLibraryChange(
   queryClient: QueryClient,
@@ -49,6 +52,7 @@ export async function sendLibraryChange(
     routeMemberId?: () => string | undefined;
     onMemberChanged?: () => Promise<void> | void;
     alwaysFollow?: boolean;
+    onRefused?: (reason: LibraryRemoveRefusal) => void;
   } = {},
 ): Promise<LibraryChangeOutcome> {
   const generation = memberGeneration(queryClient);
@@ -74,6 +78,10 @@ export async function sendLibraryChange(
   }
   if (result.kind === "memberChanged") {
     if (!alreadyFollowed(queryClient, member.expectedMemberId, member.routeMemberId?.())) void member.onMemberChanged?.();
+    return "failed";
+  }
+  if (result.kind === "refused") {
+    member.onRefused?.(result.reason);
     return "failed";
   }
   if (result.kind === "signedOut") {
@@ -196,10 +204,11 @@ export function useFollowMemberChange(): () => Promise<void> {
  * Kevin 選 D3 的 A）：論文頁換人後背景重讀失敗時，畫面停在上一位的資料、路由已經是下一位，每次按都會被當成舊 409，
  * 要換頁才恢復；不套用就是每次收到 409 member_changed 都照常跑換人流程（`alwaysFollow`：送出之後世代號變了也一樣；
  * epic-3l C 審查 X5）。後端照樣擋，不會寫錯人。
+ * `onRefused`：移出被拒時叫（見 sendLibraryChange）；論文頁給（Story 6.10），其他畫面不給、照舊只回 "failed"。
  */
 export function useLibraryChange(
   readAs: ReadAs,
-  { skipOld409 = true }: { skipOld409?: boolean } = {},
+  { skipOld409 = true, onRefused }: { skipOld409?: boolean; onRefused?: (reason: LibraryRemoveRefusal) => void } = {},
 ): (paperId: string, action: LibraryAction) => Promise<LibraryChangeOutcome> {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -220,9 +229,10 @@ export function useLibraryChange(
           : undefined,
         onMemberChanged: follow,
         alwaysFollow: !skipOld409,
+        onRefused,
       });
     },
-    [queryClient, navigate, router, href, readAs, follow, skipOld409],
+    [queryClient, navigate, router, href, readAs, follow, skipOld409, onRefused],
   );
 }
 
