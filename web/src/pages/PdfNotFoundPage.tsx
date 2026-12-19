@@ -15,12 +15,12 @@ export function PdfNotFoundPage() {
   return (
     <section data-page="pdf-not-found" className="mt-4 split:mt-12">
       <h1 className="font-title-zh text-page-title-zh text-text-primary">{title}</h1>
-      <p className="mt-[14px] text-s16 leading-180 text-text-reading split:mt-[18px]">{t("upload.pdfNotFound.message")}</p>
+      <p className="mt-[14px] text-s16 leading-180 tracking-0 text-text-reading split:mt-[18px]">{t("upload.pdfNotFound.message")}</p>
       {/* 看得到的高度 32px（設計稿），連結本身 44px（ADR-0037），負外距抵掉。 */}
       <div className="mt-[28px]">
         <Link
           to="/library"
-          className="-my-[6px] inline-flex min-h-tap-target items-center text-s15 tracking-002 text-accent-gold no-underline decoration-1 underline-offset-4 hover:underline"
+          className="-my-[6px] inline-flex min-h-tap-target items-center text-s15 leading-normal tracking-002 text-accent-gold no-underline decoration-1 underline-offset-4 hover:underline"
         >
           {t("upload.pdfNotFound.toLibrary")}
           <GoArrow />

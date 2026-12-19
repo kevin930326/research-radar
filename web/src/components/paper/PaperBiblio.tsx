@@ -8,7 +8,7 @@ import { AiBadge } from "../AiBadge";
 import { DataDateBar } from "../DataDateBar";
 import { ExternalArrow, NEW_TAB_NOTE_ID } from "../ExternalArrow";
 import { MessageBar } from "../MessageBar";
-import { PaperTitle } from "../PaperText";
+import { PaperTitle, titleLang } from "../PaperText";
 import { TEXT_LINK_CLASS } from "../TextLink";
 import { taipeiDate } from "../taipei-date";
 import { journalName } from "./citation";
@@ -418,7 +418,9 @@ export function PaperBiblio({ page, names, onRetryNames, firstBadge, abstractMar
         </div>
       )}
       <div className="mt-[20px]">
-        <PaperTitle as="h1">{paper.title}</PaperTitle>
+        <PaperTitle as="h1" lang={titleLang(paper.title)}>
+          {paper.title}
+        </PaperTitle>
       </div>
       {paper.authors.length > 0 ? (
         <div className="mt-[18px] text-s16 leading-170 text-text-secondary">
@@ -432,10 +434,10 @@ export function PaperBiblio({ page, names, onRetryNames, firstBadge, abstractMar
             {journal !== null && tail.length > 0 ? <> {separator} </> : null}
             {tailNodes}
           </div>
-          {/* 899px 以下：期刊名稱自己一行（設計稿用換行取代第一個「·」）。兩份只會顯示一份。 */}
+          {/* 899px 以下：期刊名稱自己一行（設計稿用換行取代第一個「·」）；手填書目的出處照 paper-my-pdf.html 不換行。兩份只會顯示一份。 */}
           <div className="mt-1 text-s16 leading-170 text-text-secondary split:hidden">
             {journal}
-            {journal !== null && tail.length > 0 ? <br /> : null}
+            {journal !== null && tail.length > 0 ? manual ? <> {separator} </> : <br /> : null}
             {tailNodes}
           </div>
         </>

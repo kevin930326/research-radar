@@ -61,7 +61,10 @@ const SMALL_CLASS = "text-s13 leading-170 text-text-secondary";
 const FILENAME_CLASS = "font-mono text-s12 leading-170 tracking-0 wrap-anywhere text-text-primary";
 const ROW_CLASS = "mt-4 flex flex-wrap items-center gap-x-[18px] gap-y-2";
 
-/** 文字按鈕（設計稿 button.txt：看得到 32px 高；按鈕本身 44px，ADR-0037，負外距抵掉）。 */
+/**
+ * 文字按鈕（設計稿 button.txt：看得到 32px 高；按鈕本身 44px，ADR-0037，負外距抵掉）。
+ * 字放在裡面的 span：按鈕的盒子往上下各伸 6px，字的盒子不伸，才不會和上一行的字疊在一起（a11y-floor 的重疊檢查）。
+ */
 function TextButton({
   tone = "plain",
   onClick,
@@ -77,7 +80,7 @@ function TextButton({
 }) {
   const color =
     tone === "gold"
-      ? "text-accent-gold decoration-1 underline-offset-4 enabled:hover:underline"
+      ? "text-accent-gold"
       : tone === "danger"
         ? "text-text-secondary enabled:hover:text-danger"
         : "text-text-secondary enabled:hover:text-text-primary";
@@ -87,9 +90,9 @@ function TextButton({
       data-my-pdf-action={action}
       onClick={onClick}
       disabled={disabled}
-      className={`-my-[6px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] text-left text-s14 tracking-004 whitespace-nowrap transition-[color] duration-200 disabled:cursor-default ${color}`}
+      className={`group -my-[6px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] text-left text-s14 tracking-004 whitespace-nowrap transition-[color] duration-200 disabled:cursor-default ${color}`}
     >
-      {children}
+      <span className={tone === "gold" ? "decoration-1 underline-offset-4 group-enabled:group-hover:underline" : undefined}>{children}</span>
     </button>
   );
 }
@@ -260,6 +263,20 @@ function FormView({ control, view }: { control: MyPdfControl; view: Extract<MyPd
   );
 }
 
+/** 「上傳中 N%」：數字自己一個 span（同設計稿，讀報與樣式不變）；「%」放在哪裡照 i18n 的 percent 那一句。 */
+function UploadingPercent({ percent }: { percent: number }) {
+  const { t } = useTranslation("paper");
+  const MARK = "\u0001";
+  const [before = "", after = ""] = t("paper.myPdf.percent", { percent: MARK }).split(MARK);
+  return (
+    <>
+      {t("paper.myPdf.uploading")} {before}
+      <span>{percent}</span>
+      {after}
+    </>
+  );
+}
+
 function Content({ control }: { control: MyPdfControl }) {
   const { t } = useTranslation("paper");
   const { view } = control;
@@ -308,9 +325,7 @@ function Content({ control }: { control: MyPdfControl }) {
           </div>
           <div className="mt-[10px] flex items-center justify-between gap-3">
             <span className="font-mono text-s13 tracking-006 text-text-secondary">
-              {view.identifying
-                ? t("paper.myPdf.identifying")
-                : `${t("paper.myPdf.uploading")} ${t("paper.myPdf.percent", { percent: view.percent })}`}
+              {view.identifying ? t("paper.myPdf.identifying") : <UploadingPercent percent={view.percent} />}
             </span>
             {view.identifying ? null : (
               <TextButton action="cancel" onClick={control.onCancelUpload}>
@@ -369,9 +384,10 @@ function Content({ control }: { control: MyPdfControl }) {
               rel="noopener noreferrer"
               aria-describedby={NEW_TAB_NOTE_ID}
               data-my-pdf-action="open"
-              className="-my-[6px] inline-flex min-h-tap-target items-center text-accent-gold no-underline decoration-1 underline-offset-4 hover:underline"
+              className="group -my-[6px] inline-flex min-h-tap-target items-center text-accent-gold no-underline"
             >
-              {t("paper.myPdf.open")}
+              {/* 字放在 span：連結的盒子上下各伸 6px，字的盒子不伸（同 TextButton）。 */}
+              <span className="decoration-1 underline-offset-4 group-hover:underline">{t("paper.myPdf.open")}</span>
               <ExternalArrow />
             </a>
           </div>
