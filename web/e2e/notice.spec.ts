@@ -1,6 +1,6 @@
-// (2) 使用須知（畫面 17）：四段（第 1 段 Story 5.5、第 2 段 Story 6.11、第 3、4 段），文字和 EXPERIENCE.md 逐字相同，h1 只有一個，
+// (2) 使用須知（畫面 17）：只有第 1 段（Story 5.5）、第 3、4 段，文字和 EXPERIENCE.md 逐字相同，h1 只有一個，
 // 第 4 段最後一行的「資料涵蓋範圍」是連結（Story 3.15）。
-import { TEXT } from "./expected.ts";
+import { ABSENT, TEXT } from "./expected.ts";
 import { expect, test } from "./fixtures.ts";
 import { SITES } from "./pages.ts";
 
@@ -13,7 +13,7 @@ test("member: / is the home page", async ({ page }) => {
   await expect(page.locator("h1")).toHaveText(TEXT["home:home.page.title"]);
 });
 
-test("member: notice shows paragraphs 1 to 4, word for word", async ({ page }) => {
+test("member: notice shows only paragraphs 1, 3 and 4, word for word", async ({ page }) => {
   await page.goto(`${member.baseURL}/notice`);
 
   const headings = page.locator("h1");
@@ -65,6 +65,12 @@ test("member: notice shows paragraphs 1 to 4, word for word", async ({ page }) =
   await expect(lastLine.locator("a")).toHaveAttribute("href", "/coverage");
   expect(await lastLine.evaluate((element) => element.closest("a") === null)).toBe(true);
   await expect(page.locator("main a")).toHaveCount(2);
+
+  // 不能出現在畫面上的字（`absent`）：第 2 段做出來之後清單是空的（Story 6.11）。
+  const bodyText = (await page.locator("body").innerText()).replace(/\s+/g, "");
+  for (const text of ABSENT) {
+    expect(bodyText).not.toContain(text.replace(/\s+/g, ""));
+  }
   // 導覽列在 3.5 接上（內容由 nav.spec.ts 檢查）；全站頁尾在 3.15 接上（內容由 footer.spec.ts 檢查）。
   await expect(page.locator("header")).toHaveCount(1);
   await expect(page.locator("footer")).toHaveCount(1);
