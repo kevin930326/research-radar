@@ -125,7 +125,8 @@ async function smallTargets(page: Page): Promise<string[]> {
 
 /**
  * 用鍵盤 Tab 走完一圈：每個走到的元素都要有金色外框，而且看得到、可以聚焦的元素都要走到。按過按鈕之後焦點在頁面中間，
- * 從那裡開始走：離開頁面（網址列）時繼續按，回到第一個走到的元素才算走完。
+ * Firefox 走到最後一個不會繞回頁首：先在 body 最前面暫放一個 tabindex=-1 的起點、聚焦它（確認聚焦成功），讓三個瀏覽器都
+ * 從頁首開始走；離開頁面（網址列）時繼續按，走到已經走過的元素就停（或按滿 MAX_TABS 次），走完拿掉起點。
  */
 async function walkFocus(page: Page, browserName: string): Promise<{ expected: string[]; visited: string[]; problems: string[] }> {
   const expected = await page.evaluate((selector) => {
@@ -138,6 +139,16 @@ async function walkFocus(page: Page, browserName: string): Promise<{ expected: s
     return elements.map((_, index) => String(index));
   }, INTERACTIVE);
   const key = browserName === "webkit" ? "Alt+Tab" : "Tab";
+  // 起點（tabindex=-1：按 Tab 不會停在這裡，也不在上面的預期清單裡）。
+  const started = await page.evaluate(() => {
+    const start = document.createElement("span");
+    start.tabIndex = -1;
+    start.setAttribute("data-walk-start", "");
+    document.body.prepend(start);
+    start.focus({ preventScroll: true });
+    return document.activeElement === start;
+  });
+  expect(started).toBe(true);
   const visited: string[] = [];
   const problems: string[] = [];
   for (let presses = 0; presses < MAX_TABS; presses += 1) {
@@ -160,6 +171,7 @@ async function walkFocus(page: Page, browserName: string): Promise<{ expected: s
       problems.push(`${focused.id}: focus-visible=${String(focused.focusVisible)} outline=${focused.outline} offset=${focused.offset}`);
     }
   }
+  await page.evaluate(() => document.querySelector("[data-walk-start]")?.remove());
   return { expected, visited, problems };
 }
 
