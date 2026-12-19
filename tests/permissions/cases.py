@@ -863,13 +863,14 @@ def _list_upload_items(ctx: PermissionContext) -> EndpointRequest:
     "GET",
     "/api/v1/me/storage",
     exempt=(
-        "只回呼叫者自己的已用空間與上限（位元組），不收成員 ID；A 的用量不影響 B 由 "
+        "只回呼叫者自己的已用空間與上限（兩個數字，不收成員 ID），比照 /me/status：換人判定只認 "
+        "404 或空清單，數字比不了；B 讀到自己的 0、A 的用量不影響 B、別的成員的舊分頁 409 由 "
         "tests/integration/test_upload_reads.py 的整合測試守"
     ),
     status=200,
 )
 def _storage_usage(ctx: PermissionContext) -> EndpointRequest:
-    # A 有一份算進配額的（勾了聲明、要手動處理，檔名有金絲雀）；B 讀到的是自己的 0，回應與日誌都
-    # 沒有 A 的任何東西。
+    # A 有一份算進配額的（勾了聲明、要手動處理，檔名有金絲雀）。這裡的金絲雀測試只確認 B 拿到 200、
+    # 回應與日誌沒有 A 的檔名與 token；B 的數字是不是 0 由上面那個整合測試比。
     _owner_upload_item(ctx, _TO_MANUAL, declared=True)
     return EndpointRequest()

@@ -2,19 +2,23 @@
 的假登入拿到真的 session，路由用正式的 `install_api_routes`（上傳路由是真的 services、假的物件
 儲存）。
 
-- 上傳項目清單：還沒有結果的不管哪一批都列，結果出來的只列 7 天內建立的批次；批次時間、批次內順序
-  （舊到新）；最多 200 項，超過時是最新的 200 項、`total` 是全部；`batch_id` 只列那一批，別人的、
-  不存在、不是 UUID 同一個 404；乙看甲的清單是空的。論文只帶現在看得到的：對到的、候選、論文頁上傳
-  的目標各自帶；刪掉的手填書目是 null，回應裡沒有它的標題、出處、DOI（PR 3 轉來）。取代確認帶原本的
-  與新的兩份（檔名、頁數、上傳時間、大小），原本的被刪了是 null。7 天沒確認之後是 `expired`、上一個
-  狀態 `replace_confirm`，舊的那一份還開得到（PR 2 轉來）。檔名不進日誌。
-- 已用空間：上傳、等確認取代（不算）、確認取代、刪 PDF、超過配額之後，每一步都和配額檢查讀的
-  `count_upload_quota().counted` 同一個數字；乙的用量不影響甲。
+- 上傳項目清單：還沒有結果的不管哪一批都列，結果出來的只列 7 天內建立的批次（6.9 天前已經有結果的
+  列、8 天前的不列）；批次時間、批次內順序（舊到新）；最多 200 項，超過時還沒有結果的先挑、剩下的
+  名額給新的，`total` 是全部；`batch_id` 只列那一批，別人的、不存在、不是 UUID 同一個 404；乙看甲
+  的清單是空的。論文只帶現在看得到的：對到的、候選、論文頁上傳的目標各自帶，變成看不到（移出文獻庫
+  的私人論文、刪掉的手填書目）就是 null、回應裡沒有它的文字；別人的私人論文不會是候選。取代確認帶
+  原本的與新的兩份（檔名、頁數、上傳時間、大小各不同），原本的被刪了是 null（不會拿到別人的）。真的
+  過了 7 天：預設清單沒有那一項，用 `batch_id` 讀是 `expired`、上一個狀態 `replace_confirm`，舊的那
+  一份還開得到（PR 2 轉來）。沒勾聲明的照樣回檔名給本人。檔名、標題、DOI 都不進日誌。
+- 已用空間：上傳、等確認取代（不算）、確認取代、刪 PDF、超過配額（從低於上限開始，經收檔的粗檢查、
+  辨認時才成為 `over_quota`）之後，每一步都和配額檢查讀的 `count_upload_quota().counted` 同一個
+  數字；每一種會影響配額的狀態逐一比；乙的用量不影響甲；別的成員的舊分頁 409。
 - 文獻庫篩選：加入方式（不給、upload、shared_list、manual）×有我的 PDF×不在追蹤範圍，16 種組合各
-  手寫答案；不帶參數和帶預設值完全一樣；先在論文頁加入、之後才傳 PDF 的那一篇不在 upload、在有我的
-  PDF；每一列的 `has_my_pdf`、`is_manual_entry`；別人的 PDF 不算。
-- 論文頁：我的 PDF（ID、檔名、上傳時間）、自己的手填書目的出處與 DOI；別人看同一篇沒有這些；刪了
-  PDF 就空了。
+  一條、各自手寫答案；不帶參數和帶預設值完全一樣；先在論文頁加入、之後才傳 PDF 的那一篇不在 upload、
+  在有我的 PDF；刪掉的 PDF（含有一份等確認取代的）不算；帶篩選翻頁；每一列的 `has_my_pdf`、
+  `is_manual_entry`；別人的 PDF 不算。
+- 論文頁：我的 PDF（ID、檔名、上傳時間）、自己的手填書目的出處與 DOI（沒填是 null，物件照給）；兩人
+  對同一篇各有一份時只看得到自己的；別人看同一篇沒有這些；刪了 PDF 就空了。
 
 論文、檔名、標題都是測試自己編的；PDF 只用測試自己組的位元組。
 """
@@ -24,6 +28,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -33,21 +38,28 @@ from structlog.testing import capture_logs
 from radar.adapters.fake import FakeObjectStore
 from radar.adapters.fake.login import pick_member_identity
 from radar.domain.auth_settings import AuthSettings, Environment
-from radar.domain.library import AddedVia
+from radar.domain.library import LIBRARY_PAGE_SIZE, AddedVia
 from radar.domain.paper_page import journal_key_for
-from radar.domain.uploads import UploadStatus
+from radar.domain.uploads import ManualEntry, UploadStatus
 from radar.domain.viewer import MemberViewer, SystemViewer
 from radar.entrypoints.api.app import REQUEST_ID_HEADER, create_app
-from radar.entrypoints.api.auth import SESSION_COOKIE, build_auth_routes
+from radar.entrypoints.api.auth import EXPECTED_MEMBER_HEADER, SESSION_COOKIE, build_auth_routes
 from radar.entrypoints.api.main import install_api_routes
-from radar.entrypoints.api.uploads import build_upload_routes
+from radar.entrypoints.api.uploads import FILENAME_HEADER, build_upload_routes
 from radar.repo.db import Database
 from radar.repo.library import create_library_item
-from radar.repo.uploads import count_upload_quota, create_upload_batch, create_upload_item
-from radar.services.library import add_library_item, delete_manual_entry
+from radar.repo.uploads import (
+    count_upload_quota,
+    create_upload_batch,
+    create_upload_item,
+    update_upload_item_reading,
+    update_upload_item_stored,
+)
+from radar.services.library import add_library_item, delete_manual_entry, remove_library_item
 from radar.services.members import allow_member
 from radar.services.uploads import (
     MatchOutcome,
+    change_upload_item_status,
     confirm_upload_replace,
     delete_pdf_file,
     save_upload_manual_entry,
@@ -66,7 +78,7 @@ from tests.integration.test_upload_match import (
 from tests.integration.test_upload_purge import _purge
 from tests.integration.test_upload_replace import _old_and_new
 from tests.integration.test_upload_target import target_item
-from tests.integration.upload_support import CONFIG, app_sql, counted_item
+from tests.integration.upload_support import CONFIG, app_sql, counted_item, stored_key
 from tests.llm_support import (
     create_hidden_paper,
     library_routes,
@@ -74,11 +86,13 @@ from tests.llm_support import (
     paper_page_setup,
     paper_routes,
 )
+from tests.pdf_samples import make_pdf
 
 DEV_ORIGIN = "http://localhost:8000"
 NOW = datetime(2026, 12, 19, 9, 0, tzinfo=UTC)
 CANARY_FILENAME = "canary-filename-5c1e"
 NOT_FOUND = {"type": "about:blank", "title": "Not Found", "status": 404, "code": "not_found"}
+S = UploadStatus
 
 
 @pytest.fixture
@@ -126,10 +140,42 @@ class Api:
         assert name_value == SESSION_COOKIE
         return MemberViewer(member_id=member_id, is_admin=False), rest.split(";", 1)[0]
 
-    def get(self, path: str, token: str, params: dict[str, str] | None = None) -> Response:
+    def _headers(self, token: str | None, extra: dict[str, str] | None) -> dict[str, str]:
+        headers = {"Origin": DEV_ORIGIN, **(extra or {})}
+        if token is not None:
+            headers["Cookie"] = f"{SESSION_COOKIE}={token}"
+        return headers
+
+    def get(
+        self,
+        path: str,
+        token: str | None,
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> Response:
         self.client.cookies.clear()
-        headers = {"Cookie": f"{SESSION_COOKIE}={token}", "Origin": DEV_ORIGIN}
-        return self.client.get(path, headers=headers, params=params)
+        return self.client.get(path, headers=self._headers(token, headers), params=params)
+
+    def upload(self, token: str, content: bytes, filename: str) -> uuid.UUID:
+        """經 API 建一批勾了聲明的上傳、收一份（收檔的粗檢查是真的那一段）；回項目 ID。"""
+        self.client.cookies.clear()
+        created = self.client.post(
+            "/api/v1/uploads",
+            json={"declared": True, "share_out_of_scope": False, "file_count": 1},
+            headers=self._headers(token, None),
+        )
+        assert created.status_code == 201, created.text
+        self.client.cookies.clear()
+        received = self.client.put(
+            f"/api/v1/uploads/{created.json()['id']}/items",
+            content=content,
+            headers=self._headers(
+                token,
+                {FILENAME_HEADER: quote(filename, safe=""), "Content-Type": "application/pdf"},
+            ),
+        )
+        assert received.status_code == 201, received.text
+        return uuid.UUID(received.json()["id"])
 
     def items(self, token: str, batch_id: object = None) -> dict[str, Any]:
         params = None if batch_id is None else {"batch_id": str(batch_id)}
@@ -195,6 +241,14 @@ def _counted(database: Database, owner: MemberViewer) -> int:
         return count_upload_quota(SystemViewer(), connection, owner_id=owner.member_id).counted
 
 
+def _ids(body: dict[str, Any]) -> list[str]:
+    return [item["id"] for item in body["items"]]
+
+
+def _by_id(body: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {item["id"]: item for item in body["items"]}
+
+
 def _matched(
     database: Database,
     store: FakeObjectStore,
@@ -210,6 +264,87 @@ def _matched(
     return item
 
 
+def _named(
+    database: Database,
+    store: FakeObjectStore,
+    owner: MemberViewer,
+    *,
+    filename: str,
+    declared: bool = True,
+    doi: str | None = None,
+    title: str | None = TITLE,
+    size: int = 1000,
+    sha: str = "a" * 64,
+    page_count: int = 3,
+) -> uuid.UUID:
+    """和 `test_upload_match._item` 同一個做法，只是檔名與頁數自己給：一批一項，勾了聲明的保存好
+    一份，讀好了（DOI、標題、頁數）停在 `identifying`。"""
+    item_id = uuid.uuid7()
+    with database.transaction() as connection:
+        made = create_upload_batch(
+            connection, owner_id=owner.member_id, declared=declared, share_out_of_scope=False
+        )
+        create_upload_item(
+            connection,
+            item_id=item_id,
+            batch_id=made.id,
+            owner_id=owner.member_id,
+            sha256=sha,
+            size_bytes=size,
+            original_filename=filename,
+        )
+        if declared:
+            assert update_upload_item_stored(connection, item_id)
+    if declared:
+        store.put(stored_key(owner, item_id), sha.encode(), content_type="application/pdf")
+    assert change_upload_item_status(SystemViewer(), database, item_id, S.IDENTIFYING)
+    with database.transaction() as connection:
+        assert update_upload_item_reading(
+            connection, item_id, doi=doi, title=title, page_count=page_count
+        )
+    return item_id
+
+
+def _walked(
+    database: Database,
+    owner: MemberViewer,
+    path: tuple[UploadStatus, ...],
+    *,
+    size: int,
+    declared: bool = True,
+) -> uuid.UUID:
+    """這位成員一批一項（只有紀錄），照 `path` 一步一步改狀態（空的就停在 `received`）。"""
+    with database.transaction() as connection:
+        made = create_upload_batch(
+            connection, owner_id=owner.member_id, declared=declared, share_out_of_scope=False
+        )
+        item = create_upload_item(
+            connection,
+            item_id=uuid.uuid7(),
+            batch_id=made.id,
+            owner_id=owner.member_id,
+            sha256="e" * 64,
+            size_bytes=size,
+            original_filename="walked.pdf",
+        )
+    for target in path:
+        assert change_upload_item_status(SystemViewer(), database, item.id, target) is not None
+    return item.id
+
+
+def _share(database: Database, owner: MemberViewer, *papers: uuid.UUID) -> None:
+    """準備資料：把這幾篇放進這位成員的文獻庫（像從分享清單加入；私人論文因此看得到）。"""
+    with database.transaction() as connection:
+        for paper in papers:
+            assert create_library_item(
+                connection,
+                SystemViewer(),
+                owner_id=owner.member_id,
+                paper_id=paper,
+                added_via=AddedVia.SHARED_LIST,
+            )
+
+
 # --- 上傳項目清單 -------------------------------------------------------------------------------
 
 
@@ -218,40 +353,77 @@ def test_the_list_keeps_pending_items_of_old_batches_and_everything_of_recent_on
 ) -> None:
     alice = api.alice
     paper = _tracked(database, "10.1/reads-window")
+    _tracked(database, "10.1/reads-window-recent")
     old_done = _matched(database, store, alice, "10.1/reads-window")
     old_pending = _to_manual(database, store, alice, declared=True)
-    six_days = _to_manual(database, store, alice, declared=False)
+    recent_done = _matched(database, store, alice, "10.1/reads-window-recent", sha="e" * 64)
     today = _to_confirm(database, store, alice, declared=False)
     _age_batch(db, old_done, 8)
     _age_batch(db, old_pending, 7.5)
-    _age_batch(db, six_days, 6.9)
+    _age_batch(db, recent_done, 6.9)
 
     body = api.items(api.alice_token)
 
-    assert [item["id"] for item in body["items"]] == [str(old_pending), str(six_days), str(today)]
+    # 8 天前已經有結果的不列；7.5 天前還沒有結果的列；6.9 天前已經有結果的也列（7 天內的批次）。
+    assert _ids(body) == [str(old_pending), str(recent_done), str(today)]
     assert body["total"] == 3
-    first = body["items"][0]
+    assert body["items"][1]["status"] == "matched"
+    ((created_at,),) = app_sql(db, "SELECT created_at FROM upload_item WHERE id = %s", old_pending)
+    first = dict(body["items"][0])
+    assert datetime.fromisoformat(first.pop("created_at")) == created_at
     assert first == {
         "id": str(old_pending),
         "batch_id": str(_batch_of(db, old_pending)),
         "filename": f"{CANARY_FILENAME}.pdf",
         "status": "needs_manual",
         "prior_status": "identifying",
-        "manual_reason": first["manual_reason"],
+        "manual_reason": "not_found",
         "declared": True,
         "size_bytes": 1000,
         "page_count": 3,
-        "created_at": first["created_at"],
         "paper": None,
         "candidate": None,
         "target_paper": None,
         "replace": None,
     }
-    assert first["manual_reason"] is not None
     # 已經對到、但批次超過 7 天的不列；那一批用 batch_id 還是讀得到。
     old_batch = api.items(api.alice_token, _batch_of(db, old_done))
-    assert [item["id"] for item in old_batch["items"]] == [str(old_done)]
+    assert _ids(old_batch) == [str(old_done)]
     assert old_batch["items"][0]["paper"]["id"] == str(paper)
+
+
+def test_over_the_cap_items_still_waiting_are_picked_before_newer_finished_ones(
+    db: TestDatabase, database: Database, api: Api
+) -> None:
+    # 8 天前那一批有一項還要處理（`/me/status` 會算它）；之後一批 200 項都已經有結果。超過 200 項時
+    # 要處理的那一項一定在清單裡，剩下的 199 個名額給新的；順序照批次時間（它在最前面）。
+    alice = api.alice
+    waiting = _walked(database, alice, (S.IDENTIFYING, S.NEEDS_MANUAL), size=10)
+    _age_batch(db, waiting, 8)
+    with database.transaction() as connection:
+        batch = create_upload_batch(
+            connection, owner_id=alice.member_id, declared=False, share_out_of_scope=False
+        )
+        finished = [
+            create_upload_item(
+                connection,
+                item_id=uuid.uuid7(),
+                batch_id=batch.id,
+                owner_id=alice.member_id,
+                sha256="d" * 64,
+                size_bytes=10,
+                original_filename="many.pdf",
+            ).id
+            for _ in range(200)
+        ]
+    for item in finished:
+        assert change_upload_item_status(SystemViewer(), database, item, S.EXPIRED) is not None
+
+    body = api.items(api.alice_token)
+
+    assert _ids(body) == [str(waiting), *(str(item) for item in finished[1:])]
+    assert body["total"] == 201
+    assert body["items"][0]["status"] == "needs_manual"
 
 
 def test_a_matched_item_shows_the_paper_and_a_needs_confirm_item_its_candidate(
@@ -262,7 +434,7 @@ def test_a_matched_item_shows_the_paper_and_a_needs_confirm_item_its_candidate(
     matched = _matched(database, store, alice, "10.1/reads-paper")
     asking = _to_confirm(database, store, alice, declared=False, title=TITLE)
 
-    listed = {item["id"]: item for item in api.items(api.alice_token)["items"]}
+    listed = _by_id(api.items(api.alice_token))
 
     expected = {
         "id": str(paper),
@@ -290,6 +462,74 @@ def test_an_item_uploaded_from_a_paper_page_shows_its_target(
     assert listed["status"] == "identifying"
     assert listed["target_paper"]["id"] == str(paper)
     assert listed["paper"] is None
+
+
+CANDIDATE_TITLE = "Private Ledger Practices In Small Research Labs"
+TARGET_TITLE = "Quiet Notebook Habits Of Graduate Students"
+IMPORTED_TITLE = "Shared Drive Folders As Informal Archives"
+
+
+def test_a_candidate_target_or_paper_that_becomes_hidden_is_null(
+    database: Database, store: FakeObjectStore, api: Api
+) -> None:
+    # 三篇私人匯入的論文（實驗室看不到），都在甲的文獻庫所以甲看得到：一篇是等確認的候選、一篇是
+    # 論文頁上傳的目標、一篇是沒勾聲明對到的論文。甲把三篇都移出文獻庫之後就看不到了：三欄都是
+    # null，項目照列，回應裡沒有它們的標題。
+    alice = api.alice
+    candidate = create_hidden_paper(
+        database, doi="10.9/reads-cand", openalex_id="W9101", title=CANDIDATE_TITLE
+    )
+    target = create_hidden_paper(
+        database, doi="10.9/reads-aim", openalex_id="W9102", title=TARGET_TITLE
+    )
+    imported = create_hidden_paper(
+        database, doi="10.9/reads-import", openalex_id="W9103", title=IMPORTED_TITLE
+    )
+    _share(database, alice, candidate, target, imported)
+    asking = _to_confirm(database, store, alice, declared=False, title=CANDIDATE_TITLE)
+    aimed = target_item(database, store, alice, target, doi=None, title=None)
+    matched = _matched(database, store, alice, "10.9/reads-import", declared=False, sha="f" * 64)
+    before = _by_id(api.items(api.alice_token))
+    assert before[str(asking)]["candidate"]["id"] == str(candidate)
+    assert before[str(aimed)]["target_paper"]["id"] == str(target)
+    assert before[str(matched)]["paper"]["id"] == str(imported)
+
+    for paper in (candidate, target, imported):
+        assert remove_library_item(alice, database, paper) is not None
+    response = api.get("/api/v1/upload-items", api.alice_token)
+
+    after = _by_id(response.json())
+    assert (after[str(asking)]["status"], after[str(asking)]["candidate"]) == (
+        "needs_confirm",
+        None,
+    )
+    assert (after[str(aimed)]["status"], after[str(aimed)]["target_paper"]) == (
+        "identifying",
+        None,
+    )
+    assert (after[str(matched)]["status"], after[str(matched)]["paper"]) == ("matched", None)
+    for title in (CANDIDATE_TITLE, TARGET_TITLE, IMPORTED_TITLE):
+        assert title not in response.text
+
+
+def test_another_members_private_paper_is_never_the_candidate(
+    database: Database, store: FakeObjectStore, api: Api
+) -> None:
+    # 乙私下匯入一篇標題和甲讀出的一模一樣的論文（只在乙的文獻庫）；甲看得到的只有一篇差一個字的。
+    # 甲的候選是看得到的那一篇：相似度查詢只在甲看得到的論文裡找（`find_title_candidate` 的
+    # `visible_papers_to_member_only`），乙的那一篇連排名都不參加。
+    near = _tracked(
+        database,
+        "10.1/reads-near",
+        title="Platform Governance And Complementor Conduct In App Markets",
+    )
+    bobs = create_hidden_paper(database, doi="10.9/reads-bobs", openalex_id="W9104", title=TITLE)
+    _share(database, api.bob, bobs)
+    asking = _to_confirm(database, store, api.alice, declared=False, title=TITLE)
+
+    listed = _by_id(api.items(api.alice_token))[str(asking)]
+
+    assert listed["candidate"]["id"] == str(near)
 
 
 def test_a_deleted_manual_entry_shows_no_paper_and_none_of_its_text(
@@ -320,23 +560,41 @@ def test_a_deleted_manual_entry_shows_no_paper_and_none_of_its_text(
 def test_a_replace_confirm_item_carries_the_current_and_the_incoming_pdf(
     db: TestDatabase, database: Database, store: FakeObjectStore, api: Api
 ) -> None:
+    # 兩份的檔名、頁數、大小都不同（對調了測得出來）；乙對同一篇也有一份，甲刪掉原本的之後
+    # `current` 是 null，不會變成乙的。
     alice = api.alice
-    paper, old, new = _old_and_new(database, store, alice, old_size=1000, new_size=2000)
+    doi = "10.1/reads-replace"
+    paper = _tracked(database, doi)
+    old = _named(database, store, alice, filename="old-version.pdf", doi=doi, size=1000)
+    assert _match(database, _setup(store, FakeLookup()), old) is MatchOutcome.MATCHED
+    new = _named(
+        database,
+        store,
+        alice,
+        filename="new-version.pdf",
+        doi=doi,
+        size=2000,
+        sha="b" * 64,
+        page_count=5,
+    )
+    assert _match(database, _setup(store, FakeLookup()), new) is MatchOutcome.REPLACE_CONFIRM
+    bobs = _named(database, store, api.bob, filename="bob-version.pdf", doi=doi, sha="c" * 64)
+    assert _match(database, _setup(store, FakeLookup()), bobs) is MatchOutcome.MATCHED
 
-    listed = {item["id"]: item for item in api.items(api.alice_token)["items"]}
+    listed = _by_id(api.items(api.alice_token))
 
     replacing = listed[str(new)]
     assert replacing["status"] == "replace_confirm"
     assert replacing["paper"]["id"] == str(paper)
     current, incoming = replacing["replace"]["current"], replacing["replace"]["incoming"]
     assert (current["filename"], current["page_count"], current["size_bytes"]) == (
-        f"{CANARY_FILENAME}.pdf",
+        "old-version.pdf",
         3,
         1000,
     )
     assert (incoming["filename"], incoming["page_count"], incoming["size_bytes"]) == (
-        f"{CANARY_FILENAME}.pdf",
-        3,
+        "new-version.pdf",
+        5,
         2000,
     )
     ((old_created, new_created),) = app_sql(
@@ -351,26 +609,35 @@ def test_a_replace_confirm_item_carries_the_current_and_the_incoming_pdf(
     assert listed[str(old)]["replace"] is None
 
     delete_pdf_file(alice, database, _decide(store), _pdf_id(db, old))
-    after = {item["id"]: item for item in api.items(api.alice_token)["items"]}
+    response = api.get("/api/v1/upload-items", api.alice_token)
+    after = _by_id(response.json())
     assert after[str(new)]["replace"]["current"] is None
-    assert after[str(new)]["replace"]["incoming"]["size_bytes"] == 2000
+    assert after[str(new)]["replace"]["incoming"]["filename"] == "new-version.pdf"
+    assert "bob-version" not in response.text
 
 
-def test_seven_days_without_confirming_lists_expired_and_the_old_pdf_still_opens(
+def test_after_seven_days_an_expired_replace_leaves_the_default_list_but_its_batch_shows_it(
     db: TestDatabase, database: Database, store: FakeObjectStore, api: Api
 ) -> None:
-    # PR 2 轉來：保留期過了，清單上那一項是 expired、上一個狀態 replace_confirm；舊的還開得到。
+    # PR 2 轉來，照真的時間：等確認取代滿 7 天時，那一批也已經建立超過 7 天。保留期過了之後項目有了
+    # 結果，預設清單（還沒有結果的＋7 天內的批次）就不列它；用那一批的 batch_id 讀是 `expired`、
+    # 上一個狀態 `replace_confirm`；舊的那一份還開得到。
     _paper, old, new = _old_and_new(database, store, api.alice)
+    _age_batch(db, new, 7 + 2 / 1440)
     _purge(database, store, later=timedelta(days=7, minutes=1))
 
-    listed = {item["id"]: item for item in api.items(api.alice_token)["items"]}
+    default = api.items(api.alice_token)
+    (listed,) = api.items(api.alice_token, _batch_of(db, new))["items"]
     opened = api.get(f"/api/v1/pdf-files/{_pdf_id(db, old)}/content", api.alice_token)
 
-    assert (listed[str(new)]["status"], listed[str(new)]["prior_status"]) == (
+    assert str(new) not in _ids(default)
+    assert str(old) in _ids(default)
+    assert (listed["id"], listed["status"], listed["prior_status"]) == (
+        str(new),
         "expired",
         "replace_confirm",
     )
-    assert listed[str(new)]["replace"] is None
+    assert listed["replace"] is None
     assert opened.status_code == 200
     assert opened.content.startswith(b"%PDF-1.7")
 
@@ -403,9 +670,9 @@ def test_the_list_is_capped_at_the_newest_200_with_the_total(
     body = api.items(api.alice_token)
     older = api.items(api.alice_token, _batch_of(db, made[0][0]))
 
-    assert [item["id"] for item in body["items"]] == [str(item) for item in made[1]]
+    assert _ids(body) == [str(item) for item in made[1]]
     assert body["total"] == 205
-    assert [item["id"] for item in older["items"]] == [str(item) for item in made[0]]
+    assert _ids(older) == [str(item) for item in made[0]]
     assert older["total"] == 5
 
 
@@ -422,9 +689,7 @@ def test_bob_sees_an_empty_list_and_alices_batch_is_the_same_404_as_a_missing_on
 
     assert others.json() == NOT_FOUND
     assert _shape(others) == _shape(missing) == _shape(malformed)
-    assert [entry["id"] for entry in api.items(api.alice_token, alices_batch)["items"]] == [
-        str(item)
-    ]
+    assert _ids(api.items(api.alice_token, alices_batch)) == [str(item)]
     assert api.items(api.bob_token) == {"items": [], "total": 0}
 
 
@@ -438,18 +703,51 @@ def test_an_empty_own_batch_lists_nothing(database: Database, api: Api) -> None:
     assert api.items(api.alice_token) == {"items": [], "total": 0}
 
 
-def test_listing_does_not_log_the_filename(
+def test_an_undeclared_item_still_shows_its_filename_to_its_owner(
     database: Database, store: FakeObjectStore, api: Api
 ) -> None:
-    _tracked(database, "10.1/reads-log")
-    _matched(database, store, api.alice, "10.1/reads-log")
-    _to_manual(database, store, api.alice, declared=True)
+    item = _named(database, store, api.alice, filename="undeclared-name.pdf", declared=False)
+
+    (listed,) = api.items(api.alice_token)["items"]
+
+    assert (listed["id"], listed["declared"], listed["filename"]) == (
+        str(item),
+        False,
+        "undeclared-name.pdf",
+    )
+
+
+LOG_FILENAME = "log-canary-filename.pdf"
+LOG_TITLE = "Log Canary Study Of Lab Bookkeeping"
+LOG_DOI = "10.1/log-canary-doi"
+
+
+def test_listing_logs_no_filename_title_or_doi(
+    database: Database, store: FakeObjectStore, api: Api
+) -> None:
+    # 一項對到的（論文標題、DOI 都可辨認）、一項等確認的（讀出的標題一樣，候選是那一篇）；清單照樣
+    # 回檔名與論文標題，但日誌裡三樣都沒有。
+    _tracked(database, LOG_DOI, title=LOG_TITLE)
+    matched = _named(
+        database, store, api.alice, filename=LOG_FILENAME, doi=LOG_DOI, title=LOG_TITLE
+    )
+    assert _match(database, _setup(store, FakeLookup()), matched) is MatchOutcome.MATCHED
+    asking = _named(
+        database, store, api.alice, filename=LOG_FILENAME, title=LOG_TITLE, sha="b" * 64
+    )
+    assert _match(database, _setup(store, FakeLookup()), asking) is MatchOutcome.NEEDS_CONFIRM
 
     with capture_logs() as logs:
         body = api.items(api.alice_token)
 
-    assert body["items"][0]["filename"] == f"{CANARY_FILENAME}.pdf"
-    assert CANARY_FILENAME not in json.dumps(logs, default=str)
+    listed = _by_id(body)
+    assert listed[str(matched)]["filename"] == LOG_FILENAME
+    assert listed[str(matched)]["paper"]["title"] == LOG_TITLE
+    assert listed[str(asking)]["candidate"]["title"] == LOG_TITLE
+    written = json.dumps(logs, default=str)
+    assert LOG_FILENAME not in written
+    assert LOG_TITLE not in written
+    assert LOG_DOI not in written
 
 
 # --- 已用空間 -----------------------------------------------------------------------------------
@@ -475,18 +773,94 @@ def test_storage_follows_the_quota_check_through_upload_replace_delete_and_over_
     check(2000)
     delete_pdf_file(alice, database, _decide(store), _pdf_id(db, new))
     check(0)
-    counted_item(database, alice, size_bytes=limit + CONFIG.grace_bytes - 10)
-    check(limit + CONFIG.grace_bytes - 10)
+    # 超過配額：從低於上限開始（配額流程做得出來的用量）。新的一份經 API 收檔，粗檢查（含寬限）過得
+    # 了；收下時還沒算；辨認後加上它會超過上限，成為 over_quota、不算進去。已用的始終不超過上限。
+    content = make_pdf(["A small test paper about storage"])
+    base = limit - len(content) + 1
+    counted_item(database, alice, size_bytes=base)
+    check(base)
+    over = api.upload(api.alice_token, content, "over-quota.pdf")
+    check(base)
     _tracked(database, "10.1/reads-over")
-    over = _item(database, store, alice, declared=True, doi="10.1/reads-over", size=1000)
+    assert change_upload_item_status(SystemViewer(), database, over, S.IDENTIFYING)
+    with database.transaction() as connection:
+        assert update_upload_item_reading(
+            connection, over, doi="10.1/reads-over", title=TITLE, page_count=1
+        )
     assert _match(database, _setup(store, FakeLookup()), over) is MatchOutcome.OVER_QUOTA
-    check(limit + CONFIG.grace_bytes - 10)
-    assert api.storage(api.alice_token)["used_bytes"] > limit
+    check(base)
+    assert api.storage(api.alice_token)["used_bytes"] <= limit
     # 乙自己傳了，甲的不變。
     _tracked(database, "10.1/reads-bob")
     _matched(database, store, bob, "10.1/reads-bob", size=700)
     assert api.storage(api.bob_token) == {"used_bytes": 700, "limit_bytes": limit}
-    assert api.storage(api.alice_token)["used_bytes"] == limit + CONFIG.grace_bytes - 10
+    assert api.storage(api.alice_token)["used_bytes"] == base
+
+
+def test_storage_is_the_quota_function_for_every_status(
+    db: TestDatabase, database: Database, store: FakeObjectStore, api: Api
+) -> None:
+    # 每一種會影響配額的情形各一份（大小各是 2 的次方，總和看得出算了哪幾份）：還沒刪的 PDF、
+    # needs_manual、mismatch_confirm、failed 算；received、identifying、needs_confirm、
+    # lookup_deferred、等確認取代的新一份、已經放掉的（over_quota、declined）、刪掉的 PDF、沒勾
+    # 聲明的不算。每加一份，端點的數字、手算的答案、`count_upload_quota` 三個一樣。
+    alice = api.alice
+    expected = 0
+
+    def check() -> None:
+        assert api.storage(api.alice_token)["used_bytes"] == expected
+        assert _counted(database, alice) == expected
+
+    check()
+    _tracked(database, "10.1/quota-pdf")
+    _matched(database, store, alice, "10.1/quota-pdf", size=1, sha="1" * 64)
+    expected += 1
+    check()
+    for status, size in ((S.NEEDS_MANUAL, 2), (S.MISMATCH_CONFIRM, 4), (S.FAILED, 8)):
+        _walked(database, alice, (S.IDENTIFYING, status), size=size)
+        expected += size
+        check()
+    for path, size in (
+        ((), 16),
+        ((S.IDENTIFYING,), 32),
+        ((S.IDENTIFYING, S.NEEDS_CONFIRM), 64),
+        ((S.IDENTIFYING, S.LOOKUP_DEFERRED), 128),
+        ((S.IDENTIFYING, S.OVER_QUOTA), 1024),
+        ((S.IDENTIFYING, S.NEEDS_MANUAL, S.DECLINED), 2048),
+    ):
+        _walked(database, alice, path, size=size)
+        check()
+    _old_and_new(database, store, alice, old_size=256, new_size=512, doi="10.1/quota-replace")
+    expected += 256  # 原本的那一份算，等確認取代的新一份不算
+    check()
+    _tracked(database, "10.1/quota-gone")
+    gone = _matched(database, store, alice, "10.1/quota-gone", size=4096, sha="4" * 64)
+    expected += 4096
+    check()
+    delete_pdf_file(alice, database, _decide(store), _pdf_id(db, gone))
+    expected -= 4096
+    check()
+    _walked(database, alice, (S.IDENTIFYING, S.NEEDS_MANUAL), size=8192, declared=False)
+    check()
+    assert expected == 1 + 2 + 4 + 8 + 256
+
+
+def test_storage_refuses_an_old_tab_of_another_member(api: Api) -> None:
+    # 換人的舊分頁：登入的是乙、分頁還記得甲 → 409，什麼都不讀；格式不對 400；沒登入 401。
+    alice_tab = {EXPECTED_MEMBER_HEADER: str(api.alice.member_id)}
+    for path in ("/api/v1/me/storage", "/api/v1/upload-items"):
+        changed = api.get(path, api.bob_token, headers=alice_tab)
+        malformed = api.get(path, api.bob_token, headers={EXPECTED_MEMBER_HEADER: "x"})
+        anonymous = api.get(path, None)
+
+        assert (changed.status_code, changed.json()["code"]) == (409, "member_changed"), path
+        assert (malformed.status_code, malformed.json()["code"]) == (
+            400,
+            "expected_member_invalid",
+        ), path
+        assert anonymous.status_code == 401, path
+    own = api.get("/api/v1/me/storage", api.alice_token, headers=alice_tab)
+    assert own.status_code == 200
 
 
 # --- 文獻庫篩選 -----------------------------------------------------------------------------------
@@ -520,15 +894,7 @@ def _library_scene(
         scene[name] = _row(db, item)["paper"]
     scene["shared"] = _tracked(database, "10.1/lib-shared")
     scene["shared_out"] = create_hidden_paper(database, doi="10.9/lib-shared-out")
-    with database.transaction() as connection:
-        for name in ("shared", "shared_out"):
-            assert create_library_item(
-                connection,
-                SystemViewer(),
-                owner_id=alice.member_id,
-                paper_id=scene[name],
-                added_via=AddedVia.SHARED_LIST,
-            )
+    _share(database, alice, scene["shared"], scene["shared_out"])
     _matched(database, store, bob, "10.1/lib-shared", sha="3" * 64)
     scene["added"] = _tracked(database, "10.1/lib-added")
     assert add_library_item(alice, database, scene["added"]) is not None
@@ -571,24 +937,43 @@ FILTER_ANSWERS: dict[tuple[str | None, bool, bool], set[str]] = {
 }
 
 
-def test_every_library_filter_combination_matches_the_hand_written_answer(
-    db: TestDatabase, database: Database, store: FakeObjectStore, api: Api
+def _filter_id(key: tuple[str | None, bool, bool]) -> str:
+    added_via, has_pdf, out_of_scope = key
+    return f"{added_via or 'any'}-pdf_{has_pdf}-out_{out_of_scope}"
+
+
+@pytest.mark.parametrize("key", list(FILTER_ANSWERS), ids=_filter_id)
+def test_each_library_filter_combination_matches_the_hand_written_answer(
+    db: TestDatabase,
+    database: Database,
+    store: FakeObjectStore,
+    api: Api,
+    key: tuple[str | None, bool, bool],
 ) -> None:
     scene = _library_scene(db, database, store, api)
     names = {str(paper): name for name, paper in scene.items()}
+    added_via, has_pdf, out_of_scope = key
+    params = {"has_my_pdf": str(has_pdf).lower(), "out_of_scope": str(out_of_scope).lower()}
+    if added_via is not None:
+        params["added_via"] = added_via
 
-    for (added_via, has_pdf, out_of_scope), answer in FILTER_ANSWERS.items():
-        params = {"has_my_pdf": str(has_pdf).lower(), "out_of_scope": str(out_of_scope).lower()}
-        if added_via is not None:
-            params["added_via"] = added_via
-        body = api.library(api.alice_token, params)
-        got = {names[row["paper"]["id"]] for row in body["items"]}
-        assert got == answer, (added_via, has_pdf, out_of_scope)
-        assert body["total"] == len(answer), (added_via, has_pdf, out_of_scope)
-        assert body["next_cursor"] is None
-    # 乙看自己的文獻庫只有自己傳的那一篇，任何篩選都看不到甲的。
+    body = api.library(api.alice_token, params)
+
+    assert {names[row["paper"]["id"]] for row in body["items"]} == FILTER_ANSWERS[key]
+    assert body["total"] == len(FILTER_ANSWERS[key])
+    assert body["next_cursor"] is None
+
+
+def test_bob_sees_only_his_own_paper_with_my_pdf(
+    db: TestDatabase, database: Database, store: FakeObjectStore, api: Api
+) -> None:
+    # 乙看自己的文獻庫只有自己傳的那一篇，「有我的 PDF」看不到甲的。
+    scene = _library_scene(db, database, store, api)
+
     bobs = api.library(api.bob_token, {"has_my_pdf": "true"})
+
     assert [row["paper"]["id"] for row in bobs["items"]] == [str(scene["shared"])]
+    assert bobs["total"] == 1
 
 
 def test_a_paper_added_first_and_given_a_pdf_later_is_not_upload_but_has_my_pdf(
@@ -603,6 +988,59 @@ def test_a_paper_added_first_and_given_a_pdf_later_is_not_upload_but_has_my_pdf(
     assert target not in {row["paper"]["id"] for row in uploads["items"]}
     (row,) = [row for row in with_pdf["items"] if row["paper"]["id"] == target]
     assert (row["added_via"], row["has_my_pdf"], row["is_manual_entry"]) == ("manual", True, False)
+
+
+def test_a_deleted_pdf_is_not_my_pdf_even_with_a_replacement_waiting(
+    db: TestDatabase, database: Database, store: FakeObjectStore, api: Api
+) -> None:
+    # 三篇都是上傳加入的：replaced 有一份等確認取代、原本的被刪了；gone 的 PDF 被刪了；kept 還在。
+    # 「有我的 PDF」只看還沒刪的 pdf_file：等確認的那一份、加入方式都不算。
+    alice = api.alice
+    replaced, old, _new = _old_and_new(database, store, alice, doi="10.1/lib-replaced")
+    gone = _tracked(database, "10.1/lib-gone")
+    gone_item = _matched(database, store, alice, "10.1/lib-gone", sha="5" * 64)
+    kept = _tracked(database, "10.1/lib-kept")
+    _matched(database, store, alice, "10.1/lib-kept", sha="6" * 64)
+    for item in (old, gone_item):
+        delete_pdf_file(alice, database, _decide(store), _pdf_id(db, item))
+
+    plain = api.library(api.alice_token)
+    with_pdf = api.library(api.alice_token, {"has_my_pdf": "true"})
+
+    flags = {row["paper"]["id"]: (row["added_via"], row["has_my_pdf"]) for row in plain["items"]}
+    assert flags == {
+        str(replaced): ("upload", False),
+        str(gone): ("upload", False),
+        str(kept): ("upload", True),
+    }
+    assert [row["paper"]["id"] for row in with_pdf["items"]] == [str(kept)]
+    assert with_pdf["total"] == 1
+    assert with_pdf["items"][0]["has_my_pdf"] is True
+
+
+def test_a_filtered_library_pages_through_with_the_cursor(database: Database, api: Api) -> None:
+    # 分享清單加入的比一頁多三篇，中間夾著三篇自己加入的：帶篩選翻頁，不重複、不漏，兩頁的總數都是
+    # 篩選之後的。
+    alice = api.alice
+    shared = [_tracked(database, f"10.1/lib-page-{n}") for n in range(LIBRARY_PAGE_SIZE + 3)]
+    manual = [_tracked(database, f"10.1/lib-page-m{n}") for n in range(3)]
+    for index, paper in enumerate(shared):
+        _share(database, alice, paper)
+        if index % 20 == 0:
+            assert add_library_item(alice, database, manual[index // 20]) is not None
+    wanted = {"added_via": "shared_list"}
+
+    first = api.library(api.alice_token, wanted)
+    second = api.library(api.alice_token, {**wanted, "cursor": first["next_cursor"]})
+
+    assert len(first["items"]) == LIBRARY_PAGE_SIZE
+    assert first["next_cursor"] is not None
+    assert len(second["items"]) == 3
+    assert second["next_cursor"] is None
+    assert first["total"] == second["total"] == LIBRARY_PAGE_SIZE + 3
+    listed = [row["paper"]["id"] for row in [*first["items"], *second["items"]]]
+    assert sorted(listed) == sorted(str(paper) for paper in shared)
+    assert {row["added_via"] for row in [*first["items"], *second["items"]]} == {"shared_list"}
 
 
 def test_without_parameters_the_library_is_what_it_was_plus_the_two_flags(
@@ -652,7 +1090,7 @@ def test_without_parameters_the_library_is_what_it_was_plus_the_two_flags(
 def test_a_bad_added_via_is_422(api: Api) -> None:
     response = api.get("/api/v1/library", api.alice_token, {"added_via": "shared"})
 
-    assert response.status_code == 422
+    assert (response.status_code, response.json()["code"]) == (422, "request_invalid")
 
 
 # --- 論文頁 -------------------------------------------------------------------------------------
@@ -674,21 +1112,24 @@ def test_the_paper_page_shows_my_pdf_and_my_manual_entry_only_to_me(
 
     mine = api.get(f"/api/v1/papers/{uploaded}", api.alice_token).json()
     entry = api.get(f"/api/v1/papers/{scene['entry_pdf']}", api.alice_token).json()
+    entry_without_pdf = api.get(f"/api/v1/papers/{scene['entry']}", api.alice_token).json()
     plain = api.get(f"/api/v1/papers/{scene['added']}", api.alice_token).json()
     bobs_view = api.get(f"/api/v1/papers/{uploaded}", api.bob_token).json()
     bob_on_entry = api.get(f"/api/v1/papers/{scene['entry_pdf']}", api.bob_token)
+    bob_on_missing = api.get(f"/api/v1/papers/{uuid.uuid7()}", api.bob_token)
 
     (my_pdf,) = mine["my_pdfs"]
-    assert my_pdf == {
-        "id": str(pdf_id),
-        "filename": filename,
-        "uploaded_at": my_pdf["uploaded_at"],
-    }
-    assert datetime.fromisoformat(my_pdf["uploaded_at"]) == uploaded_at
+    assert datetime.fromisoformat(my_pdf.pop("uploaded_at")) == uploaded_at
+    assert my_pdf == {"id": str(pdf_id), "filename": filename}
     assert (mine["is_my_manual_entry"], mine["manual_entry"]) == (False, None)
     assert len(entry["my_pdfs"]) == 1
     assert entry["is_my_manual_entry"] is True
     assert entry["manual_entry"] == {"venue": MANUAL.venue, "doi": MANUAL.doi}
+    assert (
+        entry_without_pdf["my_pdfs"],
+        entry_without_pdf["is_my_manual_entry"],
+        entry_without_pdf["manual_entry"],
+    ) == ([], True, {"venue": MANUAL.venue, "doi": MANUAL.doi})
     assert (plain["my_pdfs"], plain["is_my_manual_entry"], plain["manual_entry"]) == (
         [],
         False,
@@ -696,11 +1137,63 @@ def test_the_paper_page_shows_my_pdf_and_my_manual_entry_only_to_me(
     )
     assert (bobs_view["my_pdfs"], bobs_view["is_my_manual_entry"]) == ([], False)
     assert bobs_view["manual_entry"] is None
-    assert bob_on_entry.status_code == 404
+    # 乙打甲的手填書目：和不存在的論文同一個 404，回應裡沒有它的任何文字。
+    assert _shape(bob_on_entry) == _shape(bob_on_missing)
+    assert bob_on_entry.json() == NOT_FOUND
+    for text in (MANUAL.title, MANUAL.venue, MANUAL.doi):
+        assert text is not None
+        assert text not in bob_on_entry.text
 
     delete_pdf_file(api.alice, database, _decide(store), uuid.UUID(str(pdf_id)))
     after = api.get(f"/api/v1/papers/{uploaded}", api.alice_token).json()
     assert after["my_pdfs"] == []
+
+
+def test_two_members_pdfs_on_the_same_paper_each_see_only_their_own(
+    database: Database, store: FakeObjectStore, api: Api
+) -> None:
+    doi = "10.1/reads-both"
+    paper = _tracked(database, doi)
+    for member, filename, sha in (
+        (api.alice, "alice-own-copy.pdf", "7" * 64),
+        (api.bob, "bob-own-copy.pdf", "8" * 64),
+    ):
+        item = _named(database, store, member, filename=filename, doi=doi, sha=sha)
+        assert _match(database, _setup(store, FakeLookup()), item) is MatchOutcome.MATCHED
+
+    alices = api.get(f"/api/v1/papers/{paper}", api.alice_token)
+    bobs = api.get(f"/api/v1/papers/{paper}", api.bob_token)
+
+    assert [pdf["filename"] for pdf in alices.json()["my_pdfs"]] == ["alice-own-copy.pdf"]
+    assert [pdf["filename"] for pdf in bobs.json()["my_pdfs"]] == ["bob-own-copy.pdf"]
+    assert "bob-own-copy" not in alices.text
+    assert "alice-own-copy" not in bobs.text
+
+
+def test_a_manual_entry_without_venue_or_doi_still_has_the_manual_entry_object(
+    db: TestDatabase, database: Database, store: FakeObjectStore, api: Api
+) -> None:
+    alice = api.alice
+    item = _to_manual(database, store, alice, declared=False)
+    bare = ManualEntry(
+        title="Bare Manual Entry Without A Venue",
+        authors=("Tester, Two",),
+        year=2023,
+        venue=None,
+        doi=None,
+    )
+    assert save_upload_manual_entry(alice, database, _decide(store), item, bare).status is (
+        UploadStatus.MATCHED
+    )
+    paper = _row(db, item)["paper"]
+
+    page = api.get(f"/api/v1/papers/{paper}", api.alice_token).json()
+
+    assert (page["my_pdfs"], page["is_my_manual_entry"], page["manual_entry"]) == (
+        [],
+        True,
+        {"venue": None, "doi": None},
+    )
 
 
 def test_bobs_pdf_shows_on_his_page_of_the_shared_paper_not_on_alices(
