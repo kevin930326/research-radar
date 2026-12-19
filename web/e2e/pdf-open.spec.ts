@@ -236,7 +236,8 @@ for (const size of SIZES) {
       expect(served.requests).toEqual([]);
       const [tab] = await Promise.all([page.waitForEvent("popup"), link.click()]);
       // 新分頁裡的 PDF 怎麼顯示看引擎（Chromium 無頭模式的新分頁不回報下載）：這裡看請求與回應，存下來的檔案在下面直接開的測試量。
-      await expect.poll(() => answered.filter((response) => response.frame().page() === tab).length).toBe(1);
+      // 回應等「至少一筆」：WebKit 對同一次導覽會回報兩次回應事件（替身只收到一次請求，下面核對）。
+      await expect.poll(() => answered.some((response) => response.frame().page() === tab)).toBe(true);
       const request = served.requests.find((entry) => entry.frame().page() === tab)!;
       expect(request.method()).toBe("GET");
       expect(request.isNavigationRequest()).toBe(true);
