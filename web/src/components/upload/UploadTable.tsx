@@ -31,8 +31,9 @@ const SM_BUTTON =
   "group -my-[5px] inline-flex h-tap-target cursor-pointer items-center bg-transparent p-[0px] disabled:cursor-default";
 const SM_FACE =
   "inline-flex h-[34px] items-center rounded-full border border-border px-[18px] text-s13 leading-normal tracking-006 whitespace-nowrap text-text-primary transition-[border-color] duration-200 group-hover:border-text-primary";
+// 「取消」「刪除」兩個字寬 27px：可點範圍撐到 44×44、置中，左右負外距各 8.5px 抵掉，看得到的字照設計稿的位置（ADR-0037）。
 const TXT_BUTTON =
-  "-my-[8px] inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center bg-transparent p-[0px] text-s13 leading-normal tracking-004 whitespace-nowrap text-text-secondary transition-[color] duration-200 hover:text-text-primary disabled:cursor-default";
+  "-mx-[8.5px] -my-[8px] inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center justify-center bg-transparent p-[0px] text-s13 leading-normal tracking-004 whitespace-nowrap text-text-secondary transition-[color] duration-200 hover:text-text-primary disabled:cursor-default";
 const GOLD_LINK = "-my-[8px] inline-flex min-h-tap-target items-center text-s15 leading-normal text-accent-gold no-underline hover:underline";
 
 export function UploadTable({ rows, actions }: { rows: readonly TableRow[]; actions: RowActions }) {

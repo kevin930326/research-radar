@@ -617,7 +617,7 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
             type="button"
             data-upload="clear"
             onClick={() => onChoose([])}
-            className="-my-[8px] inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center bg-transparent p-[0px] text-s13 tracking-004 text-text-secondary transition-[color] duration-200 hover:text-text-primary"
+            className="-mx-[8.5px] -my-[8px] inline-flex min-h-tap-target min-w-tap-target cursor-pointer items-center justify-center bg-transparent p-[0px] text-s13 tracking-004 text-text-secondary transition-[color] duration-200 hover:text-text-primary"
           >
             {t("upload.chosen.clear")}
           </button>
