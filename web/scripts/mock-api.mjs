@@ -1057,7 +1057,7 @@ async function upload(req, res, path) {
   }
   if (req.method === "POST" && path === "/api/v1/upload-items/decline") {
     const ids = (await readJson(req)).item_ids ?? [];
-    for (const item of items.filter((candidate) => ids.includes(candidate.id) && candidate.status !== "declined")) Object.assign(item, { prior_status: item.status, status: "declined" });
+    for (const item of items.filter((candidate) => ids.includes(candidate.id))) Object.assign(item, { prior_status: item.status, status: "declined" });
     return json(res, 200, { items: items.filter((item) => ids.includes(item.id)).map(({ id, status, prior_status }) => ({ id, status, prior_status })) });
   }
   // 第三段的決定（Story 6.9）：狀態不對回 409 upload_item_status_changed（另一個分頁先處理掉）。

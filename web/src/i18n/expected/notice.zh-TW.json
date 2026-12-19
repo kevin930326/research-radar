@@ -778,7 +778,8 @@
     },
     "upload:upload.confirm.versionNoPages": {
       "text": "{{date}} 上傳",
-      "source": "docs/ux/reference/screens/upload.html"
+      "source": "docs/ux/reference/screens/upload.html",
+      "note": "不是設計稿或 EXPERIENCE 的原句：依設計稿「N 頁 · 日期 上傳」在讀不到頁數時去掉頁數（待 Kevin 決定；PR 6 決定紀錄）"
     }
   }
 }
