@@ -353,7 +353,7 @@
    | 標頭 | 值 | 為什麼 |
    |---|---|---|
    | `Content-Type` | `application/pdf` | — |
-   | `Content-Disposition` | `inline`，加兩種檔名：`filename`（只有英數的備用檔名）與 `filename*`（UTF-8 編碼的原始檔名） | 直接顯示而不是下載；中文檔名要用第二種寫法才不會變亂碼 |
+   | `Content-Disposition` | `inline`，加兩種檔名：`filename`（備用檔名，只留英數字與 `.`、`_`、`-`）與 `filename*`（UTF-8 編碼的原始檔名） | 直接顯示而不是下載；中文檔名要用第二種寫法才不會變亂碼 |
    | `X-Content-Type-Options` | `nosniff` | 上傳時只檢查過開頭是 `%PDF-`，要擋住偽裝成 PDF 的網頁 |
    | `Cache-Control` | `private, no-store` | 不進共用快取，也不留在這台電腦的快取裡。有使用者回報 Chromium 的檢視器另存時會因此重新下載一次；Story 實測有問題的話改成 `private`，改之前問 Kevin |
    | `Content-Length` | 檔案大小 | 瀏覽器才顯示得出進度 |
@@ -665,7 +665,7 @@ FR-49 的兩個驗收測試各對應第 1、2 道：處理完後儲存空間裡�
 2. **刪 PDF**（`DELETE /api/v1/pdf-files/{pdf_file_id}`，`services/uploads.delete_pdf_file`）：一個交易：上傳者的配額鎖 → `pdf_file` 那一列 `FOR UPDATE` → 還沒刪的才整列複製到 `deleted_record`（AD-26；`source_table = 'pdf_file'`）、記 `deleted_at`、寫稽核事件（`delete_pdf_file`，對象是那一份 `pdf_file`，細節只有論文 ID 與副本 ID）。交易完成之後呼叫 `release_stored_pdf`（沒人要才刪；刪不掉只記錯誤類別，6.6 的 `pdf/` 補刪會補）。已經刪過的不改紀錄、不寫稽核，只再放一次物件、回同一列（連按兩次一樣；上一次放掉之前當掉，這一次補上）。別人的、不存在、ID 不是 UUID 同一個 404。配額本來就只算還沒刪的 `pdf_file`，所以刪完立刻少掉；`library_item` 與 `added_via` 不動。
 3. **移出的兩個新拒絕**（`services/library.remove_library_item`）：這位成員對這篇有還沒刪的 `pdf_file` → 409 `library_item_has_pdf`；這篇 `origin = manual` → 409 `library_item_manual_entry`；兩種都符合先回有 PDF（先刪 PDF 才能刪書目）。只讀：不拿配額鎖、不鎖 `pdf_file`，所以和確認取代、刪 PDF 同時發生時不用等；等確認中的上傳項目不算。
 4. **刪手填書目**（`DELETE /api/v1/manual-entries/{paper_id}`，`services/library.delete_manual_entry`）：一個交易：（成員, 論文）的文獻庫鎖 → 自己的那一筆 `library_item` → 那一列手填的論文 `FOR NO KEY UPDATE` → 還有自己沒刪的 PDF 就 409 `manual_entry_has_pdf`、什麼都不改 → 文獻庫那一筆與論文列都複製到 `deleted_record`（新的來源 `paper`）→ 刪文獻庫那一筆 → 稽核事件（`delete_manual_entry`，對象是論文，細節只有 ID）。不在自己的文獻庫、不是手填的、已經刪過、別人的都是同一個 404。之後復原（`POST /api/v1/library/{paper_id}/restore`）看到論文列的副本就照「沒有封存」回 404，不把刪掉的書目帶回來。（第一輪修正）路由把非預期的例外換成只帶錯誤類別的 `ManualEntryDeleteError`（500；資料庫例外可能帶手填的標題、DOI），和刪 PDF 一樣。
-   - **論文列這一輪不刪**（AD-26 說「先複製再刪」）：`upload_item.paper_id`、`pdf_file.paper_id` 的外鍵與 `upload_item` 的檢查條件擋著，app 的資料庫角色也沒有上傳表的刪除權限；要刪得改遷移，列成 Kevin 的決定。論文列留著時沒有任何人的文獻庫有它，手填書目又不分享，所以誰都讀不到。
+   - **論文列這一輪不刪**（AD-26 說「先複製再刪」）：`upload_item.paper_id`、`pdf_file.paper_id` 的外鍵與 `upload_item` 的檢查條件擋著，app 的資料庫角色也沒有上傳表的刪除權限；要刪得改遷移，列成 Kevin 的決定（2026-12-21 Kevin 決定留著、不寫遷移，AD-26 加上這個例外）。論文列留著時沒有任何人的文獻庫有它，手填書目又不分享，所以誰都讀不到。
    - 跟著這篇的資料（向量、分類與分類修正、中文摘要、搜尋用的資料、判斷事件、上傳項目與已刪的 `pdf_file` 紀錄）AD-26 沒寫到，這一輪都留著，列成 Kevin 的決定。
 5. **鎖的順序**：配額鎖 → `upload_item`（`FOR UPDATE`）→ 論文（`FOR NO KEY UPDATE`）→ `pdf_file`（`FOR UPDATE`），和確認取代一樣。刪 PDF 拿配額鎖 → `pdf_file`；和確認取代同時時後到的等前一個做完、照新的狀態走（取代先做完：要刪的舊的那一份已經被取代、標成已刪除，刪除回同一列、不多寫；刪先做完：取代照「沒有舊的」只加入新的）。刪手填書目拿文獻庫鎖 → `library_item` → 論文，讀 `pdf_file` 不上鎖；有 PDF 的不刪，所以不會和刪 PDF 交錯出不一致。所有建 `pdf_file` 的路都先鎖論文，所以刪書目鎖住論文之後讀到的「有沒有 PDF」是提交過的最新狀態。（第一輪修正）確認取代在鎖住論文之後多讀一次上傳者的 `library_item`（不上鎖，見第 9 點）。
 6. **新的錯誤代碼**：`library_item_has_pdf`、`library_item_manual_entry`、`manual_entry_has_pdf`（都是 409；INVENTORY 第三節三處照字母序加）。

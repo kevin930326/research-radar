@@ -592,7 +592,11 @@
     "library:library.rail.full": "快滿了，可以到論文頁刪除不需要的 PDF",
     "library:library.rail.withPdf": "看有 PDF 的論文",
     "home:home.library.drop": "把 PDF 或整個資料夾拖進來",
-    "home:home.library.dropMobile": "選 PDF"
+    "home:home.library.dropMobile": "選 PDF",
+    "upload:upload.confirm.later": "可以先不處理，之後從我的文獻庫回來",
+    "upload:upload.confirm.versionNoPages": "{{date}} 上傳",
+    "paper:paper.myPdf.none": "還沒有上傳 PDF",
+    "library:library.rail.used": "已用 {{used}} {{usedUnit}}，上限 {{limit}} {{limitUnit}}"
   },
   "absent": [],
   "otherSources": {
@@ -832,22 +836,9 @@
       "text": "{{used}}／{{limit}}",
       "source": "docs/ux/reference/screens/upload.html"
     },
-    "upload:upload.confirm.later": {
-      "text": "可以先不處理，之後從我的文獻庫回來",
-      "source": "docs/ux/reference/screens/upload.html"
-    },
     "upload:upload.confirm.version": {
       "text": "{{pages}} 頁 · {{date}} 上傳",
       "source": "docs/ux/reference/screens/upload.html"
-    },
-    "upload:upload.confirm.versionNoPages": {
-      "text": "{{date}} 上傳",
-      "source": "docs/ux/reference/screens/upload.html",
-      "note": "不是設計稿或 EXPERIENCE 的原句：依設計稿「N 頁 · 日期 上傳」在讀不到頁數時去掉頁數（待 Kevin 決定；PR 6 決定紀錄）"
-    },
-    "paper:paper.myPdf.none": {
-      "text": "還沒有上傳 PDF",
-      "source": "docs/ux/reference/screens/paper-my-pdf.html"
     },
     "paper:paper.myPdf.repick": {
       "text": "換一個",
@@ -864,10 +855,6 @@
     "paper:paper.myPdf.mismatchAsk": {
       "text": "還是要放在這一篇嗎？",
       "source": "docs/ux/reference/screens/paper-my-pdf.html"
-    },
-    "library:library.rail.used": {
-      "text": "已用 {{used}} {{usedUnit}}，上限 {{limit}} {{limitUnit}}",
-      "source": "docs/ux/reference/screens/library.html"
     }
   }
 }
