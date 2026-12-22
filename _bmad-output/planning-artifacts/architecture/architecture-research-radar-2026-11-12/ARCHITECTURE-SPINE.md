@@ -310,7 +310,7 @@ flowchart TD
   - **無狀態**：api 與 worker 不在本機磁碟保存任何需要留下來的東西（檔案進物件儲存，狀態進資料庫），重啟或多開一份不掉資料。
   - **資料庫**：在主機與之後的 K8s 叢集外面。兩個角色、兩個連線字串：應用程式角色（`DATABASE_URL`，api、worker 與一般 CLI 指令用）與擁有者角色（`RADAR_MIGRATION_DATABASE_URL`，只給 `radar migrate` 與 `radar restore` 用）。本機與 CI 用同樣的兩個角色。需要的功能（`uuidv7()`、pgvector 不低於 0.8.0、`pg_trgm`）在第一個遷移檢查。
   - **連線數預算**（以 35 條可用連線為準）：api 8、worker 6、每個 CLI 行程 2，其餘留給備份與人工連線；寫成 `config.py` 的預設值。
-  - **正式環境的組成**：Compose 檔只有 `api`、`worker`、`cloudflared`；`mem_limit` 是 350 MB 與 400 MB；不含資料庫、GROBID、本機模型、UMAP。容器內所有行程（cron 觸發的 CLI、PDF 子行程、`pg_dump`）合計受 `mem_limit` 限制。每個容器設日誌的大小與份數上限。api 用單一 uvicorn 行程。對外只走 Cloudflare Tunnel。
+  - **正式環境的組成**：Compose 檔只有 `api`、`worker`、`cloudflared`；`mem_limit` 是 300 MB 與 450 MB（Kevin 2026-12-21 由 350／400 改，合計不變；ADR-0003 的補記）；不含資料庫、GROBID、本機模型、UMAP。容器內所有行程（cron 觸發的 CLI、PDF 子行程、`pg_dump`）合計受 `mem_limit` 限制。每個容器設日誌的大小與份數上限。api 用單一 uvicorn 行程。對外只走 Cloudflare Tunnel。
   - **健康檢查與關機**：api 提供 `/healthz` 與 `/readyz`；收到 SIGTERM 時做完手上的工作再結束。worker 的 `shutdown_graceful_timeout` 與 Compose 的 `stop_grace_period` 成對設定，後者比前者長。
   - 每個 commit 由 CI 建出 amd64 與 arm64 的映像（AD-29）。
 
@@ -663,8 +663,8 @@ flowchart LR
 
   subgraph vm["正式主機 1 GB（Docker Compose）"]
     cfd["cloudflared"]
-    api["api 350 MB"]
-    worker["worker 400 MB"]
+    api["api 300 MB"]
+    worker["worker 450 MB"]
     cron["主機 cron"]
   end
 

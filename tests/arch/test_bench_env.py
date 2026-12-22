@@ -276,7 +276,7 @@ def test_bench_environment_and_production_memory_limits(name: str) -> None:
     service = _services()[name]
 
     assert _environment(service)["RADAR_ENVIRONMENT"] == Environment.BENCH.value
-    assert service["mem_limit"] == {"api": "350m", "worker": "400m"}[name]
+    assert service["mem_limit"] == {"api": "300m", "worker": "450m"}[name]
     assert service["mem_limit"] == _services(DEV_COMPOSE)[name]["mem_limit"]
     assert service["mem_limit"] == _services(TRIAL_COMPOSE)[name]["mem_limit"]
 

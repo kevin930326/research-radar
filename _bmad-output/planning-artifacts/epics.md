@@ -151,7 +151,7 @@ PRD 規定：FR-1～FR-50 中沒有標 Should／Could 的全部是 Must。下面
 **A. 起點**
 
 - AR-1 沒有現成的 starter template：照 Structural Seed 的目錄（`radar/{domain,services,repo,adapters,entrypoints}`、`config/`、`prompts/`、`migrations/`、`web/`、`deploy/`、`tests/{unit,integration,arch,golden,fixtures,cassettes}`、`evals/`）從零建；版本照 Stack 表（Python 3.14、FastAPI 0.162、SQLAlchemy 2.1、PostgreSQL 18＋pgvector ≥0.8、Procrastinate 3.11、React 19、Vite 8、TS 6、TanStack Router／Query、Base UI、Tailwind 4…）。第一個 Story 就是這個骨架。
-- AR-2 本機開發用 Docker Compose：`db`（PostgreSQL 18＋pgvector）、RustFS（本機物件儲存）、api（350 MB）、worker（400 MB），本機照正式的 `mem_limit`（NFR-1、AD-17、ADR-0003）。正式的 Compose 只有 `api`、`worker`、`cloudflared`。
+- AR-2 本機開發用 Docker Compose：`db`（PostgreSQL 18＋pgvector）、RustFS（本機物件儲存）、api（300 MB）、worker（450 MB），本機照正式的 `mem_limit`（NFR-1、AD-17、ADR-0003）。正式的 Compose 只有 `api`、`worker`、`cloudflared`。
 - AR-3 CI 固定檢查（Structural Seed）：ruff、mypy、import-linter、pytest（`unit`／`integration`／`arch`）、`alembic check`、`openapi.json` 與 `demo-openapi.json` 無差異、prompt 版本清單、gitleaks、pip-audit 與 `npm audit`、前端 lint／型別／Vitest／Playwright＋axe、建出 amd64＋arm64 映像推到 GHCR（以 commit SHA 標記，AD-29）。CI 用 pytest-socket 封鎖網路（NFR-6）。
 
 **B. 架構規則（每條會在多個 Story 的驗收條件裡出現）**
@@ -787,7 +787,7 @@ So that 之後每個 Story 都有固定的位置放程式，本機和正式環�
 
 **Given** 一個乾淨的 clone
 **When** 執行 `docker compose up`
-**Then** `db`（PostgreSQL 18＋pgvector）、RustFS、`api`、`worker` 四個服務都起來，`api` 的 `mem_limit` 是 350 MB、`worker` 是 400 MB（AR-2）
+**Then** `db`（PostgreSQL 18＋pgvector）、RustFS、`api`、`worker` 四個服務都起來，`api` 的 `mem_limit` 是 300 MB、`worker` 是 450 MB（AR-2；Kevin 2026-12-21 由 350／400 改）
 **And** 目錄照 Structural Seed：`radar/{domain,services,repo,adapters,entrypoints}`、`config/`、`prompts/`、`migrations/`、`deploy/`、`tests/{unit,integration,arch,golden,fixtures,cassettes}`、`evals/`（`web/` 留到 Epic 3）
 
 **Given** api 已經起來
@@ -2621,7 +2621,7 @@ So that 問答在真實資料與真模型上跑得起來。
 **Then** 先跑 `radar migrate`，再換映像；冒煙測試確認問一題真的會逐字出現、出處點得回論文頁、5 秒內出現第一個字（NFR-19 的抽查，正式量測在 AR-44）、我的問答紀錄看得到也刪得掉（2026-12-12 補，見 ADR-0080「2026-12-12 補充」：再加「問答問一題計數題會連到趨勢頁」，從 Story 9.7 搬來）
 **And** 冒煙測試的結果、api 與 worker 的記憶體、這次問答花的錢貼進 PR 說明
 **And** 不用假負載，不動 k3s 的資料
-**2026-12-16 註記**：2026-12-16 完成（主機 86523693）。冒煙全過：一般題逐字出現、出處點得回論文頁，研究問題被擋、有「整理這個方向已有的研究」，計數題連到趨勢頁、不扣題數，第一個字約 3 秒，問答紀錄刪得掉。api 173.6MiB／350MiB、worker 96.7MiB／400MiB。這次問答花的錢待補。
+**2026-12-16 註記**：2026-12-16 完成（主機 86523693）。冒煙全過：一般題逐字出現、出處點得回論文頁，研究問題被擋、有「整理這個方向已有的研究」，計數題連到趨勢頁、不扣題數，第一個字約 3 秒，問答紀錄刪得掉。api 173.6MiB／350MiB、worker 96.7MiB／400MiB。這次問答花的錢待補。（這兩個數字是 `mem_limit` 還是 350／400 時量的，2026-12-21 改成 300／450。）
 
 ---
 
@@ -3749,7 +3749,7 @@ So that 同學在試用期間就看得到趨勢頁。
 **Then** 先跑 `radar migrate`，再換映像；冒煙測試：趨勢頁兩個分頁打得開、真實資料下六張小圖都有線、點一個資料點列出的篇數和點上的數字相同、問答問一題計數題會連到趨勢頁（2026-12-12 改，見 ADR-0080「2026-12-12 補充」：問答計數題這一項搬到 Story 5.7 的冒煙測試）
 **And** 計數方塊端點的回應時間（20 次取 p95）與 api 記憶體貼進 PR 說明
 **And** 示範站只輸出到 `preview/`，不公開；不用假負載，不動 k3s 的資料
-**2026-12-16 註記**：2026-12-16 完成（2026-12-14 換版 4d2b3661、2026-12-16 換版 86523693，冒煙通過）。計數方塊端點 20 次：最快 2,611、中位數 3,260、p95 5,738、最慢 6,174 ms，超過 1 秒，另案處理（ADR-0081）；api 173.6MiB／350MiB、worker 96.7MiB／400MiB。
+**2026-12-16 註記**：2026-12-16 完成（2026-12-14 換版 4d2b3661、2026-12-16 換版 86523693，冒煙通過）。計數方塊端點 20 次：最快 2,611、中位數 3,260、p95 5,738、最慢 6,174 ms，超過 1 秒，另案處理（ADR-0081）；api 173.6MiB／350MiB、worker 96.7MiB／400MiB。（這兩個數字是 `mem_limit` 還是 350／400 時量的，2026-12-21 改成 300／450。）
 
 **2026-12-17 註記**：換版 12dfce01（ADR-0081）後計數方塊端點 20 次：最快 391.2、中位數 399.7、p95 596.5、最慢 601.5 ms，p95 ≤ 1 秒，通過（ADR-0003）。
 

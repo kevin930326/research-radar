@@ -66,8 +66,8 @@ def test_four_services() -> None:
 def test_memory_limits() -> None:
     services = _services()
 
-    assert _megabytes(services["api"]["mem_limit"]) == 350
-    assert _megabytes(services["worker"]["mem_limit"]) == 400
+    assert _megabytes(services["api"]["mem_limit"]) == 300
+    assert _megabytes(services["worker"]["mem_limit"]) == 450
     total = _megabytes(services["api"]["mem_limit"]) + _megabytes(services["worker"]["mem_limit"])
     assert total <= TOTAL_LIMIT_MB
 

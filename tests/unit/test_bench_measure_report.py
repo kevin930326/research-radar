@@ -57,7 +57,7 @@ def _sample(
     *,
     max_current: int,
     peak: int,
-    limit: int = 400,
+    limit: int = 450,
     start_events: tuple[int, int] = (0, 0),
     end_events: tuple[int, int] = (0, 0),
 ) -> Any:
@@ -89,11 +89,11 @@ def _sample(
 
 
 def test_remaining_uses_the_kernel_peak_when_it_is_higher() -> None:
-    # Codex H6 的例子：取樣最大值 250、核心峰值 395、上限 400 → 只剩 5，不是 150。
+    # Codex H6 的例子：取樣最大值 250、核心峰值 395、上限 450 → 只剩 55，不是 200。
     result = bench.container_result(_sample(max_current=250, peak=395), CID, "worker")
 
-    assert result["remaining_mib"] == 5.0
-    assert result["limit_mib"] == 400.0
+    assert result["remaining_mib"] == 55.0
+    assert result["limit_mib"] == 450.0
     assert result["max_current_mib"] == 250.0
     assert result["peak_since_restart_mib"] == 395.0
 
@@ -101,7 +101,7 @@ def test_remaining_uses_the_kernel_peak_when_it_is_higher() -> None:
 def test_remaining_uses_the_sample_when_it_is_higher() -> None:
     result = bench.container_result(_sample(max_current=300, peak=290), CID, "worker")
 
-    assert result["remaining_mib"] == 100.0
+    assert result["remaining_mib"] == 150.0
 
 
 @pytest.mark.parametrize(("service", "limit"), [("worker", 350), ("api", 400), ("worker", 1024)])
@@ -125,11 +125,11 @@ def _ready_line(limit: int | None) -> str:
 
 def test_memory_max_is_checked_before_the_load_starts() -> None:
     # 取樣容器一開始印的那一行就核對上限（sampling 在進區塊、開始負載之前呼叫它）。
-    assert bench.start_snapshot(_ready_line(400 * MIB), CID, "worker")["limit"] == 400 * MIB
+    assert bench.start_snapshot(_ready_line(450 * MIB), CID, "worker")["limit"] == 450 * MIB
     with pytest.raises(bench.BenchError, match=r"memory\.max"):
         bench.start_snapshot(_ready_line(None), CID, "worker")
     with pytest.raises(bench.BenchError, match=r"memory\.max"):
-        bench.start_snapshot(_ready_line(400 * MIB), CID, "api")
+        bench.start_snapshot(_ready_line(450 * MIB), CID, "api")
     with pytest.raises(bench.BenchError):
         bench.start_snapshot("", CID, "worker")
     with pytest.raises(bench.BenchError):

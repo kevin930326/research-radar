@@ -72,7 +72,8 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
 - api 只綁 `127.0.0.1:18000`（開發是 8000、5432、9000、9001，測試資料庫 55432）；`RADAR_SITE_ORIGIN` 是
   `http://127.0.0.1:18000`（會改資料的請求要帶這個 `Origin`）。api 有健康檢查（`/readyz`），bench.sh 與量測腳本
   等它，不等固定秒數。
-- `mem_limit`：api 350m、worker 400m，和 `compose.yaml`、`compose.trial.yaml` 一樣（測試比對三份）。
+- `mem_limit`：api 300m、worker 450m，和 `compose.yaml`、`compose.trial.yaml` 一樣（測試比對三份；Kevin 2026-12-21
+  由 350／400 改，ADR-0003）。
 - 資料庫：`deploy/db-init/10-roles.sql` 寫死資料庫 `radar`（`ALTER DATABASE radar OWNER …`），這份檔不能改（開發、
   CI、試用共用）。所以量測的 db 容器第一次初始化時仍然有一個空的 `radar`，量測用的 `radar_bench` 由
   `deploy/bench.sh up` 建（已經有就不動）並建同一份擴充套件；api、worker 只連 `radar_bench`（第一道保護也擋）。
@@ -118,7 +119,7 @@ worker 的 `main()`、`radar bench check`／`session` 都呼叫它。不是 `ben
 - 量法（2026-12-10 改，Codex H6）：每一項量之前重啟那個容器，`memory.peak` 從那次重啟算起，**包含重啟到量完之間的啟動
   峰值**。`sampler` 開始與結束時讀 `memory.max`、`memory.peak`、`memory.events`（`oom`、`oom_kill`），中間每 50 ms 讀一次
   `memory.current` 取最大值；都含檔案快取。子行程在 worker 容器的 cgroup 裡，所以 worker 的數字就是兩者合計。
-  `memory.max` 不是 api 350 MiB（367,001,600 bytes）／worker 400 MiB 就停。**剩餘＝`memory.max − max(memory.peak,
+  `memory.max` 不是 api 300 MiB（314,572,800 bytes）／worker 450 MiB 就停。**剩餘＝`memory.max − max(memory.peak,
   取樣最大值)`**；表格分列取樣最大值、核心峰值、上限、剩餘、量測期間增加的 OOM 次數；OOM 有增加，那一次算失敗。
 - 項目：api 閒置、api 收 50 MiB、worker 閒置、worker 讀 50 MiB、同時兩個 `radar enqueue sweep`、**worker 讀 50 MiB 的
   同時跑兩個 `radar enqueue sweep`**（Codex H7：ADR-0003「取捨」的重疊情境；先在 worker 容器裡看 `/proc` 等到

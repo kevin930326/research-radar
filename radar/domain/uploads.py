@@ -393,9 +393,9 @@ class UploadsConfig(BaseModel):
     read_pages: int = Field(ge=1, le=20, strict=True)
     reader_memory_mib: int = Field(ge=64, le=4096, strict=True)
     reader_timeout_seconds: int = Field(ge=1, le=600, strict=True)
-    # 上限 4：每份在 api 裡約佔 25 MiB（ADR-0078 §2a 的估算），api 的 `mem_limit` 350 MiB 扣掉閒置
-    # 約 116 MiB（ADR-0003 2026-12-07 的實測）剩約 234 MiB，再留一半給其他請求、boto3 與記憶體碎片，
-    # 約 117 MiB ÷ 25 MiB ≈ 4。
+    # 上限沿用 4：每份在 api 裡約佔 25 MiB（ADR-0078 §2a 的估算），api 的 `mem_limit` 300 MiB 扣掉
+    # 閒置約 116 MiB（ADR-0003 2026-12-07 的實測）剩約 184 MiB，再留一半給其他請求、boto3 與記憶體
+    # 碎片，約 92 MiB ÷ 25 MiB ≈ 3.7（`mem_limit` 還是 350 MiB 時約 4；設定值是 2，上限不改）。
     max_concurrent_uploads: int = Field(ge=1, le=4, strict=True)
     receive_idle_seconds: int = Field(ge=1, le=600, strict=True)
     # 上限 1800 秒（Story 6.6 審查後）：分段上傳完成的物件，最後修改時間可能記成開始的時間；暫存區

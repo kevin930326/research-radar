@@ -457,6 +457,8 @@ FR-49 的兩個驗收測試各對應第 1、2 道：處理完後儲存空間裡�
 
 ## 實測紀錄
 
+（2026-12-21 補：這一節下面、日期在 2026-12-21 之前的紀錄，都是 `mem_limit` 還是 api 350、worker 400 時量的，數字不改。）
+
 ### 2026-11-14：worker 閒置與同時兩個 `radar enqueue`（Story 1.4）
 
 - 環境：本機 Mac（Apple Silicon），Docker 29.8.2（linuxkit 核心 7.0.14）；Compose 專案 `radar-1-4-mem`，只起 `db` 與 `worker`（`mem_limit 400m`，cgroup 的 `memory.max` 讀到 419430400，也就是 400 MiB）；映像是這個分支 `docker build` 出來的 arm64 映像，Procrastinate 3.11.0、並行數 2。

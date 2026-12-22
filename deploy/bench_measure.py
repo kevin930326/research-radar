@@ -21,8 +21,8 @@
    量完就刪，不進 repo。
 5. 每一項量之前重啟那個容器，確認是**新的一次啟動**（`StartedAt` 和重啟前不同）。記憶體從
    cgroup 讀：`sampler`（compose.bench.yaml 的容器，唯讀掛 `/sys/fs/cgroup`、不是特權容器）開始時讀
-   `memory.max`、`memory.peak`、`memory.events`，**負載開始之前**核對 `memory.max` 是 api 350 MiB／
-   worker 400 MiB（不是就停）；中間每 50 ms 讀一次 `memory.current` 取最大值；結束時再讀一次。
+   `memory.max`、`memory.peak`、`memory.events`，**負載開始之前**核對 `memory.max` 是 api 300 MiB／
+   worker 450 MiB（不是就停）；中間每 50 ms 讀一次 `memory.current` 取最大值；結束時再讀一次。
    `memory.peak` 從那次重啟算起，**包含重啟到量完之間的啟動峰值**。剩餘＝`memory.max −
    max(memory.peak, 取樣最大值)`。OOM 用重啟之後的絕對值：`oom`、`oom_kill` 分開記，都要是 0。
    `StartedAt`、`RestartCount` 在 `compose restart` 一回來、等就緒**之前**就讀（受控重啟不增加
@@ -127,8 +127,8 @@ BENCH_DATABASE = "radar_bench"
 MIB = 1024 * 1024
 # config/uploads.yaml 的 max_file_mib（50）；「50 MiB 的 PDF」做成比上限少一點，收得下。
 MAX_FILE_BYTES = 50 * MIB
-# compose.bench.yaml 的 mem_limit（350m、400m＝MiB）：cgroup 的 memory.max 一定要是這兩個值。
-EXPECTED_LIMIT_BYTES = {"api": 350 * MIB, "worker": 400 * MIB}
+# compose.bench.yaml 的 mem_limit（300m、450m＝MiB）：cgroup 的 memory.max 一定要是這兩個值。
+EXPECTED_LIMIT_BYTES = {"api": 300 * MIB, "worker": 450 * MIB}
 SAMPLE_INTERVAL_MS = 50
 SAMPLER_NAME = "radar-bench-sampler"
 SAMPLER_READY_TIMEOUT_SECONDS = 120
@@ -733,7 +733,7 @@ class Sample:
 
 
 def check_limit(service: str, limit: int | None) -> None:
-    """`memory.max` 一定要是 compose 的 mem_limit（api 350 MiB／worker 400 MiB）；不是就停。"""
+    """`memory.max` 一定要是 compose 的 mem_limit（api 300 MiB／worker 450 MiB）；不是就停。"""
     expected = EXPECTED_LIMIT_BYTES[service]
     if limit != expected:
         raise BenchError(

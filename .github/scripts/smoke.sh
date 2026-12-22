@@ -10,7 +10,7 @@
 # - 用獨立的 Compose 專案名稱 radar-smoke，不碰本機的 research-radar 專案；
 #   --env-file /dev/null 讓 Compose 不讀 repo 根目錄的 .env。不需要任何 API key。
 # - 會用到本機的 127.0.0.1:5432 與 127.0.0.1:8000；本機若有別的服務（例如 research-radar）占著，要先停掉。
-# - 另外確認 api 的記憶體上限是 350 MiB、worker 是 400 MiB，以及兩者 stop 後退出碼 0、日誌有「正常關機」。
+# - 另外確認 api 的記憶體上限是 300 MiB、worker 是 450 MiB，以及兩者 stop 後退出碼 0、日誌有「正常關機」。
 # - 不論成功或失敗，結束時一定 down -v；失敗時先印出 db、api 與 worker 的日誌。
 set -euo pipefail
 
@@ -28,8 +28,8 @@ WORKER_IMAGE="${PROJECT}-worker"
 API_URL=http://127.0.0.1:8000
 # 擁有者角色的連線字串只在執行 radar migrate 的那個一次性容器裡出現；api 服務本身拿不到。
 MIGRATION_DATABASE_URL=postgresql://radar_owner@db:5432/radar
-API_MEMORY_LIMIT_BYTES=$((350 * 1024 * 1024))
-WORKER_MEMORY_LIMIT_BYTES=$((400 * 1024 * 1024))
+API_MEMORY_LIMIT_BYTES=$((300 * 1024 * 1024))
+WORKER_MEMORY_LIMIT_BYTES=$((450 * 1024 * 1024))
 STARTUP_TIMEOUT_SECONDS=60
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -157,7 +157,7 @@ echo "/api/v1/not-found → ${api_missing_status}"
 API_CONTAINER=$(compose ps --quiet api)
 memory=$(docker inspect --format '{{.HostConfig.Memory}}' "${API_CONTAINER}")
 echo "api 記憶體上限：${memory} bytes"
-[[ "${memory}" == "${API_MEMORY_LIMIT_BYTES}" ]] || fail "api 記憶體上限是 ${memory}，不是 350 MiB"
+[[ "${memory}" == "${API_MEMORY_LIMIT_BYTES}" ]] || fail "api 記憶體上限是 ${memory}，不是 300 MiB"
 
 compose stop api
 exit_code=$(docker inspect --format '{{.State.ExitCode}}' "${API_CONTAINER}")
@@ -198,7 +198,7 @@ echo "sweep 工作 → succeeded"
 WORKER_CONTAINER=$(compose ps --quiet worker)
 memory=$(docker inspect --format '{{.HostConfig.Memory}}' "${WORKER_CONTAINER}")
 echo "worker 記憶體上限：${memory} bytes"
-[[ "${memory}" == "${WORKER_MEMORY_LIMIT_BYTES}" ]] || fail "worker 記憶體上限是 ${memory}，不是 400 MiB"
+[[ "${memory}" == "${WORKER_MEMORY_LIMIT_BYTES}" ]] || fail "worker 記憶體上限是 ${memory}，不是 450 MiB"
 
 compose stop worker
 exit_code=$(docker inspect --format '{{.State.ExitCode}}' "${WORKER_CONTAINER}")

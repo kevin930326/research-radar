@@ -90,8 +90,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # api 350m＋worker 400m＝750 MiB，和 compose.yaml 相同（AGENTS.md、ADR-0003）。
-    mem_limit: 350m
+    # api 300m＋worker 450m＝750 MiB，和 compose.yaml 相同（AGENTS.md、ADR-0003）。
+    mem_limit: 300m
     # 比 RADAR_API_SHUTDOWN_GRACEFUL_TIMEOUT 長，Docker 才不會在請求做完前強制關掉。
     stop_grace_period: 20s
     restart: unless-stopped
@@ -112,7 +112,7 @@ services:
       db:
         condition: service_healthy
     # 750 MiB 的另一半，見 api 的 mem_limit 註解。
-    mem_limit: 400m
+    mem_limit: 450m
     # 比 RADAR_WORKER_SHUTDOWN_GRACEFUL_TIMEOUT 長（ADR-0004）。
     stop_grace_period: 45s
     restart: unless-stopped
