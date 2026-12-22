@@ -50,7 +50,7 @@ from radar.domain.uploads import (
 CONFIG = UploadsConfig(
     max_files_per_batch=100,
     max_file_mib=50,
-    quota_mib=1500,
+    quota_mib=1536,
     grace_mib=50,
     read_pages=3,
     reader_memory_mib=200,
@@ -149,10 +149,10 @@ def test_name_at_the_limit_is_accepted() -> None:
 @pytest.mark.parametrize(
     ("counted", "pending", "allowed"),
     [
-        (1480, 0, True),  # 第 1 份：1,510 ≤ 1,550
-        (1480, 30, True),  # 第 2 份：1,540 ≤ 1,550
-        (1480, 60, False),  # 第 3 份：1,570 > 1,550
-        (1485, 0, True),  # 之後再傳第 3 份：1,515 ≤ 1,550
+        (1516, 0, True),  # 第 1 份：1,546 ≤ 1,586
+        (1516, 30, True),  # 第 2 份：1,576 ≤ 1,586
+        (1516, 60, False),  # 第 3 份：1,606 > 1,586
+        (1521, 0, True),  # 之後再傳第 3 份：1,551 ≤ 1,586
     ],
 )
 def test_receive_quota_follows_the_adr_table(counted: int, pending: int, allowed: bool) -> None:
@@ -161,16 +161,16 @@ def test_receive_quota_follows_the_adr_table(counted: int, pending: int, allowed
 
 
 def test_receive_quota_is_inclusive_at_quota_plus_grace() -> None:
-    assert receive_quota_allows(QuotaUsage(counted=1500 * MIB, pending=0), 50 * MIB, CONFIG)
-    assert not receive_quota_allows(QuotaUsage(counted=1500 * MIB, pending=0), 50 * MIB + 1, CONFIG)
+    assert receive_quota_allows(QuotaUsage(counted=1536 * MIB, pending=0), 50 * MIB, CONFIG)
+    assert not receive_quota_allows(QuotaUsage(counted=1536 * MIB, pending=0), 50 * MIB + 1, CONFIG)
 
 
 def test_counted_quota_has_no_grace() -> None:
-    # 第 2 份認出是新的一篇：1,480 ＋ 30 ＝ 1,510 > 1,500。
+    # 第 2 份認出是新的一篇：1,516 ＋ 30 ＝ 1,546 > 1,536。
     assert not counted_quota_allows(
-        QuotaUsage(counted=1480 * MIB, pending=60 * MIB), 30 * MIB, CONFIG
+        QuotaUsage(counted=1516 * MIB, pending=60 * MIB), 30 * MIB, CONFIG
     )
-    assert counted_quota_allows(QuotaUsage(counted=1470 * MIB, pending=60 * MIB), 30 * MIB, CONFIG)
+    assert counted_quota_allows(QuotaUsage(counted=1506 * MIB, pending=60 * MIB), 30 * MIB, CONFIG)
 
 
 def test_owner_lock_keys_differ_per_owner() -> None:
@@ -336,7 +336,7 @@ def test_repository_config_has_the_decided_limits() -> None:
     assert CONFIG.max_concurrent_uploads == 2
     assert CONFIG.receive_total_seconds == 600
     assert CONFIG.max_file_bytes == 50 * MIB
-    assert CONFIG.quota_bytes + CONFIG.grace_bytes == 1550 * MIB
+    assert CONFIG.quota_bytes + CONFIG.grace_bytes == 1586 * MIB
     assert CONFIG.reader_memory_bytes == 200 * MIB
 
 

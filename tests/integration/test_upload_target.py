@@ -537,13 +537,13 @@ def test_a_mismatch_over_the_quota_is_over_quota_and_released(
     paper = _tracked(database, DOI)
     store = FakeObjectStore()
     item = target_item(database, store, alice, paper, doi="10.1/elsewhere", size=10 * MIB)
-    counted_item(database, alice, mib=1495)
+    counted_item(database, alice, mib=1531)
 
     assert _match(database, _setup(store, FakeLookup()), item) is MatchOutcome.OVER_QUOTA
 
     assert _row(db, item)["released"] is not None
     assert stored_key(alice, item) not in store.objects
-    assert _counted(database, alice) == 1495 * MIB
+    assert _counted(database, alice) == 1531 * MIB
 
 
 def test_a_mismatch_counts_in_the_quota(
@@ -1095,7 +1095,7 @@ def test_a_crash_after_the_target_match_writes_rolls_back_and_a_rerun_writes_onc
     size = 10 * MIB if outcome == "over_quota" else 3000
     item = target_item(database, store, alice, paper, doi="10.1/elsewhere", size=size)
     if outcome == "over_quota":
-        counted_item(database, alice, mib=1495)
+        counted_item(database, alice, mib=1531)
     if outcome == "excluded":
         app_sql(db, "UPDATE paper SET excluded_reason = 'editorial' WHERE id = %s", paper)
     counted_before = _counted(database, alice)

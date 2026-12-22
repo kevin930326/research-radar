@@ -4,7 +4,7 @@
   私人論文、不是現在的候選都是同一個錯、什麼都不改。
 - 不是：`needs_manual`（`not_found`）；這一刻檢查配額，放不進的 `over_quota`、交易後放掉。
 - 存手填書目：一律新建 `origin=manual`、不在範圍、只有本人看得到的論文；DOI 不進 `external_id`、
-  別人上傳同一個 DOI 對不到它；交接不加用量（1,490 還是 1,490）；勾了分享也不分享；不排 AI；
+  別人上傳同一個 DOI 對不到它；交接不加用量（1,526 還是 1,526）；勾了分享也不分享；不排 AI；
   `radar backup --shared-only` 擋下；別人讀不到本人在上面的修正分類紀錄（決定 4）。
 - 不加入：四種狀態改成 `declined`、放掉 PDF、刪暫存檔；別人的、不存在的、狀態不對的安靜略過；
   重送一次補做交易後的步驟。
@@ -487,7 +487,7 @@ def test_confirming_over_the_quota_is_over_quota_and_released(
     paper = _tracked(database, "10.1/candidate")
     store = FakeObjectStore()
     item = _to_confirm(database, store, alice, declared=True, size=10 * MIB)
-    counted_item(database, alice, mib=1495)
+    counted_item(database, alice, mib=1531)
 
     decision = confirm_upload_candidate(alice, database, _decide(store), item, paper_id=paper)
 
@@ -496,7 +496,7 @@ def test_confirming_over_the_quota_is_over_quota_and_released(
     assert stored_key(alice, item) not in store.objects
     assert _pdf_files(db, alice) == []
     assert _library(db, alice) == []
-    assert _counted(database, alice) == 1495 * MIB
+    assert _counted(database, alice) == 1531 * MIB
 
 
 def test_confirming_a_paper_with_a_different_pdf_is_replace_confirm_and_keeps_both(
@@ -593,7 +593,7 @@ def test_a_release_that_failed_after_confirming_is_redone_by_the_next_click(
     paper = _tracked(database, "10.1/candidate")
     store = FakeObjectStore()
     item = _to_confirm(database, store, alice, declared=True, size=10 * MIB)
-    counted_item(database, alice, mib=1495)
+    counted_item(database, alice, mib=1531)
     real = vars(upload_service)["release_stored_pdf"]
     failures = [RuntimeError("物件儲存暫時出錯")]
 
@@ -681,13 +681,13 @@ def test_rejecting_over_the_quota_is_over_quota_and_released(
     _tracked(database, "10.1/candidate")
     store = FakeObjectStore()
     item = _to_confirm(database, store, alice, declared=True, size=10 * MIB)
-    counted_item(database, alice, mib=1495)
+    counted_item(database, alice, mib=1531)
 
     decision = reject_upload_candidate(alice, database, _decide(store), item)
 
     assert decision.status is UploadStatus.OVER_QUOTA
     assert stored_key(alice, item) not in store.objects
-    assert _counted(database, alice) == 1495 * MIB
+    assert _counted(database, alice) == 1531 * MIB
 
 
 @pytest.mark.parametrize(
@@ -769,25 +769,25 @@ def test_a_manual_entry_is_a_new_private_paper_in_the_library(
 def test_a_manual_entry_hands_over_the_quota_without_adding(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    # `needs_manual` 本來就算進配額：存手填書目是交接，不再檢查、不加用量。1,480＋10＝1,490 MB 存完
-    # 還是 1,490；就算之後別的項目把用量推到超過配額（1,505），交接也不會變成 `over_quota`。
+    # `needs_manual` 本來就算進配額：存手填書目是交接，不再檢查、不加用量。1,516＋10＝1,526 MB 存完
+    # 還是 1,526；就算之後別的項目把用量推到超過配額（1,541），交接也不會變成 `over_quota`。
     store = FakeObjectStore()
     item = _to_manual(database, store, alice, declared=True, size=10 * MIB)
-    counted_item(database, alice, mib=1480)
-    assert _counted(database, alice) == 1490 * MIB
+    counted_item(database, alice, mib=1516)
+    assert _counted(database, alice) == 1526 * MIB
 
     assert save_upload_manual_entry(alice, database, _decide(store), item, MANUAL).status is (
         UploadStatus.MATCHED
     )
-    assert _counted(database, alice) == 1490 * MIB
+    assert _counted(database, alice) == 1526 * MIB
 
     over = _to_manual(database, store, alice, declared=True, size=10 * MIB)
     counted_item(database, alice, mib=5)
-    assert _counted(database, alice) == 1505 * MIB
+    assert _counted(database, alice) == 1541 * MIB
     assert save_upload_manual_entry(alice, database, _decide(store), over, MANUAL).status is (
         UploadStatus.MATCHED
     )
-    assert _counted(database, alice) == 1505 * MIB
+    assert _counted(database, alice) == 1541 * MIB
     assert stored_key(alice, over) in store.objects
 
 

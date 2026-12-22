@@ -3,7 +3,7 @@
 - `fits_target`（Kevin 2026-12-18 決定 6）：兩邊都有 DOI 只看 DOI；任何一邊沒有 DOI 看標題（不能比
   → 直接放；能比 → 分數**大於**門檻才是）。
 - `replace_quota_allows`（ADR-0013「同一篇的第二份 PDF」第 4 點）：已經算進配額的 − 舊的 ＋ 新的
-  ≤ 配額（不含寬限）；1,480／25／50 拒絕、1,475／25／50 放行；和 `counted_quota_allows` 對照：
+  ≤ 配額（不含寬限）；1,516／25／50 拒絕、1,511／25／50 放行；和 `counted_quota_allows` 對照：
   舊的只扣一次。
 """
 
@@ -80,12 +80,12 @@ def test_the_replace_quota_cases_from_the_adr() -> None:
             config=CONFIG,
         )
 
-    assert (CONFIG.quota_mib, CONFIG.grace_mib) == (1500, 50)
-    assert not allows(1480, 25, 50)  # 1,505：拒絕（先標刪再算會變成 1,480 而放行）
-    assert allows(1475, 25, 50)  # 1,500：剛好
-    assert allows(1480, 25, 30)  # 1,485：「一次傳多份」那一列
-    assert allows(1450, 0, 50)  # 舊的已經不在：1,500
-    assert not allows(1451, 0, 50)
+    assert (CONFIG.quota_mib, CONFIG.grace_mib) == (1536, 50)
+    assert not allows(1516, 25, 50)  # 1,541：拒絕（先標刪再算會變成 1,516 而放行）
+    assert allows(1511, 25, 50)  # 1,536：剛好
+    assert allows(1516, 25, 30)  # 1,521：「一次傳多份」那一列
+    assert allows(1486, 0, 50)  # 舊的已經不在：1,536
+    assert not allows(1487, 0, 50)
 
 
 @given(
