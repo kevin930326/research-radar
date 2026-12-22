@@ -72,6 +72,19 @@ def test_memory_limits() -> None:
     assert total <= TOTAL_LIMIT_MB
 
 
+@pytest.mark.parametrize("script", [".github/scripts/smoke.sh", "deploy/smoke.sh"])
+@pytest.mark.parametrize("name", ["api", "worker"])
+def test_smoke_scripts_expect_the_compose_memory_limits(script: str, name: str) -> None:
+    # 兩支冒煙腳本各自寫死要核對的上限：compose 改了、腳本沒改，換版那一刻才會紅，所以在這裡先擋。
+    text = (ROOT / script).read_text(encoding="utf-8")
+    expected = _megabytes(_services()[name]["mem_limit"])
+
+    found = re.findall(
+        rf"^{name.upper()}_MEMORY_LIMIT_BYTES=\$\(\((\d+) \* 1024 \* 1024\)\)$", text, re.MULTILINE
+    )
+    assert [float(value) for value in found] == [expected]
+
+
 @pytest.mark.parametrize("name", SERVICES)
 def test_log_size_and_count_capped(name: str) -> None:
     logging_config = _services()[name]["logging"]
