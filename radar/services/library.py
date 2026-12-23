@@ -29,8 +29,8 @@
 - 清單：`added_at DESC, id DESC` 的 keyset 分頁，一頁 `LIBRARY_PAGE_SIZE` 篇，另給總篇數。篩選
   （Story 6.11、`LibraryFilter`）：加入方式、「有我的 PDF」（自己還沒刪的 `pdf_file`，不看加入
   方式）、「追蹤範圍外」，可以同時用；總篇數是篩選之後的。每一筆另帶「有沒有我的 PDF」「是不是
-  手填書目」。
-- 日誌只有 id，不帶論文標題這類內容。
+  手填書目」與出處的名稱（ADR-0083）；加入、移出、復原回的那一筆也帶。
+- 日誌只有 id，不帶論文標題、出處這類內容。
 """
 
 import uuid
@@ -74,7 +74,7 @@ from radar.repo.library import (
 )
 from radar.repo.paper_rows import find_paper_rows
 from radar.repo.papers import (
-    find_manual_entry_ids,
+    find_library_paper_venues,
     find_manual_entry_record,
     find_paper_processing_facts,
 )
@@ -115,7 +115,7 @@ def _entries(
     *,
     with_pdf: frozenset[uuid.UUID] | None = None,
 ) -> tuple[LibraryEntry, ...]:
-    """每一筆配上論文列、「有沒有我的 PDF」「是不是手填書目」，順序照 `items`。論文列讀不到的
+    """每一筆配上論文列、「有沒有我的 PDF」「是不是手填書目」與出處，順序照 `items`。論文列讀不到的
     （同時被別的請求移出、私人論文就看不到了）跳過，記一筆只有 id 的警告。`with_pdf` 是呼叫端已經
     讀好的「有我的 PDF」的論文 ID（「有我的 PDF」篩選用的那一份，篩選與每一筆的旗標因此一定一致）；
     沒給就讀這幾篇的。"""
@@ -123,7 +123,7 @@ def _entries(
     rows = find_paper_rows(viewer, connection, paper_ids)
     if with_pdf is None:
         with_pdf = _papers_with_my_pdf(viewer, connection, paper_ids)
-    manual = find_manual_entry_ids(viewer, connection, paper_ids)
+    venues = find_library_paper_venues(viewer, connection, paper_ids)
     for item in items:
         if item.paper_id not in rows:
             log.warning(
@@ -136,7 +136,8 @@ def _entries(
             item=item,
             paper=rows[item.paper_id],
             has_my_pdf=item.paper_id in with_pdf,
-            is_manual_entry=item.paper_id in manual,
+            is_manual_entry=item.paper_id in venues and venues[item.paper_id].is_manual_entry,
+            venue_name=venues[item.paper_id].venue_name if item.paper_id in venues else None,
         )
         for item in items
         if item.paper_id in rows

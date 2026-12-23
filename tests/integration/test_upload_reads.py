@@ -1201,6 +1201,7 @@ def test_without_parameters_the_library_is_what_it_was_plus_the_two_flags(
         "added_at",
         "has_my_pdf",
         "is_manual_entry",
+        "venue_name",
     }
 
 

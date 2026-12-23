@@ -9,7 +9,10 @@ import type { PaperRow } from './paperRow.ts';
 
 /**
  * 文獻庫的一筆：論文列、怎麼加入的、加入的時間（UTC）；`has_my_pdf`：自己對這篇有沒有還沒刪的
- * PDF（不看加入方式）；`is_manual_entry`：這篇是不是手填書目（Story 6.11，有預設值）。
+ * PDF（不看加入方式）；`is_manual_entry`：這篇是不是手填書目（Story 6.11，有預設值）；
+ * `venue_name`：出處的顯示名稱——手填書目是自己填的期刊或出處，追蹤範圍外的論文是期刊名稱；追蹤的
+ * 期刊（`paper.journal` 有代號）與沒有名稱的是 null（ADR-0083，有預設值）。名稱是外部或使用者
+ * 輸入的文字，前端當純文字顯示。
  */
 export interface LibraryItemResponse {
   paper: PaperRow;
@@ -17,4 +20,5 @@ export interface LibraryItemResponse {
   added_at: string;
   has_my_pdf?: boolean;
   is_manual_entry?: boolean;
+  venue_name?: string | null;
 }

@@ -85,6 +85,7 @@
 | [0080](0080-trend-v5-and-sitewide-tweaks.md) | 趨勢頁第五版與全站三項小改：全站不顯示快照編號（資料與 API 照舊）、可以點的篇數常駐細底線、「有摘要不到一半」改次要文字色（金色只留給選中與可以點）；趨勢頁整頁照第五版重訂（主題交集、各期刊平均、小圖照成長排、對照短橫線、已經結束的爆紅用最近一段），分兩輪做，不裝 d3 | 已接受（Kevin 2026-12-10） | AD-5、AD-19、AD-21、AD-31 |
 | [0081](0081-cube-speed-without-cache.md) | 計數方塊加快、不存結果：三種看分類的計數合併成一句查詢、有效分類只算一遍（`repo/stats.list_cube_label_counts`，用 `UNION ALL`＋`GROUP BY`、不用 JOIN，同一個交易關掉 JIT）；遷移 0030 把 `effective_classification` 改成整批算，每一列的值不變；回應內容逐位元不變、大小這一輪不處理；本機端點中位數降到約 1/4，沒達到 1/8 的目標 | 已接受（Kevin 2026-12-17；主機 p95 596.5 ms 通過） | AD-3、AD-5、AD-10、AD-19 |
 | [0082](0082-doi-lookup-and-crossref.md) | 用 DOI 查單篇與 Crossref：OpenAlex 用同一個 `GET /works` 加 `doi:"…"` 篩選、挑 DOI 一樣的那篇；Crossref 只用 `GET /works/{DOI}`（整段編碼、不跟轉址、公開用量每秒 1 個、不帶聯絡方式），200 也驗形狀、大小、DOI，只拿書目不拿摘要；先存原始再解析，遷移 0031 讓 `raw_fetch`、`api_call` 收 `crossref`；Crossref 只新增、不更新論文，OpenAlex 之後可以補上；服務函式回找到／都沒有／暫時查不了／額度用完，OpenAlex 暫時查不了時不改問 Crossref | 提議（等 Kevin 看過） | AD-5、AD-6、AD-25 |
+| [0083](0083-journal-name-and-library-venue.md) | 存期刊名稱、文獻庫的列回出處：遷移 0035 加 `paper.journal_name`（OpenAlex `primary_location.source.display_name`，清洗過、最多 300 個字元，不合格當作沒有、不讓論文解析失敗；不算進 `source_hash`、不進示範站、不回填）；文獻庫項目加 `venue_name`：手填書目回成員填的出處、追蹤範圍外回期刊名稱、追蹤的期刊回空的；有值就拒絕降版，換版後第一次每週更新起實際上降不下去 | 提議（等 Kevin 看過） | AD-6、AD-18、AD-25 |
 
 「提議」表示還沒經過 Kevin 確認；PR 合併後改成「已接受」。
 
