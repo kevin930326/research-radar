@@ -11,7 +11,8 @@
   （沒有就是空清單）。`cursor` 不是上一頁給的寫法 → 422 `request_invalid`。篩選（Story 6.11、
   ADR-0013「2026-12-19 補：畫面要讀的端點」）：`added_via`（一次一種）、`has_my_pdf`、
   `out_of_scope`，可以同時用，`total` 是篩選之後的；都不帶時和沒有篩選一模一樣。每一筆另帶
-  `has_my_pdf`（自己還沒刪的 PDF）與 `is_manual_entry`（手填書目），有預設值。
+  `has_my_pdf`（自己還沒刪的 PDF）、`is_manual_entry`（手填書目）與 `venue_name`（出處的顯示名稱，
+  ADR-0083），都有預設值；PUT、DELETE、POST 回的那一筆也一樣。
 - `PUT /api/v1/library/{paper_id}`：加入（`added_via = manual`）；已經在就回原本那一筆。
 - `DELETE /api/v1/library/{paper_id}`：移出，回移出前的那一筆，但 `paper.in_my_library` 是假
   （ADR-0053 更新 2026-11-21；200，不是 204：換人測試的對照要有本文）。自己對這篇有還沒刪的 PDF
@@ -138,7 +139,10 @@ def build_library_routes(database: Database, journals: JournalsConfig) -> Librar
 
 class LibraryItemResponse(BaseModel):
     """文獻庫的一筆：論文列、怎麼加入的、加入的時間（UTC）；`has_my_pdf`：自己對這篇有沒有還沒刪的
-    PDF（不看加入方式）；`is_manual_entry`：這篇是不是手填書目（Story 6.11，有預設值）。"""
+    PDF（不看加入方式）；`is_manual_entry`：這篇是不是手填書目（Story 6.11，有預設值）；
+    `venue_name`：出處的顯示名稱——手填書目是自己填的期刊或出處，追蹤範圍外的論文是期刊名稱；追蹤的
+    期刊（`paper.journal` 有代號）與沒有名稱的是 null（ADR-0083，有預設值）。名稱是外部或使用者
+    輸入的文字，前端當純文字顯示。"""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -147,6 +151,7 @@ class LibraryItemResponse(BaseModel):
     added_at: UtcDateTime
     has_my_pdf: StrictBool = False
     is_manual_entry: StrictBool = False
+    venue_name: str | None = None
 
 
 class LibraryPageResponse(BaseModel):
@@ -187,13 +192,16 @@ _DELETE_MANUAL_RESPONSES: Final[dict[int | str, dict[str, Any]]] = {
 def library_item_response(
     entry: LibraryEntry, journal_key: Callable[[str | None], str | None]
 ) -> LibraryItemResponse:
-    """services 的一筆 → 回應的形狀（只轉換）。"""
+    """services 的一筆 → 回應的形狀（只轉換）。論文列有期刊代號（追蹤的期刊）時不回出處的名稱：畫面
+    照舊用代號的顯示名稱。"""
+    journal = journal_key(entry.paper.journal_issn_l)
     return LibraryItemResponse(
-        paper=PaperRow.from_facts(entry.paper, journal_key(entry.paper.journal_issn_l)),
+        paper=PaperRow.from_facts(entry.paper, journal),
         added_via=entry.item.added_via,
         added_at=entry.item.added_at,
         has_my_pdf=entry.has_my_pdf,
         is_manual_entry=entry.is_manual_entry,
+        venue_name=entry.venue_name if journal is None else None,
     )
 
 

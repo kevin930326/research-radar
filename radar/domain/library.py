@@ -98,10 +98,21 @@ class DeletedLibraryItem:
 
 
 @dataclass(frozen=True, slots=True)
+class LibraryPaperVenue:
+    """自己文獻庫裡的一篇：是不是手填書目、出處的名稱（`repo/papers.find_library_paper_venues`
+    回的一筆，ADR-0083）。"""
+
+    is_manual_entry: bool
+    venue_name: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class LibraryEntry:
     """文獻庫的一筆，加上論文列要的欄位。`has_my_pdf`：讀的人自己對這篇有沒有還沒刪的 `pdf_file`
     （不看加入方式、不算等確認的上傳項目）；`is_manual_entry`：這篇是不是手填書目（`origin =
-    manual`）。兩個都預設假：沒有算的地方不會說成「有」（Story 6.11）。
+    manual`）。兩個都預設假：沒有算的地方不會說成「有」（Story 6.11）。`venue_name`：出處的名稱
+    （手填書目是成員填的、其他是來源給的期刊名稱；沒有是 None），追蹤的期刊也帶著，api 有期刊代號時
+    不回它（ADR-0083）。
 
     Raises:
         ValueError: 論文列不是這一筆的那篇論文。
@@ -111,6 +122,7 @@ class LibraryEntry:
     paper: PaperRowFacts
     has_my_pdf: bool = False
     is_manual_entry: bool = False
+    venue_name: str | None = None
 
     def __post_init__(self) -> None:
         if self.paper.paper_id != self.item.paper_id:

@@ -46,6 +46,7 @@ from radar.domain.ai_outputs import CurrentAbstract, PaperLlmSource
 from radar.domain.annotations import AnnotationPaperFacts, AnnotationPaperText
 from radar.domain.demo_export import DemoPaperFacts, DemoPublisherFacts
 from radar.domain.identifiers import ExternalId, IdentifierScheme
+from radar.domain.library import LibraryPaperVenue
 from radar.domain.llm_batches import PaperAiSource
 from radar.domain.paper_page import PaperPageFacts
 from radar.domain.papers import (
@@ -512,22 +513,30 @@ def find_paper_page_facts(
     )
 
 
-def find_manual_entry_ids(
-    viewer: Viewer, connection: Connection, paper_ids: Sequence[uuid.UUID]
-) -> frozenset[uuid.UUID]:
-    """這幾篇裡 `viewer` 看得到、而且是手填書目（`origin = manual`）的論文 ID（我的文獻庫每一列的
-    「是不是手填書目」，Story 6.11）。"""
+def find_library_paper_venues(
+    viewer: MemberViewer, connection: Connection, paper_ids: Sequence[uuid.UUID]
+) -> dict[uuid.UUID, LibraryPaperVenue]:
+    """這幾篇裡在 `viewer` **自己文獻庫**的：是不是手填書目（`origin = manual`，Story 6.11）與出處的
+    名稱（ADR-0083）——手填書目是成員填的出處、其他是來源給的期刊名稱，沒有就是 None。整頁一句，
+    不是每篇一句。不在自己文獻庫的不在結果裡（全實驗室看得到的論文也一樣），所以拿別人論文的 ID
+    來問，問不出它的出處。追蹤的期刊也照回名稱：要不要顯示由 api 看期刊代號決定。"""
     if not paper_ids:
-        return frozenset()
+        return {}
     visible = visible_papers(viewer, alias="paper")
+    mine = visible_in_own_library(viewer, alias="paper")
     rows = connection.execute(
         text(
-            f"SELECT paper.id FROM paper WHERE {visible}"
-            " AND paper.origin = :manual AND paper.id = ANY (:ids)"
+            "SELECT paper.id, paper.origin = :manual AS is_manual_entry,"
+            " CASE WHEN paper.origin = :manual THEN paper.manual_venue"
+            " ELSE paper.journal_name END AS venue_name"
+            f" FROM paper WHERE {visible} AND {mine} AND paper.id = ANY (:ids)"
         ),
         {"manual": PaperOrigin.MANUAL.value, "ids": list(paper_ids)},
     ).all()
-    return frozenset(uuid.UUID(str(paper_id)) for (paper_id,) in rows)
+    return {
+        uuid.UUID(str(paper_id)): LibraryPaperVenue(is_manual_entry=is_manual, venue_name=name)
+        for paper_id, is_manual, name in rows
+    }
 
 
 def list_paper_ai_sources(
