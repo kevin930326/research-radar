@@ -47,7 +47,11 @@ dev = [
     "ruff==0.17.4",
     "types-pyyaml>=6.0.12.20261113",
     "vcrpy==9.4.2",
+    {include-group = "mcp"},
 ]
+# `radar mcp`（AI 助理接口，ADR-0084）用的官方套件：只在成員自己的電腦上用。映像用 `--no-dev` 安裝，
+# 兩個群組都不裝。
+mcp = ["mcp==2.3.0"]
 
 [tool.ruff]
 line-length = 100
@@ -346,5 +350,17 @@ allow_indirect_imports = true
 ignore_imports = [
     "radar.adapters -> stamina",
     "radar.adapters.** -> stamina",
+]
+unmatched_ignore_imports_alerting = "none"
+
+[[tool.importlinter.contracts]]
+id = "pkg-mcp"
+name = "mcp 只在 radar.entrypoints.cli.mcp_server（選用的依賴群組，映像沒有它；ADR-0084）"
+type = "forbidden"
+source_modules = ["radar"]
+forbidden_modules = ["mcp", "mcp_types"]
+allow_indirect_imports = true
+ignore_imports = [
+    "radar.entrypoints.cli.mcp_server -> mcp",
 ]
 unmatched_ignore_imports_alerting = "none"

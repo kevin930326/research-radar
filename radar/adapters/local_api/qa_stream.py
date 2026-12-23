@@ -126,8 +126,9 @@ class _DoneData(BaseModel):
 
 
 class QaNotRecordedError(LocalApiError):
-    """伺服器送了 `error` 事件：這一題沒有完成，也沒有存紀錄、沒有扣題數（存紀錄失敗會整個退回再送
-    `error`，其他的 `error` 都在存紀錄之前）。"""
+    """伺服器送了 `error` 事件：這一題沒有完成，不標「可能已經記了一筆」。存紀錄失敗會整個退回再送
+    `error`，其他的 `error` 幾乎都在存紀錄之前；極少見的例外是存好之後、組 `done` 時才出錯，那時會少
+    提醒一次。"""
 
     def __init__(self) -> None:
         super().__init__(LocalApiProblem.QA_INCOMPLETE)

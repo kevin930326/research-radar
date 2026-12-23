@@ -5,7 +5,8 @@
 1. 出現預設埠：字裡的 `:8000`（含用 `+` 或 f-string 組起來的）、單獨的 `"8000"`、整數 8000。
 2. 用產品程式的預設網址：匯入或取用 `DEVELOPMENT_ORIGINS`、名稱含 `DEFAULT` 又含 `URL`／`ORIGIN`／
    `PORT` 的常數。
-3. 建用戶端（`LocalApiClient`、`build_local_api_client`）沒有給基底網址。
+3. 建用戶端（`LocalApiClient`、`build_local_api_client`）或直接呼叫指令的函式（`run_mcp`，它的預設值
+   就是預設埠）沒有給基底網址。
 4. 啟動 `radar mcp` 沒有在同一個清單、同一段字或同一個呼叫裡給 `--base-url`；只看說明的 `--help`
    不算。算啟動的：清單裡有 `"mcp"`；呼叫的參數（一整段字，或一個一個給）裡有獨立的 `mcp` 這個字，
    `HARMLESS` 那幾個不會執行東西的呼叫除外；`"radar mcp".split()`。先存成常數再用的也看得到。
@@ -13,7 +14,7 @@
 掃哪些檔：`MUST_EXIST` 明列的（缺檔就紅），加上 `tests/` 底下檔名或內容用到它們的，之後新增的檔案
 自動算進去。掃描函式另外用 tmp 裡的假檔證明抓得到。
 
-抓不到的：直接呼叫產品的啟動函式而沒給網址、從別的檔匯入或在執行時才組出來的指令（參數、迴圈變數、
+抓不到的：從別的檔匯入或在執行時才組出來的指令（參數、迴圈變數、
 `getattr`）、`["sh", "-c", "radar mcp"]` 這種包在清單裡的一整段 shell 指令。
 """
 
@@ -24,6 +25,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.mcp_support import radar_mcp, run_radar_mcp
+
 TESTS = Path(__file__).resolve().parents[1]
 MUST_EXIST = (
     "local_api_support.py",
@@ -33,9 +36,15 @@ MUST_EXIST = (
     "unit/test_local_api_qa.py",
     "integration/local_app_support.py",
     "integration/test_local_api_http.py",
+    "mcp_support.py",
+    "arch/test_mcp_dependency.py",
+    "unit/test_mcp_command.py",
+    "unit/test_mcp_server.py",
+    "unit/test_mcp_tools.py",
+    "integration/test_mcp_stdio.py",
 )
 DEFAULT_PORT = 8000
-CLIENT_MAKERS = frozenset({"LocalApiClient", "build_local_api_client"})
+CLIENT_MAKERS = frozenset({"LocalApiClient", "build_local_api_client", "run_mcp"})
 FILE_NAME = re.compile(r"local_api|local_app|(^|_)mcp(_|\.)")
 USES_IT = re.compile(
     r"\b(LocalApiClient|build_local_api_client|local_api_support|local_app_support)\b"
@@ -269,6 +278,7 @@ STARTS_WITHOUT_BASE_URL = [
         ('runner.invoke(app, ["mcp", "--base-url", main.DEFAULT_BASE_URL])', ADDRESS),
         ("client = LocalApiClient(config=config)", CLIENT),
         ("client = bootstrap.build_local_api_client(local_api_config=config)", CLIENT),
+        ("mcp_command.run_mcp(list_members=True)", CLIENT),
         *((source, MCP) for source in STARTS_WITHOUT_BASE_URL),
     ],
 )
@@ -289,6 +299,7 @@ def test_the_scan_catches(tmp_path: Path, source: str, kind: str) -> None:
         "from radar.config import DEFAULT_REPORT_LANGUAGE, DEFAULT_LIMIT",
         "client = LocalApiClient(base_url, config)",
         "client = build_local_api_client(base_url=base_url, local_api_config=config)",
+        "mcp_command.run_mcp(base_url, None, list_members=True)",
         'runner.invoke(app, ["mcp", "--base-url", base_url])',
         'runner.invoke(app, ["mcp", f"--member-id={member}", "--base-url=http://127.0.0.1:1"])',
         'runner.invoke(app, ["mcp", "--help"])',
@@ -338,3 +349,25 @@ def test_new_files_are_covered_by_name_or_by_use(tmp_path: Path, name: str, sour
     (tmp_path / "test_unrelated.py").write_text('import mcp\nWORD = "mcp"', encoding="utf-8")
 
     assert covered_files(tmp_path) == [path]
+
+
+@pytest.mark.parametrize(
+    ("base_url", "options"),
+    [
+        ("http://127.0.0.1:8000", []),
+        ("http://localhost:8000/", ["--list-members"]),
+        ("http://127.0.0.1:1", ["--base-url", "http://127.0.0.1:8000"]),
+        ("http://127.0.0.1:1", ["--base-url=http://localhost:8000"]),
+    ],
+)
+def test_the_shared_entry_refuses_the_running_system_before_starting(
+    tmp_path: Path, base_url: str, options: list[str]
+) -> None:
+    # 指令是不存在的程式：真的去啟動的話會是找不到檔案。
+    with pytest.raises(AssertionError, match="開發者正在用的系統"):
+        run_radar_mcp(base_url, tmp_path, *options, command=["no-such-program"])
+    with (
+        pytest.raises(AssertionError, match="開發者正在用的系統"),
+        radar_mcp(base_url, tmp_path, *options, command=["no-such-program"]),
+    ):
+        pass

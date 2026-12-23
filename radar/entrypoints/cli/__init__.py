@@ -131,6 +131,7 @@ from radar.entrypoints.cli.classification import classification_app
 from radar.entrypoints.cli.demo_export import export_demo
 from radar.entrypoints.cli.evaluation import eval_app
 from radar.entrypoints.cli.export_schema import export_demo_schema, export_schema
+from radar.entrypoints.cli.mcp_command import run_mcp
 from radar.entrypoints.cli.members import members_app
 from radar.entrypoints.cli.summary_reports import summary_reports_app
 from radar.entrypoints.logging_config import configure_logging
@@ -223,6 +224,8 @@ app.add_typer(annotations_app, name="annotations")
 app.add_typer(eval_app, name="eval")
 # 量測環境（Story 6.3、ADR-0079）：只在 RADAR_ENVIRONMENT=bench 時能用。
 app.add_typer(bench_app, name="bench")
+# AI 助理接口（Story 15.1、ADR-0084）：要啟動時才匯入 mcp 套件。
+app.command("mcp")(run_mcp)
 # Ctrl-C 中斷時的退出碼（128 + SIGINT）。
 INTERRUPTED_EXIT_CODE = 130
 
