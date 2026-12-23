@@ -1,0 +1,26 @@
+# 本機 API 用戶端的設定（Story 15.1、ADR-0084；radar/config.py 的 load_local_api_config 驗證）。
+# 用它的是成員自己電腦上的 AI 助理接口（radar mcp），api 與 worker 不讀。
+# 基底網址與成員 ID 不在這裡：由指令的參數給。
+
+# 連線最多等幾秒（對象是同一台電腦，連不上通常是系統沒開）。
+connect_timeout_seconds: 5
+# 登入、搜尋、讀一篇：連上之後最多等幾秒沒有任何資料。伺服器的查詢向量一次最久約 7 秒
+# （config/embeddings.yaml 的 query_request）。
+request_timeout_seconds: 30
+# 登入、搜尋、讀一篇的回應最多幾個位元組（2 MiB）；超過就當成看不懂，不讀完。
+max_response_bytes: 2097152
+
+# GET 連不上時的重試（adapter 裡的 stamina 指數退避）。只有「連不上」會重試；POST（登入、問答）不重試。
+get_retry:
+  # 最多嘗試幾次（含第一次）。
+  attempts: 3
+  # 退避從幾秒開始、每次加倍、最多幾秒，再加 0～jitter 秒的隨機抖動。
+  wait_initial_seconds: 0.5
+  wait_max_seconds: 2
+  wait_jitter_seconds: 0.5
+
+# 問答的串流：和網頁同樣的數字（web/src/datasource/api/qa.ts 的 STREAM_IDLE_MS、STREAM_MAX_BYTES）。
+# 兩段資料之間最多等幾秒；伺服器每 15 秒送一次的 keep-alive 註解也算資料。
+qa_idle_timeout_seconds: 60
+# 整段最多幾個位元組。
+qa_max_response_bytes: 2000000

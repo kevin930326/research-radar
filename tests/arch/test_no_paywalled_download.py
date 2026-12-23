@@ -43,6 +43,10 @@ NETWORK_PACKAGES = frozenset(
 NETWORK_ALLOWED: dict[str, str] = {
     "radar.adapters.openalex": "OpenAlex 書目與摘要（只用 GET /works）",
     "radar.adapters.crossref": "Crossref 單篇書目（只用 GET /works/{DOI}，不拿摘要與全文連結）",
+    "radar.adapters.local_api": (
+        "自己電腦上那一套系統的 API（Story 15.1、ADR-0084）：只連 127.0.0.1，只用假登入、搜尋、"
+        "讀一篇、問答五條路徑"
+    ),
     "radar.adapters.heartbeat": "排程成功後對監看服務送心跳 GET",
     "radar.adapters.object_store": "自己的物件儲存（R2／RustFS，存原始資料）",
     "radar.adapters.anthropic": "Anthropic Messages API（只送已放行的 CloudSafeText）",
