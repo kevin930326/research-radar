@@ -523,7 +523,11 @@ class UploadListEntry:
     `pdf_title` 是從 PDF 讀出的標題（驗過的，`checked_read_title`）；沒讀出來，或這一項牽到的論文有
     一篇現在看不到了（例如刪掉的手填書目；候選的例外見 `services/uploads._shown_pdf_title`），是
     None。`is_manual_entry`：`paper` 是不是這位成員自己
-    手填的書目。畫面只用這兩個值，不用 `item.title`。"""
+    手填的書目。畫面只用這兩個值，不用 `item.title`。
+
+    `has_my_pdf`：這位成員在 `item` 對到的那一篇**現在**還有沒有沒刪的 PDF（不管是不是等確認時的
+    那一份，刪掉又重傳也算有）。只有到期的取代確認（`expired`、上一個狀態 `replace_confirm`）才有
+    真／假，其他一律 None。"""
 
     item: UploadItem
     declared: bool
@@ -533,6 +537,7 @@ class UploadListEntry:
     current_pdf: PdfFile | None = None
     pdf_title: str | None = None
     is_manual_entry: bool = False
+    has_my_pdf: bool | None = None
 
 
 @dataclass(frozen=True)

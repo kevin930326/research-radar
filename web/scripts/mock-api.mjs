@@ -132,6 +132,7 @@
 // 每位成員各自一份清單；收下的 PDF 先是「辨認中」，6 秒後照假資料裡同名的那一份變成結果（沒有同名的是「查不到」）。
 //   http://127.0.0.1:4180/__mock?uploads=done            清單換成這一份：empty（沒有）／done（全部完成）／processing（辨認中）／overQuota（辨認完空間不夠）
 //                                                        ／many（一次 25 個）／replace（要換 PDF 嗎；已用空間 full 時按「換成新的」回 409 空間不夠）
+//                                                        ／expiredKept、expiredGone（等確認要不要換、滿 7 天到期的一列：這一篇還有自己的 PDF／已經沒有）
 //   http://127.0.0.1:4180/__mock?uploadStorage=full      已用空間：normal（212 MB／1.5 GB）／full（1.46 GB／1.5 GB）／left12（只剩 12 MB）／
 //                                                        nearlyFull（1.41 GB／1.5 GB）／zero（0 MB／1.5 GB）；後兩個是我的文獻庫設計稿的數字（Story 6.11）
 //   http://127.0.0.1:4180/__mock?uploadsUnseen=1         我的狀態的「做完還沒看」（導覽列的小圓點）：算在假清單的第一批；記成看過了只扣那一批的，
@@ -167,7 +168,8 @@
 // epic-6g PR 6 加上（預設都不改變既有的回應，只多欄位）：文獻庫每一列的出處 venue_name（--list-file 的列多寫 venue、手填書目用
 // 自己填的出處；有期刊代號的是 null，同後端 ADR-0083）；「是另一篇」時從 PDF 讀出的標題；刪除與移出的失敗。
 //   http://127.0.0.1:4180/__mock?myPdfTitle=某個標題      論文頁上傳的 PDF 讀出來的標題（空字串是沒讀出）
-//   http://127.0.0.1:4180/__mock?myPdfDelete=failed      刪除 PDF、刪除這筆書目：ok／failed（500）／gone（404，已經不在了）
+//   http://127.0.0.1:4180/__mock?myPdfDelete=failed      刪除 PDF、刪除這筆書目：ok／failed（500）／gone（404，已經不在了；下一次讀就沒有那一份、
+//                                                        那筆書目，像別的分頁先刪掉了）
 //   http://127.0.0.1:4180/__mock?refuseRemove=hasPdf     按「移出」時後端拒絕（409）：hasPdf（有 PDF）／manualEntry（手填書目）；空字串是不拒絕
 //   http://127.0.0.1:4180/__mock?press=.a>>.b            打開頁面後照順序自動按這幾個（CSS 選擇器，`>>` 隔開；等它出現、按得到才按下一個；
 //                                                        只在 pressOn 這個路徑，例如 pressOn=/upload；空字串是不按）
@@ -1315,12 +1317,14 @@ async function myPdfDelete(req, res, kind, id) {
   if (member === null) return problem(res, 401, "not_authenticated");
   if (rejectExpectedMember(req, res, member)) return undefined;
   if (scenario.myPdfDelete === "failed") return problem(res, 500, "internal_error");
-  if (scenario.myPdfDelete === "gone") return problem(res, 404, "not_found");
+  // gone：像別的分頁先刪掉了：照樣拿掉，但回 404。
+  const gone = scenario.myPdfDelete === "gone";
   if (kind === "pdf-files") {
     for (const [paperId, list] of myPdfs) {
       const found = list.find((pdf) => pdf.id === id);
       if (found === undefined) continue;
       myPdfs.set(paperId, list.filter((pdf) => pdf !== found));
+      if (gone) return problem(res, 404, "not_found");
       return json(res, 200, { id, paper_id: paperId, deleted_at: new Date().toISOString() });
     }
     return problem(res, 404, "not_found");
@@ -1329,6 +1333,7 @@ async function myPdfDelete(req, res, kind, id) {
   deletedManualEntries.add(id);
   const library = libraryOf(member);
   library.items = library.items.filter((record) => record.id !== id);
+  if (gone) return problem(res, 404, "not_found");
   return json(res, 200, { paper_id: id });
 }
 /** 後端 ascii_filename() 的備用檔名規則（英數字、`.`、`_`、`-` 以外換成 `_`；主檔名沒有英數字時換成 document；審查 C7）。 */
@@ -1378,6 +1383,7 @@ function myPdfIndex() {
     ["other", "myPdfPick=other", "選到的 PDF 是另一篇：勾聲明、按「上傳」"],
     ["othertitle", "myPdfPick=other&myPdfTitle=Unveiling+Knowledge+Hiding+in+Interorganizational+Projects", "是另一篇、PDF 讀出了標題：勾聲明、按「上傳」，兩句中間是標題"],
     ["delfail", "myPdf=has&myPdfDelete=failed", "刪除 PDF、刪除這筆書目沒有成功：按「確定刪除」，下面「沒有刪除成功，再試一次」"],
+    ["delgone", "myPdf=has&myPdfDelete=gone", "刪除時已經不見了（像別的分頁先刪了）：按「確定刪除」，PDF 變成還沒上傳的樣子、不寫「已刪除 PDF」；手填書目回到我的文獻庫"],
     ["notpdf", "myPdfPick=notpdf", "選到的不是 PDF"],
     ["big", "myPdfPick=big", "選到的超過 50 MB"],
     ["uploading", "myPdfPick=ok&myPdfHang=40", "上傳中：勾聲明、按「上傳」，停在 40%"],
@@ -1415,6 +1421,8 @@ function uploadIndex() {
     ["many", "uploads=many", "一次 25 個：第三段 6 張、「全部儲存（4 篇）」"],
     ["replace", "uploads=replace", "要換 PDF 嗎（按「換成新的」會換掉；按「不換」直接送）"],
     ["replacenospace", "uploads=replace&uploadStorage=full", "換的時候空間不夠：按「換成新的」"],
+    ["expiredkept", "uploads=expiredKept", "等確認要不要換、滿 7 天到期，這一篇還有自己的 PDF：「沒有換，原本的 PDF 還在」"],
+    ["expiredgone", "uploads=expiredGone", "同上，這一篇已經沒有自己的 PDF：「沒有換」"],
     ["dot", "uploads=done&uploadsUnseen=1", "導覽列的小圓點：開 /notice 或首頁；進到上傳頁後消失"],
     ["real", "uploadIdentified=-1", "自己選 PDF 上傳：6 秒後照檔名變成結果（沒有同名的是查不到）"],
     ["reset", "", "上傳每個情境都回到預設"],

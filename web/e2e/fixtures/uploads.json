@@ -1017,6 +1017,56 @@
         "replace": null
       }
     ],
+    "expiredKept": [
+      {
+        "id": "00000000-0000-4000-8000-000000000530",
+        "batch_id": "00000000-0000-4000-8000-0000000000b4",
+        "filename": "TEM-2023-social-commerce.pdf",
+        "status": "expired",
+        "prior_status": "replace_confirm",
+        "manual_reason": null,
+        "declared": true,
+        "size_bytes": 1048576,
+        "page_count": 12,
+        "created_at": "2026-12-19T01:00:00Z",
+        "paper": {
+          "id": "00000000-0000-4000-8000-000000000609",
+          "title": "Social Commerce Adoption Model Based on Usability, Perceived Risks, and Institutional Trust",
+          "journal": "TEM",
+          "journal_issn_l": null,
+          "publication_year": 2023
+        },
+        "candidate": null,
+        "target_paper": null,
+        "replace": null,
+        "has_my_pdf": true
+      }
+    ],
+    "expiredGone": [
+      {
+        "id": "00000000-0000-4000-8000-000000000531",
+        "batch_id": "00000000-0000-4000-8000-0000000000b4",
+        "filename": "TEM-2023-social-commerce.pdf",
+        "status": "expired",
+        "prior_status": "replace_confirm",
+        "manual_reason": null,
+        "declared": true,
+        "size_bytes": 1048576,
+        "page_count": 12,
+        "created_at": "2026-12-19T01:00:00Z",
+        "paper": {
+          "id": "00000000-0000-4000-8000-000000000609",
+          "title": "Social Commerce Adoption Model Based on Usability, Perceived Risks, and Institutional Trust",
+          "journal": "TEM",
+          "journal_issn_l": null,
+          "publication_year": 2023
+        },
+        "candidate": null,
+        "target_paper": null,
+        "replace": null,
+        "has_my_pdf": false
+      }
+    ],
     "many": [
       {
         "id": "00000000-0000-4000-8000-000000000800",

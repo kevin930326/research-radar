@@ -310,7 +310,8 @@ def test_an_uploaded_paper_found_outside_keeps_the_name_only_from_openalex(
     with capture_logs() as logs:
         first = _match(database, _setup(store, lookup), item)
         after_first = execute(db, stored)
-        # 重跑同一項不再寫；看不到這一篇的人上傳同一個 DOI 會再查、再寫一次，結果一樣。
+        # 重跑同一項不再寫；看不到這一篇的人上傳同一個 DOI 會再查一次：OpenAlex 那組再寫一次、內容
+        # 一樣，Crossref 那組只新增、不更新（ADR-0082），DOI 已經有主人就不寫。
         again = _match(database, _setup(store, lookup), item)
         other = _item(database, store, bob, declared=True, doi=doi, sha="b" * 64)
         second = _match(database, _setup(store, lookup), other)

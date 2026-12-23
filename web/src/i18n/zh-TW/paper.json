@@ -122,8 +122,8 @@
       "add": "加入我的文獻庫",
       "added": "已加入",
       "remove": "移出",
-      "hasPdf": "這篇有你上傳的 PDF。要移出，請先刪除 PDF",
-      "manualEntry": "這篇是你手動輸入的。要移出，請刪除這筆書目"
+      "hasPdf": "這篇有你上傳的 PDF，請先刪除",
+      "manualEntry": "這篇是你手動輸入的，請刪除這筆書目"
     },
     "similar": {
       "open": "找相似論文"

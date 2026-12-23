@@ -545,7 +545,10 @@ class UploadListItemResponse(BaseModel):
 
     `pdf_title` 是從 PDF 讀出的標題（和 `filename` 一樣只有擁有者讀得到；當使用者輸入驗過，前端當
     純文字顯示）：沒讀出來，或 `paper`、`candidate`、`target_paper` 該有的那一篇看不到了，是 null。
-    `is_manual_entry`：`paper` 是不是自己手填的書目。兩個都有預設值。"""
+    `is_manual_entry`：`paper` 是不是自己手填的書目。
+
+    `has_my_pdf`：自己在這一篇現在還有沒有 PDF；只有到期的取代確認（`expired`、上一個狀態
+    `replace_confirm`）才有真／假，其他是 null。這三個都有預設值。"""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -565,6 +568,7 @@ class UploadListItemResponse(BaseModel):
     replace: UploadReplaceResponse | None
     pdf_title: str | None = None
     is_manual_entry: bool = False
+    has_my_pdf: bool | None = None
 
 
 class UploadItemListResponse(BaseModel):
@@ -642,6 +646,7 @@ def upload_list_item_response(
         replace=replace,
         pdf_title=entry.pdf_title,
         is_manual_entry=entry.is_manual_entry,
+        has_my_pdf=entry.has_my_pdf,
     )
 
 

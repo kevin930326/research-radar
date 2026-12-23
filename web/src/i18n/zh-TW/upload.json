@@ -69,6 +69,7 @@
       "replace": "這篇已經有 PDF，要換嗎",
       "replaced": "已換成新的 PDF",
       "kept": "沒有換，原本的 PDF 還在",
+      "keptGone": "沒有換",
       "declined": "沒有加入",
       "failed": "處理失敗：PDF 可能損壞或太大",
       "retry": "重試",

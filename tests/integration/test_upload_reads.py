@@ -395,6 +395,7 @@ def test_the_list_keeps_pending_items_of_old_batches_and_everything_of_recent_on
         "replace": None,
         "pdf_title": None,
         "is_manual_entry": False,
+        "has_my_pdf": None,
     }
     # 已經對到、但批次超過 7 天的不列；那一批用 batch_id 還是讀得到。
     old_batch = api.items(api.alice_token, _batch_of(db, old_done))

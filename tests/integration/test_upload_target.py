@@ -5,8 +5,9 @@
 - 對論文：只和目標那一篇比（不查外部、不列候選、不新建論文）。兩邊都有 DOI 比 DOI；任何一邊沒有
   DOI 看標題（決定 6：相近直接放、明顯不同才問、不能比就直接放）。`mismatch_confirm` 這一刻算配額；
   目標變成看不到、被排除 → `needs_manual`（沿用既有代碼）。出錯收尾不進 `lookup_deferred`。
-- 放在這一篇：目標取自批次（請求裡的論文 ID 不用）；交接不加用量（1,490）；已經有 PDF → 內容不同
-  `replace_confirm`、相同 `duplicate`。換一個 PDF：`declined`／`mismatch_confirm`，沒有復原。
+- 放在這一篇：目標取自批次（請求裡的論文 ID 不用）；交接不加用量（1,526：比
+  ADR-0013 表上的 1,490 多 36，讓多算一次會超過 1,536 的上限，Kevin 2026-12-23）；已經有 PDF → 內容
+  不同 `replace_confirm`、相同 `duplicate`。換一個 PDF：`declined`／`mismatch_confirm`，沒有復原。
 - 狀態不對、目標不能放、別人的：固定的錯、什麼都不改；當掉重跑、兩個分頁同時按；`/me/status` 的
   計數；sweep 補排；稽核事件與日誌不帶檔名、標題、DOI、論文 ID。
 
@@ -710,18 +711,19 @@ def test_the_status_counts_treat_a_mismatch_as_awaiting(
 def test_placing_hands_over_without_adding_to_the_quota(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    # 「配額的另外幾個情境」最後一列：已用 1,490（含這一份 30，停在 `mismatch_confirm`），按「放在
-    # 這一篇」→ `matched`、建 `pdf_file`；已用還是 1,490，不會變成 `over_quota`。
+    # 「配額的另外幾個情境」最後一列：已用 1,526（含這一份 30，停在 `mismatch_confirm`），按「放在
+    # 這一篇」→ `matched`、建 `pdf_file`；已用還是 1,526，不會變成 `over_quota`。比 ADR-0013 表上的
+    # 1,490 多 36，讓多算一次會超過 1,536 的上限（Kevin 2026-12-23）。
     paper = _tracked(database, DOI)
     store = FakeObjectStore()
     item = mismatched(database, store, alice, paper, size=30 * MIB)
-    counted_item(database, alice, mib=1460)
-    assert _counted(database, alice) == 1490 * MIB
+    counted_item(database, alice, mib=1496)
+    assert _counted(database, alice) == 1526 * MIB
 
     decision = _place(alice, database, store, item)
 
     assert decision == UploadDecision(item, UploadStatus.MATCHED, UploadStatus.MISMATCH_CONFIRM)
-    assert _counted(database, alice) == 1490 * MIB
+    assert _counted(database, alice) == 1526 * MIB
     assert _pdf_files(db, alice) == [(paper, item)]
     assert _library(db, alice) == [(paper, "upload", item)]
     assert stored_key(alice, item) in store.objects

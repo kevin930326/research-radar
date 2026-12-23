@@ -41,9 +41,9 @@
       "manual": "使用者輸入"
     },
     "why": {
-      "hasPdf": "這篇有你上傳的 PDF。要移出，請先到論文頁刪除 PDF",
-      "hasPdfLink": "到論文頁刪除 PDF",
-      "manualEntry": "這篇是你手動輸入的。要移出，請到論文頁刪除這筆書目",
+      "hasPdf": "這篇有你上傳的 PDF，請先到論文頁刪除",
+      "hasPdfLink": "到論文頁刪除",
+      "manualEntry": "這篇是你手動輸入的，請到論文頁刪除這筆書目",
       "manualEntryLink": "到論文頁刪除這筆書目"
     },
     "empty": {
