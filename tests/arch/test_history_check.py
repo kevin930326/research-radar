@@ -156,6 +156,7 @@ def test_name_variants_are_listed(repo: Path) -> None:
         "20260101-full.radar-backup.age",
         "a.sql.age",
         "b.dump.bz2",
+        "b.sql.tar.gz",
         "c.pgsql",
         "d.sql.lz4",
         "e.db.7z",

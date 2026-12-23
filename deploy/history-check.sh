@@ -69,17 +69,18 @@ report() {
 }
 
 REF_COUNT=$(printf '%s\n' "$REFS" | wc -l | tr -d ' ')
-PATH_COUNT=$(printf '%s\n' "$HISTORY" | wc -l | tr -d ' ')
+PATH_COUNT=0
+if [[ -n "$HISTORY" ]]; then PATH_COUNT=$(printf '%s\n' "$HISTORY" | wc -l | tr -d ' '); fi
 echo "檢查的範圍：$COMMIT_COUNT 個 commit、$REF_COUNT 個分支與 tag、$PATH_COUNT 個出現過的路徑（只看這台電腦已經抓下來的）"
 echo "每一行是「第一次出現的 commit　路徑」"
 
 # 檔名裡有 .env、後面不是英文字母的都算（.env-prod、trial.env.local），再加 .envrc。
 report ".env（.example、.sample、.template 結尾的範本除外）" \
   'base ~ /\.env($|[^a-z]|rc$)/ && base !~ /\.(example|sample|template)$/'
-report "試算表與 CSV" 'base ~ /\.(xls|xlsx|xlsm|xlsb|ods|numbers|csv|tsv)(\.(gz|zip))?$/'
+report "試算表與 CSV" 'base ~ /\.(xls|xlsx|xlsm|xlsb|ods|numbers|csv|tsv)(\.(gz|zip|bz2|xz))?$/'
 # .age 是加密過的檔，這個專案只有資料庫的備份用它。
 report "資料庫的傾印檔、資料庫檔與 SQL" \
-  'base ~ /\.(sql|pgsql|dump|pgdump|backup|bak|db|sqlite|sqlite3)(\.(gz|zip|xz|zst|bz2|lz4|7z))?$/ || base ~ /\.age$/'
+  'base ~ /\.(sql|pgsql|dump|pgdump|backup|bak|db|sqlite|sqlite3)(\.tar)?(\.(gz|tgz|zip|xz|zst|bz2|lz4|7z))?$/ || base ~ /\.age$/'
 report "金標準標註 gold_label（tests/golden/ 除外）" 'path ~ /gold[-_ ]?label|金標準/ && path !~ /^tests\/golden\//'
 report "圖片與影片" \
   'base ~ /\.(png|jpg|jpeg|gif|webp|avif|svg|heic|heif|bmp|tif|tiff|ico|psd|mp4|m4v|mov|mpg|mpeg|wmv|webm|mkv|avi)$/'
