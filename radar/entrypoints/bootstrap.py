@@ -26,6 +26,7 @@ from radar.domain.backup import DumpRequest, RestoreRequest, libpq_environment
 from radar.domain.domain_config import CrossrefConfig, OpenAlexConfig
 from radar.domain.embeddings import EmbeddingConfig
 from radar.domain.jobs import Enqueue, JobSpec
+from radar.domain.local_api import LocalApiConfig
 from radar.domain.pricing import ModelsConfig
 from radar.domain.schema import SchemaState
 from radar.domain.settings import MigrationSettings, Settings
@@ -40,6 +41,9 @@ if TYPE_CHECKING:
     # （mem_limit 很緊）。
     from radar.adapters.anthropic import AnthropicLlmProvider
     from radar.adapters.crossref import CrossrefSource
+
+    # 明確轉出：CLI 的 AI 助理接口要寫這個型別（入口不能 import adapter）。
+    from radar.adapters.local_api import LocalApiClient as LocalApiClient
     from radar.adapters.object_store import S3ObjectStore
     from radar.adapters.openalex import OpenAlexSource
     from radar.adapters.workers_ai import WorkersAiEmbeddingProvider
@@ -204,6 +208,22 @@ def build_crossref_source(crossref_config: CrossrefConfig) -> CrossrefSource:
     from radar.adapters.crossref import CrossrefSource
 
     return CrossrefSource(crossref_config)
+
+
+def build_local_api_client(
+    base_url: str, local_api_config: LocalApiConfig, *, member_id: uuid.UUID | None = None
+) -> LocalApiClient:
+    """自己電腦上那一套系統的 API 用戶端（Story 15.1、ADR-0084；逾時與重試來自
+    `config/local_api.yaml`）。`member_id` 沒給而可以選的成員剛好一位時用那一位。
+
+    用完要 `close()`（或用 `with`）。不連線、不登入。
+
+    Raises:
+        LocalApiError: `base_url` 不是 `http://127.0.0.1:<埠>`、`http://localhost:<埠>`。
+    """
+    from radar.adapters.local_api import LocalApiClient
+
+    return LocalApiClient(base_url, local_api_config, member_id=member_id)
 
 
 def build_embedding_provider(

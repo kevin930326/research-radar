@@ -235,7 +235,7 @@ actual_hours:
   - {round: "epic-6d-1218＋epic-6e-1218", stories: "文件雜事、6.4b 對到論文收尾、6.4c 上傳的新論文馬上做 AI、6.5a 成員的決定、6.5b 換 PDF 與論文頁上傳（PR 253～257，含合併與換版）", estimate_h: null, elapsed_h: 13.5, kevin_h_low: 0.17, kevin_h_high: 0.17, rough: true}
 
 generated: 11-14-2026 03:46
-last_updated: 12-19-2026 00:45
+last_updated: 12-23-2026 19:59
 project: research-radar
 project_key: NOKEY
 tracking_system: file-system
@@ -405,3 +405,7 @@ development_status:
   14-5-在-k3s-上建-staging: backlog
   14-6-k8s-部署的-adr-與-readme: backlog
   epic-14-retrospective: optional
+
+  epic-15: in-progress
+  15-1-三個唯讀工具: in-progress  # 2026-12-23 新增（Kevin 2026-12-22 決定前拉，PRD FR-51）；估計 8 h；mcp-1225 PR 2 做本機 API 的用戶端、PR 3 做 MCP 小程式，都還沒合併
+  epic-15-retrospective: optional

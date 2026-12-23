@@ -31,6 +31,7 @@ from radar.domain.embeddings import EmbeddingConfig
 from radar.domain.import_report import ImportBaseline
 from radar.domain.jobs import scheduled_jobs
 from radar.domain.llm_batches import LlmBatchConfig
+from radar.domain.local_api import LocalApiConfig
 from radar.domain.pricing import ModelsConfig
 from radar.domain.retrieval import RetrievalConfig
 from radar.domain.settings import MigrationSettings, Settings, heartbeat_url_field
@@ -208,6 +209,8 @@ RETRIEVAL_FILE = "retrieval.yaml"
 UPLOADS_FILE = "uploads.yaml"
 # Crossref（Story 6.4a、ADR-0082）：用 DOI 查單篇的地方讀（`load_crossref_config`）。
 CROSSREF_FILE = "crossref.yaml"
+# 本機 API 的用戶端（Story 15.1、ADR-0084）：AI 助理接口讀（`load_local_api_config`）。
+LOCAL_API_FILE = "local_api.yaml"
 
 
 def config_dir(environ: Mapping[str, str] | None = None) -> Path:
@@ -462,6 +465,22 @@ def load_crossref_config(environ: Mapping[str, str] | None = None) -> CrossrefCo
     """
     problems: list[str] = []
     config = _load_yaml_model(config_dir(environ), CROSSREF_FILE, CrossrefConfig, problems)
+    if problems or config is None:
+        raise ConfigError(problems)
+    return config
+
+
+def load_local_api_config(environ: Mapping[str, str] | None = None) -> LocalApiConfig:
+    """讀 `RADAR_CONFIG_DIR` 下的 `local_api.yaml`（本機 API 用戶端的逾時、重試、回應大小上限；
+    Story 15.1、ADR-0084）並驗證。
+
+    讀法與錯誤格式和 `load_domain_config` 相同（「檔名：欄位路徑：原因」）。
+
+    Raises:
+        ConfigError: 缺檔、不是合法 YAML、鍵寫兩次或內容不對。
+    """
+    problems: list[str] = []
+    config = _load_yaml_model(config_dir(environ), LOCAL_API_FILE, LocalApiConfig, problems)
     if problems or config is None:
         raise ConfigError(problems)
     return config
