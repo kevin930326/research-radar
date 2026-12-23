@@ -51,12 +51,11 @@ def _file(value: object, *, ascii_only: bool = False) -> bytes:
     "content",
     [
         _file({"abstract": SECRET}),
-        _file({"abstract": SECRET}, ascii_only=True),
         _file({SECRET: 1}),
         _file([[{"x": ["before", f"longer {SECRET.upper()} text"]}]]),
         _file({"url": "https://example.org/?q=" + SECRET.replace("%", "%25").replace(" ", "%20")}),
     ],
-    ids=["字串值", "跳脫過", "鍵", "陣列裡、夾在中間", "百分比編碼"],
+    ids=["字串值", "鍵", "陣列裡、夾在中間", "百分比編碼"],
 )
 def test_the_whole_text_is_found_wherever_it_is(content: bytes) -> None:
     withheld = _index(WithheldText(PAPER, "Some title", SECRET))
@@ -232,6 +231,20 @@ def test_every_file_is_searched_and_named() -> None:
                 assert reason in problems
             else:
                 assert problems == [reason]
+
+
+def test_text_that_is_escaped_in_the_file_is_found() -> None:
+    # 中文在檔案裡寫成跳脫過的樣子：比的是 JSON 解開之後的字，不是檔案裡的原樣。
+    first, second = _with_abstract()[:2]
+    secret = "這是一段自己編的摘要，說的是不存在的研究。" * 3
+    withheld = _index(WithheldText(first, "t", secret), WithheldText(second, "t", "short"))
+    files = _files()
+    planted = _file({**json.loads(files[SHARD]), "planted": secret}, ascii_only=True)
+
+    assert secret.encode("utf-8") not in planted
+    assert check_withheld_text(
+        {**files, SHARD: planted}, withheld, excluded_paper_ids=[first, second]
+    ) == [f"{SHARD}：{_LEAKED} {first} 的不公開文字（摘要）"]
 
 
 def test_the_reason_says_which_kind_and_in_which_paper() -> None:

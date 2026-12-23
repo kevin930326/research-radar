@@ -30,7 +30,6 @@ from radar.domain.demo_export import (
     MANIFEST_FILE,
     PREVIEW_DIR,
     DemoExportFailure,
-    check_demo_files,
 )
 from radar.domain.demo_text_check import MIN_COMPARED_CHARS, WithheldText
 from radar.domain.papers import AbstractSource
@@ -38,7 +37,11 @@ from radar.domain.viewer import PublicViewer
 from radar.entrypoints.cli import app
 from radar.repo.ai_outputs import list_demo_withheld_ai_texts
 from radar.repo.db import Database
-from radar.repo.papers import find_paper_llm_source, list_demo_withheld_abstracts
+from radar.repo.papers import (
+    find_paper_llm_source,
+    list_demo_paper_facts,
+    list_demo_withheld_abstracts,
+)
 from radar.services import demo_export as service
 from radar.services.demo_export import DemoExportCheckError, queue_demo_export, run_demo_export
 from tests.database import ROOT, TestDatabase, migrate
@@ -488,8 +491,8 @@ def test_ignoring_the_exclusion_list_while_building_fails_the_command(
     db: TestDatabase, database: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 組檔那一側漏看排除設定（資料庫裡又留著舊的 demo_eligible = true）：IEEE 那一篇會帶著完整
-    # 內容。這一種由既有的第 6、7 項擋下（全文比對也會報）。設定檔本身被清空時不是這樣：自我檢查用
-    # 同一份清單，擋不住；正式的設定一定有 IEEE 由 tests/unit/test_demo_eligible.py 鎖住。
+    # 內容。這一種由既有的第 6、7 項擋下（全文比對也會報）。設定檔本身寫錯或少列時不是這樣：自我檢查
+    # 用同一份清單，擋不住；正式的設定一定有 IEEE 由 tests/unit/test_demo_eligible.py 鎖住。
     ids = _ieee_and_open(db, database)
     _export(database, tmp_path)
     before = _files(tmp_path)
@@ -584,31 +587,49 @@ def test_the_withheld_texts_are_read_before_any_check(
     assert checked == []
 
 
-def test_paper_objects_are_released_before_the_checks(
+class _Facts(list[Any]):
+    """讀出來的那一份論文清單；一般的 list 不能用弱參照看有沒有被放掉。"""
+
+
+def test_paper_objects_are_released_before_the_withheld_texts_are_read(
     db: TestDatabase, database: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 一萬篇論文的物件不和檢查用的東西同時留在記憶體裡：開始檢查時都已經放掉。
+    # 一萬篇論文的物件不和檢查用的東西同時留在記憶體裡：開始讀要比對的文字時，讀出來的清單與每一篇
+    # 的物件都已經放掉。
     _ieee_and_open(db, database)
-    made: list[weakref.ref[Any]] = []
-    alive: list[int] = []
+    papers: list[weakref.ref[Any]] = []
+    facts: list[weakref.ref[Any]] = []
+    alive: list[tuple[int, int]] = []
     real_paper = service._paper
+    real_withheld = service._withheld_texts
 
     def paper(*args: Any) -> Any:
         built = real_paper(*args)
-        made.append(weakref.ref(built))
+        papers.append(weakref.ref(built))
         return built
 
-    def check(*args: Any, **kwargs: Any) -> list[str]:
+    def paper_facts(*args: Any) -> Any:
+        read = _Facts(list_demo_paper_facts(*args))
+        facts.append(weakref.ref(read))
+        return read
+
+    def withheld(*args: Any) -> Any:
         gc.collect()
-        alive.append(sum(1 for ref in made if ref() is not None))
-        return check_demo_files(*args, **kwargs)
+        alive.append(
+            (
+                sum(1 for ref in facts if ref() is not None),
+                sum(1 for ref in papers if ref() is not None),
+            )
+        )
+        return real_withheld(*args)
 
     monkeypatch.setattr(service, "_paper", paper)
-    monkeypatch.setattr(service, "check_demo_files", check)
+    monkeypatch.setattr(service, "list_demo_paper_facts", paper_facts)
+    monkeypatch.setattr(service, "_withheld_texts", withheld)
 
     result = _export(database, tmp_path)
 
-    assert (len(made), alive) == (2, [0])
+    assert (len(facts), len(papers), alive) == (1, 2, [(0, 0)])
     assert (result.paper_count, result.full_content_count) == (2, 1)
 
 
