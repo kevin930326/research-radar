@@ -142,9 +142,9 @@ def paper_page(paper_id: uuid.UUID = PAPER_A, **changes: Any) -> dict[str, Any]:
         "classification": {
             "state": "ready",
             "value": {
-                "classification_id": str(uuid.UUID(int=8)),
                 "topic": _keys("e_commerce", "trust"),
                 "method": _keys("survey"),
+                "fix_member_count": 0,
             },
             "provenance": PROVENANCE,
         },

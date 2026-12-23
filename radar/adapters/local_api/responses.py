@@ -153,7 +153,6 @@ class _BiblioBody(BaseModel):
     first_page: str | None
     last_page: str | None
     doi: str | None
-    in_scope: bool
 
 
 class _AbstractBody(BaseModel):
@@ -208,7 +207,21 @@ def _ready[T](state: str, value: T | None) -> T | None:
     return value
 
 
-class PaperPageBody(BaseModel):
+class _ScopeBody(BaseModel):
+    model_config = WIRE
+
+    in_scope: bool
+
+
+class _PaperScopeBody(BaseModel):
+    """論文頁裡只看在不在追蹤的期刊裡。"""
+
+    model_config = WIRE
+
+    paper: _ScopeBody
+
+
+class _PaperPageBody(BaseModel):
     """`GET /api/v1/papers/{paper_id}`。"""
 
     model_config = WIRE
@@ -219,15 +232,12 @@ class PaperPageBody(BaseModel):
     classification: _ClassificationBlockBody
 
     def to_paper(self, asked: uuid.UUID) -> LocalPaper:
-        """這一篇的內容。
+        """這一篇的內容（在不在追蹤的期刊裡由 `tracked_paper` 先看過）。
 
         Raises:
-            LocalApiError: `paper_not_found`（不在追蹤的期刊裡）、`response_invalid`（回的不是問的
-                那一篇、`ready` 的區塊沒有值）。
+            LocalApiError: `response_invalid`（回的不是問的那一篇、`ready` 的區塊沒有值）。
         """
         paper = self.paper
-        if not paper.in_scope:
-            raise LocalApiError(LocalApiProblem.PAPER_NOT_FOUND)
         if paper.id != asked:
             raise LocalApiError(LocalApiProblem.RESPONSE_INVALID)
         summary = _ready(self.zh_summary.state, self.zh_summary.value)
@@ -264,3 +274,16 @@ class PaperPageBody(BaseModel):
                 )
             ),
         )
+
+
+def tracked_paper(data: bytes, asked: uuid.UUID) -> LocalPaper:
+    """論文頁的回應 → 這一篇的內容。先只看在不在追蹤的期刊裡，在才驗整頁：不在的那一篇就算其他欄位
+    是壞的，也和「不存在」回同一個錯誤。
+
+    Raises:
+        LocalApiError: `paper_not_found`（不在追蹤的期刊裡）、`response_invalid`（形狀不對、回的不是
+            問的那一篇）。
+    """
+    if not parse_wire(_PaperScopeBody, data).paper.in_scope:
+        raise LocalApiError(LocalApiProblem.PAPER_NOT_FOUND)
+    return parse_wire(_PaperPageBody, data).to_paper(asked)

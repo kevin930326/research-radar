@@ -4,7 +4,8 @@
 
 - 一個事件是 `event: <名稱>`、`data: <一行 JSON>`、一個空行；`:` 開頭的是註解（keep-alive）。
 - 只有收到 `done` 才有結果；`error` 事件、沒有 `done` 就結束，都是「這一題沒有完成」
-  （`qa_incomplete`），已經收到的文字不交出去。
+  （`qa_incomplete`），已經收到的文字不交出去。`error` 事件另外分得出來（`QaNotRecordedError`）：
+  伺服器送它時沒有存問答紀錄。
 - 順序與內容不對（`route` 兩次、`done` 之前沒有 `route`、不是 `answer` 卻有文字或出處、同一個編號
   指到兩篇、JSON 或型別不對、空字串的文字）是 `response_invalid`。
 - 認不得的事件名稱略過；`status` 只驗是 JSON 物件，內容不看。
@@ -14,7 +15,7 @@
 """
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 
@@ -35,7 +36,7 @@ class SseMessage:
     """一個完整的事件（`data` 有好幾行時用換行接起來）。"""
 
     event: str
-    data: str
+    data: str = field(repr=False)  # 可能是答案的片段
 
 
 class SseReader:
@@ -124,6 +125,14 @@ class _DoneData(BaseModel):
     remaining_questions: int | None = Field(default=None, ge=0)
 
 
+class QaNotRecordedError(LocalApiError):
+    """伺服器送了 `error` 事件：這一題沒有完成，也沒有存紀錄、沒有扣題數（存紀錄失敗會整個退回再送
+    `error`，其他的 `error` 都在存紀錄之前）。"""
+
+    def __init__(self) -> None:
+        super().__init__(LocalApiProblem.QA_INCOMPLETE)
+
+
 def _invalid() -> LocalApiError:
     return LocalApiError(LocalApiProblem.RESPONSE_INVALID)
 
@@ -142,7 +151,8 @@ class QaCollector:
         """收一個事件。
 
         Raises:
-            LocalApiError: `qa_incomplete`（`error` 事件）、`response_invalid`（內容或順序不對）。
+            QaNotRecordedError: `error` 事件（`qa_incomplete`）。
+            LocalApiError: `response_invalid`（內容或順序不對）。
         """
         match message.event:
             case "status":
@@ -160,7 +170,7 @@ class QaCollector:
             case "done":
                 return self._result(parse_wire(_DoneData, message.data))
             case "error":
-                raise LocalApiError(LocalApiProblem.QA_INCOMPLETE)
+                raise QaNotRecordedError
             case _:
                 pass  # 認不得的事件：之後多一種時照樣能用
         return None

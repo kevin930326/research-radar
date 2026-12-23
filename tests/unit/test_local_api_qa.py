@@ -169,7 +169,8 @@ def test_todays_questions_used_up_is_its_own_result() -> None:
         (httpx2.ReadTimeout("x"), LocalApiProblem.TIMED_OUT, True),
         (httpx2.ReadError("x"), LocalApiProblem.QA_INCOMPLETE, True),
         (httpx2.WriteError("x"), LocalApiProblem.QA_INCOMPLETE, True),
-        (httpx2.RemoteProtocolError("x"), LocalApiProblem.RESPONSE_INVALID, True),
+        # 還沒回標頭就正常關掉連線。
+        (httpx2.RemoteProtocolError("x"), LocalApiProblem.QA_INCOMPLETE, True),
     ],
 )
 def test_other_failures_are_told_apart_and_never_sent_again(
@@ -359,10 +360,10 @@ def test_nothing_after_done_is_read() -> None:
     ],
 )
 def test_an_error_event_gives_no_text(parts: tuple[str, ...]) -> None:
-    # 附表「error 事件」。
+    # 附表「error 事件」。伺服器送 `error` 時沒有存紀錄，不說「可能已經記了一筆」。
     error = failed_stream(*parts)
 
-    assert (error.problem, error.maybe_recorded) == (LocalApiProblem.QA_INCOMPLETE, True)
+    assert (error.problem, error.maybe_recorded) == (LocalApiProblem.QA_INCOMPLETE, False)
 
 
 @pytest.mark.parametrize(
@@ -532,6 +533,13 @@ def test_reader_joins_data_lines_and_ignores_comments_and_other_fields() -> None
         SseMessage("route", "a\n b\n"),
         SseMessage("", "y"),
     ]
+
+
+def test_an_event_does_not_show_its_data_in_repr() -> None:
+    [message] = SseReader().push(text(CANARY))
+
+    assert CANARY in message.data
+    assert CANARY not in repr(message)
 
 
 def test_every_paper_id_in_the_result_is_a_uuid() -> None:

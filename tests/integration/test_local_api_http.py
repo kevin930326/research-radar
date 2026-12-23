@@ -4,8 +4,8 @@
   `http://` 下帶得上；搜尋的結果與順序和直接打 API 一樣、每一篇都讀得到；自己的私人論文、別人的
   私人論文、手填書目、不存在的論文回同一個錯誤；匯入但在追蹤範圍內的讀得到；自己的 PDF 檔名不會
   出現；問答紀錄多一筆。
-- 只看網路行為的：環境變數設了代理也不走代理、不跟轉址、系統沒開、太久沒回應、HTTP 套件開到 DEBUG
-  也看不到登入憑證與搜尋字。
+- 只看網路行為的：環境變數設了代理也不走代理、不跟轉址、系統沒開、太久沒回應、沒回應就關掉連線、
+  每個請求用新的連線、HTTP 套件開到 DEBUG 也看不到登入憑證與搜尋字。
 """
 
 import threading
@@ -48,6 +48,7 @@ from tests.local_api_support import (
     LOGIN,
     MEMBER,
     PAPERS,
+    QA,
     local_api_config,
     log_everything,
     login_options,
@@ -294,10 +295,21 @@ def test_what_a_real_server_says_when_it_cannot_be_used(
 
 
 class _Handler(BaseHTTPRequestHandler):
-    """會登入成功、搜尋沒有結果的小伺服器；記下收到的（方法, 網址, Host）。"""
+    """會登入成功、搜尋沒有結果的小伺服器；記下收到的（方法, 網址, Host）與來源埠。
+
+    `hang_up`：登入以外的請求，讀完就正常關掉連線、什麼都不回。
+    """
+
+    protocol_version = "HTTP/1.1"  # 連線可以重複用（1.0 每次都關，看不出用戶端有沒有重複用）
 
     seen: ClassVar[list[tuple[str, str, str]]]
+    ports: ClassVar[list[int]]
     redirect_to: ClassVar[str | None] = None
+    hang_up: ClassVar[bool] = False
+
+    def _note(self) -> None:
+        self.seen.append((self.command, self.path, self.headers["Host"]))
+        self.ports.append(self.client_address[1])
 
     def _reply(self, status: int, headers: dict[str, str], body: bytes) -> None:
         self.send_response(status)
@@ -307,17 +319,22 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
-        self.seen.append(("GET", self.path, self.headers["Host"]))
+        self._note()
         if self.path == LOGIN:
             self._reply(200, {}, login_options(MEMBER).content)
+        elif self.hang_up:
+            self.close_connection = True
         elif self.redirect_to is not None:
             self._reply(302, {"Location": f"{self.redirect_to}/away"}, b"")
         else:
             self._reply(200, {}, b'{"items": []}')
 
     def do_POST(self) -> None:
-        self.seen.append(("POST", self.path, self.headers["Host"]))
+        self._note()
         self.rfile.read(int(self.headers["Content-Length"]))
+        if self.hang_up and self.path != LOGIN:
+            self.close_connection = True
+            return
         self._reply(200, {"Set-Cookie": session_cookie("test-session-value")}, b'{"next": "/"}')
 
     def log_message(self, *_args: object) -> None:
@@ -333,7 +350,7 @@ def servers() -> Iterator[tuple[SmallServer, SmallServer]]:
     running: list[tuple[ThreadingHTTPServer, threading.Thread]] = []
     made: list[SmallServer] = []
     for _ in range(2):
-        handler = type("Handler", (_Handler,), {"seen": []})
+        handler = type("Handler", (_Handler,), {"seen": [], "ports": []})
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
@@ -346,6 +363,7 @@ def servers() -> Iterator[tuple[SmallServer, SmallServer]]:
             httpd.shutdown()
             httpd.server_close()
             thread.join(timeout=10)
+            assert not thread.is_alive(), "小伺服器沒有關掉"
 
 
 def test_proxy_settings_in_the_environment_are_ignored(
@@ -399,6 +417,34 @@ def test_a_system_that_is_not_running() -> None:
         error = failure(lambda: client.ask(QUESTION))
 
     assert (error.problem, error.maybe_recorded) == (LocalApiProblem.UNREACHABLE, False)
+
+
+def test_a_server_that_hangs_up_before_answering_is_asked_only_once(
+    servers: tuple[SmallServer, SmallServer],
+) -> None:
+    (base_url, handler), _ = servers
+    handler.hang_up = True
+
+    with build_local_api_client(base_url, local_api_config()) as client:
+        searched = failure(lambda: client.search_papers(SEARCH))
+        asked = failure(lambda: client.ask(QUESTION))
+
+    assert (searched.problem, searched.maybe_recorded) == (LocalApiProblem.UNREACHABLE, False)
+    assert (asked.problem, asked.maybe_recorded) == (LocalApiProblem.QA_INCOMPLETE, True)
+    paths = [path.partition("?")[0] for _method, path, _host in handler.seen]
+    assert paths == [LOGIN, LOGIN, PAPERS, QA]
+
+
+def test_every_request_uses_its_own_connection(servers: tuple[SmallServer, SmallServer]) -> None:
+    (base_url, handler), _ = servers
+
+    with build_local_api_client(base_url, local_api_config()) as client:
+        client.search_papers(SEARCH)
+        client.search_papers(SEARCH)
+
+    # 登入兩個、搜尋兩個：四個不同的來源埠。
+    assert len(handler.ports) == 4
+    assert len(set(handler.ports)) == 4
 
 
 def test_a_server_that_accepts_and_never_answers(silent_port: int) -> None:

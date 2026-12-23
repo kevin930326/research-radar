@@ -4,7 +4,6 @@
 `test_local_api_qa.py`；真的走 HTTP 的在 `tests/integration/test_local_api_http.py`。
 """
 
-import contextlib
 import threading
 import traceback
 import uuid
@@ -262,6 +261,7 @@ def test_a_second_401_is_an_error(path: str) -> None:
         (problem(500, "internal_error"), LocalApiProblem.SERVER_ERROR),
         (httpx2.ConnectError("x"), LocalApiProblem.UNREACHABLE),
         (httpx2.ReadTimeout("x"), LocalApiProblem.TIMED_OUT),
+        (httpx2.RemoteProtocolError("x"), LocalApiProblem.UNREACHABLE),
     ],
 )
 def test_a_refused_login_is_told_apart_and_not_sent_again(
@@ -323,12 +323,11 @@ def test_cookies_other_than_the_session_are_never_kept_or_sent() -> None:
 
 
 def test_threads_that_start_together_share_one_login() -> None:
-    together = threading.Barrier(2)
+    locked: list[bool] = []
 
     def options() -> httpx2.Response:
-        # 有第二條執行緒同時在登入就會湊齊；沒有就等到時間到、照常往下走。
-        with contextlib.suppress(threading.BrokenBarrierError):
-            together.wait(timeout=0.2)
+        # 登入的時候鎖要拿著，別的執行緒才進不來。直接看鎖，不用等別的執行緒撞進來。
+        locked.append(client._login_lock.locked())
         return login_options(MEMBER)
 
     server = signed_in_server().on("GET", LOGIN, options).on("GET", PAPERS, paper_list())
@@ -345,6 +344,7 @@ def test_threads_that_start_together_share_one_login() -> None:
         for thread in threads:
             thread.join(timeout=10)
 
+    assert locked == [True]
     assert server.calls().count(("POST", LOGIN)) == 1
     assert len(server.calls(PAPERS)) == 4
 
@@ -376,7 +376,9 @@ def test_a_login_another_thread_already_renewed_is_reused() -> None:
 
 def test_search_keeps_the_order_and_only_the_fields_it_needs() -> None:
     server = signed_in_server().on(
-        "GET", PAPERS, paper_list(row(PAPER_B, title="第二篇在前", doi=None), row(PAPER_A))
+        "GET",
+        PAPERS,
+        paper_list(row(PAPER_B, title="第二篇在前", doi=None, doi_url=None), row(PAPER_A)),
     )
 
     with client_for(server) as client:
@@ -487,15 +489,22 @@ def test_a_classification_with_only_one_corrected_field() -> None:
     assert read(page).classification == LocalClassification(("e_commerce", "trust"), ())
 
 
-def test_missing_hidden_outside_and_malformed_are_the_same_error() -> None:
+@pytest.mark.parametrize(
+    "outside",
+    [
+        paper_page(PAPER_B, paper={"in_scope": False}),
+        # 不在追蹤的期刊裡的那一篇，其他欄位缺漏或型別不對也一樣。
+        {"paper": {"in_scope": False}},
+        paper_page(PAPER_B, paper={"in_scope": False, "title": "", "publication_year": "2024"}),
+        paper_page(PAPER_B, paper={"in_scope": False}, zh_summary=5, classification=None),
+        paper_page(PAPER_A, paper={"in_scope": False}),
+    ],
+)
+def test_missing_hidden_outside_and_malformed_are_the_same_error(outside: dict[str, Any]) -> None:
     server = (
         signed_in_server()
         .on("GET", f"{PAPERS}/{PAPER_A}", problem(404, "not_found"))
-        .on(
-            "GET",
-            f"{PAPERS}/{PAPER_B}",
-            httpx2.Response(200, json=paper_page(PAPER_B, paper={"in_scope": False})),
-        )
+        .on("GET", f"{PAPERS}/{PAPER_B}", httpx2.Response(200, json=outside))
     )
 
     with client_for(server) as client:
@@ -595,7 +604,8 @@ def test_replies_over_the_limit_or_compressed_are_not_read() -> None:
         (httpx2.Response(404), LocalApiProblem.SERVER_ERROR, 404),
         (httpx2.ReadTimeout("x"), LocalApiProblem.TIMED_OUT, None),
         (httpx2.ReadError("x"), LocalApiProblem.UNREACHABLE, None),
-        (httpx2.RemoteProtocolError("x"), LocalApiProblem.RESPONSE_INVALID, None),
+        # 還沒回標頭就正常關掉連線。
+        (httpx2.RemoteProtocolError("x"), LocalApiProblem.UNREACHABLE, None),
     ],
 )
 def test_search_failures_are_told_apart_and_never_sent_again(
@@ -608,6 +618,35 @@ def test_search_failures_are_told_apart_and_never_sent_again(
 
     assert (error.problem, error.status, error.maybe_recorded) == (expected, status, False)
     assert len(server.calls(PAPERS)) == 1
+
+
+def test_a_reply_that_goes_wrong_after_its_headers_is_not_understood() -> None:
+    def reply() -> httpx2.Response:
+        def body() -> Iterator[bytes]:
+            yield b'{"items": '
+            raise httpx2.RemoteProtocolError("x")
+
+        return httpx2.Response(200, content=body())
+
+    server = signed_in_server().on("GET", PAPERS, reply)
+
+    with client_for(server) as client:
+        error = failure(lambda: client.search_papers("trust"))
+
+    assert error.problem is LocalApiProblem.RESPONSE_INVALID
+    assert len(server.calls(PAPERS)) == 1
+
+
+@pytest.mark.parametrize("location", ["mailto:x", "http://a:b/"])
+def test_a_redirect_with_a_broken_address_is_not_blamed_on_the_text(location: str) -> None:
+    away = httpx2.Response(302, headers={"Location": location})
+    server = signed_in_server().on("GET", PAPERS, away).on("POST", QA, away)
+
+    with client_for(server) as client:
+        errors = [failure(lambda: client.search_papers("x")), failure(lambda: client.ask("x"))]
+
+    assert [error.problem for error in errors] == [LocalApiProblem.RESPONSE_INVALID] * 2
+    assert (len(server.calls(PAPERS)), len(server.calls(QA))) == (1, 1)
 
 
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
@@ -762,3 +801,23 @@ def test_a_retry_is_logged_without_the_search_words(caplog: pytest.LogCaptureFix
     assert {entry["caused_by"] for entry in retries} == {"_ConnectFailedError('ConnectError')"}
     assert SEARCH_CANARY not in repr(structured) + caplog.text
     assert SESSION not in repr(structured) + caplog.text
+
+
+def test_the_retry_never_sees_the_http_exception() -> None:
+    # 重試的掛勾（寫日誌的、之後別人加的）拿到的是整個例外，不只它的字。
+    server = signed_in_server().on(
+        "GET", PAPERS, _leaky(httpx2.ConnectError), _leaky(httpx2.ConnectTimeout), paper_list()
+    )
+    seen: list[BaseException] = []
+
+    stamina.instrumentation.set_on_retry_hooks([lambda details: seen.append(details.caused_by)])
+    try:
+        with client_for(server) as client:
+            client.search_papers(SEARCH_CANARY)
+    finally:
+        stamina.instrumentation.set_on_retry_hooks(None)
+
+    assert [str(error) for error in seen] == ["ConnectError", "ConnectTimeout"]
+    for error in seen:
+        assert (error.__cause__, error.__context__) == (None, None)
+        assert SEARCH_CANARY not in _everything_about(error)

@@ -1,9 +1,9 @@
 """自己電腦上那一套 Research Radar 的 HTTP 用戶端（Story 15.1、FR-51、ADR-0084）。
 
 - **只接本機**：基底網址只收 `http://127.0.0.1:<埠>`、`http://localhost:<埠>`
-  （`domain/local_api.parse_local_base_url`）。`localhost` 先解析一次，不全是回送位址就拒絕；之後
-  一律連 `127.0.0.1`（`Host` 與 `Origin` 照原本寫的主機），不再解析，檢查過之後改了解析結果也不會
-  連到別處。不走代理（`trust_env=False`）、不跟轉址（3xx 是錯誤）。
+  （`domain/local_api.parse_local_base_url`）。`localhost` 先解析一次，要全是回送位址、而且有
+  `127.0.0.1`，不然就拒絕；之後一律連 `127.0.0.1`（`Host` 與 `Origin` 照原本寫的主機），不再解析，
+  檢查過之後改了解析結果也不會連到別處。不走代理（`trust_env=False`）、不跟轉址（3xx 是錯誤）。
 - **只呼叫五條路徑**：假登入的 GET 與 POST、`GET /api/v1/papers`、`GET /api/v1/papers/{UUID}`、
   `POST /api/v1/qa`。論文編號先解析成 UUID 再組網址，解析不過就不送。
 - **只給追蹤的期刊**：搜尋與問答固定 `scope=tracked`，讀一篇只交出 `in_scope` 是真的。
@@ -19,6 +19,7 @@
 """
 
 import codecs
+import contextlib
 import ipaddress
 import logging
 import re
@@ -26,7 +27,6 @@ import socket
 import threading
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -37,13 +37,13 @@ import httpx2
 import stamina
 from pydantic import SecretStr
 
-from radar.adapters.local_api.qa_stream import QaCollector, SseReader
+from radar.adapters.local_api.qa_stream import QaCollector, QaNotRecordedError, SseReader
 from radar.adapters.local_api.responses import (
     LoginOptionsBody,
     PaperListBody,
-    PaperPageBody,
     ProblemBody,
     parse_wire,
+    tracked_paper,
 )
 from radar.domain.local_api import (
     LocalApiConfig,
@@ -94,7 +94,7 @@ class _DropWhileSending(logging.Filter):
 _DROP_WHILE_SENDING = _DropWhileSending()
 
 
-@contextmanager
+@contextlib.contextmanager
 def _http_logs_dropped() -> Iterator[None]:
     for name in _HTTP_LOGGERS:
         logging.getLogger(name).addFilter(_DROP_WHILE_SENDING)  # 同一個物件重複加沒有作用
@@ -106,6 +106,13 @@ def _http_logs_dropped() -> Iterator[None]:
 
 
 # --- 用戶端 -------------------------------------------------------------------------------------
+
+# 請求的 `extensions` 裡的記號：這個請求已經收到回應的標頭。
+_ANSWERED: Final = "radar_answered"
+
+
+def _mark_answered(response: httpx2.Response) -> None:
+    response.request.extensions[_ANSWERED] = True
 
 
 class _ConnectFailedError(Exception):
@@ -160,8 +167,8 @@ class LocalApiClient:
     建構時不連線、不登入。
 
     Raises:
-        LocalApiError: `base_url_invalid`（不是本機的那兩種寫法、`localhost` 解析到別處或解析
-            不了）。
+        LocalApiError: `base_url_invalid`（不是本機的那兩種寫法、`localhost` 解析到別處、沒有
+            `127.0.0.1` 或解析不了）。
     """
 
     def __init__(
@@ -174,7 +181,7 @@ class LocalApiClient:
         resolve: Callable[[str], Iterable[str]] = resolve_host,
     ) -> None:
         base = parse_local_base_url(base_url)
-        if base.host != LOOPBACK and not _all_loopback(base.host, resolve):
+        if base.host != LOOPBACK and not _is_this_computer(base.host, resolve):
             raise LocalApiError(LocalApiProblem.BASE_URL_INVALID)
         self._origin = base.origin
         self._address = f"http://{LOOPBACK}:{base.port}"
@@ -197,6 +204,7 @@ class LocalApiClient:
             limits=httpx2.Limits(max_keepalive_connections=0),
             cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
             headers={"Host": f"{base.host}:{base.port}", "Accept-Encoding": "identity"},
+            event_hooks={"response": [_mark_answered]},
         )
 
     def __repr__(self) -> str:
@@ -333,7 +341,7 @@ class LocalApiClient:
             if body.status == 404:
                 raise LocalApiError(LocalApiProblem.PAPER_NOT_FOUND)
             raise _refusal_error(body)
-        return parse_wire(PaperPageBody, body).to_paper(parsed)
+        return tracked_paper(body, parsed)
 
     # --- 問答 ---
 
@@ -347,7 +355,8 @@ class LocalApiClient:
         return reply
 
     def _ask_once(self, question: str, headers: dict[str, str]) -> LocalQaReply | _Refused:
-        """送一次。連不上（沒送出去）以外的失敗都標成「可能已經記了一筆」。"""
+        """送一次。連不上（沒送出去）與伺服器自己說失敗（`error` 事件）以外的失敗，都標成「可能
+        已經記了一筆」。"""
         try:
             with self._stream(
                 "POST",
@@ -361,6 +370,8 @@ class LocalApiClient:
                 return self._read_answer(response)
         except _ConnectFailedError:
             raise LocalApiError(LocalApiProblem.UNREACHABLE) from None
+        except QaNotRecordedError:
+            raise
         except LocalApiError as exc:
             # 還沒回標頭就斷線：和半路斷掉一樣，是「這一題沒有完成」。
             broken = exc.problem is LocalApiProblem.UNREACHABLE
@@ -426,7 +437,7 @@ class LocalApiClient:
         assert reply is not None
         return reply
 
-    @contextmanager
+    @contextlib.contextmanager
     def _stream(
         self,
         method: str,
@@ -437,28 +448,44 @@ class LocalApiClient:
         params: Mapping[str, str] | None = None,
         json: Mapping[str, str] | None = None,
     ) -> Iterator[httpx2.Response]:
-        """送一個請求、交出還沒讀本文的回應；HTTP 套件的例外換成自己的（不帶網址）。"""
+        """送一個請求、交出還沒讀本文的回應；HTTP 套件的例外換成自己的（不帶網址）。
+
+        換好的例外在 `except` 結束之後才丟：在裡面丟的話，`from None` 只是不印，原本的例外還掛在
+        `__context__`，重試的紀錄拿得到。
+        """
+        failure: _ConnectFailedError | LocalApiError
         try:
-            with self._client.stream(
+            request = self._client.build_request(
                 method,
                 self._address + path,
                 headers=headers,
                 params=params,
                 json=json,
                 timeout=timeout,
-            ) as response:
-                yield response
-        except (httpx2.ConnectError, httpx2.ConnectTimeout) as exc:
-            raise _ConnectFailedError(type(exc).__name__) from None
-        except httpx2.TimeoutException:
-            raise LocalApiError(LocalApiProblem.TIMED_OUT) from None
-        except httpx2.NetworkError:
-            raise LocalApiError(LocalApiProblem.UNREACHABLE) from None
-        except httpx2.HTTPError:
-            raise LocalApiError(LocalApiProblem.RESPONSE_INVALID) from None
+            )
         except httpx2.InvalidURL:
-            # 路徑是固定的字與 UUID，只有搜尋字會讓網址太長。
+            # 還沒送。路徑是固定的字與 UUID，只有搜尋字會讓網址太長。
             raise LocalApiError(LocalApiProblem.TEXT_REJECTED) from None
+        try:
+            with contextlib.closing(self._client.send(request, stream=True)) as response:
+                yield response
+            return
+        except (httpx2.ConnectError, httpx2.ConnectTimeout) as exc:
+            failure = _ConnectFailedError(type(exc).__name__)
+        except httpx2.TimeoutException:
+            failure = LocalApiError(LocalApiProblem.TIMED_OUT)
+        except httpx2.NetworkError:
+            failure = LocalApiError(LocalApiProblem.UNREACHABLE)
+        except httpx2.RemoteProtocolError:
+            # 還沒回標頭就正常關掉連線也是這一種例外：和連線被重設一樣，算斷線。
+            answered = _ANSWERED in request.extensions
+            failure = LocalApiError(
+                LocalApiProblem.RESPONSE_INVALID if answered else LocalApiProblem.UNREACHABLE
+            )
+        except httpx2.HTTPError, httpx2.InvalidURL:
+            # 送出之後的 `InvalidURL` 是轉址的 `Location` 寫壞（不跟轉址，套件還是會先組網址）。
+            failure = LocalApiError(LocalApiProblem.RESPONSE_INVALID)
+        raise failure
 
     def _refused(self, response: httpx2.Response) -> _Refused:
         """不是 200 的回應。錯誤代碼讀不出來（太大、不是 JSON、讀到一半斷掉）只當成沒有代碼。"""
@@ -481,12 +508,16 @@ def _outcome[T](call: Callable[[], T]) -> T:
     raise failure
 
 
-def _all_loopback(host: str, resolve: Callable[[str], Iterable[str]]) -> bool:
+def _is_this_computer(host: str, resolve: Callable[[str], Iterable[str]]) -> bool:
+    """解析結果全是回送位址，而且有實際要連的 `127.0.0.1`（只解析到 `::1` 時，同一個埠在
+    `127.0.0.1` 上可能是別的程式）。"""
     try:
         addresses = [ipaddress.ip_address(address) for address in resolve(host)]
     except OSError, ValueError:
         return False
-    return bool(addresses) and all(address.is_loopback for address in addresses)
+    return ipaddress.ip_address(LOOPBACK) in addresses and all(
+        address.is_loopback for address in addresses
+    )
 
 
 def _member_headers(login: _Login) -> dict[str, str]:

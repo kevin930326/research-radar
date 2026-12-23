@@ -29,7 +29,7 @@ class LocalApiProblem(StrEnum):
     """用戶端失敗的種類。給人或 AI 助理看的句子由用它的入口決定，這裡只有代碼。"""
 
     BASE_URL_INVALID = "base_url_invalid"  # 基底網址不是本機的那兩種寫法，或 localhost 不是本機
-    UNREACHABLE = "unreachable"  # 連不上（系統沒開）
+    UNREACHABLE = "unreachable"  # 連不上（系統沒開），或還沒回應就斷線
     TIMED_OUT = "timed_out"  # 連上了，太久沒有回應
     LOCAL_LOGIN_OFF = "local_login_off"  # 這套系統沒有開本機登入（假登入）
     ORIGIN_REJECTED = "origin_rejected"  # 伺服器不接受這個基底網址當來源（403）
