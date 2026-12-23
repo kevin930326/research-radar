@@ -21,10 +21,13 @@ MAIL = f"{MAILBOX}{chr(64)}mail.history-check.org"
 TEST_MAIL = f"someone{chr(64)}example.com"
 
 
-def _run(*args: str, cwd: Path, clock: int = 0) -> subprocess.CompletedProcess[str]:
+def _run(
+    *args: str, cwd: Path, clock: int = 0, tools: Path | None = None
+) -> subprocess.CompletedProcess[str]:
     # 不讀執行的人自己的 git 設定；提交者寫死成測試的。
     env = {
-        "PATH": os.environ["PATH"],
+        # tools：先找這個資料夾裡的指令（放假的 git）。
+        "PATH": os.environ["PATH"] if tools is None else f"{tools}:{os.environ['PATH']}",
         "HOME": str(cwd),
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -143,6 +146,83 @@ def test_lists_every_kind_of_path_with_its_first_commit_and_never_prints_content
     assert CONTENT not in printed
     assert MAILBOX not in printed
     assert "history-check.org" not in printed
+    # 找信箱最久：先說一聲，才不會以為當掉了。
+    assert "正在找看起來像信箱的字串" in result.stderr
+
+
+def test_name_variants_are_listed(repo: Path) -> None:
+    env = [".env-prod", ".env_backup", ".envrc", "trial.env.local"]
+    dumps = [
+        "20260101-full.radar-backup.age",
+        "a.sql.age",
+        "b.dump.bz2",
+        "c.pgsql",
+        "d.sql.lz4",
+        "e.db.7z",
+    ]
+    media = ["f.heif", "g.mpg", "h.mpeg", "i.wmv"]
+    # 大小寫不同的資料夾不是 tests/fixtures/。
+    pdf = "Tests/Fixtures/own.pdf"
+    others = [".env.example", ".environment", "trial.env-local.sample", "notes.tar.gz", "page.md"]
+    commit = _commit(repo, dict.fromkeys([*env, *dumps, *media, pdf, *others], "text"))
+
+    result = _run("bash", str(repo / "deploy" / SCRIPT.name), cwd=repo)
+
+    assert result.returncode == 0, result.stderr
+    sections = _sections(result.stdout)
+    listed = {name: sorted(lines) for name, (_, lines) in sections.items() if lines}
+    assert listed == {
+        ".env": [f"  {commit}  {name}" for name in sorted(env)],
+        "資料庫的傾印檔、資料庫檔與 SQL": [f"  {commit}  {name}" for name in sorted(dumps)],
+        "圖片與影片": [f"  {commit}  {name}" for name in sorted(media)],
+        "PDF": [f"  {commit}  {pdf}　← 不在 tests/fixtures/"],
+    }
+
+
+def test_mail_in_a_path_that_cannot_be_matched_is_still_counted(repo: Path) -> None:
+    commit = _commit(repo, {"notes/換\n行.txt": MAIL, "notes/plain.txt": MAIL})
+
+    result = _run("bash", str(repo / "deploy" / SCRIPT.name), cwd=repo)
+
+    assert result.returncode == 0, result.stderr
+    assert _sections(result.stdout)["看起來像信箱的字串"] == (
+        2,
+        [f"  {commit}  notes/plain.txt", "  ????????????  行.txt"],
+    )
+
+
+@pytest.mark.parametrize("command", ["for-each-ref", "rev-list", "log"])
+def test_a_failing_git_command_stops_before_any_result(
+    repo: Path, tmp_path: Path, command: str
+) -> None:
+    _commit(repo, {".env": "KEY=1"})
+    # 假的 git：這一個指令照樣印出結果，最後才失敗（只列到一半的樣子）；其他的照常。
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    fake = tools / "git"
+    fake.write_text(
+        f"""#!/bin/sh
+"{shutil.which("git")}" "$@" || exit
+for word in "$@"; do
+  if [ "$word" = {command} ]; then exit 3; fi
+done
+""",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+
+    result = _run("bash", str(repo / "deploy" / SCRIPT.name), cwd=repo, tools=tools)
+
+    assert result.returncode != 0
+    assert result.stdout == ""
+
+
+def test_a_repo_without_branches_is_refused(repo: Path) -> None:
+    result = _run("bash", str(repo / "deploy" / SCRIPT.name), cwd=repo)
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert "沒有任何分支或 tag" in result.stderr
 
 
 def test_nothing_found_prints_zero_for_every_kind(repo: Path) -> None:
