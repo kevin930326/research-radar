@@ -319,12 +319,12 @@ development_status:
   6-3-讀-pdf-的子行程與記憶體量測-含量測環境: done  # PR 223、225 已合併；程式在第一個 PR；量測環境與量測在第二個 PR（環境、三道保護、量測腳本見 ADR-0079；數字由主對話量完寫回 ADR-0003、0013）
   6-4-對到論文-加入文獻庫: done  # PR 252（2026-12-17）、254、255（2026-12-18）已合併；主機換版到 3366d3f7
   6-5-使用者確認-手填-不加入-取代: done  # PR 256、257 已合併（2026-12-18）；主機換版到 3366d3f7；畫面在 6.8～6.11
-  6-6-定時清理: backlog
-  6-7-開啟與刪除自己的-pdf-刪除手填書目: backlog
-  6-8-上傳頁的放-pdf-與處理進度: backlog
-  6-9-上傳頁的-要你確認的: backlog
-  6-10-論文頁的-我的-pdf-與開啟-pdf: backlog
-  6-11-我的文獻庫的上傳部分-使用須知第-2-段-接上-上傳或匯入: backlog
+  6-6-定時清理: done  # PR 259 已合併（2026-12-20）
+  6-7-開啟與刪除自己的-pdf-刪除手填書目: done  # PR 260 已合併（2026-12-20）
+  6-8-上傳頁的放-pdf-與處理進度: done  # 畫面 PR 262、6.8～6.11 要讀的端點 PR 261 已合併（2026-12-20）
+  6-9-上傳頁的-要你確認的: done  # PR 263 已合併（2026-12-20）
+  6-10-論文頁的-我的-pdf-與開啟-pdf: done  # PR 264 已合併（2026-12-20）
+  6-11-我的文獻庫的上傳部分-使用須知第-2-段-接上-上傳或匯入: done  # PR 265 已合併（2026-12-20）；Epic 6 的收尾修正 PR 266～271（2026-12-23）
   6-12-部署到試用主機-在量測環境量-100-個-pdf: backlog
   epic-6-retrospective: optional
 
@@ -387,7 +387,8 @@ development_status:
   12-6-部署與斷層檢查: backlog
   epic-12-retrospective: optional
 
-  epic-13: backlog
+  epic-13: in-progress  # 分兩段，見 epics.md（Kevin 2026-12-24 決定）
+  13-0-readme-與-架構與評估-段落: in-progress  # 2026-12-24 新增；估計 2 h
   13-1-示範站匯出補齊與-ieee-檢查: backlog
   13-2-展示問答的資料: backlog
   13-3-展示問答與-架構與評估-的畫面: backlog
@@ -407,5 +408,5 @@ development_status:
   epic-14-retrospective: optional
 
   epic-15: in-progress
-  15-1-三個唯讀工具: review  # 2026-12-23 新增（Kevin 2026-12-22 決定前拉，PRD FR-51）；估計 8 h；mcp-1225 PR 2 做本機 API 的用戶端、PR 3 做 MCP 小程式，都還沒合併
+  15-1-三個唯讀工具: done  # 2026-12-23 新增（Kevin 2026-12-22 決定前拉，PRD FR-51）；估計 8 h；PR 273（本機 API 的用戶端）、274（MCP 小程式）已合併（2026-12-24）
   epic-15-retrospective: optional
