@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Research Radar 示範站資料檔",
-    "version": "2"
+    "version": "3"
   },
   "paths": {
     "/manifest.json": {
@@ -84,7 +84,7 @@
     "/{export_id}/titles.json": {
       "get": {
         "operationId": "getDemoTitles",
-        "summary": "`titles.json`：論文標題，列順序和 `papers-index.json` 相同（用標題裡的字篩選）。",
+        "summary": "`titles.json`：論文標題與識別碼，列順序和 `papers-index.json` 相同（用標題裡的字篩選；首頁在",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -121,6 +121,64 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/DemoCube"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "export_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,8}-[1-9][0-9]{0,8}$"
+            }
+          }
+        ]
+      }
+    },
+    "/{export_id}/home.json": {
+      "get": {
+        "operationId": "getDemoHome",
+        "summary": "`home.json`：首頁要的期刊清單與發現卡（ADR-0007「檔案」）。",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DemoHome"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "export_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,8}-[1-9][0-9]{0,8}$"
+            }
+          }
+        ]
+      }
+    },
+    "/{export_id}/galaxy.json": {
+      "get": {
+        "operationId": "getDemoGalaxy",
+        "summary": "`galaxy.json`：首頁星系圖的一篇一點，一欄一個陣列，列順序和 `papers-index.json`、",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DemoGalaxy"
                 }
               }
             }
@@ -714,7 +772,7 @@
         "description": "manifest 列的一個資料檔：路徑（相對於 `preview/`，只能是認得的資料檔）、SHA-256、\n位元組數。",
         "properties": {
           "path": {
-            "pattern": "^[1-9][0-9]{0,8}-[1-9][0-9]{0,8}/(?:taxonomy\\.json|papers-index\\.json|titles\\.json|cube\\.json|papers/[0-9]{3}\\.json)$",
+            "pattern": "^[1-9][0-9]{0,8}-[1-9][0-9]{0,8}/(?:taxonomy\\.json|papers-index\\.json|titles\\.json|cube\\.json|home\\.json|galaxy\\.json|papers/[0-9]{3}\\.json)$",
             "title": "Path",
             "type": "string"
           },
@@ -737,9 +795,152 @@
         "title": "DemoFileEntry",
         "type": "object"
       },
+      "DemoGalaxy": {
+        "additionalProperties": false,
+        "description": "`galaxy.json`：首頁星系圖的一篇一點，一欄一個陣列，列順序和 `papers-index.json`、\n`titles.json` 相同（首頁規格 §5.2）。只有畫星星要的四欄，**不含標題、摘要、識別碼**。\n\n- `journal`：這一篇的期刊在 `home.json` 的 `journals` 裡的位置；沒對到追蹤的期刊是 null。\n- `cited_by_count`：累計被引用次數（沒有資料是 null）。平均每年的次數與空心圈由前端算，不存。",
+        "properties": {
+          "snapshot": {
+            "$ref": "#/components/schemas/SnapshotRef"
+          },
+          "export_id": {
+            "pattern": "^[1-9][0-9]{0,8}-[1-9][0-9]{0,8}$",
+            "title": "Export Id",
+            "type": "string"
+          },
+          "year": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Year",
+            "type": "array"
+          },
+          "has_abstract": {
+            "items": {
+              "type": "boolean"
+            },
+            "title": "Has Abstract",
+            "type": "array"
+          },
+          "cited_by_count": {
+            "items": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Cited By Count",
+            "type": "array"
+          },
+          "journal": {
+            "items": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Journal",
+            "type": "array"
+          }
+        },
+        "required": [
+          "snapshot",
+          "export_id",
+          "year",
+          "has_abstract",
+          "cited_by_count",
+          "journal"
+        ],
+        "title": "DemoGalaxy",
+        "type": "object"
+      },
+      "DemoHome": {
+        "additionalProperties": false,
+        "description": "`home.json`：首頁要的期刊清單與發現卡（ADR-0007「檔案」）。\n\n- `journals`：設定檔裡**全部**追蹤中的期刊，照旋臂順序；`galaxy.json` 的期刊存這裡的位置。\n  畫面上的「N 本期刊」就是清單的長度（還沒有論文的期刊也算）。\n- `discovery`：發現卡。現在固定是 null，這裡也只收 null：它的形狀等真的有卡時再定。",
+        "properties": {
+          "snapshot": {
+            "$ref": "#/components/schemas/SnapshotRef"
+          },
+          "export_id": {
+            "pattern": "^[1-9][0-9]{0,8}-[1-9][0-9]{0,8}$",
+            "title": "Export Id",
+            "type": "string"
+          },
+          "journals": {
+            "items": {
+              "$ref": "#/components/schemas/DemoHomeJournal"
+            },
+            "title": "Journals",
+            "type": "array"
+          },
+          "discovery": {
+            "title": "Discovery",
+            "type": "null"
+          }
+        },
+        "required": [
+          "snapshot",
+          "export_id",
+          "journals",
+          "discovery"
+        ],
+        "title": "DemoHome",
+        "type": "object"
+      },
+      "DemoHomeJournal": {
+        "additionalProperties": false,
+        "description": "首頁星系的一條旋臂＝一本追蹤的期刊：代號、簡稱、全名、第幾條旋臂（從 0 起，就是它在\n`DemoHome.journals` 裡的位置）。",
+        "properties": {
+          "key": {
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_]*$",
+            "title": "Key",
+            "type": "string"
+          },
+          "short_name": {
+            "minLength": 1,
+            "title": "Short Name",
+            "type": "string"
+          },
+          "name": {
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "arm_order": {
+            "minimum": 0,
+            "title": "Arm Order",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "key",
+          "short_name",
+          "name",
+          "arm_order"
+        ],
+        "title": "DemoHomeJournal",
+        "type": "object"
+      },
       "DemoManifest": {
         "additionalProperties": false,
-        "description": "`manifest.json`：現在該讀哪一次匯出（最後才寫，只有它會被覆寫）。列的每個檔都在這次的匯出\n目錄底下（路徑開頭是自己的 `export_id`），不重複，而且是完整的一批：分類表、索引、標題、計數\n方塊與每一個分片（個數照 `summary.paper_count` 算）都列了。",
+        "description": "`manifest.json`：現在該讀哪一次匯出（最後才寫，只有它會被覆寫）。列的每個檔都在這次的匯出\n目錄底下（路徑開頭是自己的 `export_id`），不重複，而且是完整的一批：分類表、索引、標題、計數\n方塊、首頁的兩個檔與每一個分片（個數照 `summary.paper_count` 算）都列了。",
         "properties": {
           "snapshot": {
             "$ref": "#/components/schemas/SnapshotRef"
@@ -1367,7 +1568,7 @@
       },
       "DemoTitles": {
         "additionalProperties": false,
-        "description": "`titles.json`：論文標題，列順序和 `papers-index.json` 相同（用標題裡的字篩選）。",
+        "description": "`titles.json`：論文標題與識別碼，列順序和 `papers-index.json` 相同（用標題裡的字篩選；首頁在\n背景載入，逐列核對識別碼之後才把標題配到星星上）。",
         "properties": {
           "snapshot": {
             "$ref": "#/components/schemas/SnapshotRef"
@@ -1376,6 +1577,14 @@
             "pattern": "^[1-9][0-9]{0,8}-[1-9][0-9]{0,8}$",
             "title": "Export Id",
             "type": "string"
+          },
+          "id": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Id",
+            "type": "array"
           },
           "titles": {
             "items": {
@@ -1389,6 +1598,7 @@
         "required": [
           "snapshot",
           "export_id",
+          "id",
           "titles"
         ],
         "title": "DemoTitles",

@@ -64,10 +64,11 @@ from radar.domain.ai_outputs import (
     RunKey,
     RunStatus,
 )
+from radar.domain.demo_text_check import WITHHELD_ABSTRACT_SOURCES, WithheldText
 from radar.domain.llm_batches import BATCH_TASKS
 from radar.domain.papers import AbstractSource
 from radar.domain.run_reports import RunOutcomeRow, RunScope, run_outcome
-from radar.domain.viewer import SystemViewer, Viewer
+from radar.domain.viewer import PublicViewer, SystemViewer, Viewer
 from radar.repo.constructs import delete_constructs, upsert_constructs
 from radar.repo.db import Database
 from radar.repo.models import Base
@@ -763,6 +764,49 @@ def count_ai_results_by_abstract_source(
         unknown_source=unknown,
         constructs=int(constructs),
     )
+
+
+def list_demo_withheld_ai_texts(
+    viewer: PublicViewer, connection: Connection, paper_ids: Sequence[uuid.UUID]
+) -> list[WithheldText]:
+    """`paper_ids` 裡 `viewer` 看得到的論文，資料庫裡的 AI 產出文字，連同那一篇的標題。
+
+    **只給示範站匯出的自我檢查比對用**（Story 13.1、ADR-0061：排除清單的論文的 AI 產出不可以出現在
+    輸出檔），呼叫端比完就丟，不寫進檔、日誌或例外。只讀，不寫。
+
+    - 讀的欄位：中文重點的四欄、構面的定義、假設的原句與結果原文。不讀構面的名稱與量表出處、效果
+      種類（很多論文共用同一個寫法，會合法地出現在別篇的標題或摘要裡），也不讀限制與未來研究。
+    - 不管表頭是什麼狀態都讀（目前有效的、候選的、被取代的；被拒收的沒有內容）。
+    - 只讀看標題或兩個公開來源的摘要做的產出；看全文、或看成員上傳的 PDF 做的不讀。
+    """
+    if not paper_ids:
+        return []
+    visible = visible_papers(viewer, alias="paper")
+    rows = connection.execute(
+        text(
+            "WITH runs AS (SELECT r.id FROM derivation_run AS r"
+            " WHERE r.paper_id = ANY(CAST(:ids AS uuid[])) AND r.input_kind <> 'fulltext'"
+            " AND (r.abstract_source IS NULL OR r.abstract_source = ANY(:sources)))"
+            " SELECT paper.id, paper.title, t.content FROM paper JOIN ("
+            " SELECT h.paper_id, v.content FROM zh_summary AS h JOIN runs ON runs.id = h.run_id"
+            " CROSS JOIN LATERAL"
+            " (VALUES (h.research_question), (h.method), (h.theory), (h.findings)) AS v (content)"
+            " UNION ALL SELECT h.paper_id, d.definition FROM research_model AS h"
+            " JOIN runs ON runs.id = h.run_id"
+            " JOIN construct_mention AS d ON d.research_model_id = h.id"
+            " UNION ALL SELECT h.paper_id, v.content FROM research_model AS h"
+            " JOIN runs ON runs.id = h.run_id"
+            " JOIN hypothesis AS d ON d.research_model_id = h.id"
+            " CROSS JOIN LATERAL (VALUES (d.sentence), (d.result_quote)) AS v (content)"
+            ") AS t ON t.paper_id = paper.id"
+            f" WHERE {visible} AND t.content IS NOT NULL"
+        ),
+        {
+            "ids": list(paper_ids),
+            "sources": [source.value for source in WITHHELD_ABSTRACT_SOURCES],
+        },
+    )
+    return [WithheldText(paper_id, title, content) for paper_id, title, content in rows]
 
 
 def count_active_ai_results(viewer: SystemViewer, connection: Connection) -> dict[LlmTask, int]:

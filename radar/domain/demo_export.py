@@ -10,8 +10,10 @@
   `data/`，結構相同；這個 epic 不開）。資料檔的路徑由 `data_file_path`、`shard_file_name` 決定。
 - **自我檢查**（`check_demo_files`，寫 manifest 之前）：ADR-0007 第 1、2、3 項，與第 6 項的分片
   與索引部分（排除清單裡的出版社或期刊的論文沒有完整內容）；第 4 項的計數方塊部分（`cube.json`
-  每一格用 `papers-index.json` 重算，Story 3.15）。第 4 項的趨勢、關係部分、第 5 項與第 6 項的
-  關係、問答、首頁部分由之後的 Story 補（ADR-0061「留到之後」）。
+  每一格用 `papers-index.json` 重算，Story 3.15）；第 4 項的首頁讀數、第 5 項與第 6 項的首頁部分，
+  以及首頁兩個檔與標題檔的逐列核對（Story 13.1）。第 4 項的趨勢、關係部分、第 5 項與第 6 項的
+  關係、問答部分由之後的 Story 補（ADR-0061「留到之後」）。排除清單的論文的摘要與 AI 產出有沒有
+  出現在別的地方，由 `domain/demo_text_check.py` 檢查。
 - 這裡只有純函式與模型；讀資料庫、寫檔在 `services/demo_export.py`。
 """
 
@@ -77,6 +79,9 @@ PAPERS_INDEX_FILE: Final = "papers-index.json"
 TITLES_FILE: Final = "titles.json"
 # 計數方塊（Story 3.15、ADR-0062）：和成員版 `GET /api/v1/cube` 同一個形狀，多 `export_id`。
 CUBE_FILE: Final = "cube.json"
+# 首頁（Story 13.1、ADR-0007「檔案」）：期刊清單與發現卡；星系圖的一篇一點。
+HOME_FILE: Final = "home.json"
+GALAXY_FILE: Final = "galaxy.json"
 PAPERS_DIR: Final = "papers"
 # 論文詳情每 200 篇一個分片檔（ADR-0007「檔案」）：第 i 列在第 ⌊i÷200⌋ 個分片。
 SHARD_SIZE: Final = 200
@@ -734,13 +739,23 @@ _LABEL_COLUMNS: Final = (
 
 
 class DemoTitles(BaseModel):
-    """`titles.json`：論文標題，列順序和 `papers-index.json` 相同（用標題裡的字篩選）。"""
+    """`titles.json`：論文標題與識別碼，列順序和 `papers-index.json` 相同（用標題裡的字篩選；首頁在
+    背景載入，逐列核對識別碼之後才把標題配到星星上）。"""
 
     model_config = _WHITELIST
 
     snapshot: SnapshotRef
     export_id: ExportId
+    id: tuple[uuid.UUID, ...]
     titles: tuple[Annotated[str, StringConstraints(min_length=1)], ...]
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if len(self.id) != len(self.titles):
+            raise ValueError("識別碼與標題的篇數要一樣")
+        if len(set(self.id)) != len(self.id):
+            raise ValueError("論文 ID 不能重複")
+        return self
 
 
 class DemoTaxonomy(BaseModel):
@@ -828,11 +843,73 @@ class DemoCube(BaseModel):
         return self
 
 
+class DemoHomeJournal(BaseModel):
+    """首頁星系的一條旋臂＝一本追蹤的期刊：代號、簡稱、全名、第幾條旋臂（從 0 起，就是它在
+    `DemoHome.journals` 裡的位置）。"""
+
+    model_config = _WHITELIST
+
+    key: _JournalKey
+    short_name: _Text
+    name: _Text
+    arm_order: int = Field(ge=0, strict=True)
+
+
+class DemoHome(BaseModel):
+    """`home.json`：首頁要的期刊清單與發現卡（ADR-0007「檔案」）。
+
+    - `journals`：設定檔裡**全部**追蹤中的期刊，照旋臂順序；`galaxy.json` 的期刊存這裡的位置。
+      畫面上的「N 本期刊」就是清單的長度（還沒有論文的期刊也算）。
+    - `discovery`：發現卡。現在固定是 null，這裡也只收 null：它的形狀等真的有卡時再定。
+    """
+
+    model_config = _WHITELIST
+
+    snapshot: SnapshotRef
+    export_id: ExportId
+    journals: tuple[DemoHomeJournal, ...]
+    discovery: None
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if len({journal.key for journal in self.journals}) != len(self.journals):
+            raise ValueError("期刊代號不能重複")
+        if any(item.arm_order != position for position, item in enumerate(self.journals)):
+            raise ValueError("期刊要照旋臂順序排，arm_order 就是它的位置")
+        return self
+
+
+class DemoGalaxy(BaseModel):
+    """`galaxy.json`：首頁星系圖的一篇一點，一欄一個陣列，列順序和 `papers-index.json`、
+    `titles.json` 相同（首頁規格 §5.2）。只有畫星星要的四欄，**不含標題、摘要、識別碼**。
+
+    - `journal`：這一篇的期刊在 `home.json` 的 `journals` 裡的位置；沒對到追蹤的期刊是 null。
+    - `cited_by_count`：累計被引用次數（沒有資料是 null）。平均每年的次數與空心圈由前端算，不存。
+    """
+
+    model_config = _WHITELIST
+
+    snapshot: SnapshotRef
+    export_id: ExportId
+    year: tuple[_Year | None, ...]
+    has_abstract: tuple[StrictBool, ...]
+    cited_by_count: tuple[Annotated[int, Field(ge=0, strict=True)] | None, ...]
+    journal: tuple[Annotated[int, Field(ge=0, strict=True)] | None, ...]
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        columns = (self.year, self.has_abstract, self.cited_by_count, self.journal)
+        if len({len(column) for column in columns}) != 1:
+            raise ValueError("每一欄的長度要一樣")
+        return self
+
+
 # manifest 列的資料檔路徑：`<匯出編號>/` 加上認得的檔名，或 `<匯出編號>/papers/NNN.json`（不會有
 # `..` 這種路徑段）。
 DEMO_FILE_PATH_PATTERN: Final = (
     r"^[1-9][0-9]{0,8}-[1-9][0-9]{0,8}/"
-    r"(?:taxonomy\.json|papers-index\.json|titles\.json|cube\.json|papers/[0-9]{3}\.json)$"
+    r"(?:taxonomy\.json|papers-index\.json|titles\.json|cube\.json|home\.json|galaxy\.json"
+    r"|papers/[0-9]{3}\.json)$"
 )
 
 
@@ -883,10 +960,16 @@ def build_demo_client_config() -> DemoClientConfig:
     )
 
 
+# 每一種格式版本的 manifest 要列的檔（分片以外）：前兩個是舊格式。
+_FORMAT_1_FILES: Final = (TAXONOMY_FILE, PAPERS_INDEX_FILE, TITLES_FILE)
+_FORMAT_2_FILES: Final = (*_FORMAT_1_FILES, CUBE_FILE)
+_FORMAT_3_FILES: Final = (*_FORMAT_2_FILES, HOME_FILE, GALAXY_FILE)
+
+
 class DemoManifest(BaseModel):
     """`manifest.json`：現在該讀哪一次匯出（最後才寫，只有它會被覆寫）。列的每個檔都在這次的匯出
     目錄底下（路徑開頭是自己的 `export_id`），不重複，而且是完整的一批：分類表、索引、標題、計數
-    方塊與每一個分片（個數照 `summary.paper_count` 算）都列了。"""
+    方塊、首頁的兩個檔與每一個分片（個數照 `summary.paper_count` 算）都列了。"""
 
     model_config = _WHITELIST
 
@@ -899,19 +982,29 @@ class DemoManifest(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> Self:
-        _check_manifest_files(self, (TAXONOMY_FILE, PAPERS_INDEX_FILE, TITLES_FILE, CUBE_FILE))
+        _check_manifest_files(self, _FORMAT_3_FILES)
         return self
 
 
-class PreviousDemoManifest(DemoManifest):
-    """上一版（格式版本 1，Story 3.15 之前）的 `manifest.json`：沒有 `cube.json`，其他和
+class DemoManifestV2(DemoManifest):
+    """格式版本 2（Story 13.1 之前）的 `manifest.json`：沒有 `home.json`、`galaxy.json`，其他和
     `DemoManifest` 相同。**只用來讀「現在的 manifest」**（`services/demo_export._read_manifest`）：
-    升版後第一次匯出時，舊環境的 manifest 還是上一版寫的，讀得懂才知道它指向哪一次、能不能蓋
+    升版後第一次匯出時，舊環境的 manifest 還是舊版寫的，讀得懂才知道它指向哪一次、能不能蓋
     （ADR-0062「升版」）。寫出的 manifest 一律是 `DemoManifest`。"""
 
     @model_validator(mode="after")
     def _check(self) -> Self:
-        _check_manifest_files(self, (TAXONOMY_FILE, PAPERS_INDEX_FILE, TITLES_FILE))
+        _check_manifest_files(self, _FORMAT_2_FILES)
+        return self
+
+
+class DemoManifestV1(DemoManifest):
+    """格式版本 1（Story 3.15 之前）的 `manifest.json`：連 `cube.json` 也沒有。用途同
+    `DemoManifestV2`。"""
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        _check_manifest_files(self, _FORMAT_1_FILES)
         return self
 
 
@@ -943,6 +1036,8 @@ DEMO_FILE_MODELS: Final[tuple[tuple[str, type[BaseModel]], ...]] = (
     (PAPERS_INDEX_FILE, DemoPapersIndex),
     (TITLES_FILE, DemoTitles),
     (CUBE_FILE, DemoCube),
+    (HOME_FILE, DemoHome),
+    (GALAXY_FILE, DemoGalaxy),
     (f"{PAPERS_DIR}/{{shard}}.json", DemoPaperShard),
 )
 
@@ -971,7 +1066,8 @@ DEMO_OPENAPI_TITLE: Final = "Research Radar 示範站資料檔"
 # 2：加了 `cube.json`（Story 3.15）。
 # （Story 9.2 的 `cube.json` 多了 `pending_classification`、`topic`、`topic_pair`、`method` 四種列：
 # 列的形狀（`CubeRow`）與檔案的欄位都沒變，只是列的種類變多，所以不加一；ADR-0074。）
-DEMO_FORMAT_VERSION: Final = "2"
+# 3：加了 `home.json`、`galaxy.json`，`titles.json` 多了識別碼（Story 13.1）。
+DEMO_FORMAT_VERSION: Final = "3"
 
 
 def _operation_id(file_name: str) -> str:
@@ -1106,7 +1202,7 @@ class ForbiddenText:
     text: str
 
 
-def _fold(text: str) -> str:
+def fold_text(text: str) -> str:
     """比對用的寫法：Unicode NFKC 正規化（全形與半形、組合字元與合成字元統一）後 casefold，再做
     一次 NFKC（casefold 之後可能又出現可以合成的組合，Unicode 的 NFKC_Casefold 做法）。"""
     return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
@@ -1114,25 +1210,26 @@ def _fold(text: str) -> str:
 
 def _searchable_text(content: bytes) -> str:
     """檔案的原始文字，加上 JSON 解開後的每一個字串（鍵與值；跳脫過的寫法在這裡已經還原），每一段
-    再多一份百分比編碼還原後的寫法（`%40` → `@`）；全部經 `_fold`。"""
+    再多一份百分比編碼還原後的寫法（`%40` → `@`）；全部經 `fold_text`。"""
     raw = content.decode("utf-8", errors="replace")
     parts = [raw]
     with contextlib.suppress(ValueError):  # 不是合法的 JSON：只找原始文字（模型那一項會報）
-        parts.extend(_strings(json.loads(content)))
+        parts.extend(json_strings(json.loads(content)))
     parts.extend([unquote(part) for part in parts])
-    return "\n".join(_fold(part) for part in parts)
+    return "\n".join(fold_text(part) for part in parts)
 
 
-def _strings(value: object) -> Iterable[str]:
+def json_strings(value: object) -> Iterable[str]:
+    """JSON 解開後的每一個字串：物件的鍵與值、陣列的每一項，一層一層往下。"""
     if isinstance(value, str):
         yield value
     elif isinstance(value, dict):
         for key, item in value.items():
             yield str(key)
-            yield from _strings(item)
+            yield from json_strings(item)
     elif isinstance(value, list):
         for item in value:
-            yield from _strings(item)
+            yield from json_strings(item)
 
 
 def _model_field_names(models: Iterable[type[BaseModel]]) -> frozenset[str]:
@@ -1209,16 +1306,25 @@ def check_demo_files(
        的值。
     8. `manifest.json` 列的檔和實際要寫的檔（`manifest.json` 以外）剛好是同一批：列了卻沒有、認得的
        資料檔有了卻沒列都失敗（manifest 的模型只檢查它列得齊不齊，不知道實際有哪些檔）。
-    9. `manifest.json` 的 `summary` 的 `paper_count`、`with_abstract_count`、`full_content_count`
-       用同一次匯出的 `papers-index.json` 重算（ADR-0007 第 4 項「可點的讀數」），讀數要是 JSON 的
-       整數（`60.0`、布林都失敗）。8、9 直接看 JSON，不經過模型（`_manifest_problems`）；沒有
-       `manifest.json` 也失敗。
+    9. `manifest.json` 的 `summary` 的 `paper_count`、`with_abstract_count`、`full_content_count`、
+       `new_this_week_count` 用同一次匯出的 `papers-index.json` 重算（ADR-0007 第 4 項「可點的
+       讀數」；首頁的三個讀數都在裡面），讀數要是 JSON 的整數（`60.0`、布林都失敗）。8、9 直接看
+       JSON，不經過模型（`_manifest_problems`）；沒有 `manifest.json` 也失敗。
+    10. `titles.json` 的識別碼逐列等於 `papers-index.json` 的（首頁靠它把標題配到星星上）。
+    11. `galaxy.json` 逐列核對：`year`、`has_abstract` 等於 `papers-index.json` 的；`journal` 的位置
+       在 `home.json` 的期刊清單裡，換回代號等於索引的（沒對到追蹤的期刊兩邊都是 null）；
+       `cited_by_count` 等於分片檔書目的。
+    12. `home.json`（ADR-0007 第 5、6 項的首頁部分）：裡面**所有長得像識別碼（UUID）的字串**，不看
+       放在哪個欄位，都要是 `full_paper_ids` 的論文，而且不在 `excluded_paper_ids`。
+    10～12 也核對那三個檔的快照與匯出編號和索引相同；直接看 JSON，不經過模型。
+
+    「不公開的文字有沒有出現在別的地方」要另外讀資料庫，由 `domain/demo_text_check.py` 檢查。
     """
     allowed = frozenset(full_paper_ids)
     eligible = frozenset(eligible_paper_ids)
     excluded = frozenset(excluded_paper_ids)
     known = _model_field_names(model for _, model in DEMO_FILE_MODELS)
-    needles = [(item.label, _fold(item.text)) for item in forbidden if item.text]
+    needles = [(item.label, fold_text(item.text)) for item in forbidden if item.text]
     problems: list[str] = []
     for path in sorted(files):
         content = files[path]
@@ -1243,6 +1349,9 @@ def check_demo_files(
         problems.extend(f"{path}：出現{label}" for label, needle in needles if needle in text)
     problems.extend(_cube_problems(files, frozenset(journal_keys)))
     problems.extend(_manifest_problems(files))
+    problems.extend(_titles_problems(files))
+    problems.extend(_galaxy_problems(files))
+    problems.extend(_home_problems(files, allowed, excluded))
     return problems
 
 
@@ -1318,15 +1427,17 @@ def _cube_problems(files: Mapping[str, bytes], journal_keys: frozenset[str]) -> 
     return problems
 
 
-# manifest 的 summary 用索引重算的三個讀數：（summary 的欄位, 索引的欄）；篇數是 `id` 的個數。
+# manifest 的 summary 用索引重算的讀數：（summary 的欄位, 索引的欄）。`paper_count` 是 `id` 的個數，
+# 不在這裡。
 _SUMMARY_FROM_INDEX: Final = (
     ("with_abstract_count", "has_abstract"),
     ("full_content_count", "has_full_content"),
+    ("new_this_week_count", "is_new_this_week"),
 )
 
 
 def _manifest_problems(files: Mapping[str, bytes]) -> list[str]:
-    """第 8、9 項：manifest 列的檔和實際的檔是同一批；summary 的三個讀數用索引重算。
+    """第 8、9 項：manifest 列的檔和實際的檔是同一批；summary 的四個讀數用索引重算。
 
     失敗原因只寫程式自己組的檔名、summary 的欄位名稱與整數；manifest 裡看不懂的路徑或值不回顯
     （寫「第幾個」或「?」）。沒有 `manifest.json` 就失敗（沒有它就核對不了「實際有卻沒列」）；
@@ -1396,6 +1507,175 @@ def _summary_problems(manifest: Mapping[str, Any], files: Mapping[str, bytes]) -
                 f"{MANIFEST_FILE}：summary.{field_name}（{shown}）和 {PAPERS_INDEX_FILE} 重算的"
                 f"（{want}）不同"
             )
+    return problems
+
+
+# --- 首頁的檔與標題檔逐列核對（第 10～12 項，Story 13.1）--------------------------------------
+
+
+def _with_index(
+    files: Mapping[str, bytes], model: type[BaseModel]
+) -> Iterable[tuple[str, dict[str, Any], dict[str, Any], list[str]]]:
+    """每一個 `model` 的檔，連同同一次匯出的 `papers-index.json`：（路徑, 檔的內容, 索引的內容,
+    到這裡為止的失敗原因）。缺索引或不是合法的 JSON 時內容是空的、原因只有一句，不能再往下核對。"""
+    for path in sorted(files):
+        if model_for_path(path) is not model:
+            continue
+        index_path = data_file_path(path.partition("/")[0], PAPERS_INDEX_FILE)
+        data = _json_object(files[path])
+        index = _json_object(files[index_path]) if index_path in files else None
+        if data is None or index is None:
+            reason = f"{path}：無法和 {PAPERS_INDEX_FILE} 對照（沒有索引或不是合法的 JSON）"
+            yield path, {}, {}, [reason]
+            continue
+        yield (
+            path,
+            data,
+            index,
+            [
+                f"{path}：{key} 和 {PAPERS_INDEX_FILE} 不同"
+                for key in ("snapshot", "export_id")
+                if data.get(key) != index.get(key)
+            ],
+        )
+
+
+def _columns(data: Mapping[str, Any], names: Sequence[str]) -> list[list[Any]] | None:
+    """`data` 的這幾欄；有一欄不是陣列、或長度不一樣時回 None。"""
+    columns = [data.get(name) for name in names]
+    lists = [column for column in columns if isinstance(column, list)]
+    if len(lists) != len(columns) or len({len(column) for column in lists}) > 1:
+        return None
+    return lists
+
+
+def _same(left: object, right: object) -> bool:
+    """型別與值都一樣：`True` 和 1、`2024.0` 和 2024 不算一樣。"""
+    return type(left) is type(right) and left == right
+
+
+def _row_problem(path: str, what: str, bad: Sequence[int], ids: Sequence[object]) -> list[str]:
+    """`bad`（哪幾列不對）合成一句：整欄位移時會有上萬列，只印幾列與第一列是哪一篇。"""
+    if not bad:
+        return []
+    who = _who(_as_uuid(ids[bad[0]]), bad[0])
+    return [f"{path}：{what}（{len(bad)} 列，第一個是{who}）"]
+
+
+def _titles_problems(files: Mapping[str, bytes]) -> list[str]:
+    """第 10 項：`titles.json` 的識別碼逐列等於索引。原因不印標題。"""
+    problems: list[str] = []
+    for path, data, index, found in _with_index(files, DemoTitles):
+        problems.extend(found)
+        if not data:
+            continue
+        columns = _columns(data, ("id", "titles"))
+        ids = index.get("id")
+        if columns is None or not isinstance(ids, list) or len(columns[0]) != len(ids):
+            problems.append(f"{path}：列數和 {PAPERS_INDEX_FILE} 不同，或欄位的形狀不對")
+            continue
+        bad = [i for i, value in enumerate(columns[0]) if not _same(value, ids[i])]
+        problems.extend(_row_problem(path, f"識別碼和 {PAPERS_INDEX_FILE} 不同", bad, ids))
+    return problems
+
+
+def _shard_citations(files: Mapping[str, bytes], export_id: str) -> dict[uuid.UUID, object]:
+    """同一次匯出的分片檔書目：論文 ID → 被引用次數（一次只解開一個分片）。"""
+    citations: dict[uuid.UUID, object] = {}
+    for path in sorted(files):
+        if model_for_path(path) is not DemoPaperShard or path.partition("/")[0] != export_id:
+            continue
+        shard = _json_object(files[path])
+        papers = None if shard is None else shard.get("papers")
+        for item in papers if isinstance(papers, list) else []:
+            paper_id = _paper_id_of(item)
+            if paper_id is not None:
+                citations[paper_id] = item["biblio"]["biblio"].get("cited_by_count")
+    return citations
+
+
+def _home_journal_keys(files: Mapping[str, bytes], export_id: str) -> list[object] | None:
+    """同一次匯出的 `home.json` 的期刊代號（照清單的位置）；沒有這個檔或形狀不對時回 None。"""
+    path = data_file_path(export_id, HOME_FILE)
+    home = _json_object(files[path]) if path in files else None
+    journals = None if home is None else home.get("journals")
+    if not isinstance(journals, list) or not all(isinstance(item, dict) for item in journals):
+        return None
+    return [item.get("key") for item in journals]
+
+
+def _galaxy_problems(files: Mapping[str, bytes]) -> list[str]:
+    """第 11 項：`galaxy.json` 逐列核對索引、`home.json` 的期刊清單與分片檔的書目。"""
+    problems: list[str] = []
+    for path, data, index, found in _with_index(files, DemoGalaxy):
+        problems.extend(found)
+        if not data:
+            continue
+        columns = _columns(data, ("year", "has_abstract", "cited_by_count", "journal"))
+        expected = _columns(index, ("year", "has_abstract", "journal", "id"))
+        if columns is None or expected is None or len(columns[0]) != len(expected[0]):
+            problems.append(f"{path}：列數和 {PAPERS_INDEX_FILE} 不同，或欄位的形狀不對")
+            continue
+        years, abstracts, cited, positions = columns
+        index_years, index_abstracts, index_journals, ids = expected
+        for name, got, want in (
+            ("year", years, index_years),
+            ("has_abstract", abstracts, index_abstracts),
+        ):
+            bad = [i for i, value in enumerate(got) if not _same(value, want[i])]
+            problems.extend(_row_problem(path, f"{name} 和 {PAPERS_INDEX_FILE} 不同", bad, ids))
+        export_id = path.partition("/")[0]
+        journal_keys = _home_journal_keys(files, export_id)
+        if journal_keys is None:
+            problems.append(f"{path}：讀不到 {HOME_FILE} 的期刊清單，無法核對期刊")
+        else:
+            outside: list[int] = []
+            different: list[int] = []
+            for i, position in enumerate(positions):
+                if position is None:
+                    key: object = None
+                elif type(position) is int and 0 <= position < len(journal_keys):
+                    key = journal_keys[position]
+                else:
+                    outside.append(i)
+                    continue
+                if not _same(key, index_journals[i]):
+                    different.append(i)
+            problems.extend(
+                _row_problem(path, f"期刊的位置不在 {HOME_FILE} 的期刊清單裡", outside, ids)
+            )
+            problems.extend(
+                _row_problem(path, f"期刊換回代號和 {PAPERS_INDEX_FILE} 不同", different, ids)
+            )
+        citations = _shard_citations(files, export_id)
+        bad = []
+        for i, value in enumerate(cited):
+            paper_id = _as_uuid(ids[i])
+            if paper_id not in citations or not _same(value, citations[paper_id]):
+                bad.append(i)
+        problems.extend(_row_problem(path, "被引用次數和分片檔的書目不同", bad, ids))
+    return problems
+
+
+# 長得像識別碼的字串：有沒有連字號、前後接著什麼都算（寧可多抓；`home.json` 裡沒有別種長串的
+# 十六進位字）。比對之前已經轉小寫。
+_UUID_LIKE = re.compile(r"[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}")
+
+
+def _home_problems(
+    files: Mapping[str, bytes], allowed: frozenset[uuid.UUID], excluded: frozenset[uuid.UUID]
+) -> list[str]:
+    """第 12 項：`home.json` 裡提到的每一篇論文都要在示範站有完整內容，而且不是排除清單裡的出版社或
+    期刊的（ADR-0007 第 5、6 項的首頁部分）。"""
+    problems: list[str] = []
+    for path, _, _, found in _with_index(files, DemoHome):
+        problems.extend(found)
+        mentioned = {uuid.UUID(text) for text in _UUID_LIKE.findall(_searchable_text(files[path]))}
+        for paper_id in sorted(mentioned):
+            if paper_id in allowed and paper_id not in excluded:
+                continue
+            reason = _reason(paper_id, excluded, _who(paper_id, 0))
+            problems.append(f"{path}：{reason}出現在首頁的資料裡")
     return problems
 
 
