@@ -2,11 +2,12 @@
 路由與成員照 `test_upload_reads.Api`（真的 services、假的物件儲存）：
 
 - 剛到期的取代確認：到期 7 天內在預設清單、超過就不在，從變成 `expired` 的那一刻起算（不看批次
-  時間）；剛好滿 7 天的那一刻還在、多 1 微秒就不在；天數是 `list_recent_days`。別的原因到期的、按了
-  「不換」的不因此列出。超過 200 項時它最先被切掉，擠不掉還沒有結果的，也擠不掉最近幾天的。
+  時間，也不看 `status_changed_at`）；剛好滿 7 天的那一刻還在、多 1 微秒就不在；天數是
+  `list_recent_days`。別的原因到期的、按了「不換」的不因此列出。超過 200 項時它最先被切掉，擠不掉還
+  沒有結果的，也擠不掉最近幾天的（就算它們比它早有結果）。
 - PDF 讀出的標題（`pdf_title`）與是不是自己手填的（`is_manual_entry`）：各種狀態照回；牽到的論文看
-  不到了（刪掉的手填書目、移出文獻庫的私人論文）就什麼字都不回，不管它是對到的、候選還是論文頁上傳
-  的目標；資料庫裡的標題不合格也不回。別人（含管理者）讀不到；日誌沒有；整份清單多一句查詢，不是
+  不到了（刪掉的手填書目、移出文獻庫的私人論文）就什麼字都不回，不管它是對到的（含到期、按了
+  「不換」之後）、候選（沒有別的候選時）還是論文頁上傳的目標；資料庫裡的標題不合格也不回。別人（含管理者）讀不到；日誌沒有；整份清單多一句查詢，不是
   每項一句。
 
 論文、檔名、標題都是測試自己編的。
@@ -34,7 +35,9 @@ from radar.services.library import delete_manual_entry, remove_library_item
 from radar.services.uploads import (
     MatchOutcome,
     change_upload_item_status,
+    confirm_upload_candidate,
     decline_upload_items,
+    delete_pdf_file,
     list_upload_items,
     place_upload_on_paper,
     save_upload_manual_entry,
@@ -60,6 +63,7 @@ from tests.integration.test_upload_reads import (
     _by_id,
     _ids,
     _named,
+    _pdf_id,
     _shape,
     _share,
     _walked,
@@ -99,14 +103,21 @@ def api(database: Database, store: FakeObjectStore) -> Api:
 # --- 剛到期的取代確認 ---------------------------------------------------------------------------
 
 
-def _set_released(db: TestDatabase, item: uuid.UUID, moment: datetime) -> None:
-    """把這一項變成 `expired` 的時間改成 `moment`。`released_at` 填了觸發器不准改，所以同
-    `_age_batch` 用管理員連線關掉這一條連線的觸發器；只為了做出「幾天前到期的」。"""
+def _set_released(
+    db: TestDatabase,
+    item: uuid.UUID,
+    moment: datetime,
+    *,
+    status_changed_at: datetime | None = None,
+) -> None:
+    """把這一項變成 `expired` 的時間改成 `moment`；`status_changed_at` 沒給就是同一刻，和真的一樣。
+    `released_at` 填了觸發器不准改，所以同 `_age_batch` 用管理員連線關掉這一條連線的觸發器；只為了
+    做出「幾天前到期的」。"""
     with connect_admin(db.name) as admin:
         admin.execute("SET session_replication_role = replica")
         admin.execute(
             "UPDATE upload_item SET released_at = %s, status_changed_at = %s WHERE id = %s",
-            (moment, moment, item),
+            (moment, moment if status_changed_at is None else status_changed_at, item),
         )
 
 
@@ -152,6 +163,19 @@ def _many(
         for target in path:
             assert change_upload_item_status(SystemViewer(), database, item, target) is not None
     return items
+
+
+def _finished_with_its_batch(db: TestDatabase, item: uuid.UUID, days: float) -> None:
+    """這一項那一整批改成 `days` 天前建立、同一刻就都有了結果。"""
+    _age_batch(db, item, days)
+    with connect_admin(db.name) as admin:
+        admin.execute("SET session_replication_role = replica")
+        admin.execute(
+            "UPDATE upload_item SET released_at = upload_batch.created_at,"
+            " status_changed_at = upload_batch.created_at FROM upload_batch"
+            " WHERE upload_batch.id = upload_item.batch_id AND upload_batch.id = %s",
+            (_batch_of(db, item),),
+        )
 
 
 @pytest.mark.parametrize(
@@ -204,6 +228,33 @@ def test_exactly_seven_days_is_in_and_one_microsecond_more_is_out(
         assert listed_when_released_at(exactly - timedelta(microseconds=1)) == []
 
 
+@pytest.mark.parametrize(
+    ("released_days", "changed_days", "listed"),
+    [(6, 8, True), (8, 6, False)],
+    ids=["only_released_at_is_recent", "only_status_changed_at_is_recent"],
+)
+def test_the_window_starts_at_released_at_not_at_status_changed_at(
+    db: TestDatabase,
+    database: Database,
+    store: FakeObjectStore,
+    api: Api,
+    released_days: int,
+    changed_days: int,
+    listed: bool,
+) -> None:
+    # 平常兩欄是同一刻，分不出用的是哪一欄；這裡讓它們落在 7 天的兩側。
+    item = _expired_replace(db, database, store, api.alice)
+    ((now,),) = app_sql(db, "SELECT now()")
+    _set_released(
+        db,
+        item,
+        now - timedelta(days=released_days),
+        status_changed_at=now - timedelta(days=changed_days),
+    )
+
+    assert _ids(api.items(api.alice_token)) == ([str(item)] if listed else [])
+
+
 def test_the_window_is_the_recent_days_setting(
     db: TestDatabase, database: Database, store: FakeObjectStore, api: Api
 ) -> None:
@@ -250,6 +301,9 @@ def test_over_the_cap_the_expired_replace_is_cut_first(
 ) -> None:
     expired = _expired_replace(db, database, store, api.alice)
     others = _many(database, api.alice, UPLOAD_LIST_LIMIT, *path)
+    if path == (S.EXPIRED,):
+        # 同一層只看批次時間：這一批 3 天前建立、當時就有結果，比「剛剛才到期」早，照樣先挑它。
+        _finished_with_its_batch(db, others[0], 3)
 
     body = api.items(api.alice_token)
 
@@ -418,6 +472,39 @@ def test_a_deleted_manual_entry_takes_the_same_title_read_from_the_pdf_with_it(
         for text in (MANUAL.title, MANUAL.venue, MANUAL.doi):
             assert text is not None
             assert text not in shown.text
+
+
+@pytest.mark.parametrize("ending", ["expired", "declined"])
+def test_a_finished_replace_of_a_deleted_manual_entry_shows_neither_field(
+    db: TestDatabase, database: Database, store: FakeObjectStore, api: Api, ending: str
+) -> None:
+    # 手填書目有 PDF，另一份讀出同樣標題的 PDF 按了「是這一篇」、停在等確認取代；到期或按「不換」
+    # 之後才刪掉 PDF 與書目。不是論文頁上傳的，所以只靠對到的論文判斷。
+    alice = api.alice
+    old = _item(database, store, alice, declared=True, doi=None, title=MANUAL.title)
+    assert _match(database, _setup(store, FakeLookup()), old) is MatchOutcome.NEEDS_MANUAL
+    saved = save_upload_manual_entry(alice, database, _decide(store), old, MANUAL)
+    assert saved.status is S.MATCHED
+    paper = _row(db, old)["paper"]
+    new = _item(database, store, alice, declared=True, doi=None, title=MANUAL.title, sha="b" * 64)
+    assert _match(database, _setup(store, FakeLookup()), new) is MatchOutcome.NEEDS_CONFIRM
+    asked = confirm_upload_candidate(alice, database, _decide(store), new, paper_id=paper)
+    assert asked.status is S.REPLACE_CONFIRM
+    if ending == "expired":
+        _purge(database, store, later=timedelta(days=7, minutes=1))
+    else:
+        decline_upload_items(alice, database, _decide(store), [new])
+
+    before = _by_id(api.items(api.alice_token))[str(new)]
+    delete_pdf_file(alice, database, _decide(store), _pdf_id(db, old))
+    assert delete_manual_entry(alice, database, paper) == paper
+    response = api.get("/api/v1/upload-items", api.alice_token)
+    after = _by_id(response.json())[str(new)]
+
+    assert (before["status"], before["prior_status"]) == (ending, "replace_confirm")
+    assert (before["target_paper"], *_new_fields(before)) == (None, MANUAL.title, True)
+    assert (after["status"], after["paper"], *_new_fields(after)) == (ending, None, None, False)
+    assert MANUAL.title not in response.text
 
 
 def test_a_private_paper_removed_from_the_library_takes_the_title_with_it(

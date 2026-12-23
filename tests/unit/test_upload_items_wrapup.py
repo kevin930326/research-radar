@@ -3,12 +3,15 @@
 - 從 PDF 讀出的標題只有一份檢查（`checked_read_title`）：存進去之前與回給畫面之前用同一個。
 - 清單的兩個新欄位都有預設值（可空的是空的、旗標是否），示範站的 OpenAPI 沒有它們。
 - 開啟 PDF 時關連線自己出錯：三個關的地方（送完之後、一段一段讀完或讀到一半斷掉、大小欄位不能用）都
-  只記錯誤類別、用同一個事件名稱；有原本的錯照丟原本的，沒有的話結果照樣是成功。真的 S3 物件儲存
-  程式配假的回應本文。
+  只記錯誤類別、用同一個事件名稱；有原本的錯照丟原本的，沒有的話結果照樣是成功。取消與系統結束不是
+  這種錯：關的時候遇到照樣往外丟；讀到一半被取消、關又出錯時，往外丟的是取消。真的 S3 物件儲存程式
+  配假的回應本文。
 """
 
+import asyncio
 import json
-from collections.abc import MutableMapping
+from collections.abc import Awaitable, Callable, MutableMapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -118,17 +121,30 @@ def test_both_new_fields_have_defaults_and_stay_out_of_the_demo_site() -> None:
 
 
 class _FailingBody(_Body):
-    """關得掉、但每次關完自己丟錯的回應本文。"""
+    """關得掉、但每次關完自己丟錯（`error`）的回應本文。"""
+
+    def __init__(self, *, broken: bool, error: type[BaseException] = _CloseFailedError) -> None:
+        super().__init__(broken=broken)
+        self.error = error
 
     def close(self) -> None:
         super().close()
-        raise _CloseFailedError(CLOSE_CANARY)
+        raise self.error(CLOSE_CANARY)
 
 
-def _client(*, broken: bool = False, sizes: dict[str, Any] | None = None) -> _ScriptedClient:
+def _client(
+    *,
+    broken: bool = False,
+    sizes: dict[str, Any] | None = None,
+    error: type[BaseException] = _CloseFailedError,
+) -> _ScriptedClient:
     client = _ScriptedClient(sizes=sizes)
-    client.body = _FailingBody(broken=broken)
+    client.body = _FailingBody(broken=broken, error=error)
     return client
+
+
+# 不是 `Exception` 的兩種：取消、結束程式。
+STOPPING = pytest.mark.parametrize("stopping", [asyncio.CancelledError, SystemExit])
 
 
 def test_a_failing_close_after_reading_it_all_keeps_the_content() -> None:
@@ -218,3 +234,88 @@ def test_every_close_failing_does_not_hide_that_the_browser_left() -> None:
     assert CLOSE_CANARY not in repr(logs)
     assert logs
     assert all(record == CLOSE_EVENT for record in logs)
+
+
+async def _ended_with(run: Callable[[], Awaitable[object]]) -> type[BaseException] | None:
+    """跑完往外丟的是哪一種例外（在事件迴圈裡就接住：取消與結束程式會影響迴圈本身）。"""
+    try:
+        await run()
+    except BaseException as exc:
+        return type(exc)
+    return None
+
+
+@STOPPING
+def test_the_store_does_not_swallow_a_cancel_or_exit_while_closing(
+    stopping: type[BaseException],
+) -> None:
+    # 讀完之後的關閉、大小不能用時的關閉都一樣。
+    chunks = _scripted(_client(error=stopping)).open_stream(STORED).chunks
+    with capture_logs() as logs:
+        with pytest.raises(stopping):
+            list(chunks)
+        with pytest.raises(stopping):
+            _scripted(_client(error=stopping, sizes={})).open_stream(STORED)
+
+    assert logs == []
+
+
+@STOPPING
+def test_the_response_does_not_swallow_a_cancel_or_exit_while_closing(
+    stopping: type[BaseException],
+) -> None:
+    client = _ScriptedClient()
+
+    def close() -> None:
+        raise stopping
+
+    response = PdfStreamResponse.for_opened(replace(_opened(client), close=close))
+
+    with capture_logs() as logs:
+        ended = anyio.run(_ended_with, lambda: _drive(response))
+
+    assert ended is stopping
+    assert logs == []
+
+
+@STOPPING
+def test_a_failing_close_does_not_hide_a_cancel_or_exit_while_reading(
+    stopping: type[BaseException],
+) -> None:
+    client = _client()
+    chunks = _scripted(client).open_stream(STORED).chunks
+    next(chunks)
+    with capture_logs() as logs, pytest.raises(stopping):
+        chunks.throw(stopping())
+
+    assert client.body.closed
+    assert logs == [CLOSE_EVENT]
+
+
+def test_a_failing_close_does_not_hide_that_sending_was_cancelled() -> None:
+    # 送到一半整個請求被取消（真的取消，不是假裝丟的），回應結束時關連線又出錯。
+    client = _ScriptedClient()
+    response = PdfStreamResponse.for_opened(_failing_close(client))
+
+    async def cancelled_while_sending() -> type[BaseException] | None:
+        async def receive() -> dict[str, Any]:
+            await anyio.sleep_forever()
+            raise AssertionError
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            if message["type"] == "http.response.body":
+                scope.cancel()
+                await anyio.sleep_forever()
+
+        asgi = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}}
+        with anyio.CancelScope() as scope:
+            return await _ended_with(lambda: response(asgi, receive, send))
+        return None
+
+    with capture_logs() as logs:
+        ended = anyio.run(cancelled_while_sending)
+
+    assert ended is asyncio.CancelledError
+    assert client.body.started
+    assert client.body.closed
+    assert logs == [CLOSE_EVENT]
