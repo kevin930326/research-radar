@@ -1,5 +1,6 @@
 // e2e 用的上傳替身（Story 6.8）：上傳項目清單、已用空間、建一批、收一份 PDF、記成看過了、重試、刪除（「不加入」同一個端點）。
 // Story 6.9 加：是這一篇、不是、存手填書目、換成新的（等確認的項目處理掉時，我的狀態的等確認篇數跟著扣，照後端重算的結果）。
+// PR 5（epic-6g）加：清單的 pdf_title（從 PDF 讀出的標題）、is_manual_entry（存了手填書目之後是 true）。
 // api-mock.ts 先問這裡，不是上傳的路徑回 undefined、照原本的處理。規則照後端 entrypoints/api/uploads.py：先檢查登入、再比預期成員。
 // 「處理中」「做完還沒看」的數字在我的狀態（qa-mock.ts 的 state.qa.status），測試自己設；「做完還沒看」每一批幾個記在
 // unseenByBatch，記成看過了時只扣那一批的（還有項目在處理中的批次照後端回 409 upload_batch_processing、不記）。
@@ -68,6 +69,8 @@ export interface UploadMockState {
   decisionResult: Result;
   /** 換成新的：ok、或空間不夠（409 upload_quota_exceeded，兩份都不動）。 */
   replaceResult: "ok" | "upload_quota_exceeded";
+  /** 存手填書目之後清單帶不帶 `is_manual_entry`（預設帶，同後端；false 是看「只剩這一頁記得」的時候）。 */
+  manualFlag: boolean;
   /** 照項目 ID 指定下一次決定的錯誤（狀態碼、錯誤代碼；用一次就拿掉，再送一次照常處理）。比 decisionResult 優先。 */
   decisionProblems: Record<string, [number, string]>;
   /**
@@ -108,6 +111,7 @@ export function createUploadState(): UploadMockState {
     seenQueue: [],
     decisionResult: "ok",
     replaceResult: "ok",
+    manualFlag: true,
     decisionProblems: {},
     decisions: [],
   };
@@ -227,6 +231,8 @@ export async function answerUploadRequest(
         candidate: null,
         target_paper: null,
         replace: null,
+        pdf_title: null,
+        is_manual_entry: false,
       };
       state.items.push(item);
       await created(route, { id, batch_id: item.batch_id, status: item.status, size_bytes: item.size_bytes });
@@ -293,7 +299,7 @@ export async function answerUploadRequest(
     else if (kind === "manual") {
       const entry = body as { title: string; year: number | null };
       const paper = { id: `00000000-0000-4000-8000-0000000009${id.slice(-2)}`, title: entry.title, journal: null, journal_issn_l: null, publication_year: entry.year };
-      settle(item, status, { status: "matched", paper });
+      settle(item, status, { status: "matched", paper, ...(state.manualFlag ? { is_manual_entry: true } : {}) });
     } else settle(item, status, { status: "matched", replace: null });
     await ok(route, { id, status: item.status, prior_status: item.prior_status });
     return true;

@@ -184,7 +184,8 @@
           "publication_year": 2020
         },
         "target_paper": null,
-        "replace": null
+        "replace": null,
+        "pdf_title": "DESIGNING FOR TRUST IN BLOCKCHAIN PLATFORMS"
       },
       {
         "id": "00000000-0000-4000-8000-000000000508",
@@ -684,7 +685,8 @@
         },
         "candidate": null,
         "target_paper": null,
-        "replace": null
+        "replace": null,
+        "is_manual_entry": true
       },
       {
         "id": "00000000-0000-4000-8000-000000000509",
@@ -938,7 +940,8 @@
         },
         "candidate": null,
         "target_paper": null,
-        "replace": null
+        "replace": null,
+        "is_manual_entry": true
       },
       {
         "id": "00000000-0000-4000-8000-000000000509",
@@ -1249,7 +1252,8 @@
           "publication_year": 2020
         },
         "target_paper": null,
-        "replace": null
+        "replace": null,
+        "pdf_title": "DESIGNING FOR TRUST IN BLOCKCHAIN PLATFORMS"
       },
       {
         "id": "00000000-0000-4000-8000-000000000811",
@@ -1479,7 +1483,8 @@
           "publication_year": 2023
         },
         "target_paper": null,
-        "replace": null
+        "replace": null,
+        "pdf_title": "UNDERSTANDING ENGAGEMENT IN ONLINE HEALTH COMMUNITIES: A TRUST-BASED PERSPECTIVE"
       },
       {
         "id": "00000000-0000-4000-8000-000000000822",

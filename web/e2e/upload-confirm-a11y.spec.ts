@@ -3,7 +3,7 @@
 // 〔按過「是這一篇」與手填書目的「儲存」〕），1280 與 390 各檢查：
 // (1) 看得到的按鈕、連結、輸入框至少 44×44；(2) 用 Tab 走過每個可以聚焦的元素，每一個都是 1px 實線金色外框、外擴 4px；
 // (3) axe（WCAG 2.1 A／AA，同 a11y.spec.ts 的標籤）；(4) 論文標題（[data-paper-text]，至少一個）自己有 lang、和內容的語言一致
-// （確認完那一張是手填的中文標題）；另外每個狀態在 720×450（1440 寬放大 200%）沒有橫向捲動。
+// （確認完那一張是手填的中文標題）；第五個狀態「年份不能用」是 epic-6g PR 5 加的；另外每個狀態在 720×450（1440 寬放大 200%）沒有橫向捲動。
 // 檢查的寫法照 a11y-floor.spec.ts（那個檔不動）；後端是 e2e/upload-mock.ts 的替身，資料全是假的。
 import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
@@ -91,6 +91,21 @@ const STATES: State[] = [
       await card(page, manual.id).getByRole("button", { name: text("upload:upload.confirm.save"), exact: true }).click();
       await expect(card(page, manual.id)).toContainText(text("upload:upload.confirm.manual"));
       await expect(section(page).locator("[data-confirm-card=added]")).toHaveCount(2);
+    },
+  },
+  {
+    // 年份不能用（epic-6g PR 5）：那一欄標成有錯、下面一句字；候選的左欄是 PDF 讀出來的中文標題（lang 要是 zh 開頭）。
+    name: "badyear",
+    prepare: async (page, apiMock) => {
+      const items = uploadItems("done");
+      items.find((item) => item.status === "needs_confirm")!.pdf_title = CHINESE_TITLE;
+      await open(page, apiMock, items);
+      const manual = items.find((item) => item.status === "needs_manual")!;
+      await card(page, manual.id).getByLabel(text("upload:upload.confirm.title"), { exact: true }).fill(CHINESE_TITLE);
+      apiMock.upload.decisionProblems[manual.id] = [422, "upload_manual_year_invalid"];
+      await card(page, manual.id).getByRole("button", { name: text("upload:upload.confirm.save"), exact: true }).click();
+      await expect(card(page, manual.id)).toContainText(text("upload:upload.confirm.badYear"));
+      await expect(section(page).locator("[data-confirm-pdf-title]")).toHaveCount(1);
     },
   },
 ];

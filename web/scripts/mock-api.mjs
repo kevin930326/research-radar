@@ -147,7 +147,9 @@
 //   http://127.0.0.1:4180/__mock?uploadQuota=0           第幾份（從 0 數）起收檔時回 409 空間不夠（upload_quota_exceeded；-1 是不回）
 //   http://127.0.0.1:4180/__mock?uploadDeclare=1         自動選完先勾「這是我自己用學校權限下載的」（再按「開始」）
 //   http://127.0.0.1:4180/__mock?uploadFill=平台信任…      第三段的手填書目一出現就把標題填成這段（比對工具不能打字；空字串是不填）
-//   uploadPick、uploadStart、uploadHang、uploadCut、uploadFill 也是在頁面殼裡多載入 /__mock/inject.js。
+//   http://127.0.0.1:4180/__mock?uploadFillYear=1700     同上，填年份（1800～明年以外的，按「儲存」會回 422「年份請填四位數」）
+//   http://127.0.0.1:4180/__mock?uploadFillDoi=abc       同上，填 DOI（不是「10.數字／…」的，按「儲存」會回 422「DOI 格式不對」）
+//   uploadPick、uploadStart、uploadHang、uploadCut、uploadFill、uploadFillYear、uploadFillDoi 也是在頁面殼裡多載入 /__mock/inject.js。
 // Story 6.9 加上第三段「要你確認的」：是這一篇、不是、存手填書目、換成新的（換成新的照已用空間算放不放得下，放不下回 409）。
 // 上傳頁：http://127.0.0.1:4180/__mock/upload 列出每一種狀態怎麼看（啟動時也印出來）。
 // Story 6.10 加上論文頁的「我的 PDF」：論文頁多帶 my_pdfs、is_my_manual_entry、manual_entry；刪 PDF（DELETE /api/v1/pdf-files/{id}）、
@@ -343,6 +345,8 @@ const scenario = {
   uploadQuota: -1,
   uploadDeclare: 0,
   uploadFill: "",
+  uploadFillYear: "",
+  uploadFillDoi: "",
   myPdf: "none",
   myPdfPick: "",
   myPdfResult: "ok",
@@ -1161,7 +1165,7 @@ async function upload(req, res, path, query) {
     uploadReceived.set(id, { at: Date.now(), order: uploadReceived.size });
     const targetPaper = target === undefined ? null : paperRef(target);
     if (target !== undefined) uploadReceived.delete(id);
-    items.push({ id, batch_id: decodeURIComponent(put[1]), filename, status: "identifying", prior_status: "received", manual_reason: null, declared: true, size_bytes: size, page_count: null, created_at: new Date().toISOString(), paper: null, candidate: null, target_paper: targetPaper, replace: null });
+    items.push({ id, batch_id: decodeURIComponent(put[1]), filename, status: "identifying", prior_status: "received", manual_reason: null, declared: true, size_bytes: size, page_count: null, created_at: new Date().toISOString(), paper: null, candidate: null, target_paper: targetPaper, replace: null, pdf_title: null, is_manual_entry: false });
     return json(res, 201, { id, batch_id: decodeURIComponent(put[1]), status: "identifying", size_bytes: size });
   }
   const seen = /^\/api\/v1\/uploads\/([^/]+)\/seen$/.exec(path);
@@ -1206,6 +1210,9 @@ async function upload(req, res, path, query) {
     const expected = { "confirm-candidate": "needs_confirm", "reject-candidate": "needs_confirm", "manual-entry": "needs_manual", "confirm-replace": "replace_confirm" }[decision[2]];
     if (item.status !== expected) return problem(res, 409, "upload_item_status_changed");
     if (decision[2] === "manual-entry" && (typeof body?.title !== "string" || body.title.trim() === "")) return problem(res, 422, "upload_manual_title_invalid");
+    // 年份、DOI（同後端的順序：先年份；1800～明年。DOI 是後端規則的簡化版）。
+    if (decision[2] === "manual-entry" && typeof body.year === "number" && (body.year < 1800 || body.year > new Date().getFullYear() + 1)) return problem(res, 422, "upload_manual_year_invalid");
+    if (decision[2] === "manual-entry" && typeof body.doi === "string" && !/^(https?:\/\/(dx\.)?doi\.org\/|doi:\s*)?10\.\d{4,9}\/\S+$/i.test(body.doi.trim())) return problem(res, 422, "upload_manual_doi_invalid");
     if (decision[2] === "confirm-replace") {
       // 換成新的：新的比原本的多的放不放得下（照這個替身的已用空間）。放不下兩份都不動。
       const storage = storageNow();
@@ -1218,7 +1225,7 @@ async function upload(req, res, path, query) {
         : decision[2] === "reject-candidate"
           ? { status: "needs_manual", candidate: null, manual_reason: "not_found" }
           : decision[2] === "manual-entry"
-            ? { status: "matched", paper: { id: randomUUID(), title: body.title.trim(), journal: null, journal_issn_l: null, publication_year: body.year ?? null } }
+            ? { status: "matched", paper: { id: randomUUID(), title: body.title.trim(), journal: null, journal_issn_l: null, publication_year: body.year ?? null }, is_manual_entry: true }
             : { status: "matched", replace: null };
     Object.assign(item, { prior_status: item.status, ...next });
     return json(res, 200, { id: item.id, status: item.status, prior_status: item.prior_status });
@@ -1367,7 +1374,7 @@ function myPdfIndex() {
 /** 上傳頁每一種狀態怎麼看（給人看的清單）：先打開 url，再開 /upload（手機一樣）。 */
 function uploadIndex() {
   const base = `http://127.0.0.1:${args.port}`;
-  const reset = "uploads=empty&uploadStorage=normal&uploadsUnseen=0&uploadIdentified=-1&uploadPick=0&uploadPickKb=64&uploadStart=0&uploadHang=-1&uploadCut=-1&uploadQuota=-1&uploadDeclare=0&uploadFill=";
+  const reset = "uploads=empty&uploadStorage=normal&uploadsUnseen=0&uploadIdentified=-1&uploadPick=0&uploadPickKb=64&uploadStart=0&uploadHang=-1&uploadCut=-1&uploadQuota=-1&uploadDeclare=0&uploadFill=&uploadFillYear=&uploadFillDoi=";
   const rows = [
     ["empty", "", "可以操作（只有第一段）"],
     ["chosen", "uploadPick=12", "選好 PDF：已選 12 個（勾了聲明：再點「這是我自己用學校權限下載的」）"],
@@ -1379,6 +1386,8 @@ function uploadIndex() {
     ["done", "uploads=done", "全部完成"],
     ["overquota", "uploads=overQuota&uploadStorage=full", "辨認完空間不夠"],
     ["formerror", "uploads=done", "沒填標題：在第三段的手填書目按「儲存」"],
+    ["badyear", "uploads=done&uploadFill=平台信任機制對持續使用意圖之影響：以共享經濟為例&uploadFillYear=1700", "年份不能用：在第三段的手填書目按「儲存」，年份欄下面「年份請填四位數」"],
+    ["baddoi", "uploads=done&uploadFill=平台信任機制對持續使用意圖之影響：以共享經濟為例&uploadFillDoi=abc", "DOI 不能用：按「儲存」，DOI 欄下面「DOI 格式不對」"],
     ["resolved", "uploads=done&uploadFill=平台信任機制對持續使用意圖之影響：以共享經濟為例", "確認完：按「是這一篇」，再按手填書目的「儲存」（標題自動填好）"],
     ["skipped", "uploads=done", "不加入：按手填書目的「不加入」（再按「復原」回來）"],
     ["many", "uploads=many", "一次 25 個：第三段 6 張、「全部儲存（4 篇）」"],
@@ -1422,6 +1431,8 @@ function injectScript() {
   autofill("[data-fix-form] input[type=text]", ${JSON.stringify(String(scenario.fixReason))});
   autofill("[data-report-form] input[type=text]", ${JSON.stringify(String(scenario.reportNote))});
   autofill("[data-confirm-field=title]", ${JSON.stringify(String(scenario.uploadFill))});
+  autofill("[data-confirm-field=year]", ${JSON.stringify(String(scenario.uploadFillYear))});
+  autofill("[data-confirm-field=doi]", ${JSON.stringify(String(scenario.uploadFillDoi))});
   if (${Number(scenario.qaHang) > 0}) {
     const send = window.fetch.bind(window);
     const started = ${JSON.stringify(QA.answers.answer.events.slice(0, 2).map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join(""))};
@@ -1683,7 +1694,7 @@ function paperIndex() {
 }
 
 function control(res, query) {
-  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope", "qaHistory", "uploads", "uploadStorage", "uploadFill", "myPdf", "myPdfPick", "myPdfResult", "removeRows"]) {
+  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope", "qaHistory", "uploads", "uploadStorage", "uploadFill", "uploadFillYear", "uploadFillDoi", "myPdf", "myPdfPick", "myPdfResult", "removeRows"]) {
     if (query.has(key)) scenario[key] = query.get(key);
   }
   for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "awaiting", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay", "qaHang", "qaRetrieval", "qaRemaining", "qaHistoryFail", "qaDeleteFail", "qaOpen", "qaConfirm", "qaDeleteAll", "uploadsUnseen", "uploadIdentified", "uploadPick", "uploadPickKb", "uploadStart", "uploadHang", "uploadCut", "uploadQuota", "uploadDeclare", "myPdfHang", "myPdfIdentifying"]) {
@@ -1731,7 +1742,7 @@ function staticFile(res, path) {
   const type = TYPES[extname(target)] ?? "application/octet-stream";
   let body = readFileSync(target);
   // select、blockPopups：頁面殼多載入 /__mock/inject.js（同源的檔案，安全標頭的 CSP 照樣放行），放在最前面。
-  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.removeRows !== "" || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0 || scenario.qaOpen >= 0 || scenario.qaConfirm >= 0 || scenario.qaDeleteAll > 0 || scenario.uploadPick > 0 || scenario.uploadHang >= 0 || scenario.uploadCut >= 0 || scenario.uploadFill !== "" || scenario.myPdfPick !== "" || scenario.myPdfHang >= 0)) {
+  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.removeRows !== "" || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0 || scenario.qaOpen >= 0 || scenario.qaConfirm >= 0 || scenario.qaDeleteAll > 0 || scenario.uploadPick > 0 || scenario.uploadHang >= 0 || scenario.uploadCut >= 0 || scenario.uploadFill !== "" || scenario.uploadFillYear !== "" || scenario.uploadFillDoi !== "" || scenario.myPdfPick !== "" || scenario.myPdfHang >= 0)) {
     body = Buffer.from(String(body).replace("<head>", '<head><script src="/__mock/inject.js"></script>'));
   }
   send(res, 200, body, { ...SECURITY_HEADERS, "Content-Type": type });
