@@ -281,6 +281,20 @@ def test_bench_environment_and_production_memory_limits(name: str) -> None:
     assert service["mem_limit"] == _services(TRIAL_COMPOSE)[name]["mem_limit"]
 
 
+def test_measure_script_expects_the_bench_memory_limits() -> None:
+    # 量測腳本寫死要核對的上限：compose 改了、腳本沒改，量測開始才會停下，所以在這裡先擋。
+    assigned = [
+        node.value
+        for node in _measure_tree().body
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "EXPECTED_LIMIT_BYTES"
+    ]
+    assert len(assigned) == 1
+
+    limits = {name: _services()[name]["mem_limit"].removesuffix("m") for name in APP_SERVICES}
+    expected = ", ".join(f"'{name}': {limits[name]} * MIB" for name in ("api", "worker"))
+    assert ast.unparse(assigned[0]) == f"{{{expected}}}"
+
+
 @pytest.mark.parametrize("name", APP_SERVICES)
 def test_no_model_or_vector_keys_passed(name: str) -> None:
     environment = _environment(_services()[name])
