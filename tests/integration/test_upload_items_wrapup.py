@@ -7,8 +7,9 @@
   沒有結果的，也擠不掉最近幾天的（就算它們比它早有結果）。
 - PDF 讀出的標題（`pdf_title`）與是不是自己手填的（`is_manual_entry`）：各種狀態照回；牽到的論文看
   不到了（刪掉的手填書目、移出文獻庫的私人論文）就什麼字都不回，不管它是對到的（含到期、按了
-  「不換」之後）、候選（沒有別的候選時）還是論文頁上傳的目標；資料庫裡的標題不合格也不回。別人（含管理者）讀不到；日誌沒有；整份清單多一句查詢，不是
-  每項一句。
+  「不換」之後）、候選（沒有別的候選時）還是論文頁上傳的目標（之後手填成別篇也一樣）；資料庫裡的
+  標題不合格也不回，等確認的那一項照樣有候選。別人（含管理者）讀不到；日誌沒有；整份清單多一句
+  查詢，不是每項一句。
 
 論文、檔名、標題都是測試自己編的。
 """
@@ -69,7 +70,7 @@ from tests.integration.test_upload_reads import (
     _walked,
 )
 from tests.integration.test_upload_replace import _old_and_new
-from tests.integration.test_upload_target import mismatched
+from tests.integration.test_upload_target import mismatched, target_item
 from tests.integration.upload_support import CONFIG, app_sql
 from tests.llm_support import create_hidden_paper, execute
 
@@ -474,6 +475,45 @@ def test_a_deleted_manual_entry_takes_the_same_title_read_from_the_pdf_with_it(
             assert text not in shown.text
 
 
+def test_a_deleted_target_hides_the_title_in_every_later_status(
+    db: TestDatabase, database: Database, store: FakeObjectStore, api: Api
+) -> None:
+    # 從自己手填書目的論文頁上傳，PDF 讀出的標題和它一樣；辨認之前那筆書目刪掉了。之後不管走到哪個
+    # 狀態（請填書目、再手填成別篇），都不回那個標題。
+    alice = api.alice
+    _manual_item, paper = _manual(db, database, store, alice)
+    item = target_item(database, store, alice, paper, doi=None, title=MANUAL.title, sha="b" * 64)
+    before = _by_id(api.items(api.alice_token))[str(item)]
+    assert (before["status"], *_new_fields(before)) == ("identifying", MANUAL.title, False)
+
+    assert delete_manual_entry(alice, database, paper) == paper
+    assert _match(database, _setup(store, FakeLookup()), item) is MatchOutcome.NEEDS_MANUAL
+    asked = api.get("/api/v1/upload-items", api.alice_token)
+    other = replace(MANUAL, title="Another Manual Entry About Field Diaries", doi=None)
+    saved = save_upload_manual_entry(alice, database, _decide(store), item, other)
+    assert saved.status is S.MATCHED
+    filled = api.get("/api/v1/upload-items", api.alice_token)
+
+    waiting, placed = (_by_id(shown.json())[str(item)] for shown in (asked, filled))
+    assert (waiting["status"], waiting["paper"], *_new_fields(waiting)) == (
+        "needs_manual",
+        None,
+        None,
+        False,
+    )
+    # 現在對到的那一篇看得到，旗標問的是它；標題還是不回。
+    assert (placed["status"], placed["paper"]["title"], *_new_fields(placed)) == (
+        "matched",
+        other.title,
+        None,
+        True,
+    )
+    # 資料庫裡讀出的標題還在，是回應不給。
+    assert app_sql(db, "SELECT title FROM upload_item WHERE id = %s", item) == [(MANUAL.title,)]
+    for shown in (asked, filled):
+        assert MANUAL.title not in shown.text
+
+
 @pytest.mark.parametrize("ending", ["expired", "declined"])
 def test_a_finished_replace_of_a_deleted_manual_entry_shows_neither_field(
     db: TestDatabase, database: Database, store: FakeObjectStore, api: Api, ending: str
@@ -543,6 +583,32 @@ def test_a_stored_title_that_is_not_acceptable_is_not_shown(
 
     assert listed[str(good)]["pdf_title"] == READ_TITLE
     assert listed[str(bad)]["pdf_title"] is None
+
+
+def test_an_unacceptable_title_waiting_for_confirmation_keeps_its_candidate(
+    db: TestDatabase, database: Database, store: FakeObjectStore, api: Api
+) -> None:
+    # 等確認的每次讀清單都拿標題重算候選：壞標題也不能讓整份清單讀不到。候選還在，所以標題是空的只會
+    # 是因為它不合格，不是因為沒有候選。
+    alice = api.alice
+    paper = _tracked(database, "10.1/wrapup-candidate", title=TITLE)
+    good, bad = (
+        _item(database, store, alice, declared=False, doi=None, title=TITLE, sha=sha * 64)
+        for sha in "ab"
+    )
+    for item in (good, bad):
+        assert _match(database, _setup(store, FakeLookup()), item) is MatchOutcome.NEEDS_CONFIRM
+    execute(db, "UPDATE upload_item SET title = %s WHERE id = %s", f"\u202e{TITLE}", bad)
+
+    listed = _by_id(api.items(api.alice_token))
+
+    assert {
+        key: (item["status"], item["candidate"]["id"], *_new_fields(item))
+        for key, item in listed.items()
+    } == {
+        str(good): ("needs_confirm", str(paper), TITLE, False),
+        str(bad): ("needs_confirm", str(paper), None, False),
+    }
 
 
 @pytest.mark.parametrize("is_admin", [False, True], ids=["member", "admin"])

@@ -45,10 +45,13 @@ def _objects(db: TestDatabase) -> tuple[bool, bool]:
 
 
 def _paper(db: TestDatabase, title: str = "Fake existing paper") -> uuid.UUID:
+    # 指紋與抓取時間也要有值：是空的話，遷移把它們清掉也比不出來。
     ((paper,),) = _admin(
         db,
-        "INSERT INTO paper (title, in_scope, lab_visible, origin, journal_issn_l)"
-        " VALUES (%s, true, true, 'tracked', '0276-7783') RETURNING id",
+        "INSERT INTO paper (title, in_scope, lab_visible, origin, journal_issn_l,"
+        " openalex_fetched_at, source_hash)"
+        " VALUES (%s, true, true, 'tracked', '0276-7783', '2026-11-01 03:00+00', repeat('c', 64))"
+        " RETURNING id",
         title,
     )
     return uuid.UUID(str(paper))

@@ -2,11 +2,12 @@
 
 - 存：每週更新（新增與更新既有的）、`reparse`、上傳對論文（OpenAlex 有、Crossref 沒有）、手填書目
   （不寫）。這次的資料沒有名稱就改成空的；比較舊的資料什麼都不寫。只有名稱變了不算「來源變了」。
-  名稱壞掉的那一篇照樣寫進來，同一批的其他篇不受影響。重跑一次結果一樣。
+  名稱壞掉的那一篇照樣寫進來，同一批的其他篇不受影響。換版前抓好的暫存列沒有名稱這一欄，套用照樣
+  發布。重跑一次結果一樣。
 - 讀：我的文獻庫的清單、加入、移出、復原：追蹤範圍外的回期刊名稱、手填書目回成員填的出處、追蹤的期刊
   與沒有名稱的回 null；一整頁一句，不是每篇一句。
 - 別人讀不到手填的出處與私下匯入的論文，也不能拿論文 ID 問出處；管理者也一樣。
-- 日誌沒有名稱與出處；示範站的匯出沒有。
+- 日誌沒有名稱（被丟掉的壞名稱也沒有）與出處；示範站的匯出沒有。
 
 論文、名稱、出處都是測試自己編的。
 """
@@ -31,10 +32,12 @@ from radar.domain.parsers.crossref import parse_crossref_work
 from radar.domain.parsers.openalex import parse_openalex_work
 from radar.domain.raw_records import RawRecord, RawSource, compress_raw
 from radar.domain.scope import ScopeSettings
+from radar.domain.staging import StagingItem, StagingKind
 from radar.domain.storage_keys import RAW_CONTENT_TYPE, raw_object_key
 from radar.domain.uploads import ManualEntry
 from radar.domain.viewer import MemberViewer, SystemViewer
 from radar.repo.db import Database
+from radar.repo.ingest_staging import upsert_staged_papers
 from radar.repo.library import create_library_item
 from radar.repo.papers import create_manual, find_library_paper_venues, upsert_by_external_id
 from radar.repo.raw_fetches import create_raw_fetches
@@ -45,7 +48,7 @@ from tests.demo_export_support import preview_specs, publish_snapshots, seed_pap
 from tests.demo_works import demo_work
 from tests.integration.test_demo_export import _all_text, _export, _files, _keys
 from tests.integration.test_library_api import NOT_FOUND, Api, CountingDatabase
-from tests.integration.test_upload_match import FakeLookup, _found, _item, _match, _parsed, _setup
+from tests.integration.test_upload_match import FakeLookup, _found, _item, _match, _setup
 from tests.integration.test_weekly_update_task import _fetching_run, _status, _task
 from tests.integration.upload_support import new_member
 from tests.llm_support import execute
@@ -57,6 +60,7 @@ T1 = datetime(2026, 12, 14, 2, 0, tzinfo=UTC)
 T2 = T1 + timedelta(days=7)
 NAME = "Journal of Canary Name 7d1f"
 VENUE = "Fake Thesis Venue Canary 41ab"
+REJECTED = "Rejected Canary 52fe"
 MANUAL_TITLE = "Fake Manual Entry Canary 88c2"
 
 
@@ -157,7 +161,16 @@ def test_the_weekly_update_stores_names_and_one_bad_name_does_not_stop_the_batch
 ) -> None:
     # 照正式的 register_tasks 跑（OpenAlex 與物件儲存換成替身）：第 1 篇本來就在、沒有名稱。
     known = _write(database, _parse(1, None))
-    names: Sequence[object] = (NAME, "x" * 301, "Bad \ud800 name", "Two\nlines\u202e", None, 5)
+    # 不合格的三種（太長、落單的代理字元、型別不對）都帶記號：捨棄時也不能把原值寫進日誌。
+    names: Sequence[object] = (
+        NAME,
+        f"{REJECTED} long " + "x" * 301,
+        f"{REJECTED} \ud800 surrogate",
+        "Two\nlines\u202e",
+        None,
+        5,
+        [f"{REJECTED} list"],
+    )
     records = [
         RawRecord(RawSource.OPENALEX, f"W8{n:08d}", _content(n, name), T2)
         for n, name in enumerate(names, start=1)
@@ -181,11 +194,67 @@ def test_the_weekly_update_stores_names_and_one_bad_name_does_not_stop_the_batch
         "Made up demo study 4": "Two lines",
         "Made up demo study 5": None,
         "Made up demo study 6": None,
+        "Made up demo study 7": None,
     }
     assert _name_of(db, known.paper_id) == NAME
     assert logs
     assert NAME not in repr(logs)
     assert "Two lines" not in repr(logs)
+    assert REJECTED not in repr(logs)
+
+
+def test_rows_staged_before_the_name_existed_are_still_published(
+    db: TestDatabase, database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 換版前已經抓完、換版後才套用：暫存列的 JSON 沒有 `journal_name` 這個鍵。第 1 篇本來就在。
+    known = _write(database, _parse(1, None))
+    papers = [_parse(number, NAME, fetched_at=T2) for number in (1, 2)]
+    papers[0] = papers[0].model_copy(update={"title": "A Newer Title", "cited_by_count": 9})
+    run_id, _before = _fetching_run(db, finished=True)
+    with database.transaction() as connection:
+        upsert_staged_papers(
+            connection,
+            kind=StagingKind.WEEKLY_UPDATE,
+            batch_id=run_id,
+            items=[StagingItem(f"W8{n:08d}", paper, None) for n, paper in enumerate(papers, 1)],
+        )
+    execute(db, "UPDATE ingest_staging SET parsed = parsed - 'journal_name'")
+    assert execute(
+        db,
+        "SELECT count(*), count(*) FILTER (WHERE jsonb_exists(parsed, 'journal_name'))"
+        " FROM ingest_staging",
+    ) == [(2, 0)]
+
+    # 照正式的 register_tasks 跑：已經抓完的那一筆不再抓、不建 adapter，直接套用。
+    _task(db, monkeypatch, ROOT / "config")(weekly_run_id=str(run_id))
+
+    assert _status(db, run_id) == "published"
+    assert execute(db, "SELECT status, weekly_run_id FROM snapshot") == [("published", run_id)]
+    assert execute(db, "SELECT count(*) FROM ingest_staging") == [(0,)]
+    assert execute(
+        db,
+        "SELECT title, journal_name, journal_issn_l, publication_year, authors, volume, first_page,"
+        " work_type, cited_by_count, source_hash, openalex_fetched_at"
+        " FROM paper ORDER BY title",
+    ) == [
+        (
+            paper.title,
+            None,
+            TRACKED,
+            2022,
+            ["Test Author"],
+            "1",
+            "1",
+            "article",
+            paper.cited_by_count,
+            paper.source_hash,
+            T2,
+        )
+        for paper in papers
+    ]
+    assert execute(db, "SELECT title FROM paper WHERE id = %s", known.paper_id) == [
+        ("A Newer Title",)
+    ]
 
 
 def test_reparse_fills_the_name_from_the_stored_raw_data_and_twice_is_the_same(
@@ -227,22 +296,33 @@ def test_reparse_fills_the_name_from_the_stored_raw_data_and_twice_is_the_same(
 def test_an_uploaded_paper_found_outside_keeps_the_name_only_from_openalex(
     db: TestDatabase, database: Database, source: str, expected: str | None
 ) -> None:
-    alice = new_member(db, "測試甲")
-    # 兩個來源的原始內容都有名稱：OpenAlex 的存下來，Crossref 的 `container-title` 不讀。
-    if source == "openalex":
-        found = ParsedPaper.model_validate(
-            {**_parsed("10.1/name", issn=OUTSIDE).model_dump(), "journal_name": NAME}
-        )
-    else:
-        found = _parse_crossref("10.1/name")
+    alice, bob = new_member(db, "測試甲"), new_member(db, "測試乙")
+    # 兩個來源的原始內容都有名稱、都經正式的解析函式：OpenAlex 的 `display_name` 存下來，Crossref 的
+    # `container-title` 不讀。
+    doi = "10.9999/demo.7"
+    found = _parse(7, NAME, issn_l=OUTSIDE) if source == "openalex" else _parse_crossref(doi)
+    assert found.doi == doi
     store = FakeObjectStore()
-    item = _item(database, store, alice, declared=True, doi="10.1/name")
+    lookup = FakeLookup({doi: _found(found)})
+    item = _item(database, store, alice, declared=True, doi=doi)
+    stored = "SELECT to_jsonb(paper) - 'updated_at' FROM paper"
 
     with capture_logs() as logs:
-        outcome = _match(database, _setup(store, FakeLookup({"10.1/name": _found(found)})), item)
+        first = _match(database, _setup(store, lookup), item)
+        after_first = execute(db, stored)
+        # 重跑同一項不再寫；看不到這一篇的人上傳同一個 DOI 會再查、再寫一次，結果一樣。
+        again = _match(database, _setup(store, lookup), item)
+        other = _item(database, store, bob, declared=True, doi=doi, sha="b" * 64)
+        second = _match(database, _setup(store, lookup), other)
 
-    assert outcome is MatchOutcome.MATCHED
+    assert (first, again, second) == (
+        MatchOutcome.MATCHED,
+        MatchOutcome.SKIPPED,
+        MatchOutcome.MATCHED,
+    )
+    assert lookup.sent == [doi, doi]
     assert execute(db, "SELECT origin, journal_name FROM paper") == [("import", expected)]
+    assert execute(db, stored) == after_first
     assert logs
     assert NAME not in repr(logs)
 
