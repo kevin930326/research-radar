@@ -33,6 +33,12 @@ MUST_EXIST = (
     "unit/test_local_api_qa.py",
     "integration/local_app_support.py",
     "integration/test_local_api_http.py",
+    "mcp_support.py",
+    "arch/test_mcp_dependency.py",
+    "unit/test_mcp_command.py",
+    "unit/test_mcp_server.py",
+    "unit/test_mcp_tools.py",
+    "integration/test_mcp_stdio.py",
 )
 DEFAULT_PORT = 8000
 CLIENT_MAKERS = frozenset({"LocalApiClient", "build_local_api_client"})
