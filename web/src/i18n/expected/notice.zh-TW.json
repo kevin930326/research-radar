@@ -489,6 +489,7 @@
     "upload:upload.row.replace": "這篇已經有 PDF，要換嗎",
     "upload:upload.row.replaced": "已換成新的 PDF",
     "upload:upload.row.kept": "沒有換，原本的 PDF 還在",
+    "upload:upload.row.keptGone": "沒有換",
     "upload:upload.row.declined": "沒有加入",
     "upload:upload.row.failed": "處理失敗：PDF 可能損壞或太大",
     "upload:upload.row.retry": "重試",

@@ -134,6 +134,14 @@ function Line({ tone, children }: { tone: keyof typeof TONE; children: string })
   return <div className={`text-s15 leading-170 ${TONE[tone]}`}>{children}</div>;
 }
 
+/**
+ * 「沒有換」那一列寫哪一句：等確認取代到期、而且自己在這一篇已經沒有 PDF（後端的 `has_my_pdf` 明確是 false）時只寫「沒有換」；
+ * 還有、不知道（空值、沒有這一欄）、或是按了「不換」的，照舊寫「沒有換，原本的 PDF 還在」（Kevin 2026-12-23 決定）。
+ */
+function shownMark(item: UploadListItemResponse, mark: MarkView): MarkView | "keptGone" {
+  return mark === "kept" && item.status === "expired" && item.has_my_pdf === false ? "keptGone" : mark;
+}
+
 function ItemStatus({ row, actions }: { row: Extract<TableRow, { kind: "item" }>; actions: RowActions }) {
   const { t } = useTranslation("upload");
   const { item, view } = row;
@@ -150,7 +158,7 @@ function ItemStatus({ row, actions }: { row: Extract<TableRow, { kind: "item" }>
       return (
         <>
           {item.paper === null ? null : <TitleLink paperId={item.paper.id} title={item.paper.title} />}
-          <Mark view={view.mark} outOfScope={row.outOfScope} manual={row.manual} />
+          <Mark view={shownMark(item, view.mark)} outOfScope={row.outOfScope} manual={row.manual} />
         </>
       );
     case "card":
@@ -216,10 +224,16 @@ export function TitleLink({ paperId, title, large = false }: { paperId: string; 
   );
 }
 
-/** 標題下面那一行的標記（已加入、重複、已換成新的 PDF、沒有換）。`manual`：手填書目，多兩個標記（設計稿「確認完」「要換 PDF 嗎」）。 */
-export function Mark({ view, outOfScope, manual = false }: { view: "added" | "duplicate" | "replaced" | "kept"; outOfScope: boolean; manual?: boolean }) {
+/** 那一列分類出來的標記（upload-rows.ts 的 `title`）。 */
+type MarkView = Extract<RowView, { shape: "title" }>["mark"];
+
+/**
+ * 標題下面那一行的標記（已加入、重複、已換成新的 PDF、沒有換）。`keptGone`：沒有換，而且已經沒有自己的 PDF（只有表格用，見 shownMark）。
+ * `manual`：手填書目，多兩個標記（設計稿「確認完」「要換 PDF 嗎」）。
+ */
+export function Mark({ view, outOfScope, manual = false }: { view: MarkView | "keptGone"; outOfScope: boolean; manual?: boolean }) {
   const { t } = useTranslation("upload");
-  if (view === "duplicate" || view === "kept") {
+  if (view === "duplicate" || view === "kept" || view === "keptGone") {
     return (
       <div className="mt-1 leading-normal">
         <span className={`${MONO_MARK} text-text-secondary`}>{t(`upload.row.${view}`)}</span>

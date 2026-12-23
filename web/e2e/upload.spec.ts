@@ -652,6 +652,25 @@ test.describe("upload page: progress", () => {
     await expect(rows(page).nth(11)).toHaveText(`${items[11]!.filename}${text("upload:upload.row.expired")}`);
   });
 
+  // mcp-1225 PR 1（題 6，Kevin 2026-12-23 決定）：短句是長句的開頭，所以整列的字都比，不只看有沒有出現。
+  for (const [scenario, key] of [
+    ["expiredKept", "kept"],
+    ["expiredGone", "keptGone"],
+  ] as const) {
+    test(`a replace that expired after 7 days (${scenario}): the title and '${key}', still counted as not replaced`, async ({ page, apiMock }) => {
+      const scenarios: Record<string, ApiMockState["upload"]["items"]> = UPLOAD_FIXTURES.scenarios;
+      apiMock.upload.items = structuredClone(scenarios[scenario]!);
+      const [item] = apiMock.upload.items;
+      for (const viewport of [DESKTOP, PHONE]) {
+        await open(page, viewport);
+        await expect(rows(page)).toHaveCount(1);
+        await expect(rows(page).first()).toHaveText(`${item!.filename}${item!.paper!.title}${text(`upload:upload.row.${key}`)}`);
+        await expect(rows(page).first()).toHaveAttribute("data-upload-row", "kept");
+        await expect(summary(page).locator("p")).toContainText(fill(text("upload:upload.summary.kept"), { count: 1 }));
+      }
+    });
+  }
+
   test("delete on the failed row: it becomes 'not added' and the summary moves one from failed to not added", async ({ page, apiMock }) => {
     apiMock.upload.items = uploadItems("done");
     await open(page);
