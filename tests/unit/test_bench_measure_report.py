@@ -526,10 +526,14 @@ def test_report_keeps_unknown_lines_as_notes_and_dashes_as_missing() -> None:
     assert report.watch is None
 
 
-# 開始之後的 sweep 工作：（id、狀態、排入的時間 µs、離開 todo 的時間 µs）。
-ONE_SWEEP = [(41, "succeeded", 1_000, 1_500)]
-# 兩個都排入：42 在 41 離開 todo（1_500）之後才排入（1_600）。
-TWO_SWEEPS_AFTER = [(41, "succeeded", 1_000, 1_500), (42, "succeeded", 1_600, 1_700)]
+# 開始之後的 sweep 工作：（id、狀態、排入的時間 µs、離開 todo 的時間 µs、排入的事件編號、離開 todo
+# 的事件編號）。先後只看事件編號，時間（交易開始）只留著當紀錄（epic-6g PR 2）。
+ONE_SWEEP = [(41, "succeeded", 1_000, 1_500, 1, 2)]
+# 兩個都排入：42 在 41 離開 todo（事件 2）之後才排入（事件 3）。
+TWO_SWEEPS_AFTER = [
+    (41, "succeeded", 1_000, 1_500, 1, 2),
+    (42, "succeeded", 1_600, 1_700, 3, 4),
+]
 BOTH_QUEUED = _report_text(out2=_enqueue_output("queued", 42))
 
 
@@ -539,7 +543,14 @@ def test_one_queued_one_already_is_ok() -> None:
     assert problems == []
     assert outcome["kind"] == bench.ONE_QUEUED_ONE_ALREADY
     assert outcome["jobs"] == [
-        {"id": 41, "status": "succeeded", "deferred_us": 1_000, "left_todo_us": 1_500}
+        {
+            "id": 41,
+            "status": "succeeded",
+            "deferred_us": 1_000,
+            "left_todo_us": 1_500,
+            "deferred_event_id": 1,
+            "left_todo_event_id": 2,
+        }
     ]
 
 
@@ -553,23 +564,40 @@ def test_both_queued_after_the_first_left_todo_is_ok() -> None:
     assert outcome["kind"] == bench.BOTH_QUEUED_AFTER_FIRST_LEFT_TODO
     assert [job["deferred_us"] for job in outcome["jobs"]] == [1_000, 1_600]
     assert [job["left_todo_us"] for job in outcome["jobs"]] == [1_500, 1_700]
+    assert [job["deferred_event_id"] for job in outcome["jobs"]] == [1, 3]
+    assert [job["left_todo_event_id"] for job in outcome["jobs"]] == [2, 4]
 
 
 @pytest.mark.parametrize(
     "sweeps",
     [
         # 第二筆在第一筆還是 todo 時就排入（去重沒擋住）。
-        [(41, "succeeded", 1_000, 1_500), (42, "succeeded", 1_200, 1_700)],
-        # 同一刻：證明不了是之後。
-        [(41, "succeeded", 1_000, 1_500), (42, "succeeded", 1_500, 1_700)],
-        # 第一筆沒有離開 todo 的紀錄、第二筆沒有排入時間。
-        [(41, "succeeded", 1_000, None), (42, "succeeded", 1_600, 1_700)],
-        [(41, "succeeded", 1_000, 1_500), (42, "succeeded", None, 1_700)],
-        # 時間對，但有一筆沒成功。
-        [(41, "succeeded", 1_000, 1_500), (42, "failed", 1_600, 1_700)],
+        [
+            (41, "succeeded", 1_000, 1_500, 1, 3),
+            (42, "succeeded", 1_200, 1_700, 2, 4),
+        ],
+        # 第一筆離開 todo 和第二筆排入在同一刻、第二筆的事件在前：證明不了是之後。
+        [
+            (41, "succeeded", 1_000, 1_500, 1, 3),
+            (42, "succeeded", 1_500, 1_700, 2, 4),
+        ],
+        # 第一筆沒有離開 todo 的事件、第二筆沒有排入的事件。
+        [
+            (41, "succeeded", 1_000, None, 1, None),
+            (42, "succeeded", 1_600, 1_700, 3, 4),
+        ],
+        [
+            (41, "succeeded", 1_000, 1_500, 1, 2),
+            (42, "succeeded", None, 1_700, None, 4),
+        ],
+        # 順序對，但有一筆沒成功。
+        [
+            (41, "succeeded", 1_000, 1_500, 1, 2),
+            (42, "failed", 1_600, 1_700, 3, 4),
+        ],
         # 資料庫只有一筆、或多一筆。
-        [(41, "succeeded", 1_000, 1_500)],
-        [*TWO_SWEEPS_AFTER, (43, "succeeded", 1_800, 1_900)],
+        [(41, "succeeded", 1_000, 1_500, 1, 2)],
+        [*TWO_SWEEPS_AFTER, (43, "succeeded", 1_800, 1_900, 5, 6)],
     ],
 )
 def test_both_queued_without_proof_fails(sweeps: list[Any]) -> None:
@@ -583,22 +611,154 @@ def test_both_queued_without_proof_fails(sweeps: list[Any]) -> None:
     "sweeps",
     [
         # Codex N11 的例子：兩筆都在 100 µs 排入、第一筆卻在 90 µs 離開 todo（事件倒置＋同一刻）。
-        [(41, "succeeded", 100, 90), (42, "succeeded", 100, 150)],
+        [
+            (41, "succeeded", 100, 90, 2, 1),
+            (42, "succeeded", 100, 150, 3, 4),
+        ],
         # 第一筆自己的事件倒置：離開 todo（900）早於排入（1_000）。
-        [(41, "succeeded", 1_000, 900), (42, "succeeded", 1_600, 1_700)],
+        [
+            (41, "succeeded", 1_000, 900, 2, 1),
+            (42, "succeeded", 1_600, 1_700, 3, 4),
+        ],
         # 第二筆自己的事件倒置。
-        [(41, "succeeded", 1_000, 1_500), (42, "succeeded", 1_600, 1_550)],
+        [
+            (41, "succeeded", 1_000, 1_500, 1, 2),
+            (42, "succeeded", 1_600, 1_550, 4, 3),
+        ],
         # 兩筆同時排入（各自順序都對）。
-        [(41, "succeeded", 1_000, 1_500), (42, "succeeded", 1_000, 1_700)],
-        [(41, "succeeded", 1_000, 1_000), (42, "succeeded", 1_000, 1_700)],
+        [
+            (41, "succeeded", 1_000, 1_500, 1, 3),
+            (42, "succeeded", 1_000, 1_700, 2, 4),
+        ],
+        [
+            (41, "succeeded", 1_000, 1_000, 1, 3),
+            (42, "succeeded", 1_000, 1_700, 2, 4),
+        ],
     ],
 )
 def test_inverted_or_simultaneous_sweep_events_fail(sweeps: list[Any]) -> None:
-    # Codex N11：要「第一筆 deferred ≤ 第一筆離開 todo < 第二筆 deferred」。
+    # Codex N11：要「第一筆 deferred < 第一筆離開 todo < 第二筆 deferred」（epic-6g PR 2 起比編號）
     problems, outcome = bench.judge_enqueues(bench.parse_enqueue_report(BOTH_QUEUED), sweeps)
 
     assert problems
     assert outcome["kind"] is None
+
+
+# 2026-12-20 量測第 3 次 `worker-two-enqueues` 的時間（減掉共同的開頭）：第二筆的交易比第一筆離開
+# todo 的交易早 503 µs 開始。事件編號是 2026-12-23 從同一個量測資料庫查回來的（ADR-0079 第 8 節）。
+BENCH_1220 = [
+    (374, "succeeded", 639_554, 642_369, 1084, 1085),
+    (375, "succeeded", 641_866, 644_390, 1086, 1087),
+]
+
+
+def test_a_transaction_that_began_earlier_but_wrote_later_is_ok() -> None:
+    problems, outcome = bench.judge_enqueues(
+        bench.parse_enqueue_report(
+            _report_text(out1=_enqueue_output("queued", 375), out2=_enqueue_output("queued", 374))
+        ),
+        BENCH_1220,
+    )
+
+    assert problems == []
+    assert outcome["kind"] == bench.BOTH_QUEUED_AFTER_FIRST_LEFT_TODO
+
+
+def test_a_worker_transaction_that_began_before_the_job_was_queued_is_ok() -> None:
+    # worker 取工作的交易也可能先開始：同一筆的「離開 todo」時間比「排入」早，編號仍然對。
+    problems, outcome = bench.judge_enqueues(
+        bench.parse_enqueue_report(BOTH_QUEUED),
+        [(41, "succeeded", 1_000, 900, 1, 2), (42, "succeeded", 1_600, 1_550, 3, 4)],
+    )
+
+    assert problems == []
+    assert outcome["kind"] == bench.BOTH_QUEUED_AFTER_FIRST_LEFT_TODO
+
+
+@pytest.mark.parametrize(
+    "sweeps",
+    [
+        # 第一筆離開 todo 和第二筆排入在同一刻。
+        [(41, "succeeded", 1_000, 1_500, 1, 2), (42, "succeeded", 1_500, 1_700, 3, 4)],
+        # 兩筆在同一刻排入。
+        [(41, "succeeded", 1_000, 1_500, 1, 2), (42, "succeeded", 1_000, 1_700, 3, 4)],
+        # 四個時間全都一樣。
+        [(41, "succeeded", 1_000, 1_000, 1, 2), (42, "succeeded", 1_000, 1_000, 3, 4)],
+    ],
+)
+def test_the_same_moment_with_event_ids_in_order_is_ok(sweeps: list[Any]) -> None:
+    # 時間只是交易開始，相同不代表分不出先後：編號順序對就是正常。
+    problems, outcome = bench.judge_enqueues(bench.parse_enqueue_report(BOTH_QUEUED), sweeps)
+
+    assert problems == []
+    assert outcome["kind"] == bench.BOTH_QUEUED_AFTER_FIRST_LEFT_TODO
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ((1, 1), (2, 3), "事件倒置"),
+        ((1, 2), (3, 3), "事件倒置"),
+        ((1, 2), (2, 3), "去重沒擋住"),
+        ((1, 2), (1, 3), "去重沒擋住"),
+    ],
+)
+def test_equal_event_ids_fail(
+    first: tuple[int, int], second: tuple[int, int], expected: str
+) -> None:
+    # 編號是主鍵、不會相等；真的相等就是資料讀錯，不能當成證據。
+    problems, outcome = bench.judge_enqueues(
+        bench.parse_enqueue_report(BOTH_QUEUED),
+        [(41, "succeeded", 1_000, 1_500, *first), (42, "succeeded", 1_600, 1_700, *second)],
+    )
+
+    assert [expected in problem for problem in problems] == [True]
+    assert outcome["kind"] is None
+
+
+def test_queued_while_the_first_was_todo_fails_even_if_the_times_look_right() -> None:
+    # 去重真的沒擋住：第二筆排入（事件 2）在第一筆離開 todo（事件 3）之前；worker 的交易先開始，
+    # 只看時間會以為是之後。訊息要寫得出編號與時間。
+    problems, outcome = bench.judge_enqueues(
+        bench.parse_enqueue_report(BOTH_QUEUED),
+        [(41, "succeeded", 1_000, 1_100, 1, 3), (42, "succeeded", 1_600, 1_700, 2, 4)],
+    )
+
+    assert outcome["kind"] is None
+    (problem,) = problems
+    assert "去重沒擋住" in problem
+    assert "41 排入是事件 1（交易開始 1000）、離開 todo 是事件 3（交易開始 1100）" in problem
+    assert "42 排入是事件 2（交易開始 1600）、離開 todo 是事件 4（交易開始 1700）" in problem
+
+
+def test_two_sweeps_that_are_not_the_ones_queued_fail() -> None:
+    # 事件順序都對、也剛好兩筆，但其中一筆不是這兩個 enqueue 排的。
+    problems, outcome = bench.judge_enqueues(
+        bench.parse_enqueue_report(BOTH_QUEUED),
+        [(41, "succeeded", 1_000, 1_500, 1, 2), (43, "succeeded", 1_600, 1_700, 3, 4)],
+    )
+
+    assert ["應該恰好是排入的" in problem for problem in problems] == [True]
+    assert outcome["kind"] is None
+
+
+@pytest.mark.parametrize("row", [0, 1])
+@pytest.mark.parametrize("column", [2, 3, 4, 5])
+def test_any_missing_event_id_or_time_is_not_a_proof(row: int, column: int) -> None:
+    sweeps: list[Any] = [list(job) for job in TWO_SWEEPS_AFTER]
+    sweeps[row][column] = None
+
+    problems, outcome = bench.judge_enqueues(bench.parse_enqueue_report(BOTH_QUEUED), sweeps)
+
+    assert ["證明不了" in problem for problem in problems] == [True]
+    assert outcome["kind"] is None
+    # 訊息列得出兩筆還有的編號與時間，缺的那一格寫「沒有」。
+    shown = [["沒有" if value is None else str(value) for value in job] for job in sweeps]
+    for job_id, _, deferred_us, left_us, deferred_id, left_id in shown:
+        assert (
+            f"{job_id} 排入是事件 {deferred_id}（交易開始 {deferred_us}）、"
+            f"離開 todo 是事件 {left_id}（交易開始 {left_us}）"
+        ) in problems[0]
 
 
 @pytest.mark.parametrize(
@@ -624,7 +784,7 @@ def test_inverted_or_simultaneous_sweep_events_fail(sweeps: list[Any]) -> None:
         (_report_text(out1="已排入 sweep"), ONE_SWEEP),
         # 一個排入一個已經在排隊，但資料庫多一筆、或那一筆沒成功。
         (_report_text(), TWO_SWEEPS_AFTER),
-        (_report_text(), [(41, "failed", 1_000, 1_500)]),
+        (_report_text(), [(41, "failed", 1_000, 1_500, 1, 2)]),
         ("", []),
     ],
 )

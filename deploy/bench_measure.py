@@ -1086,26 +1086,34 @@ def max_job_id() -> int:
     return int(psql("SELECT coalesce(max(id), 0) FROM procrastinate_jobs;")[0][0])
 
 
-# 一筆 sweep：（id、狀態、排入的時間、離開 todo 的時間）；時間是 procrastinate_events 的 `at`
-# （資料庫的時鐘，微秒），沒有那個事件是 None。
-SweepJob = tuple[int, str, int | None, int | None]
+# 一筆 sweep：（id、狀態、排入的時間、離開 todo 的時間、排入的事件編號、離開 todo 的事件編號）。
+# 兩個編號是 procrastinate_events 的 `id`：真的寫那一列時才取號，先後用它判定。兩個時間是同一列的
+# `at`（資料庫的時鐘，微秒），記的是**交易開始**的時間、不是寫入的時間，只留著當紀錄。沒有那個事件
+# 都是 None。
+SweepJob = tuple[int, str, int | None, int | None, int | None, int | None]
 
 
 def sweep_jobs_after(before: int) -> list[SweepJob]:
-    """`id > before` 的 sweep 工作與它們的事件時間：`deferred`（排入）與第一個
-    `started`／`cancelled`（離開 todo）。"""
+    """`id > before` 的 sweep 工作與它們的兩個事件：`deferred`（排入）與第一次離開 todo 的那一個
+    （編號最小的 `started`／`cancelled`）。編號與時間取自同一列事件。"""
     rows = psql(
         "SELECT j.id, j.status,"
-        " coalesce((extract(epoch FROM min(e.at) FILTER (WHERE e.type = 'deferred'))"
-        " * 1000000)::bigint::text, ''),"
-        " coalesce((extract(epoch FROM min(e.at) FILTER (WHERE e.type IN ('started', 'cancelled')))"
-        " * 1000000)::bigint::text, '')"
+        " coalesce((extract(epoch FROM (array_agg(e.at ORDER BY e.id)"
+        " FILTER (WHERE e.type = 'deferred'))[1]) * 1000000)::bigint::text, ''),"
+        " coalesce((extract(epoch FROM (array_agg(e.at ORDER BY e.id)"
+        " FILTER (WHERE e.type IN ('started', 'cancelled')))[1]) * 1000000)::bigint::text, ''),"
+        " coalesce((min(e.id) FILTER (WHERE e.type = 'deferred'))::text, ''),"
+        " coalesce((min(e.id) FILTER (WHERE e.type IN ('started', 'cancelled')))::text, '')"
         " FROM procrastinate_jobs AS j LEFT JOIN procrastinate_events AS e ON e.job_id = j.id"
         " WHERE j.task_name = 'sweep' AND j.id > :before GROUP BY j.id, j.status ORDER BY j.id;",
         before=int(before),
     )
+
+    def number(text: str) -> int | None:
+        return int(text) if text else None
+
     return [
-        (int(row[0]), row[1], int(row[2]) if row[2] else None, int(row[3]) if row[3] else None)
+        (int(row[0]), row[1], number(row[2]), number(row[3]), number(row[4]), number(row[5]))
         for row in rows
     ]
 
@@ -1504,10 +1512,10 @@ def judge_enqueues(
     - 一個排入、一個「已經在排隊」：排入的那個的輸出恰好一個工作 ID、另一個沒有；開始之後的 sweep
       恰好是那一筆。
     - 兩個都排入：各自的輸出恰好一個工作 ID、兩個不同；開始之後的 sweep 恰好是這兩筆；資料庫的
-      事件證明後排入的那一筆是在先排入的那一筆**離開 todo 之後**才排入（排隊鎖只在 todo 時擋，
+      事件編號證明後排入的那一筆是在先排入的那一筆**離開 todo 之後**才排入（排隊鎖只在 todo 時擋，
       這時排第二筆是對的）。第二筆在第一筆還是 todo 時就排入：去重沒擋住，失敗。
     兩種都要兩個結束碼是 0、開始之後的每一筆 sweep 都 `succeeded`。回（問題, 結果的種類與兩筆的
-    時間）。
+    事件編號、時間）。
     """
     problems: list[str] = []
     for n in ("1", "2"):
@@ -1521,7 +1529,14 @@ def judge_enqueues(
     detail: dict[str, Any] = {
         "kind": None,
         "jobs": [
-            {"id": job[0], "status": job[1], "deferred_us": job[2], "left_todo_us": job[3]}
+            {
+                "id": job[0],
+                "status": job[1],
+                "deferred_us": job[2],
+                "left_todo_us": job[3],
+                "deferred_event_id": job[4],
+                "left_todo_event_id": job[5],
+            }
             for job in sweeps
         ],
     }
@@ -1565,30 +1580,44 @@ def judge_enqueues(
 
 
 def _second_after_first_left_todo(sweeps: Sequence[SweepJob]) -> list[str]:
-    """兩筆 sweep 的事件順序：第一筆 deferred ≤ 第一筆離開 todo < 第二筆 deferred（第二筆自己也要
-    deferred ≤ 離開 todo）。缺任何一個時間、事件倒置、兩筆同一刻排入，都證明不了，算失敗。"""
-    if len(sweeps) != 2 or any(job[2] is None or job[3] is None for job in sweeps):
+    """兩筆 sweep 的事件編號：第一筆排入 < 第一筆離開 todo < 第二筆排入 < 第二筆離開 todo。缺任何
+    一個事件、同一筆的兩個事件倒置、第二筆排入的編號比較小，都證明不了，算失敗。
+
+    用編號、不用 `at`：去重有效時，第二筆要等第一筆離開 todo 的那個交易送出才寫得進去，寫進去之後
+    才輪到它的事件取號，所以第二筆的編號一定比較大（前提：事件編號的序列是預設的一次領一個號）。
+    去重沒擋住、第二筆在第一筆還是 todo 時就排進去的話，它的編號幾乎都比較小；分不出來的幾種見
+    ADR-0079 第 8 節。`at` 是交易開始的時間，兩個方向都會看錯：先開始、後寫入的會顯得太早
+    （2026-12-20 那次差 503 微秒的誤判），反過來也可能把真的沒擋住看成正常。所以時間相同或倒置、
+    編號順序對，是正常。"""
+    if len(sweeps) != 2 or any(value is None for job in sweeps for value in job[2:]):
         return [
-            "資料庫沒有兩筆 sweep 完整的排入與離開 todo 時間，"
+            "資料庫沒有兩筆 sweep 完整的排入與離開 todo 事件，"
             "證明不了第二筆是第一筆離開 todo 之後才排入"
+            f"（{'；'.join(_sweep_events(job) for job in sweeps) or '一筆都沒有'}）"
         ]
-    first, second = sorted(sweeps, key=lambda job: (job[2] or 0, job[0]))
-    d1, l1, d2, l2 = first[2], first[3], second[2], second[3]
+    first, second = sorted(sweeps, key=lambda job: job[4] or 0)
+    d1, l1, d2, l2 = first[4], first[5], second[4], second[5]
     if d1 is None or l1 is None or d2 is None or l2 is None:  # 上面已經擋過；給型別檢查看
-        return ["sweep 的時間不完整"]
-    if d1 == d2:
-        return [f"兩筆 sweep {first[0]}、{second[0]} 同一刻排入（{d1}），分不出先後"]
-    if not d1 <= l1 or not d2 <= l2:
-        return [
-            f"sweep 的事件倒置：{first[0]} 排入 {d1}、離開 todo {l1}；"
-            f"{second[0]} 排入 {d2}、離開 todo {l2}"
-        ]
+        return ["sweep 的事件不完整"]
+    if not d1 < l1 or not d2 < l2:
+        return [f"sweep 的事件倒置：{_sweep_events(first)}；{_sweep_events(second)}"]
     if not l1 < d2:
         return [
-            f"兩個都排入，但第二筆 {second[0]}（排入 {d2}）在第一筆 {first[0]} 還是 todo 時"
-            f"（離開 todo {l1}）就排入了：去重沒擋住"
+            f"兩個都排入，但第二筆在第一筆還是 todo 時就排入了：去重沒擋住"
+            f"（第一筆 {_sweep_events(first)}；第二筆 {_sweep_events(second)}）"
         ]
     return []
+
+
+def _sweep_events(job: SweepJob) -> str:
+    """失敗訊息裡的一筆 sweep：兩個事件的編號與交易開始的時間（µs），缺的寫「沒有」。"""
+    deferred_us, left_us, deferred_id, left_id = (
+        "沒有" if value is None else str(value) for value in job[2:]
+    )
+    return (
+        f"{job[0]} 排入是事件 {deferred_id}（交易開始 {deferred_us}）、"
+        f"離開 todo 是事件 {left_id}（交易開始 {left_us}）"
+    )
 
 
 def _gap_detail(watch: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -1979,7 +2008,7 @@ def measure_worker_read(
 
 
 def _wait_sweeps(before: int, abort: Abort) -> list[SweepJob]:
-    """等 `id > before` 的 sweep 工作全部離開 todo／doing，回它們（含事件時間）。"""
+    """等 `id > before` 的 sweep 工作全部離開 todo／doing，回它們（含事件編號與時間）。"""
     wait_until(
         "sweep 做完",
         lambda: not any(job[1] in {"todo", "doing"} for job in sweep_jobs_after(before)),
