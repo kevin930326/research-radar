@@ -155,9 +155,19 @@ class Settings(BaseModel):
     # 送雲端的放行（AD-9、ADR-0029）：付費全文與上傳的 PDF 內容可不可以送 Anthropic／Cloudflare。
     # 預設關；圖書館回覆允許時只改這個設定，不改程式。
     paywalled_fulltext_llm: bool = False
-    # 示範站自動發佈（ADR-0007「放置與更新」、AD-20）：預設關，關的時候匯出只寫 `preview/`。正式發佈
-    # （寫 `data/`、上傳）還沒做（Epic 3 不開）：開了的話匯出直接失敗、什麼都不寫（Story 3.7）。
+    # 示範站發佈（ADR-0007「放置與更新」、AD-20）：預設關，關的時候匯出只寫本機的 `preview/`、不碰
+    # 任何儲存空間。開著時，匯出成功的意思是同一批也傳到公開站讀的儲存空間（下面那一組）。
     demo_publish: bool = False
+    # 公開站讀的儲存空間：端點、區域、bucket、金鑰，和原始資料、備份、PDF 的那一組分開。這裡**不驗證
+    # 格式、也不檢查齊不齊**：示範站沒設好時，api 與 worker 的其他工作要照常。只有匯出的入口在開關
+    # 開著時檢查（`domain/demo_site.demo_site_problems`）。逾時與重試沿用 `object_store_*`。
+    demo_object_store_endpoint_url: str | None = None
+    demo_object_store_region: str | None = None
+    demo_object_store_bucket: str | None = None
+    demo_object_store_access_key_id: SecretStr | None = None
+    demo_object_store_secret_access_key: SecretStr | None = None
+    # 示範站保留最近幾次成功的匯出（本機與公開站各自算；ADR-0007「放置與更新」）。
+    demo_export_keep: int = Field(default=4, ge=1, le=100)
     # 示範站匯出寫到哪個資料夾（底下是 `preview/`）。`radar export-demo` 與 worker 的匯出工作都只看
     # 這一個值（中斷後由 worker 補做時寫到同一個地方，ADR-0061）；沒設時 CLI 不匯出、worker 那次記成
     # 失敗。

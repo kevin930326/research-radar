@@ -34,8 +34,12 @@
   `is_store_error` 告訴清理哪些例外是這裡的存取錯誤：錯誤回應、連線與逾時類（其他的整輪停下）。
   送出前就發現的錯誤（例如 `ParamValidationError`：呼叫參數不合規，屬程式錯誤）照舊換成不含網址
   的 `ObjectStoreUnavailableError`，但 `access` 是 False，`is_store_error` 不認。
+- 示範站的公開檔案（`list_site_objects`、`read_site_object`、`write_site_object`、
+  `remove_site_object`）：先驗鍵（`domain/demo_site.py`）再送請求；重試照 `_with_retry`，任何存取
+  錯誤最後都換成 `DemoSiteStoreError`（只有錯誤碼或類別）。
 """
 
+import re
 from collections.abc import Callable, Generator
 from io import Reader, Writer
 from typing import Any
@@ -60,6 +64,12 @@ from botocore.exceptions import (
 from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from radar.adapters.heartbeat import parse_retry_after
+from radar.domain.demo_site import (
+    DEMO_SITE_PREFIX,
+    DemoSiteStoreError,
+    demo_site_export_id,
+    is_demo_site_key,
+)
 from radar.domain.storage_keys import (
     ListedObject,
     ObjectNotFoundError,
@@ -100,6 +110,8 @@ RETRYABLE_ERROR_CODES = frozenset(
 NOT_FOUND_ERROR_CODES = frozenset({"NoSuchKey", "404", "NotFound"})
 # 中止一個已經不在的分段上傳（另一邊已經完成或中止）時的錯誤碼：不算錯。
 NO_SUCH_UPLOAD_ERROR_CODES = frozenset({"NoSuchUpload", "404", "NotFound"})
+# 示範站的錯誤只寫錯誤碼：對方回的不像錯誤碼（可能是一段文字）時改寫例外的類別名稱。
+_ERROR_CODE = re.compile(r"[A-Za-z0-9]{1,64}")
 _TRANSIENT_ERRORS = (
     ConnectionClosedError,
     ConnectTimeoutError,
@@ -515,6 +527,81 @@ class S3ObjectStore:
             if str(exc.response.get("Error", {}).get("Code", "")) not in NO_SUCH_UPLOAD_ERROR_CODES:
                 raise
 
+    def list_site_objects(self) -> list[str]:
+        """列出 `data/` 底下的每一個鍵（一頁一頁接著列）。
+
+        Raises:
+            DemoSiteStoreError: 存取錯誤；回應說沒列完卻沒給續傳記號。
+        """
+        return self._for_site(lambda: sorted(self._list_keys(DEMO_SITE_PREFIX)))
+
+    def _list_keys(self, prefix: str) -> Generator[str]:
+        token: str | None = None
+        while True:
+            extra: dict[str, str] = {} if token is None else {"ContinuationToken": token}
+
+            def list_page(extra: dict[str, str] = extra) -> Any:
+                return self._client.list_objects_v2(Bucket=self._bucket, Prefix=prefix, **extra)
+
+            page: Any = self._with_retry(list_page)
+            yield from (str(entry["Key"]) for entry in page.get("Contents", []))
+            if not page.get("IsTruncated"):
+                return
+            token = page.get("NextContinuationToken")
+            if not token:
+                raise ObjectStoreUnavailableError("TruncatedWithoutToken", retried=False)
+
+    def read_site_object(self, key: str) -> bytes:
+        """讀回一個示範站的物件。
+
+        Raises:
+            ValueError: 鍵不是示範站的物件（不送請求）。
+            ObjectNotFoundError: 沒有這個物件。
+            DemoSiteStoreError: 其他存取錯誤（含 bucket 不存在）。
+        """
+        if not is_demo_site_key(key):
+            raise ValueError("不是示範站的物件")
+        return self._for_site(lambda: self.get(key))
+
+    def write_site_object(self, key: str, data: bytes) -> None:
+        """寫一個示範站的物件（都是 JSON）。
+
+        Raises:
+            ValueError: 鍵不是示範站的物件（不送請求）。
+            DemoSiteStoreError: 存取錯誤。
+        """
+        if not is_demo_site_key(key):
+            raise ValueError("不是示範站的物件")
+        self._for_site(lambda: self.put(key, data, content_type="application/json"))
+
+    def remove_site_object(self, key: str) -> None:
+        """移除某一次匯出的一個資料檔；`data/manifest.json` 與其他鍵都不收。
+
+        Raises:
+            ValueError: 鍵不是某一次匯出的資料檔（不送請求）。
+            DemoSiteStoreError: 存取錯誤。
+        """
+        if demo_site_export_id(key) is None:
+            raise ValueError("只能移除示範站某一次匯出的資料檔")
+        # S3 刪不存在的鍵不算錯。
+        self._for_site(
+            lambda: self._with_retry(
+                lambda: self._client.delete_object(Bucket=self._bucket, Key=key)
+            )
+        )
+
+    @staticmethod
+    def _for_site[T](operation: Callable[[], T]) -> T:
+        """做 `operation`；「沒有這個物件」以外的錯誤都換成只有錯誤碼或類別的 `DemoSiteStoreError`，
+        在 `except` 外面丟，原本的例外不會跟著串出去。"""
+        try:
+            return operation()
+        except ObjectNotFoundError:
+            raise
+        except Exception as exc:
+            error_type = _site_error_type(exc)
+        raise DemoSiteStoreError(error_type)
+
     @staticmethod
     def is_store_error(error: BaseException) -> bool:
         """`error` 是不是這裡丟得出來的存取錯誤：`ClientError`（錯誤回應）、連線與逾時類的
@@ -591,6 +678,17 @@ class S3ObjectStore:
         if isinstance(original, ClientError):
             raise original from None
         raise ObjectStoreUnavailableError(type(original).__name__) from None
+
+
+def _site_error_type(error: Exception) -> str:
+    """錯誤的短名稱：S3 的錯誤碼（`AccessDenied`、`NoSuchBucket`），沒有就是例外的類別名稱。"""
+    if isinstance(error, ObjectStoreUnavailableError):
+        return error.error_type
+    if isinstance(error, ClientError):
+        code = str(error.response.get("Error", {}).get("Code", ""))
+        if _ERROR_CODE.fullmatch(code):
+            return code
+    return type(error).__name__
 
 
 def _retry_after_header(error: Exception) -> str | None:

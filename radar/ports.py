@@ -313,6 +313,47 @@ class ObjectStore(Protocol):
         """
         ...
 
+    # --- 示範站的公開檔案 ---
+    # 給公開站讀的那個 bucket 用（設定是 `RADAR_DEMO_OBJECT_STORE_*`，和其他用途的分開），只有
+    # `services/demo_publish.py` 呼叫（架構測試守）。鍵只收 `domain/demo_site.is_demo_site_key`
+    # 認得的，所以就算拿到別的 bucket 也碰不到 `data/` 以外的東西。
+
+    def list_site_objects(self) -> list[str]:
+        """列出 `data/` 底下每一個物件的鍵（照鍵排序；不認得的也列出來，由呼叫端略過）。
+
+        Raises:
+            DemoSiteStoreError: 連不上、逾時、沒有權限等任何存取錯誤（不帶端點與 bucket 名稱）。
+        """
+        ...
+
+    def read_site_object(self, key: str) -> bytes:
+        """讀回一個示範站的物件。
+
+        Raises:
+            ValueError: 鍵不是示範站的物件（不送請求）。
+            ObjectNotFoundError: 沒有這個物件。bucket 不存在不算，那是 `DemoSiteStoreError`。
+            DemoSiteStoreError: 其他存取錯誤。
+        """
+        ...
+
+    def write_site_object(self, key: str, data: bytes) -> None:
+        """寫一個示範站的物件（已經有就蓋掉；不覆寫的規則由呼叫端先讀回來判斷）。
+
+        Raises:
+            ValueError: 鍵不是示範站的物件（不送請求）。
+            DemoSiteStoreError: 存取錯誤。逾時的時候可能其實已經寫進去了。
+        """
+        ...
+
+    def remove_site_object(self, key: str) -> None:
+        """移除一個舊版次的資料檔；已經不在不算錯。`data/manifest.json` 不收。
+
+        Raises:
+            ValueError: 鍵不是某一次匯出的資料檔（不送請求）。
+            DemoSiteStoreError: 存取錯誤。
+        """
+        ...
+
     def is_store_error(self, error: BaseException) -> bool:
         """`error` 是不是這個物件儲存自己的存取錯誤（連不上、重試用完、錯誤回應）。給定時清理分辨
         「物件儲存暫時出錯：記一筆、接著做」和「其他錯誤（程式錯誤、資料庫）：整輪停下」用

@@ -1,5 +1,6 @@
 """組裝：唯一建立 adapter 與資料庫連線的地方（AD-1）。"""
 
+import contextlib
 import importlib.metadata
 import tempfile
 import threading
@@ -23,6 +24,7 @@ from radar.domain.ai_outputs import CallMode, GatewayConfig
 from radar.domain.auth import FakeLoginRequest, LoginIdentity
 from radar.domain.auth_settings import AuthSettings, FakeLoginMode, fake_login_mode
 from radar.domain.backup import DumpRequest, RestoreRequest, libpq_environment
+from radar.domain.demo_site import demo_site_problems
 from radar.domain.domain_config import CrossrefConfig, OpenAlexConfig
 from radar.domain.embeddings import EmbeddingConfig
 from radar.domain.jobs import Enqueue, JobSpec
@@ -320,6 +322,58 @@ def build_object_store(settings: Settings) -> S3ObjectStore:
     return S3ObjectStore(
         client,
         bucket,
+        attempts=settings.object_store_attempts,
+        wait_initial=settings.object_store_retry_wait_initial,
+        wait_max=settings.object_store_retry_wait_max,
+        wait_jitter=settings.object_store_retry_wait_jitter,
+        retry_after_max=settings.object_store_retry_after_max,
+    )
+
+
+def build_demo_site_store(settings: Settings) -> S3ObjectStore:
+    """公開站讀的那個 bucket 的物件儲存（`RADAR_DEMO_OBJECT_STORE_*`，bucket 與金鑰都和其他用途的
+    分開）。只在 `RADAR_DEMO_PUBLISH` 開著時、由匯出的入口呼叫；逾時與重試沿用 `object_store_*`。
+    不連線。
+
+    Raises:
+        ConfigError: 缺設定、端點格式不對，或 bucket 和其他用途的同名；訊息只有環境變數名稱。
+    """
+    problems = demo_site_problems(settings, env_name)
+    endpoint_url = settings.demo_object_store_endpoint_url
+    region = settings.demo_object_store_region
+    bucket = settings.demo_object_store_bucket
+    access_key_id = settings.demo_object_store_access_key_id
+    secret_access_key = settings.demo_object_store_secret_access_key
+    if (
+        problems
+        or endpoint_url is None
+        or region is None
+        or bucket is None
+        or access_key_id is None
+        or secret_access_key is None
+    ):
+        raise ConfigError(problems)
+    from radar.adapters.object_store import S3ObjectStore, create_s3_client
+
+    client = None
+    with contextlib.suppress(ValueError):  # boto3 不收端點或區域時，訊息裡有整段網址
+        client = create_s3_client(
+            endpoint_url=endpoint_url.strip(),
+            region=region.strip(),
+            access_key_id=access_key_id.get_secret_value().strip(),
+            secret_access_key=secret_access_key.get_secret_value().strip(),
+            timeout=settings.object_store_timeout,
+        )
+    if client is None:
+        raise ConfigError(
+            [
+                f"環境變數 {env_name('demo_object_store_endpoint_url')} 或"
+                f" {env_name('demo_object_store_region')} 格式不對"
+            ]
+        )
+    return S3ObjectStore(
+        client,
+        bucket.strip(),
         attempts=settings.object_store_attempts,
         wait_initial=settings.object_store_retry_wait_initial,
         wait_max=settings.object_store_retry_wait_max,
