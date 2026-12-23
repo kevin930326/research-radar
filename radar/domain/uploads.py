@@ -395,7 +395,8 @@ class UploadsConfig(BaseModel):
     reader_timeout_seconds: int = Field(ge=1, le=600, strict=True)
     # 上限沿用 4：每份在 api 裡約佔 25 MiB（ADR-0078 §2a 的估算），api 的 `mem_limit` 300 MiB 扣掉
     # 閒置約 116 MiB（ADR-0003 2026-12-07 的實測）剩約 184 MiB，再留一半給其他請求、boto3 與記憶體
-    # 碎片，約 92 MiB ÷ 25 MiB ≈ 3.7（`mem_limit` 還是 350 MiB 時約 4；設定值是 2，上限不改）。
+    # 碎片，約 92 MiB ÷ 25 MiB ≈ 3.7（`mem_limit` 還是 350 MiB 時約 4.7）。用 2026-12-16
+    # 取樣的 173.6 MiB 當閒置只有約 2.5，所以設定值（2）不要調到 3 以上。
     max_concurrent_uploads: int = Field(ge=1, le=4, strict=True)
     receive_idle_seconds: int = Field(ge=1, le=600, strict=True)
     # 上限 1800 秒（Story 6.6 審查後）：分段上傳完成的物件，最後修改時間可能記成開始的時間；暫存區
@@ -655,8 +656,8 @@ def replace_quota_allows(
     """確認取代時的檢查（「同一篇的第二份 PDF」第 4 點、AD-24）：已經算進配額的 − 舊的 ＋ 新的，
     不超過配額（不含寬限）。`usage` 要在舊的標成已刪除**之前**算：那時「已經算進配額的」含舊的、
     不含新的（等確認取代的不算），舊的只在這裡扣一次。舊的已經不在時 `old_size` 是 0。先標刪
-    再算的寫法會把舊的扣兩次（1,480 − 25 − 25 ＋ 50 ＝ 1,480 而放行；ADR 那一節的測試情境
-    就是擋它）。"""
+    再算的寫法會把舊的扣兩次（1,480 − 25 − 25 ＋ 50 ＝ 1,480 而放行；ADR 的例子，配額
+    還是 1,500 時寫的；那一節的測試情境就是擋它）。"""
     return usage.counted - old_size + new_size <= config.quota_bytes
 
 
