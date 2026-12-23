@@ -8,8 +8,10 @@
 - **接手要有擁有者**（`run_token`）：`update_demo_export_claimed` 只接手 `queued`，或卡在
   `running` 超過門檻的那一筆，每次接手換一個新的代號；寫檔前（`update_demo_export_if_owned`）與
   結束時（`update_demo_export_finished`）都要拿著同一個代號，被別的行程接手後舊的那個什麼都不能寫。
-- **發佈鎖**（`DEMO_PUBLISH_LOCK_KEY`）：CLI 與 worker 寫 `preview/` 與換 manifest 前都在同一個
-  短交易裡拿這把交易級 advisory lock（`Database.transaction_lock`），一次只有一個在換。
+- **發佈鎖**（`DEMO_PUBLISH_LOCK_KEY`）：CLI 與 worker 寫 `preview/`、換 manifest、傳到公開站、清
+  舊的版次前，都在同一個交易裡拿這把交易級 advisory lock，一次只有一個在做。
+- **那一版的 `manifest.json`**（`manifest`）：記成功時存下原始的位元組，之後 `radar export-demo
+  --point-to` 指回那一版時用；0036 之前成功的是空的。
 - 寫入一律用 `text()` SQL；函式收呼叫端開好的交易連線，不 commit。
 """
 
@@ -25,6 +27,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     RowMapping,
     Table,
     Text,
@@ -38,10 +41,14 @@ from radar.domain.demo_export import (
     DemoExportFailure,
     DemoExportRun,
     DemoExportStatus,
+    export_id_for,
+    export_order,
 )
 from radar.domain.fingerprints import named_lock_key
 from radar.domain.snapshot import SnapshotStatus
+from radar.domain.viewer import SystemViewer
 from radar.repo.models import Base
+from radar.repo.visibility import visible_to_system_only
 
 # --- 表的定義（`alembic check` 拿來和資料庫比對；遷移 0022 建表） ---------------------------
 
@@ -59,6 +66,8 @@ demo_export_table = Table(
     Column("finished_at", DateTime(timezone=True)),
     # 接手執行的那一次的代號（`running` 一定有；結束後留著，看得出最後是誰做的）。
     Column("run_token", Uuid),
+    # 成功的那一次的 `manifest.json`（原始位元組）；0036 之前的、沒成功的是 NULL。
+    Column("manifest", LargeBinary),
     # 同一個快照的序號不重複（也當 `snapshot_id` 外鍵的索引）。
     UniqueConstraint("snapshot_id", "sequence"),
     Index(
@@ -81,9 +90,8 @@ demo_export_table = Table(
 
 _RETURNING: Final = "e.id, e.snapshot_id, e.sequence, e.status, e.run_token"
 
-# 發佈鎖（F3、ADR-0061）：寫 `preview/<匯出編號>/` 與換 `manifest.json` 的那一段，CLI 與 worker 都在
-# 一個短交易裡先拿這把獨佔交易級 advisory lock（`Database.transaction_lock`，會等；交易結束
-# 自動放）。
+# 發佈鎖（F3、ADR-0061）：寫 `preview/<匯出編號>/` 到換 `manifest.json`（開關開著時到傳完公開站）的
+# 那一段，CLI 與 worker 都在一個交易裡先拿這把獨佔交易級 advisory lock（交易結束自動放）。
 DEMO_PUBLISH_LOCK_KEY: Final = named_lock_key("demo_publish")
 
 
@@ -194,23 +202,81 @@ def update_demo_export_finished(
     *,
     run_token: uuid.UUID,
     failure: DemoExportFailure | None,
+    manifest: bytes | None = None,
 ) -> bool:
-    """把 `run_token` 這一次接手、還在 `running` 的那一筆改成 `succeeded`（`failure` 是 None）或
-    `failed`（記原因代碼），記結束時間；回傳有沒有改到（被別的行程接手或已經結束時改不到）。在
-    呼叫端開好的交易裡做，不 commit。"""
+    """把 `run_token` 這一次接手、還在 `running` 的那一筆改成 `succeeded`（`failure` 是 None，同時
+    存下這一版 `manifest.json` 的原始位元組）或 `failed`（記原因代碼），記結束時間；回傳有沒有改到
+    （被別的行程接手或已經結束時改不到）。在呼叫端開好的交易裡做，不 commit。"""
     status = DemoExportStatus.SUCCEEDED if failure is None else DemoExportStatus.FAILED
     result = connection.execute(
         text(
             "UPDATE demo_export SET status = :status, failure_reason = :reason,"
-            " finished_at = now(), updated_at = now()"
+            " manifest = :manifest, finished_at = now(), updated_at = now()"
             " WHERE id = :id AND status = :running AND run_token = :token"
         ),
         {
             "id": demo_export_id,
             "status": status.value,
             "reason": None if failure is None else failure.value,
+            "manifest": manifest if failure is None else None,
             "running": DemoExportStatus.RUNNING.value,
             "token": run_token,
         },
     )
     return result.rowcount == 1
+
+
+def list_succeeded_demo_export_ids(viewer: SystemViewer, connection: Connection) -> list[str]:
+    """成功的匯出的編號，照完成時間由新到舊。完成時間一樣時比快照編號與序號（兩個整數，不是比字串：
+    `2-10` 比 `2-9` 新）。只讀，不寫。"""
+    visible = visible_to_system_only(viewer)
+    rows = connection.execute(
+        text(
+            "SELECT s.number, e.sequence FROM demo_export AS e"
+            f" JOIN snapshot AS s ON s.id = e.snapshot_id WHERE {visible} AND e.status = :succeeded"
+            " ORDER BY e.finished_at DESC, s.number DESC, e.sequence DESC"
+        ),
+        {"succeeded": DemoExportStatus.SUCCEEDED.value},
+    )
+    return [export_id_for(number, sequence) for number, sequence in rows]
+
+
+def find_demo_export_manifest(
+    viewer: SystemViewer, connection: Connection, export_id: str
+) -> tuple[DemoExportStatus, bytes | None] | None:
+    """`export_id` 那一次匯出的狀態與存下的 `manifest.json`（沒存是 None）；沒有這一次回 None。
+
+    Raises:
+        ValueError: 匯出編號的格式不對。
+    """
+    number, sequence = export_order(export_id)
+    visible = visible_to_system_only(viewer)
+    row = connection.execute(
+        text(
+            "SELECT e.status, e.manifest FROM demo_export AS e"
+            " JOIN snapshot AS s ON s.id = e.snapshot_id"
+            f" WHERE {visible} AND s.number = :number AND e.sequence = :sequence"
+        ),
+        {"number": number, "sequence": sequence},
+    ).one_or_none()
+    if row is None:
+        return None
+    status, manifest = row
+    return DemoExportStatus(status), None if manifest is None else bytes(manifest)
+
+
+def count_demo_exports_in_progress(viewer: SystemViewer, connection: Connection) -> int:
+    """排隊中與執行中的匯出有幾筆。只讀。"""
+    visible = visible_to_system_only(viewer)
+    return int(
+        connection.execute(
+            text(
+                "SELECT count(*) FROM demo_export"
+                f" WHERE {visible} AND status IN (:queued, :running)"
+            ),
+            {
+                "queued": DemoExportStatus.QUEUED.value,
+                "running": DemoExportStatus.RUNNING.value,
+            },
+        ).scalar_one()
+    )

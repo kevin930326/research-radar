@@ -91,7 +91,7 @@ SHARED_TABLES: Mapping[str, str] = {
     "api_call": "外部 API 呼叫帳本（費用與額度）",
     "batch_submission": "AI 工作的 Batch 送出紀錄",
     "batch_item": "Batch 裡的每一項",
-    "demo_export": "示範站匯出的狀態紀錄（快照與第幾次，沒有成員欄位）",
+    "demo_export": "示範站匯出的狀態紀錄（快照、第幾次、那一版公開的 manifest，沒有成員欄位）",
     # 評估（Story 4.4）：Kevin 以管理者身分匯入的題目與量測紀錄，是系統資料、沒有成員欄位、不記誰
     # 匯入；正解存 DOI（換資料庫照樣能用），搬到試用主機時要跟著走（規格寫「共用資料」）。
     "eval_query": "搜尋的評估題目（題組、題目編號、查詢或起點 DOI；沒有成員欄位，Story 4.4）",
