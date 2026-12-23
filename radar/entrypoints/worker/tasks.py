@@ -57,6 +57,7 @@ from radar.entrypoints.bootstrap import (
     WorkerParts,
     build_backup_tools,
     build_crossref_source,
+    build_demo_site_store,
     build_embedding_provider,
     build_gateway_config,
     build_llm_provider,
@@ -396,12 +397,15 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
             raise BackupJobError(error_type)
 
     def run_demo_export_job(demo_export_id: uuid.UUID) -> None:
-        # 示範站匯出（Story 3.7、ADR-0061）：只寫 RADAR_DEMO_EXPORT_DIR/preview/。現在只有 sweep
-        # 補排停在 queued／running 的那一筆。沒設資料夾、或開了 RADAR_DEMO_PUBLISH（正式發佈還沒
-        # 做）時 service 把那一筆記成 failed（移出起始狀態，sweep 不再補排）。執行時才讀設定檔；
-        # 讀失敗時也把那一筆記成 failed（config_error），不然 sweep 會一直補排；ConfigError 原樣
+        # 示範站匯出（Story 3.7、ADR-0061）：寫 RADAR_DEMO_EXPORT_DIR/preview/，RADAR_DEMO_PUBLISH
+        # 開著時再傳到公開站。現在只有 sweep 補排停在 queued／running 的那一筆。
+        # 開關開著、示範站的儲存空間卻沒設好時丟 ConfigError，**那一筆的狀態不改**：它可能本機已經
+        # 換好、只差傳完，記成失敗就沒有人接著傳了；設定補好後下一次 sweep 接手。
+        # 沒設資料夾時 service 把那一筆記成 failed（移出起始狀態，sweep 不再補排）。執行時才讀設定
+        # 檔；讀失敗時也把那一筆記成 failed（config_error），不然 sweep 會一直補排；ConfigError 原樣
         # 往上丟（和其他工作一樣；訊息照設計只有環境變數或設定檔的名稱與原因，不含設定值）。進了
         # 匯出服務之後的例外只記類別名稱，不串原例外：訊息可能帶主機、帳號或被擋的內容。
+        site = build_demo_site_store(settings) if settings.demo_publish else None
         try:
             domain_config = load_domain_config()
             setup = DemoExportSetup(
@@ -412,6 +416,7 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
                 exclusions=domain_config.demo_publishers.exclusions(),
                 params=build_trend_params(load_trend_config(), domain_config.journals),
                 publish=settings.demo_publish,
+                keep=settings.demo_export_keep,
             )
         except ConfigError:
             fail_demo_export(
@@ -427,6 +432,7 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
                 demo_export_id,
                 None if settings.demo_export_dir is None else Path(settings.demo_export_dir),
                 clock=lambda: datetime.now(UTC),
+                site=site,
             )
         except Exception as exc:
             error_type = type(exc).__name__

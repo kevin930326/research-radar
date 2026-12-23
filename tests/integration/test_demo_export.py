@@ -1059,12 +1059,13 @@ def test_preview_symlink_is_refused(db: TestDatabase, database: Database, tmp_pa
 def test_publish_switch_is_refused_and_nothing_is_written(
     db: TestDatabase, database: Database, tmp_path: Path
 ) -> None:
+    # 開關開著、卻沒有拿到公開站的儲存空間（入口沒組）：接手那一筆之前就停下，狀態不變、什麼都沒寫。
     snapshots = publish_snapshots(db)
     seed_papers(db, database, [PaperSpec("a", 1)], snapshots=snapshots)
     setup = demo_setup()
     run = queue_demo_export(SYSTEM, database)
 
-    with pytest.raises(DemoExportError) as caught:
+    with pytest.raises(ValueError, match="沒有示範站的儲存空間"):
         run_demo_export(
             SYSTEM,
             database,
@@ -1074,9 +1075,8 @@ def test_publish_switch_is_refused_and_nothing_is_written(
             clock=_clock,
         )
 
-    assert caught.value.failure is DemoExportFailure.PUBLISH_NOT_READY
     assert list(tmp_path.iterdir()) == []
-    assert _rows(db) == [(1, "failed", "publish_not_ready")]
+    assert _rows(db) == [(1, "queued", None)]
 
 
 def test_missing_output_dir_is_recorded_and_nothing_is_written(
