@@ -330,6 +330,8 @@ export interface DemoHomeJournal {
 
 /** 示範站首頁要用的 `home.json`（檢查過）：全部追蹤中的期刊，陣列的順序就是旋臂的順序。發現卡現在固定沒有，不讀。 */
 export interface DemoHome {
+  /** 這份清單是哪一次匯出的：星系的期刊存的是清單裡的位置，配到別次的清單會變成別本期刊。 */
+  exportId: string;
   journals: DemoHomeJournal[];
 }
 

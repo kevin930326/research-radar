@@ -339,14 +339,15 @@ export async function loadDemoHome(manifest: DemoManifest, fetchImpl: typeof fet
     };
   });
   if (new Set(journals.map((journal) => journal.key)).size !== journals.length) throw new PreviewFileError(file, "journals");
-  return { journals };
+  return { exportId: manifest.exportId, journals };
 }
 
 /**
  * 讀 manifest 指到的 `galaxy.json`，檢查過才回傳：每一欄的長度都是 manifest 的論文篇數，期刊的位置都在 `home` 的
- * 期刊清單裡（`home` 要是同一個 manifest 讀來的）。
+ * 期刊清單裡。`home` 不是同一次匯出的就丟例外。
  */
 export async function loadDemoGalaxy(manifest: DemoManifest, home: DemoHome, fetchImpl: typeof fetch = fetch): Promise<DemoGalaxy> {
+  if (home.exportId !== manifest.exportId) throw new PreviewFileError(`${home.exportId}/home.json`, "export_id");
   const { file, raw } = await listedJson(manifest, "galaxy.json", fetchImpl);
   const col = (field: string) => column(raw, file, field, manifest.summary.paperCount);
   return {
