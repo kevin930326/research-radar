@@ -6,7 +6,8 @@ PostgreSQL，路由與成員照 `test_upload_reads.Api`（真的 services、假�
 - 只看自己的：別人在同一篇有 PDF 時我的照樣是否；別人（含管理者）讀不到這一項，也就讀不到這個值。
 - 論文已經看不到（刪掉的手填書目）時是否：書目還有 PDF 時刪不掉，所以看不到就是沒有了。
 - 其他狀態一律空值，就算那一篇有自己的 PDF。
-- 和等確認取代共用同一句查詢，不是每項一句。
+- 和等確認取代共用同一句查詢，不是每項一句；同一份清單裡，`replace`（「原本的」）只有等確認的有，
+  到期的就算還有 PDF 也是空值。
 
 論文、檔名都是測試自己編的。
 """
@@ -216,13 +217,24 @@ def test_the_value_shares_one_query_with_the_waiting_replaces(
         api.items(api.alice_token)
         return list(counting.statements)
 
-    for number in range(3):
-        _old_and_new(counting, store, api.alice, doi=f"10.1/expired-many-{number}")
+    expired = [
+        _old_and_new(counting, store, api.alice, doi=f"10.1/expired-many-{number}")[2]
+        for number in range(3)
+    ]
     waiting = measure()
     _expire(counting, store)
-    _old_and_new(counting, store, api.alice, doi="10.1/expired-many-3")
+    still_waiting = _old_and_new(counting, store, api.alice, doi="10.1/expired-many-3")[2]
     mixed = measure()
 
     assert len(waiting) == len(mixed)
     for statements in (waiting, mixed):
         assert len([sql for sql in statements if "FROM pdf_file" in sql]) == 1
+
+    # 兩種共用那一句查詢的結果，但「原本的」只給等確認的那一項。
+    listed = _by_id(api.items(api.alice_token))
+    for item in expired:
+        assert _shown(api, api.alice_token, item) == ("expired", "replace_confirm", True)
+        assert listed[str(item)]["replace"] is None
+    replace = listed[str(still_waiting)]["replace"]
+    assert (replace["current"]["size_bytes"], replace["incoming"]["size_bytes"]) == (1000, 2000)
+    assert listed[str(still_waiting)]["has_my_pdf"] is None
