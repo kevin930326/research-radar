@@ -316,8 +316,31 @@ export interface DemoManifest {
   pageSize: number;
   /** manifest 列出的檔（相對於 `preview/` 的路徑）。 */
   files: readonly string[];
-  /** manifest 的 `summary` 裡資料涵蓋範圍要用的讀數（Story 3.15）：篇數、有摘要、有完整內容。 */
-  summary: { paperCount: number; withAbstractCount: number; fullContentCount: number };
+  /** manifest 的 `summary`：篇數、有摘要、有完整內容（資料涵蓋範圍，Story 3.15）、本週新增（首頁，Story 13.1）。 */
+  summary: { paperCount: number; withAbstractCount: number; fullContentCount: number; newThisWeekCount: number };
+}
+
+/** 示範站首頁的一本期刊＝星系的一條旋臂（`home.json`，Story 13.1）。 */
+export interface DemoHomeJournal {
+  key: string;
+  /** 旋臂旁邊與標記上寫的簡稱。 */
+  shortName: string;
+  name: string;
+}
+
+/** 示範站首頁要用的 `home.json`（檢查過）：全部追蹤中的期刊，陣列的順序就是旋臂的順序。發現卡現在固定沒有，不讀。 */
+export interface DemoHome {
+  journals: DemoHomeJournal[];
+}
+
+/** 示範站首頁星系的 `galaxy.json`（檢查過）：一欄一個陣列，第 i 個值是同一篇，列順序和 `titles.json` 相同。 */
+export interface DemoGalaxy {
+  year: (number | null)[];
+  hasAbstract: boolean[];
+  /** 累計被引用次數；沒有資料是 null。 */
+  citedByCount: (number | null)[];
+  /** 這一篇的期刊在 `DemoHome.journals` 裡的位置；沒對到追蹤的期刊是 null。 */
+  journal: (number | null)[];
 }
 
 /** 示範站資料涵蓋範圍要用的資料（Story 3.15）：`cube.json` 與 `taxonomy.json`（期刊的顯示名稱）。 */

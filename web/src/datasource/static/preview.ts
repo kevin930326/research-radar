@@ -4,6 +4,7 @@
 // 檔案是外來的資料：每個欄位都檢查型別，欄的長度要一樣、每個檔的快照與匯出編號要和 manifest 相同；
 // 不對就丟出例外，畫面顯示「沒有載入成功」。不在這裡做的：sha256 比對（manifest 有，前端沒有用）。
 // 論文頁（Story 3.9）另外讀這一篇所在的分片 `papers/NNN.json`（loadDemoPaper）。
+// 首頁（Story 13.1）另外讀 `home.json`（loadDemoHome）與 `galaxy.json`（loadDemoGalaxy）。
 import type {
   ClassificationBlock,
   ClassificationField,
@@ -21,7 +22,16 @@ import type {
   ZhSummaryBlock,
 } from "../../generated/model";
 import { AbstractSource, AiBlockState, EvidenceType, InputKind, SupportLevel } from "../../generated/model";
-import type { DemoCoverage, DemoManifest, DemoPaper, DemoPaperIndex, DemoPaperKind, DemoPaperRow } from "../types";
+import type {
+  DemoCoverage,
+  DemoGalaxy,
+  DemoHome,
+  DemoManifest,
+  DemoPaper,
+  DemoPaperIndex,
+  DemoPaperKind,
+  DemoPaperRow,
+} from "../types";
 
 /** 匯出放在網站的哪個位置（manifest 的檔案路徑相對於它；ADR-0061 一 A）。 */
 export const PREVIEW_BASE = "/preview/";
@@ -153,6 +163,7 @@ export async function loadDemoManifest(fetchImpl: typeof fetch = fetch): Promise
     paperCount: integer(summaryRaw.paper_count, "manifest.json", "summary.paper_count", 0),
     withAbstractCount: integer(summaryRaw.with_abstract_count, "manifest.json", "summary.with_abstract_count", 0),
     fullContentCount: integer(summaryRaw.full_content_count, "manifest.json", "summary.full_content_count", 0),
+    newThisWeekCount: integer(summaryRaw.new_this_week_count, "manifest.json", "summary.new_this_week_count", 0),
   };
   return { snapshot: manifestSnapshot, exportId, pageSize, files, summary };
 }
@@ -257,6 +268,10 @@ export async function loadDemoPaperIndex(manifest: DemoManifest, fetchImpl: type
   const count = titles.length;
   const col = (field: string) => column(index, indexFile, field, count);
   const ids = col("id");
+  // 標題檔的識別碼要逐列和索引一樣：不一樣的話標題會配到別篇論文上。
+  column(titlesObject, titlesFile, "id", count).forEach((id, at) => {
+    if (id !== ids[at]) throw new PreviewFileError(titlesFile, `id[${at}]`);
+  });
   const dois = col("doi");
   const journals = col("journal");
   const years = col("year");
@@ -297,6 +312,55 @@ export async function loadDemoPaperIndex(manifest: DemoManifest, fetchImpl: type
     };
   });
   return { snapshot: manifestSnapshot, exportId, pageSize, names, rows };
+}
+
+// ── 首頁（Story 13.1）───────────────────────────────────────────────────────────
+
+/** 讀 manifest 列著的一個檔（沒有列就丟例外），檢查快照與匯出編號和 manifest 相同。 */
+async function listedJson(manifest: DemoManifest, name: string, fetchImpl: typeof fetch): Promise<{ file: string; raw: Json }> {
+  const file = `${manifest.exportId}/${name}`;
+  if (!manifest.files.includes(file)) throw new PreviewFileError("manifest.json", `files: ${name}`);
+  const raw = object(await readJson(file, fetchImpl), file, "(root)");
+  sameExport(raw, file, manifest);
+  return { file, raw };
+}
+
+/** 讀 manifest 指到的 `home.json`（期刊清單），檢查過才回傳：代號不重複、順序就是旋臂順序。 */
+export async function loadDemoHome(manifest: DemoManifest, fetchImpl: typeof fetch = fetch): Promise<DemoHome> {
+  const { file, raw } = await listedJson(manifest, "home.json", fetchImpl);
+  const journals = array(raw.journals, file, "journals").map((entry, at) => {
+    const field = `journals[${at}]`;
+    const item = object(entry, file, field);
+    if (item.arm_order !== at) throw new PreviewFileError(file, `${field}.arm_order`);
+    return {
+      key: string(item.key, file, `${field}.key`, JOURNAL_KEY),
+      shortName: string(item.short_name, file, `${field}.short_name`),
+      name: string(item.name, file, `${field}.name`),
+    };
+  });
+  if (new Set(journals.map((journal) => journal.key)).size !== journals.length) throw new PreviewFileError(file, "journals");
+  return { journals };
+}
+
+/**
+ * 讀 manifest 指到的 `galaxy.json`，檢查過才回傳：每一欄的長度都是 manifest 的論文篇數，期刊的位置都在 `home` 的
+ * 期刊清單裡（`home` 要是同一個 manifest 讀來的）。
+ */
+export async function loadDemoGalaxy(manifest: DemoManifest, home: DemoHome, fetchImpl: typeof fetch = fetch): Promise<DemoGalaxy> {
+  const { file, raw } = await listedJson(manifest, "galaxy.json", fetchImpl);
+  const col = (field: string) => column(raw, file, field, manifest.summary.paperCount);
+  return {
+    year: col("year").map((value, at) => nullable(value, (year) => integer(year, file, `year[${at}]`, 1))),
+    hasAbstract: col("has_abstract").map((value, at) => boolean(value, file, `has_abstract[${at}]`)),
+    citedByCount: col("cited_by_count").map((value, at) => nullable(value, (count) => integer(count, file, `cited_by_count[${at}]`, 0))),
+    journal: col("journal").map((value, at) =>
+      nullable(value, (position) => {
+        const found = integer(position, file, `journal[${at}]`, 0);
+        if (found >= home.journals.length) throw new PreviewFileError(file, `journal[${at}]`);
+        return found;
+      }),
+    ),
+  };
 }
 
 /**
