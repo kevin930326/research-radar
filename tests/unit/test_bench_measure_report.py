@@ -675,6 +675,47 @@ def test_a_worker_transaction_that_began_before_the_job_was_queued_is_ok() -> No
     assert outcome["kind"] == bench.BOTH_QUEUED_AFTER_FIRST_LEFT_TODO
 
 
+@pytest.mark.parametrize(
+    "sweeps",
+    [
+        # 第一筆離開 todo 和第二筆排入在同一刻。
+        [(41, "succeeded", 1_000, 1_500, 1, 2), (42, "succeeded", 1_500, 1_700, 3, 4)],
+        # 兩筆在同一刻排入。
+        [(41, "succeeded", 1_000, 1_500, 1, 2), (42, "succeeded", 1_000, 1_700, 3, 4)],
+        # 四個時間全都一樣。
+        [(41, "succeeded", 1_000, 1_000, 1, 2), (42, "succeeded", 1_000, 1_000, 3, 4)],
+    ],
+)
+def test_the_same_moment_with_event_ids_in_order_is_ok(sweeps: list[Any]) -> None:
+    # 時間只是交易開始，相同不代表分不出先後：編號順序對就是正常。
+    problems, outcome = bench.judge_enqueues(bench.parse_enqueue_report(BOTH_QUEUED), sweeps)
+
+    assert problems == []
+    assert outcome["kind"] == bench.BOTH_QUEUED_AFTER_FIRST_LEFT_TODO
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ((1, 1), (2, 3), "事件倒置"),
+        ((1, 2), (3, 3), "事件倒置"),
+        ((1, 2), (2, 3), "去重沒擋住"),
+        ((1, 2), (1, 3), "去重沒擋住"),
+    ],
+)
+def test_equal_event_ids_fail(
+    first: tuple[int, int], second: tuple[int, int], expected: str
+) -> None:
+    # 編號是主鍵、不會相等；真的相等就是資料讀錯，不能當成證據。
+    problems, outcome = bench.judge_enqueues(
+        bench.parse_enqueue_report(BOTH_QUEUED),
+        [(41, "succeeded", 1_000, 1_500, *first), (42, "succeeded", 1_600, 1_700, *second)],
+    )
+
+    assert [expected in problem for problem in problems] == [True]
+    assert outcome["kind"] is None
+
+
 def test_queued_while_the_first_was_todo_fails_even_if_the_times_look_right() -> None:
     # 去重真的沒擋住：第二筆排入（事件 2）在第一筆離開 todo（事件 3）之前；worker 的交易先開始，
     # 只看時間會以為是之後。訊息要寫得出編號與時間。
@@ -711,6 +752,13 @@ def test_any_missing_event_id_or_time_is_not_a_proof(row: int, column: int) -> N
 
     assert ["證明不了" in problem for problem in problems] == [True]
     assert outcome["kind"] is None
+    # 訊息列得出兩筆還有的編號與時間，缺的那一格寫「沒有」。
+    shown = [["沒有" if value is None else str(value) for value in job] for job in sweeps]
+    for job_id, _, deferred_us, left_us, deferred_id, left_id in shown:
+        assert (
+            f"{job_id} 排入是事件 {deferred_id}（交易開始 {deferred_us}）、"
+            f"離開 todo 是事件 {left_id}（交易開始 {left_us}）"
+        ) in problems[0]
 
 
 @pytest.mark.parametrize(

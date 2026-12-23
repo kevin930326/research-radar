@@ -1584,13 +1584,16 @@ def _second_after_first_left_todo(sweeps: Sequence[SweepJob]) -> list[str]:
     一個事件、同一筆的兩個事件倒置、第二筆排入的編號比較小，都證明不了，算失敗。
 
     用編號、不用 `at`：去重有效時，第二筆要等第一筆離開 todo 的那個交易送出才寫得進去，寫進去之後
-    才輪到它的事件取號，所以第二筆的編號一定比較大；第二筆在第一筆還是 todo（離開的那一句還沒執行）
-    時就排進去的話，它的編號一定比較小。`at` 是交易開始的時間，兩個方向都會看錯：先開始、後寫入的
-    會顯得太早（2026-12-20 那次差 503 微秒的誤判），反過來也可能把真的沒擋住看成正常。"""
+    才輪到它的事件取號，所以第二筆的編號一定比較大（前提：事件編號的序列是預設的一次領一個號）。
+    去重沒擋住、第二筆在第一筆還是 todo 時就排進去的話，它的編號幾乎都比較小；分不出來的幾種見
+    ADR-0079 第 8 節。`at` 是交易開始的時間，兩個方向都會看錯：先開始、後寫入的會顯得太早
+    （2026-12-20 那次差 503 微秒的誤判），反過來也可能把真的沒擋住看成正常。所以時間相同或倒置、
+    編號順序對，是正常。"""
     if len(sweeps) != 2 or any(value is None for job in sweeps for value in job[2:]):
         return [
             "資料庫沒有兩筆 sweep 完整的排入與離開 todo 事件，"
             "證明不了第二筆是第一筆離開 todo 之後才排入"
+            f"（{'；'.join(_sweep_events(job) for job in sweeps) or '一筆都沒有'}）"
         ]
     first, second = sorted(sweeps, key=lambda job: job[4] or 0)
     d1, l1, d2, l2 = first[4], first[5], second[4], second[5]
@@ -1607,10 +1610,13 @@ def _second_after_first_left_todo(sweeps: Sequence[SweepJob]) -> list[str]:
 
 
 def _sweep_events(job: SweepJob) -> str:
-    """失敗訊息裡的一筆 sweep：兩個事件的編號與交易開始的時間（µs）。"""
+    """失敗訊息裡的一筆 sweep：兩個事件的編號與交易開始的時間（µs），缺的寫「沒有」。"""
+    deferred_us, left_us, deferred_id, left_id = (
+        "沒有" if value is None else str(value) for value in job[2:]
+    )
     return (
-        f"{job[0]} 排入是事件 {job[4]}（交易開始 {job[2]}）、"
-        f"離開 todo 是事件 {job[5]}（交易開始 {job[3]}）"
+        f"{job[0]} 排入是事件 {deferred_id}（交易開始 {deferred_us}）、"
+        f"離開 todo 是事件 {left_id}（交易開始 {left_us}）"
     )
 
 
