@@ -422,7 +422,8 @@ class UploadsConfig(BaseModel):
     # （從開始等確認起算）到期變成 `expired`、放掉新的那一份。
     retention_days: int = Field(default=7, ge=1, le=365, strict=True)
     # 畫面要讀的端點（ADR-0013「2026-12-19 補：畫面要讀的端點」）：上傳頁列出最近幾天建立的批次的
-    # 全部項目（還沒有結果的不管哪一批都列）；前端查上傳進度的間隔（秒，`client-config` 給前端）。
+    # 全部項目（還沒有結果的不管哪一批都列），到期的取代確認也是到期後列這麼多天（從到期那一刻算）；
+    # 前端查上傳進度的間隔（秒，`client-config` 給前端）。
     list_recent_days: int = Field(default=7, ge=1, le=90, strict=True)
     status_poll_seconds: int = Field(
         default=DEFAULT_UPLOAD_STATUS_POLL_SECONDS, ge=1, le=300, strict=True
@@ -520,7 +521,8 @@ class UploadListEntry:
     成員對那一篇還有沒刪的 PDF 時才有（取代確認的「原本的」；「新的」就是 `item`）。
 
     `pdf_title` 是從 PDF 讀出的標題（驗過的，`checked_read_title`）；沒讀出來，或這一項牽到的論文有
-    一篇現在看不到了（例如刪掉的手填書目），是 None。`is_manual_entry`：`paper` 是不是這位成員自己
+    一篇現在看不到了（例如刪掉的手填書目；候選的例外見 `services/uploads._shown_pdf_title`），是
+    None。`is_manual_entry`：`paper` 是不是這位成員自己
     手填的書目。畫面只用這兩個值，不用 `item.title`。"""
 
     item: UploadItem
