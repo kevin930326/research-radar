@@ -10,7 +10,7 @@
 # cookie 只經標準輸入交給 curl（不出現在指令列與程序清單），不印出來；curl 一律加 -q，不讀使用者的 .curlrc。
 #
 # 檢查（全部做完才判斷；任何一項沒過，退出碼 1）：
-#  1. 四個容器在跑；沒有對主機開任何埠；api、worker 的記憶體上限是 350 MiB、400 MiB。
+#  1. 四個容器在跑；沒有對主機開任何埠；api、worker 的記憶體上限是 300 MiB、450 MiB。
 #  2. 容器裡的 /healthz、/readyz 回 200。
 #  3. 經過 Tunnel、沒帶 Access 憑證：首頁、/healthz、/api/v1/me、假登入的入口都要被轉去
 #     *.cloudflareaccess.com 的登入頁。任何一個沒被轉走，第 4 段就不做（不送 cookie）。
@@ -22,8 +22,8 @@
 set -Euo pipefail
 
 DEPLOY_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-API_MEMORY_LIMIT_BYTES=$((350 * 1024 * 1024))
-WORKER_MEMORY_LIMIT_BYTES=$((400 * 1024 * 1024))
+API_MEMORY_LIMIT_BYTES=$((300 * 1024 * 1024))
+WORKER_MEMORY_LIMIT_BYTES=$((450 * 1024 * 1024))
 SWEEP_MAX_AGE_MINUTES=20
 # 沒帶 Access 憑證時一定要被擋的路徑：首頁、健康檢查、要登入的 API、假登入的入口。
 UNAUTHENTICATED_PATHS=(/ /healthz /api/v1/me /api/v1/auth/fake-login)

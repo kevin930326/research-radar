@@ -151,7 +151,7 @@ PRD 規定：FR-1～FR-50 中沒有標 Should／Could 的全部是 Must。下面
 **A. 起點**
 
 - AR-1 沒有現成的 starter template：照 Structural Seed 的目錄（`radar/{domain,services,repo,adapters,entrypoints}`、`config/`、`prompts/`、`migrations/`、`web/`、`deploy/`、`tests/{unit,integration,arch,golden,fixtures,cassettes}`、`evals/`）從零建；版本照 Stack 表（Python 3.14、FastAPI 0.162、SQLAlchemy 2.1、PostgreSQL 18＋pgvector ≥0.8、Procrastinate 3.11、React 19、Vite 8、TS 6、TanStack Router／Query、Base UI、Tailwind 4…）。第一個 Story 就是這個骨架。
-- AR-2 本機開發用 Docker Compose：`db`（PostgreSQL 18＋pgvector）、RustFS（本機物件儲存）、api（350 MB）、worker（400 MB），本機照正式的 `mem_limit`（NFR-1、AD-17、ADR-0003）。正式的 Compose 只有 `api`、`worker`、`cloudflared`。
+- AR-2 本機開發用 Docker Compose：`db`（PostgreSQL 18＋pgvector）、RustFS（本機物件儲存）、api（300 MB）、worker（450 MB），本機照正式的 `mem_limit`（NFR-1、AD-17、ADR-0003）。正式的 Compose 只有 `api`、`worker`、`cloudflared`。
 - AR-3 CI 固定檢查（Structural Seed）：ruff、mypy、import-linter、pytest（`unit`／`integration`／`arch`）、`alembic check`、`openapi.json` 與 `demo-openapi.json` 無差異、prompt 版本清單、gitleaks、pip-audit 與 `npm audit`、前端 lint／型別／Vitest／Playwright＋axe、建出 amd64＋arm64 映像推到 GHCR（以 commit SHA 標記，AD-29）。CI 用 pytest-socket 封鎖網路（NFR-6）。
 
 **B. 架構規則（每條會在多個 Story 的驗收條件裡出現）**
@@ -181,7 +181,7 @@ PRD 規定：FR-1～FR-50 中沒有標 Should／Could 的全部是 Must。下面
 - AR-26（AD-23、ADR-0008）Google OIDC（授權碼＋PKCE、joserfc、只收 RS256）；`radar members allow`；session 存資料庫（只存 token 的 SHA-256）、`__Host-radar_session` cookie；會改資料的請求檢查 `Origin`；移出名單同交易刪 session。
 - AR-27（AD-24、ADR-0013）上傳經 api 串流；`upload_item` 13 種狀態＋`prior_status`；`tmp/`／`pdf/` 路徑只由 `domain/storage_keys.py` 決定；搬檔順序與 `stored_at`；「有沒有人要」一個查詢；`release_stored_pdf` 唯一刪除入口；補刪五道保護；配額兩次檢查＋50 MB 寬限；取代確認；7 天保留期；「不加入」只存瀏覽器、離開才送（`pagehide`＋`keepalive`）；開啟 PDF 的端點與固定標頭；`tmp/` 三道防線。
 - AR-28（AD-25、ADR-0014）`PaperSource` 回傳原始紀錄；`raw/<來源>/<sha256>.json.gz`＋`raw_fetch`；解析是 `domain/parsers/` 的純函式；`radar reparse` 不連網路；「舊的不蓋掉新的」；`source_hash` 不含被引用次數與關鍵字；每週更新整本重掃；`api_call` 記用量。
-- AR-29（AD-26）稽核事件只經 `repo.audit.record()`、同一個交易；刪除先複製到 `deleted_record`（三種例外）；不加 `deleted_at`（`pdf_file` 例外）。
+- AR-29（AD-26）稽核事件只經 `repo.audit.record()`、同一個交易；刪除先複製到 `deleted_record`（三種例外）；手填書目的論文列只複製、不刪（Kevin 2026-12-21）；不加 `deleted_at`（`pdf_file` 例外）。
 - AR-30（AD-27）權限表是 `domain/permissions.py` 的資料；寫入類 services 第一個參數是 `actor`；管理者專屬的事只有 CLI；一張表一個寫入模組（架構測試）。
 - AR-31（AD-28）`radar backup`（pg_dump → age → R2 `backup/` → 心跳）；`radar restore` 只對空資料庫；私鑰不在主機。
 - AR-32（AD-29）`deploy/release.sh`（只由 Kevin 執行）；雲端資源由 Kevin 手動建立，程式不建立也不修改雲端設定；外部服務每日額度寫在 `config/`，到比例就停下、不算失敗。
@@ -384,11 +384,17 @@ PRD 規定：FR-1～FR-50 中沒有標 Should／Could 的全部是 Must。下面
 - S04 中文查詢管線＋構面中英對照、S05 參數化 SQL 工具、S09 證據缺口地圖（含「少見 × 爆紅」交集篩選）、S11「我的點子落在哪？」、S14 方法＋AI 揭露匯出、S15、S17 合集與入門必讀。
 - S12 即時訪客問答；S19 工程證據包。
 - （4.16 K8s 的兩個階段不在這份清單：依 AR-57 單獨拆成 epic，排在 Must 之後、其他 Should 之前。）
-- 未排序：2D 鄰居圖、突現偵測圖表、PDF 段落引用（2026-12-17 已排，見下一行）、多輪追問、研究模型手動填寫、直接編輯中文重點、限制與未來研究查詢、S07 公開評估報告、S16 證據理由標籤、S18 依合併證據層級篩選、每週新論文摘要信（FR-11 Should）、S20、筆記（2026-12-17 已排，見下一行）。
+- 未排序：2D 鄰居圖、突現偵測圖表、PDF 段落引用（2026-12-17 已排，見下一行）、多輪追問、研究模型手動填寫、直接編輯中文重點、限制與未來研究查詢、S07 公開評估報告、S16 證據理由標籤、S18 依合併證據層級篩選、S20、筆記（2026-12-17 已排，見下一行）。
 - 排在 Epic 7 之後的四件後續（Kevin 2026-12-17 定）：「我的筆記」「問答讀我的筆記」「開放授權全文」「問答引用全文段落」。前兩件有先後（先有筆記，問答才讀得到）；後兩件也有先後（先有開放授權全文，問答才引用得到段落）。顧問建議先做筆記那一組。
 - 條件式：FR-20 混合支持在可行性檢查點沒過時降為 Should；FR-24 在 K6 觸發時延到 Should；FR-18 的 LLM 合併建議在 K8 觸發時延後。
 
-**Could**：Semantic Scholar 補 Elsevier 摘要（拿到書面答覆才做）、中文論文自動辨識書目、C01 互動 3D＋飛越影片、3D 全景網路圖、完整 2D 網路圖、10 年縮時動畫、C04 BERTopic、C06 Zotero 推送、C07 Discord／RSS、C12 MCP、C13 補覆蓋、引用擴展、增加期刊、HICSS；C02～C14 其餘項目見 addendum。
+**Could**：Semantic Scholar 補 Elsevier 摘要（拿到書面答覆才做）、中文論文自動辨識書目、C01 互動 3D＋飛越影片、3D 全景網路圖、完整 2D 網路圖、10 年縮時動畫、C04 BERTopic、C06 Zotero 推送、C07 Discord／RSS、C12 MCP、C13 補覆蓋、引用擴展、增加期刊、HICSS、每週新論文摘要信（email，FR-11；Kevin 2026-12-21 從 Should 降到 Could，等同學說需要再做）；C02～C14 其餘項目見 addendum。
+
+**不做**（Kevin 2026-12-21 決定）：
+
+- 引用網路圖（ResearchRabbit、Connected Papers 那一類，畫論文之間誰引用誰）：不是這個產品要解決的問題，Connected Papers 已經做得很好。
+- scite 類的引用脈絡分析（把每次引用分成支持、反駁、提及）：不是這個產品要解決的問題，scite 已經做得很好。
+- SM-2（複習卡的間隔重複排程）：不是這個產品要解決的問題，Anki 已經做得很好。
 
 ### 文件之間的矛盾與待確認事項（不改原文件，列給 Kevin）
 
@@ -787,7 +793,7 @@ So that 之後每個 Story 都有固定的位置放程式，本機和正式環�
 
 **Given** 一個乾淨的 clone
 **When** 執行 `docker compose up`
-**Then** `db`（PostgreSQL 18＋pgvector）、RustFS、`api`、`worker` 四個服務都起來，`api` 的 `mem_limit` 是 350 MB、`worker` 是 400 MB（AR-2）
+**Then** `db`（PostgreSQL 18＋pgvector）、RustFS、`api`、`worker` 四個服務都起來，`api` 的 `mem_limit` 是 300 MB、`worker` 是 450 MB（AR-2；Kevin 2026-12-21 由 350／400 改）
 **And** 目錄照 Structural Seed：`radar/{domain,services,repo,adapters,entrypoints}`、`config/`、`prompts/`、`migrations/`、`deploy/`、`tests/{unit,integration,arch,golden,fixtures,cassettes}`、`evals/`（`web/` 留到 Epic 3）
 
 **Given** api 已經起來
@@ -2621,7 +2627,7 @@ So that 問答在真實資料與真模型上跑得起來。
 **Then** 先跑 `radar migrate`，再換映像；冒煙測試確認問一題真的會逐字出現、出處點得回論文頁、5 秒內出現第一個字（NFR-19 的抽查，正式量測在 AR-44）、我的問答紀錄看得到也刪得掉（2026-12-12 補，見 ADR-0080「2026-12-12 補充」：再加「問答問一題計數題會連到趨勢頁」，從 Story 9.7 搬來）
 **And** 冒煙測試的結果、api 與 worker 的記憶體、這次問答花的錢貼進 PR 說明
 **And** 不用假負載，不動 k3s 的資料
-**2026-12-16 註記**：2026-12-16 完成（主機 86523693）。冒煙全過：一般題逐字出現、出處點得回論文頁，研究問題被擋、有「整理這個方向已有的研究」，計數題連到趨勢頁、不扣題數，第一個字約 3 秒，問答紀錄刪得掉。api 173.6MiB／350MiB、worker 96.7MiB／400MiB。這次問答花的錢待補。
+**2026-12-16 註記**：2026-12-16 完成（主機 86523693）。冒煙全過：一般題逐字出現、出處點得回論文頁，研究問題被擋、有「整理這個方向已有的研究」，計數題連到趨勢頁、不扣題數，第一個字約 3 秒，問答紀錄刪得掉。api 173.6MiB／350MiB、worker 96.7MiB／400MiB。這次問答花的錢待補。（api、worker 的記憶體是上限還是 350／400 時量的；2026-12-21 上限改成 300／450。）
 
 ---
 
@@ -2901,7 +2907,7 @@ So that 我讀得到自己的 PDF，也管得了自己佔的空間。
 
 **Given** 自己手填、沒有 PDF 的書目
 **When** 刪除這筆書目
-**Then** 照 AD-26 的刪除規則刪掉書目並移出我的文獻庫；有 PDF 的要先刪 PDF（拒絕並回固定錯誤代碼）
+**Then** 照 AD-26 的刪除規則刪掉書目並移出我的文獻庫（移出的是文獻庫項目；論文列只複製到 `deleted_record`、留著不刪，誰都讀不到；Kevin 2026-12-21）；有 PDF 的要先刪 PDF（拒絕並回固定錯誤代碼）
 **And** 我的文獻庫的「移出」對有 PDF 或手填書目的論文回固定錯誤代碼，前端靠它顯示兩種原因
 
 ### Story 6.8：上傳頁的放 PDF 與處理進度
@@ -3749,7 +3755,7 @@ So that 同學在試用期間就看得到趨勢頁。
 **Then** 先跑 `radar migrate`，再換映像；冒煙測試：趨勢頁兩個分頁打得開、真實資料下六張小圖都有線、點一個資料點列出的篇數和點上的數字相同、問答問一題計數題會連到趨勢頁（2026-12-12 改，見 ADR-0080「2026-12-12 補充」：問答計數題這一項搬到 Story 5.7 的冒煙測試）
 **And** 計數方塊端點的回應時間（20 次取 p95）與 api 記憶體貼進 PR 說明
 **And** 示範站只輸出到 `preview/`，不公開；不用假負載，不動 k3s 的資料
-**2026-12-16 註記**：2026-12-16 完成（2026-12-14 換版 4d2b3661、2026-12-16 換版 86523693，冒煙通過）。計數方塊端點 20 次：最快 2,611、中位數 3,260、p95 5,738、最慢 6,174 ms，超過 1 秒，另案處理（ADR-0081）；api 173.6MiB／350MiB、worker 96.7MiB／400MiB。
+**2026-12-16 註記**：2026-12-16 完成（2026-12-14 換版 4d2b3661、2026-12-16 換版 86523693，冒煙通過）。計數方塊端點 20 次：最快 2,611、中位數 3,260、p95 5,738、最慢 6,174 ms，超過 1 秒，另案處理（ADR-0081）；api 173.6MiB／350MiB、worker 96.7MiB／400MiB。（api、worker 的記憶體是上限還是 350／400 時量的；2026-12-21 上限改成 300／450。）
 
 **2026-12-17 註記**：換版 12dfce01（ADR-0081）後計數方塊端點 20 次：最快 391.2、中位數 399.7、p95 596.5、最慢 601.5 ms，p95 ≤ 1 秒，通過（ADR-0003）。
 

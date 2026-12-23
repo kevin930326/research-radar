@@ -482,7 +482,7 @@ THIRTY = pdf_bytes(30 * MIB)
 
 
 def test_quota_rows_one_to_three(db: TestDatabase, database: Database, alice: MemberViewer) -> None:
-    counted_item(database, alice, mib=1480)
+    counted_item(database, alice, mib=1516)
     store, enqueued = FakeObjectStore(), Enqueued()
     made = batch(database, alice, declared=True)
     setup = setup_for(store, enqueued)
@@ -546,7 +546,7 @@ def _three_at_once(
 def test_three_at_once_with_identification_paused_accepts_two(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    counted_item(database, alice, mib=1480)
+    counted_item(database, alice, mib=1516)
     store, enqueued = FakeObjectStore(), Enqueued()  # 辨認暫停：排入只記下來
 
     accepted, rejected = _three_at_once(database, alice, store, enqueued)
@@ -562,7 +562,7 @@ def test_three_at_once_with_identification_paused_accepts_two(
 def test_quota_is_per_member(
     db: TestDatabase, database: Database, alice: MemberViewer, bob: MemberViewer
 ) -> None:
-    counted_item(database, bob, mib=1550)  # 別人的配額滿了
+    counted_item(database, bob, mib=1586)  # 別人的配額滿了
     store, enqueued = FakeObjectStore(), Enqueued()
     made = batch(database, alice, declared=True)
     item = receive(database, setup_for(store, enqueued), alice, made.id, Chunks(THIRTY, size=MIB))
@@ -573,7 +573,7 @@ def test_quota_is_per_member(
 def test_undeclared_uploads_skip_the_quota(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    counted_item(database, alice, mib=1550)
+    counted_item(database, alice, mib=1586)
     store, enqueued = FakeObjectStore(), Enqueued()
     made = batch(database, alice, declared=False)
     item = receive(database, setup_for(store, enqueued), alice, made.id, Chunks(THIRTY, size=MIB))
@@ -590,7 +590,7 @@ def test_quota_invariant_holds_while_identification_runs(
 ) -> None:
     # 通用檢查：三份同時送出、辨認照常跑。這一輪的辨認只做到讀前幾頁：用一個「讀不了」的讀取函式
     # 讓辨認把項目推進到 failed（算進配額、要過配額檢查）或 over_quota；6.4 之後用真的辨認再跑一次。
-    counted_item(database, alice, mib=1480)
+    counted_item(database, alice, mib=1516)
     store = FakeObjectStore()
 
     def unreadable(_store: ObjectStore, _key: str) -> PdfHead:
@@ -645,7 +645,7 @@ def test_quota_invariant_holds_while_identification_runs(
     assert final.counted <= CONFIG.quota_bytes
     assert final.counted + final.pending <= CONFIG.quota_bytes + CONFIG.grace_bytes
     statuses = sorted(item_row(db, item)["status"] for item in accepted)
-    # 先前的 1480 MiB 已經算進配額，再加 30 MiB 就超過：讀不了的每一份都是 over_quota（保存的那一份
+    # 先前的 1516 MiB 已經算進配額，再加 30 MiB 就超過：讀不了的每一份都是 over_quota（保存的那一份
     # 已經刪掉），不會有一份 failed 算進配額。
     assert set(statuses) == {"over_quota"}
     for item in accepted:

@@ -2,7 +2,7 @@
 
 - 換掉：舊的 `pdf_file` 標成已刪除、整列複製到 `deleted_record`、寫稽核事件；新的建 `pdf_file`
   （物件不搬）、`matched`；交易之後放掉舊的物件。已用＝原本 − 舊的 ＋ 新的。
-- 先算配額：1,480 − 25 ＋ 50 ＞ 1,500 → 拒絕，兩份都不動、舊的還開得到、已用還是 1,480。
+- 先算配額：1,516 − 25 ＋ 50 ＞ 1,536 → 拒絕，兩份都不動、舊的還開得到、已用還是 1,516。
 - 重新判斷：舊的已經沒了 → `matched`；同一篇兩個在等，確認第二個時比的是剛換上去的那一份。
 - 不換：`declined`／`replace_confirm`、新的放掉、舊的還在。
 - 狀態不對、沒勾聲明、那一篇被排除、別人的、不存在的：固定的錯、什麼都不改；api 三種 404 一樣。
@@ -348,13 +348,13 @@ def test_a_new_pdf_that_fails_or_is_another_paper_leaves_the_old_one(
 def test_over_the_quota_is_refused_and_the_old_pdf_still_opens(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    # ADR-0013 第 8 點：已用 1,480（含舊的 25）、新的 50 → 1,480 − 25 ＋ 50 ＝ 1,505 ＞ 1,500，
+    # ADR-0013 第 8 點：已用 1,516（含舊的 25）、新的 50 → 1,516 − 25 ＋ 50 ＝ 1,541 ＞ 1,536，
     # 拒絕。
-    # 先標刪再算的寫法會算成 1,455 − 25 ＋ 50 ＝ 1,480 而放行：這一條就是擋它。
+    # 先標刪再算的寫法會算成 1,491 − 25 ＋ 50 ＝ 1,516 而放行：這一條就是擋它。
     store = FakeObjectStore()
     _paper, old, new = _old_and_new(database, store, alice, old_size=25 * MIB, new_size=50 * MIB)
-    counted_item(database, alice, mib=1455)
-    assert _counted(database, alice) == 1480 * MIB
+    counted_item(database, alice, mib=1491)
+    assert _counted(database, alice) == 1516 * MIB
     before = _snapshot(db)
 
     with pytest.raises(UploadQuotaExceededError):
@@ -365,38 +365,38 @@ def test_over_the_quota_is_refused_and_the_old_pdf_still_opens(
     assert _opens(db, store, alice, old)
     assert stored_key(alice, new) in store.objects
     assert store.deletes == []
-    assert _counted(database, alice) == 1480 * MIB
+    assert _counted(database, alice) == 1516 * MIB
 
 
 def test_exactly_at_the_quota_is_accepted(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    # 邊界：1,475 − 25 ＋ 50 ＝ 1,500，不超過 → 換掉。
+    # 邊界：1,511 − 25 ＋ 50 ＝ 1,536，不超過 → 換掉。
     store = FakeObjectStore()
     _paper, old, new = _old_and_new(database, store, alice, old_size=25 * MIB, new_size=50 * MIB)
-    counted_item(database, alice, mib=1450)
+    counted_item(database, alice, mib=1486)
 
     assert _replace(alice, database, store, new).status is UploadStatus.MATCHED
 
-    assert _counted(database, alice) == 1500 * MIB
+    assert _counted(database, alice) == 1536 * MIB
     assert not _opens(db, store, alice, old)
 
 
 def test_the_three_uploads_table_from_confirming_on(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    # 「一次傳多份」的最後兩列：第 1 份（30）按確認取代舊的（25）→ 1,480 − 25 ＋ 30 ＝ 1,485，換掉；
-    # 之後再傳第 3 份：收檔 1,485 ＋ 0 ＋ 30 ＝ 1,515 ≤ 1,550 收下；認出是新的一篇時 1,515 ＞ 1,500
-    # → `over_quota`、它的物件刪掉、已用還是 1,485。
+    # 「一次傳多份」的最後兩列：第 1 份（30）按確認取代舊的（25）→ 1,516 − 25 ＋ 30 ＝ 1,521，換掉；
+    # 之後再傳第 3 份：收檔 1,521 ＋ 0 ＋ 30 ＝ 1,551 ≤ 1,586 收下；認出是新的一篇時 1,551 ＞ 1,536
+    # → `over_quota`、它的物件刪掉、已用還是 1,521。
     store = FakeObjectStore()
     _paper, old, first = _old_and_new(
         database, store, alice, old_size=25 * MIB, new_size=30 * MIB, sha="1" * 64
     )
-    counted_item(database, alice, mib=1455)
-    assert _counted(database, alice) == 1480 * MIB
+    counted_item(database, alice, mib=1491)
+    assert _counted(database, alice) == 1516 * MIB
 
     assert _replace(alice, database, store, first).status is UploadStatus.MATCHED
-    assert _counted(database, alice) == 1485 * MIB
+    assert _counted(database, alice) == 1521 * MIB
     assert stored_key(alice, old) not in store.objects
     assert stored_key(alice, first) in store.objects
 
@@ -416,7 +416,7 @@ def test_the_three_uploads_table_from_confirming_on(
 
     assert _match(database, _setup(store, FakeLookup()), third) is MatchOutcome.OVER_QUOTA
     assert stored_key(alice, third) not in store.objects
-    assert _counted(database, alice) == 1485 * MIB
+    assert _counted(database, alice) == 1521 * MIB
 
 
 # --- 重新判斷 -----------------------------------------------------------------------------------
@@ -607,7 +607,7 @@ def test_through_the_api_the_answers_carry_only_fixed_codes(
     alice = _api_member(db)
     store = FakeObjectStore()
     paper, _old, new = _old_and_new(database, store, alice, old_size=25 * MIB, new_size=50 * MIB)
-    filler = counted_item(database, alice, mib=1455)
+    filler = counted_item(database, alice, mib=1491)
     client = _api(database, store)
     path = f"/api/v1/upload-items/{new}/confirm-replace"
 
@@ -858,7 +858,7 @@ def test_replacing_logs_and_audits_nothing_identifying(
 ) -> None:
     store = FakeObjectStore()
     paper, old, new = _old_and_new(database, store, alice, old_size=25 * MIB, new_size=50 * MIB)
-    filler = counted_item(database, alice, mib=1455)
+    filler = counted_item(database, alice, mib=1491)
     names = app_sql(db, "SELECT original_filename FROM upload_item WHERE id IN (%s, %s)", old, new)
     assert len(names) == 2
     assert all(FILENAME_CANARY in name for (name,) in names)
@@ -930,7 +930,7 @@ def test_quota_invariant_holds_through_replace_place_and_manual_decisions(
         assert sampler_errors == []
 
     _paper, _old, new = _old_and_new(database, store, alice, old_size=25 * MIB, new_size=50 * MIB)
-    filler = counted_item(database, alice, mib=1440)
+    filler = counted_item(database, alice, mib=1476)
     candidate = _tracked(database, "10.1/candidate", title=f"{TITLE} Revisited Again")
     confirming = _to_confirm(
         database, store, alice, declared=True, size=5 * MIB, title=f"{TITLE} Revisited Again"
@@ -942,14 +942,14 @@ def test_quota_invariant_holds_through_replace_place_and_manual_decisions(
     target = _tracked(database, "10.1/target", title="Some Target Paper About Something Else")
     placing = mismatched(database, store, alice, target, size=8 * MIB, sha="f" * 64)
     setup = _decide(store)
-    # 1,440 ＋ 25（舊的）＋ 7（手動）＋ 8（內容不符，算進）＝ 1,480；等著的：新的 50、兩個候選 11。
-    expected = (1440 + 25 + 7 + 8) * MIB
+    # 1,476 ＋ 25（舊的）＋ 7（手動）＋ 8（內容不符，算進）＝ 1,516；等著的：新的 50、兩個候選 11。
+    expected = (1476 + 25 + 7 + 8) * MIB
     worker = threading.Thread(target=sample)
     worker.start()
     try:
         assert _counted(database, alice) == expected
         sampled_again()
-        # 確認取代：1,480 − 25 ＋ 50 ＝ 1,505 ＞ 1,500 → 拒絕、不變。
+        # 確認取代：1,516 − 25 ＋ 50 ＝ 1,541 ＞ 1,536 → 拒絕、不變。
         with pytest.raises(UploadQuotaExceededError):
             confirm_upload_replace(alice, database, setup, new)
         assert _counted(database, alice) == expected
@@ -963,19 +963,19 @@ def test_quota_invariant_holds_through_replace_place_and_manual_decisions(
         save_upload_manual_entry(alice, database, setup, manual, MANUAL)
         assert _counted(database, alice) == expected
         sampled_again()
-        # 是這一篇：1,480 ＋ 5 ＝ 1,485，放得下 → 加 5。
+        # 是這一篇：1,516 ＋ 5 ＝ 1,521，放得下 → 加 5。
         confirmed = confirm_upload_candidate(alice, database, setup, confirming, paper_id=candidate)
         assert confirmed.status is UploadStatus.MATCHED
         expected += 5 * MIB
         assert _counted(database, alice) == expected
         sampled_again()
-        # 不是：1,485 ＋ 6 ＝ 1,491，放得下 → 手動處理、加 6。
+        # 不是：1,521 ＋ 6 ＝ 1,527，放得下 → 手動處理、加 6。
         rejected = reject_upload_candidate(alice, database, setup, rejecting)
         assert rejected.status is UploadStatus.NEEDS_MANUAL
         expected += 6 * MIB
         assert _counted(database, alice) == expected
         sampled_again()
-        # 不加入手動處理的那一份（還回 6）：1,485 − 25 ＋ 50 ＝ 1,510 還是超過 → 拒絕、不變。
+        # 不加入手動處理的那一份（還回 6）：1,521 − 25 ＋ 50 ＝ 1,546 還是超過 → 拒絕、不變。
         decline_upload_items(alice, database, setup, [rejecting])
         expected -= 6 * MIB
         assert _counted(database, alice) == expected
@@ -984,9 +984,9 @@ def test_quota_invariant_holds_through_replace_place_and_manual_decisions(
             confirm_upload_replace(alice, database, setup, new)
         assert _counted(database, alice) == expected
         sampled_again()
-        # 還回 1,440 之後 45 − 25 ＋ 50 ＝ 70：換掉，已用＝原本 − 舊的 ＋ 新的。
+        # 還回 1,476 之後 45 − 25 ＋ 50 ＝ 70：換掉，已用＝原本 − 舊的 ＋ 新的。
         decline_upload_items(alice, database, setup, [filler])
-        expected -= 1440 * MIB
+        expected -= 1476 * MIB
         replaced = confirm_upload_replace(alice, database, setup, new)
         assert replaced.status is UploadStatus.MATCHED
         expected += (50 - 25) * MIB
@@ -1129,13 +1129,13 @@ def test_releasing_after_replacing_never_deletes_an_object_still_wanted(
 def test_an_old_pdf_already_gone_is_still_refused_over_the_quota(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    # 審查 Q17：舊的已經不在（不算舊的、不扣）而已用 1,451 ＋ 新的 50 ＞ 1,500 → 照樣拒絕，
+    # 審查 Q17：舊的已經不在（不算舊的、不扣）而已用 1,487 ＋ 新的 50 ＞ 1,536 → 照樣拒絕，
     # 什麼都不改。
     store = FakeObjectStore()
     _paper, old, new = _old_and_new(database, store, alice, old_size=25 * MIB, new_size=50 * MIB)
     app_sql(db, "UPDATE pdf_file SET deleted_at = now() WHERE object_id = %s", old)
-    counted_item(database, alice, mib=1451)
-    assert _counted(database, alice) == 1451 * MIB
+    counted_item(database, alice, mib=1487)
+    assert _counted(database, alice) == 1487 * MIB
     before = _snapshot(db)
 
     with pytest.raises(UploadQuotaExceededError):
@@ -1149,21 +1149,21 @@ def test_an_old_pdf_already_gone_is_still_refused_over_the_quota(
 def test_at_a_full_quota_the_same_content_is_still_a_duplicate(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    # 審查 Q17：同一篇兩個在等、內容一樣。先換上第一個，已用剛好 1,500；第二個確認時內容和現在那一份
-    # 一樣 → `duplicate`（不檢查配額，不會被拒），放掉這一份，已用還是 1,500。
+    # 審查 Q17：同一篇兩個在等、內容一樣。先換上第一個，已用剛好 1,536；第二個確認時內容和現在那一份
+    # 一樣 → `duplicate`（不檢查配額，不會被拒），放掉這一份，已用還是 1,536。
     store = FakeObjectStore()
     paper, _old, second = _old_and_new(
         database, store, alice, old_size=25 * MIB, new_size=50 * MIB, sha="b" * 64
     )
     third = _another(database, store, alice, size=50 * MIB, sha="b" * 64)
-    counted_item(database, alice, mib=1450)
+    counted_item(database, alice, mib=1486)
     assert _replace(alice, database, store, second).status is UploadStatus.MATCHED
-    assert _counted(database, alice) == 1500 * MIB
+    assert _counted(database, alice) == 1536 * MIB
 
     decision = _replace(alice, database, store, third)
 
     assert decision == UploadDecision(third, UploadStatus.DUPLICATE, UploadStatus.REPLACE_CONFIRM)
-    assert _counted(database, alice) == 1500 * MIB
+    assert _counted(database, alice) == 1536 * MIB
     assert _pdf_files(db, alice) == [(paper, second)]
     assert stored_key(alice, third) not in store.objects
     assert _opens(db, store, alice, second)
@@ -1172,15 +1172,15 @@ def test_at_a_full_quota_the_same_content_is_still_a_duplicate(
 def test_at_a_full_quota_a_smaller_pdf_replaces_the_old_one(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    # 審查 Q17：已用剛好 1,500（含舊的 50），換成 25 的：1,500 − 50 ＋ 25 ＝ 1,475 → 換掉。
+    # 審查 Q17：已用剛好 1,536（含舊的 50），換成 25 的：1,536 − 50 ＋ 25 ＝ 1,511 → 換掉。
     store = FakeObjectStore()
     paper, old, new = _old_and_new(database, store, alice, old_size=50 * MIB, new_size=25 * MIB)
-    counted_item(database, alice, mib=1450)
-    assert _counted(database, alice) == 1500 * MIB
+    counted_item(database, alice, mib=1486)
+    assert _counted(database, alice) == 1536 * MIB
 
     assert _replace(alice, database, store, new).status is UploadStatus.MATCHED
 
-    assert _counted(database, alice) == 1475 * MIB
+    assert _counted(database, alice) == 1511 * MIB
     assert _pdf_files(db, alice) == [(paper, new)]
     assert stored_key(alice, old) not in store.objects
 
@@ -1188,8 +1188,8 @@ def test_at_a_full_quota_a_smaller_pdf_replaces_the_old_one(
 def test_two_papers_confirmed_at_once_with_room_for_one_replace_only_one(
     db: TestDatabase, database: Database, alice: MemberViewer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 審查 Q18：兩篇各有一份在等確認取代（舊 25、新 50），已用 1,475，只放得下一份（1,475 − 25
-    # ＋ 50 ＝ 1,500；第二份再換就是 1,525）。兩個分頁同時按：第二個真的在等同一把配額鎖
+    # 審查 Q18：兩篇各有一份在等確認取代（舊 25、新 50），已用 1,511，只放得下一份（1,511 − 25
+    # ＋ 50 ＝ 1,536；第二份再換就是 1,561）。兩個分頁同時按：第二個真的在等同一把配額鎖
     # （`pg_locks`），第一個換掉之後第二個看到新的已用、被拒絕，它的舊的照樣開得到。
     store = FakeObjectStore()
     first_paper, first_old, first_new = _old_and_new(
@@ -1198,8 +1198,8 @@ def test_two_papers_confirmed_at_once_with_room_for_one_replace_only_one(
     second_paper, second_old, second_new = _old_and_new(
         database, store, alice, old_size=25 * MIB, new_size=50 * MIB, doi="10.1/second-paper"
     )
-    counted_item(database, alice, mib=1425)
-    assert _counted(database, alice) == 1475 * MIB
+    counted_item(database, alice, mib=1461)
+    assert _counted(database, alice) == 1511 * MIB
     setup = _decide(store)
     results, errors, worker = _while_holding_the_quota_lock(
         monkeypatch,
@@ -1216,7 +1216,7 @@ def test_two_papers_confirmed_at_once_with_room_for_one_replace_only_one(
     assert first.status is UploadStatus.MATCHED
     assert results == []
     assert [type(error) for error in errors] == [UploadQuotaExceededError]
-    assert _counted(database, alice) == 1500 * MIB
+    assert _counted(database, alice) == 1536 * MIB
     assert sorted(_pdf_files(db, alice)) == sorted(
         [(first_paper, first_new), (second_paper, second_old)]
     )

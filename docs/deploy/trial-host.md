@@ -542,7 +542,7 @@ Access，然後在開發者工具 → Application（或「儲存空間」）→ 
 避免把 cookie 送到別的主機。）
 
 - 預期看到：每一項都是 `[過]`，最後 `冒煙測試通過。`；第 6 段印出 api、worker 的記憶體，例如
-  `radar-trial-api-1 120MiB / 350MiB`。**把這兩行抄下來**（收尾的 PR 寫回 ADR-0003）。
+  `radar-trial-api-1 120MiB / 300MiB`。**把這兩行抄下來**（收尾的 PR 寫回 ADR-0003）。
 - 不對的話：把標「沒過」的那幾行貼給顧問。
 
 最後在瀏覽器裡：用假登入進去，打開論文頁、找論文、資料涵蓋範圍、我的文獻庫，看得到真實資料
@@ -730,7 +730,7 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
    - 預期看到：`已排入`之類的一行。幾分鐘後 `docker compose logs --since 30m worker | grep 備份完成` 看得到
      「備份完成」與物件的鍵（`backup/<時間>-full.radar-backup.age`）、論文數；R2 的 `backup/` 多一個檔；
      Healthchecks.io 的 `backup` 變綠。
-   - 看到「備份完成」之後，讀 worker 容器從啟動到現在的記憶體最高值（MiB；上限 400）：
+   - 看到「備份完成」之後，讀 worker 容器從啟動到現在的記憶體最高值（MiB；上限 450）：
 
      ```sh
      cd /opt/research-radar && docker compose exec -T worker python -c "p = int(open('/sys/fs/cgroup/memory.peak').read()); print(round(p / 1048576, 1), 'MiB', '超過 300 MiB' if p > 300 * 1048576 else '沒超過 300 MiB')"

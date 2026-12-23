@@ -347,7 +347,7 @@ def test_papers_not_written_by_this_upload_are_not_queued(
         doi = None
     elif case == "over_quota":
         lookup.results["10.1/case"] = _found(_outside("10.1/case"))
-        counted_item(database, alice, mib=1500)
+        counted_item(database, alice, mib=1536)
         declared = True
     elif case in ("lookup_error", "lookup_error_final"):
         lookup.results["10.1/case"] = RuntimeError("連不上")

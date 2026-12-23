@@ -310,7 +310,7 @@ flowchart TD
   - **無狀態**：api 與 worker 不在本機磁碟保存任何需要留下來的東西（檔案進物件儲存，狀態進資料庫），重啟或多開一份不掉資料。
   - **資料庫**：在主機與之後的 K8s 叢集外面。兩個角色、兩個連線字串：應用程式角色（`DATABASE_URL`，api、worker 與一般 CLI 指令用）與擁有者角色（`RADAR_MIGRATION_DATABASE_URL`，只給 `radar migrate` 與 `radar restore` 用）。本機與 CI 用同樣的兩個角色。需要的功能（`uuidv7()`、pgvector 不低於 0.8.0、`pg_trgm`）在第一個遷移檢查。
   - **連線數預算**（以 35 條可用連線為準）：api 8、worker 6、每個 CLI 行程 2，其餘留給備份與人工連線；寫成 `config.py` 的預設值。
-  - **正式環境的組成**：Compose 檔只有 `api`、`worker`、`cloudflared`；`mem_limit` 是 350 MB 與 400 MB；不含資料庫、GROBID、本機模型、UMAP。容器內所有行程（cron 觸發的 CLI、PDF 子行程、`pg_dump`）合計受 `mem_limit` 限制。每個容器設日誌的大小與份數上限。api 用單一 uvicorn 行程。對外只走 Cloudflare Tunnel。
+  - **正式環境的組成**：Compose 檔只有 `api`、`worker`、`cloudflared`；`mem_limit` 是 300 MB 與 450 MB（Kevin 2026-12-21 由 350／400 改，合計不變；ADR-0003 的補記）；不含資料庫、GROBID、本機模型、UMAP。容器內所有行程（cron 觸發的 CLI、PDF 子行程、`pg_dump`）合計受 `mem_limit` 限制。每個容器設日誌的大小與份數上限。api 用單一 uvicorn 行程。對外只走 Cloudflare Tunnel。
   - **健康檢查與關機**：api 提供 `/healthz` 與 `/readyz`；收到 SIGTERM 時做完手上的工作再結束。worker 的 `shutdown_graceful_timeout` 與 Compose 的 `stop_grace_period` 成對設定，後者比前者長。
   - 每個 commit 由 CI 建出 amd64 與 arm64 的映像（AD-29）。
 
@@ -462,7 +462,7 @@ flowchart TD
 - **Prevents:** 各功能自己決定刪除時留不留副本；稽核事件漏記；該消失的內容在副本裡留下來
 - **Rule:**
   - 可見範圍變更、分類修正、合併、刪除、允許名單變更，都在同一個交易裡寫一筆 `audit_event`；寫入只經 `repo.audit.record()`。**2026-12-08 註**：程式裡沒有 `record()`；寫稽核的唯一函式叫 `repo/audit.create_audit_event`（ADR-0044 決定 6：`record()` 不符合 repo 的命名前綴規則），規則的意思不變。
-  - 刪除使用者資料與領域資料（論文、手填書目、文獻庫項目、`pdf_file` 的紀錄）時先複製到 `deleted_record` 再刪。清理類的刪除不複製：過期的 `session` 與 `login_attempt`、暫存檔、佇列自己的表。
+  - 刪除使用者資料與領域資料（論文、手填書目、文獻庫項目、`pdf_file` 的紀錄）時先複製到 `deleted_record` 再刪。**例外（Kevin 2026-12-21 決定）**：手填書目的論文列只複製、不刪，留在資料庫裡（和 `pdf_file` 一樣；上傳紀錄用外鍵指著它）；刪的是文獻庫那一筆，之後沒有任何人讀得到那篇論文（ADR-0013「2026-12-19 補」第 4 點）。清理類的刪除不複製：過期的 `session` 與 `login_attempt`、暫存檔、佇列自己的表。
   - 三種刪除直接刪、不複製，稽核事件只記「有刪除」：使用者刪自己的問答紀錄、成員離開後刪他的私人資料、因授權而移除的內容（依摘要來源移除衍生產出）。
   - `deleted_record` 只有管理者經 CLI 讀取，讀取寫稽核事件；保留期是設定值。**2026-12-08 註**：見 ADR-0049：成員現在經復原端點讀得到**自己的** `deleted_record`（只為了復原文獻庫的一筆）；保留期與清理還沒做（ADR-0049「已知限制」，列為該 ADR 的 Kevin 決定 2）。
   - 資料表不加 `deleted_at` 欄位（`pdf_file` 例外：檔案刪除後列要留著）。管理者用 CLI 讀取別人的私人資料時寫稽核事件。
@@ -663,8 +663,8 @@ flowchart LR
 
   subgraph vm["正式主機 1 GB（Docker Compose）"]
     cfd["cloudflared"]
-    api["api 350 MB"]
-    worker["worker 400 MB"]
+    api["api 300 MB"]
+    worker["worker 450 MB"]
     cron["主機 cron"]
   end
 

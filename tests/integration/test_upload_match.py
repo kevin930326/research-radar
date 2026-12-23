@@ -1024,7 +1024,7 @@ def test_quota_invariant_after_identify_and_match(
 ) -> None:
     """配額的通用檢查（ADR-0013「配額的另外幾個測試情境」）用真的辨認＋對論文再跑一次：情境照
     `test_upload_receive.py::test_quota_invariant_holds_while_identification_runs`——已經算進配額的
-    1,480 MiB、三份 30 MiB、內容各不相同的 PDF 同時送出、背景一直用 `count_upload_quota` 取樣兩個
+    1,516 MiB、三份 30 MiB、內容各不相同的 PDF 同時送出、背景一直用 `count_upload_quota` 取樣兩個
     不等式（算進的 ≤ 配額；算進的＋等著的 ≤ 配額＋寬限）。收下就辨認（讀出三個不同的 DOI）、讀完就
     對論文（外部查到三篇不同的新論文），每一份都走「從還沒算變算進」的那一次準確檢查。
 
@@ -1033,9 +1033,9 @@ def test_quota_invariant_after_identify_and_match(
     紀錄（barrier）；收下的每一份對論文之前都停在一道門前，直到三份都有了結果（收下的都停在門前、
     還算「等著的」，沒收下的已經被拒）。門打開時，第一個進來的那一份等背景取兩個樣（第二個一定是門
     打開之後才開始的），這一個樣本完成之前沒有任何一份開始對論文。寬限只放得下兩份等著的
-    （1,480＋30×3＞1,500＋50），所以其中一份可能被拒：斷言這個樣本看到的等著的份數和實際收下的一致、
-    算進的是原本的 1,480 MiB（兩種寫法選這一種，見決定紀錄）。"""
-    counted_item(database, alice, mib=1480)
+    （1,516＋30×3＞1,536＋50），所以其中一份可能被拒：斷言這個樣本看到的等著的份數和實際收下的一致、
+    算進的是原本的 1,516 MiB（兩種寫法選這一種，見決定紀錄）。"""
+    counted_item(database, alice, mib=1516)
     store = FakeObjectStore()
     dois = [f"10.1/inv-{n}" for n in range(3)]
     contents = [b"%PDF-1.7\n" + bytes([ord("a") + n]) * (30 * MIB - 9) for n in range(3)]
@@ -1153,13 +1153,13 @@ def test_quota_invariant_after_identify_and_match(
     assert len(accepted) in (2, 3)
     # 門打開之後、任何一份對論文之前完成的那一個樣本：收下的每一份都還算「等著的」。
     (during,) = window
-    assert during == QuotaUsage(counted=1480 * MIB, pending=len(accepted) * 30 * MIB)
+    assert during == QuotaUsage(counted=1516 * MIB, pending=len(accepted) * 30 * MIB)
     shas = app_sql(db, "SELECT sha256 FROM upload_item WHERE batch_id = %s", made.id)
     assert len({sha for (sha,) in shas}) == len(accepted)
     final = _usage(database, alice)
-    assert final.counted == 1480 * MIB
+    assert final.counted == 1516 * MIB
     assert final.pending == 0
-    # 1,480 ＋ 30 ＞ 1,500：辨認、對到之後每一份都是 `over_quota`、保存的那一份刪掉；外部查到的新
+    # 1,516 ＋ 30 ＞ 1,536：辨認、對到之後每一份都是 `over_quota`、保存的那一份刪掉；外部查到的新
     # 論文一篇都沒有留下（保存點退回）。
     assert {_row(db, item)["status"] for item in accepted} == {"over_quota"}
     assert not any(stored_key(alice, item) in store.objects for item in accepted)
@@ -1340,10 +1340,10 @@ def _counted(database: Database, owner: MemberViewer) -> int:
 def test_the_multi_upload_table_from_the_first_recognition(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
-    # 配額 1,500 MB、寬限 50 MB（`config/uploads.yaml`）；已經算進配額的 1,480 MB：其中 25 MB 是
-    # 同一篇（10.1/old）的舊 PDF，其餘 1,455 MB 是停在 `failed` 的項目。三份各 30 MB、都勾了聲明，
+    # 配額 1,536 MB、寬限 50 MB（`config/uploads.yaml`）；已經算進配額的 1,516 MB：其中 25 MB 是
+    # 同一篇（10.1/old）的舊 PDF，其餘 1,491 MB 是停在 `failed` 的項目。三份各 30 MB、都勾了聲明，
     # 收檔那三列是 Story 6.2 的測試（`test_upload_receive.py`）；這裡從辨認之後開始。
-    assert (CONFIG.quota_mib, CONFIG.grace_mib) == (1500, 50)
+    assert (CONFIG.quota_mib, CONFIG.grace_mib) == (1536, 50)
     store = FakeObjectStore()
     setup = _setup(store, FakeLookup())
     _tracked(database, "10.1/old")
@@ -1351,8 +1351,8 @@ def test_the_multi_upload_table_from_the_first_recognition(
     _tracked(database, "10.1/third", title="Third Paper About Something Else Entirely")
     old = _item(database, store, alice, declared=True, doi="10.1/old", size=25 * MIB)
     assert _match(database, setup, old) is MatchOutcome.MATCHED
-    counted_item(database, alice, mib=1455, status=UploadStatus.FAILED)
-    assert _counted(database, alice) == 1480 * MIB
+    counted_item(database, alice, mib=1491, status=UploadStatus.FAILED)
+    assert _counted(database, alice) == 1516 * MIB
     first = _item(
         database, store, alice, declared=True, doi="10.1/old", size=30 * MIB, sha="1" * 64
     )
@@ -1362,23 +1362,23 @@ def test_the_multi_upload_table_from_the_first_recognition(
 
     # 第 1 份認出是同一篇的新版本：不檢查，`replace_confirm`；已用不變、兩個物件都在。
     assert _match(database, setup, first) is MatchOutcome.REPLACE_CONFIRM
-    assert _counted(database, alice) == 1480 * MIB
+    assert _counted(database, alice) == 1516 * MIB
     assert {stored_key(alice, old), stored_key(alice, first)} <= set(store.objects)
 
-    # 第 2 份認出是新的一篇：1,480 ＋ 30 ＞ 1,500 → `over_quota`、物件刪掉；已用不變。
+    # 第 2 份認出是新的一篇：1,516 ＋ 30 ＞ 1,536 → `over_quota`、物件刪掉；已用不變。
     assert _match(database, setup, second) is MatchOutcome.OVER_QUOTA
     assert stored_key(alice, second) not in store.objects
     assert _row(db, second)["released"] is not None
-    assert _counted(database, alice) == 1480 * MIB
+    assert _counted(database, alice) == 1516 * MIB
 
     # 「第 1 份按確認取代」是 Story 6.5 的動作（這一輪沒有）；之後再傳的第 3 份認出是新的一篇：
-    # 已用（沒取代時 1,480，取代後 1,485）＋ 30 都超過 1,500 → `over_quota`、物件刪掉。
+    # 已用（沒取代時 1,516，取代後 1,521）＋ 30 都超過 1,536 → `over_quota`、物件刪掉。
     third = _item(
         database, store, alice, declared=True, doi="10.1/third", size=30 * MIB, sha="3" * 64
     )
     assert _match(database, setup, third) is MatchOutcome.OVER_QUOTA
     assert stored_key(alice, third) not in store.objects
-    assert _counted(database, alice) == 1480 * MIB
+    assert _counted(database, alice) == 1516 * MIB
 
 
 def test_the_table_after_simulating_the_replace_confirmation(
@@ -1392,7 +1392,7 @@ def test_the_table_after_simulating_the_replace_confirmation(
     _tracked(database, "10.1/third", title="Third Paper About Something Else Entirely")
     old = _item(database, store, alice, declared=True, doi="10.1/old", size=25 * MIB)
     assert _match(database, setup, old) is MatchOutcome.MATCHED
-    counted_item(database, alice, mib=1455, status=UploadStatus.FAILED)
+    counted_item(database, alice, mib=1491, status=UploadStatus.FAILED)
     first = _item(
         database, store, alice, declared=True, doi="10.1/old", size=30 * MIB, sha="1" * 64
     )
@@ -1405,17 +1405,17 @@ def test_the_table_after_simulating_the_replace_confirmation(
         create_pdf_file(connection, found, paper_id=paper_id, declared_at=found.created_at)
     assert change_upload_item_status(SystemViewer(), database, first, UploadStatus.MATCHED)
     release_stored_pdf(database, store, prefix=PREFIX, owner_id=alice.member_id, object_id=old)
-    assert _counted(database, alice) == 1485 * MIB
+    assert _counted(database, alice) == 1521 * MIB
     assert stored_key(alice, old) not in store.objects
     assert stored_key(alice, first) in store.objects
 
-    # 之後再傳第 3 份、認出是新的一篇：1,485 ＋ 30 ＝ 1,515 ＞ 1,500 → `over_quota`、物件刪掉。
+    # 之後再傳第 3 份、認出是新的一篇：1,521 ＋ 30 ＝ 1,551 ＞ 1,536 → `over_quota`、物件刪掉。
     third = _item(
         database, store, alice, declared=True, doi="10.1/third", size=30 * MIB, sha="3" * 64
     )
     assert _match(database, setup, third) is MatchOutcome.OVER_QUOTA
     assert stored_key(alice, third) not in store.objects
-    assert _counted(database, alice) == 1485 * MIB
+    assert _counted(database, alice) == 1521 * MIB
 
 
 # --- 同時跑（2） ---------------------------------------------------------------------------------

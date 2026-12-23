@@ -424,7 +424,7 @@ def test_two_failures_at_once_only_one_fits(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
     store = FakeObjectStore()
-    counted_item(database, alice, mib=1460)
+    counted_item(database, alice, mib=1496)
     first = _stored_waiting_item(database, store, alice, mib=30)
     second = _stored_waiting_item(database, store, alice, mib=30)
     both_reading = threading.Barrier(2, timeout=30)

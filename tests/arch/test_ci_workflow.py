@@ -328,7 +328,7 @@ def test_smoke_runs_worker_enqueue_and_graceful_stop() -> None:
     assert '[[ "${status}" != succeeded ]] || return 0' in definition
     assert '[[ "${status}" != failed ]] || fail' in definition
     # 記憶體上限、退出碼、「正常關機」、失敗時印日誌、收尾刪映像。
-    assert "WORKER_MEMORY_LIMIT_BYTES=$((400 * 1024 * 1024))" in text
+    assert "WORKER_MEMORY_LIMIT_BYTES=$((450 * 1024 * 1024))" in text
     after_stop = text[stop:]
     assert '[[ "${exit_code}" == 0 ]] || fail "worker' in after_stop
     assert '[[ "${worker_logs}" == *正常關機* ]] || fail' in after_stop

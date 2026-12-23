@@ -109,8 +109,8 @@ def test_four_services() -> None:
 def test_app_memory_limits_match_ar2() -> None:
     services = _services()
 
-    assert _megabytes(services["api"]["mem_limit"]) == 350
-    assert _megabytes(services["worker"]["mem_limit"]) == 400
+    assert _megabytes(services["api"]["mem_limit"]) == 300
+    assert _megabytes(services["worker"]["mem_limit"]) == 450
 
 
 @pytest.mark.parametrize(("name", "megabytes"), [("db", 1024), ("cloudflared", 128)])

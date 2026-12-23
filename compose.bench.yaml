@@ -11,7 +11,7 @@
 #   容器第一次初始化時仍然先建一個空的 radar 讓它跑得完；radar_bench 由 bench.sh up 建，api、worker
 #   只連 radar_bench。
 # - api 只綁 127.0.0.1，埠和開發（8000、5432、9000、9001）、測試（55432）都不同。
-# - mem_limit 和正式一樣（api 350m、worker 400m），量的才是真的。
+# - mem_limit 和正式一樣（api 300m、worker 450m），量的才是真的。
 # - sampler 只給量測腳本用（profile measure，up 不會起它）：不是特權容器（cgroup: host、唯讀掛
 #   /sys/fs/cgroup、沒有 capability），讀 radar-bench 的 api、worker 容器的記憶體（ADR-0003
 #   2026-11-14 的量法）；沒有網路。
@@ -81,7 +81,7 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
-    mem_limit: 350m
+    mem_limit: 300m
     stop_grace_period: 20s
     logging: *logging
 
@@ -124,7 +124,7 @@ services:
         condition: service_healthy
       rustfs:
         condition: service_started
-    mem_limit: 400m
+    mem_limit: 450m
     stop_grace_period: 45s
     logging: *logging
 

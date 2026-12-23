@@ -66,10 +66,33 @@ def test_four_services() -> None:
 def test_memory_limits() -> None:
     services = _services()
 
-    assert _megabytes(services["api"]["mem_limit"]) == 350
-    assert _megabytes(services["worker"]["mem_limit"]) == 400
+    assert _megabytes(services["api"]["mem_limit"]) == 300
+    assert _megabytes(services["worker"]["mem_limit"]) == 450
     total = _megabytes(services["api"]["mem_limit"]) + _megabytes(services["worker"]["mem_limit"])
     assert total <= TOTAL_LIMIT_MB
+
+
+# 冒煙腳本 → 拿容器的上限和那個變數比較的那一行（開頭）。
+SMOKE_COMPARISONS = {
+    ".github/scripts/smoke.sh": '[[ "${{memory}}" == "${{{variable}}}" ]] || fail ',
+    "deploy/smoke.sh": 'check_memory_limit {name} "${{{variable}}}"',
+}
+
+
+@pytest.mark.parametrize("script", SMOKE_COMPARISONS)
+@pytest.mark.parametrize("name", ["api", "worker"])
+def test_smoke_scripts_expect_the_compose_memory_limits(script: str, name: str) -> None:
+    # 兩支冒煙腳本各自寫死要核對的上限：compose 改了、腳本沒改，換版那一刻才會紅，所以在這裡先擋。
+    text = (ROOT / script).read_text(encoding="utf-8")
+    expected = _megabytes(_services()[name]["mem_limit"])
+
+    variable = f"{name.upper()}_MEMORY_LIMIT_BYTES"
+
+    found = re.findall(rf"^{variable}=\$\(\((\d+) \* 1024 \* 1024\)\)$", text, re.MULTILINE)
+    assert [float(value) for value in found] == [expected]
+    # 宣告對了、比較時卻用別的值也不行。
+    comparison = SMOKE_COMPARISONS[script].format(name=name, variable=variable)
+    assert [line for line in text.splitlines() if line.startswith(comparison)], comparison
 
 
 @pytest.mark.parametrize("name", SERVICES)

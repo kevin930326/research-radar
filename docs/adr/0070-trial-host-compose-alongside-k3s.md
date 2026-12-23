@@ -49,8 +49,8 @@ Kevin 2026-12-06 在主機上跑唯讀指令盤點（不寫主機名稱與 IP）
      `docker compose --project-directory /opt/research-radar` 不用多加 `-f`。
    - 部署目錄 `/opt/research-radar` 定案（ADR-0019 原本寫「暫定」）。
    - compose 專案名稱 `radar-trial`：萬一在 Mac 上誤用，也不會蓋掉 Mac 上放真實資料的那一套。
-   - 服務：`db`、`api`、`worker`、`cloudflared`；沒有 rustfs（物件儲存用 R2）。`mem_limit`：api `350m`、
-     worker `400m`（AR-2，和本機相同）、db `1g`、cloudflared `128m`。日誌上限和 `compose.yaml` 相同。
+   - 服務：`db`、`api`、`worker`、`cloudflared`；沒有 rustfs（物件儲存用 R2）。`mem_limit`：api `300m`、
+     worker `450m`（AR-2，和本機相同；Kevin 2026-12-21 由 350／400 改，ADR-0003）、db `1g`、cloudflared `128m`。日誌上限和 `compose.yaml` 相同。
    - 映像是 CI 推到 GHCR 的 `ghcr.io/kevin930326/research-radar:<commit SHA>`，不在主機上 build。整份唯一的
      變數替換是 `RADAR_IMAGE_TAG`（`${RADAR_IMAGE_TAG:?…}`，沒設就解析失敗、不會退回 latest），值放在
      `/opt/research-radar/.env`，由 `deploy/release.sh` 在 `radar migrate` 成功之後寫入。本機的
