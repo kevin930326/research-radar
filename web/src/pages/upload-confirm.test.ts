@@ -55,7 +55,7 @@ describe("cardView", () => {
     expect(cardView(item("needs_manual"), { sending: false, sentAt: 100 }, false, 150)).toEqual({ kind: "manual" });
   });
 
-  it("after a decision: added (manual tags only if saved on this page), replaced, kept, duplicate, over quota", () => {
+  it("after a decision: added (manual tags only for the member's own manual entry), replaced, kept, duplicate, over quota", () => {
     expect(cardView(item("matched", "needs_confirm"), undefined, false, 0)).toEqual({ kind: "added", manual: false });
     expect(cardView(item("matched", "needs_manual"), undefined, true, 0)).toEqual({ kind: "added", manual: true });
     expect(cardView(item("matched", "replace_confirm"), undefined, false, 0)).toEqual({ kind: "replaced" });
@@ -65,6 +65,12 @@ describe("cardView", () => {
     expect(cardView(item("duplicate", "needs_confirm"), undefined, false, 0)).toEqual({ kind: "duplicate" });
     expect(cardView(item("over_quota", "needs_manual"), undefined, false, 0)).toEqual({ kind: "overQuota" });
     expect(cardView(item("failed"), undefined, false, 0)).toEqual({ kind: "gone" });
+  });
+
+  it("a manual entry that is a duplicate, got a new PDF or kept its PDF has no manual tags", () => {
+    for (const [status, prior, kind] of [["duplicate", "needs_manual", "duplicate"], ["matched", "replace_confirm", "replaced"], ["declined", "replace_confirm", "kept"], ["expired", "replace_confirm", "kept"]] as const) {
+      expect(cardView(item(status, prior), undefined, true, 0), status).toEqual({ kind });
+    }
   });
 });
 
@@ -118,15 +124,18 @@ describe("replaceShortfall (numbers only from the server)", () => {
 describe("savedAsManual", () => {
   const one = item("matched", "needs_manual");
 
-  it("the list says so (loaded again, saved in another tab), or it was just saved on this page", () => {
+  const here = new Map([[one.id, "Title"]]);
+
+  it("the list decides, also against what was saved on this page (the entry was deleted in another tab)", () => {
     expect(savedAsManual({ ...one, is_manual_entry: true }, new Map())).toBe(true);
-    expect(savedAsManual(one, new Map([[one.id, "Title"]]))).toBe(true);
-    expect(savedAsManual({ ...one, is_manual_entry: false }, new Map([[one.id, "Title"]]))).toBe(true);
+    expect(savedAsManual({ ...one, is_manual_entry: false }, here)).toBe(false);
+    expect(savedAsManual({ ...one, is_manual_entry: false }, new Map())).toBe(false);
   });
 
-  it("neither: no marks, also when the server did not send the field", () => {
+  it("only a list without the field (an older answer) goes by what was just saved on this page", () => {
+    expect(savedAsManual(one, here)).toBe(true);
     expect(savedAsManual(one, new Map())).toBe(false);
-    expect(savedAsManual({ ...one, is_manual_entry: false }, new Map([["another", "Title"]]))).toBe(false);
+    expect(savedAsManual(one, new Map([["another", "Title"]]))).toBe(false);
   });
 });
 

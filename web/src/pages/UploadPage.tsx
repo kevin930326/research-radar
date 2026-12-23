@@ -80,7 +80,7 @@ function processingItem(item: UploadListItemResponse): boolean {
 
 /** 把表格要列的列排好：先是後端清單裡不是這一頁傳的，再接這一頁傳的（照選的順序；收下了就照後端的狀態畫）。 */
 // 這一頁按了「不加入」的（還沒送出或剛送出、清單還沒重讀）照「沒有加入」畫、算進「沒有加入」（Story 6.9）；手填書目多兩個標記：
-// 照清單的 `is_manual_entry`（重新進頁也在；Kevin 2026-12-21 決定），或這一頁剛存的（savedAsManual）。
+// 照清單的 `is_manual_entry`（重新進頁也在；Kevin 2026-12-21 決定；savedAsManual）。
 export function tableRows(
   items: readonly UploadListItemResponse[],
   local: readonly LocalRow[],

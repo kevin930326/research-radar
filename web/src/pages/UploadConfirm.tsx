@@ -28,7 +28,7 @@ import {
 // - 候選比對：「是這一篇」「不是」（按「不是」當下就送，原地換成手填書目）。左欄「PDF 裡的標題」是從 PDF 讀出來的
 //   （清單的 `pdf_title`，當使用者輸入、只當純文字畫）；讀不出來時只有右欄。
 // - 手填書目：五個欄位、「儲存」、「不加入」。沒填標題不存，欄位下「請填標題」、焦點到那一欄；伺服器不收年份、DOI 時同樣寫在
-//   那一欄下面（不另外寫「沒有送出成功」），一改內容或重新送出就拿掉。兩張以上還沒存時「全部儲存（N 篇）」。
+//   那一欄下面（不另外寫「沒有送出成功」），一改內容或重新送出就拿掉；焦點沒有移到那一欄時，那一句會唸出來（role="alert"）。兩張以上還沒存時「全部儲存（N 篇）」。
 // - 「不加入」不送請求，記在全站共用的上傳狀態（routes/upload-session.ts）；「復原」拿掉，已經填的內容在這裡的草稿，還在。
 // - 要不要換：「換成新的」「不換」（「不換」按下去就送，沒有復原）。伺服器說空間不夠時兩份都不動、按鈕還在，數字只用伺服器給的。
 // - 處理完的那一張留在原地（這一次進頁看過的才留；離開再回來就不列）。換人途中（paused）什麼都不送。
@@ -100,6 +100,15 @@ function SmButton({ fill = false, tall = false, data, disabled, onClick, childre
 /** 送一個決定的結果：送成、送失敗（伺服器拒絕、讀不到回應、登出、換人）、沒送（換人途中、那一張還在送；PR 6 第三輪修正 K1）。 */
 type Outcome = "sent" | "failed" | "skipped";
 
+/**
+ * 伺服器不收的那一欄。`alert`：那一句要不要唸出來（role="alert"）——焦點移到那一欄時，報讀器唸欄位就會帶到（aria-describedby），
+ * 不重複唸；焦點沒有移過去才要。null 是還沒決定（「全部儲存」等全部回來才知道焦點移到哪一張）。
+ */
+interface FieldProblem {
+  field: ManualFieldError;
+  alert: boolean | null;
+}
+
 /** 等請求回來才移焦點：按的那一顆還有焦點，或它不在畫面上了、焦點因此掉到 body（PR 6 第三輪修正 K2）。點了空白處（那一顆還在）不算。 */
 function focusStillOn(control: Element | null): boolean {
   const active = document.activeElement;
@@ -117,7 +126,7 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
   }, [drafts]);
   const [missingTitle, setMissingTitle] = useState<ReadonlySet<string>>(new Set());
   // 伺服器不收的那一欄（項目 ID → 年份或 DOI；兩欄都錯時照後端回的那一個）。
-  const [fieldErrors, setFieldErrors] = useState<ReadonlyMap<string, ManualFieldError>>(new Map());
+  const [fieldErrors, setFieldErrors] = useState<ReadonlyMap<string, FieldProblem>>(new Map());
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   // 正在送的卡片：送不送只看這個同步的鎖（busy 只用來畫，下一次畫面才更新；PR 6 第三輪修正 K1）。
   const sending = useRef(new Set<string>());
@@ -174,11 +183,11 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
       return next;
     });
 
-  const setFieldError = (id: string, field: ManualFieldError | null) =>
+  const setFieldError = (id: string, problem: FieldProblem | null) =>
     setFieldErrors((current) => {
       const next = new Map(current);
-      if (field === null) next.delete(id);
-      else next.set(id, field);
+      if (problem === null) next.delete(id);
+      else next.set(id, problem);
       return next;
     });
 
@@ -276,6 +285,7 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
     toggle(setMissingTitle, item.id, body === null);
     if (body === null) return null;
     setFieldError(item.id, null);
+    const origin = document.activeElement;
     return decide(item, () => uploadSource().saveManual(item.id, body, memberId), {
       from: alone ? saveFailedAt(item.id) : null,
       focusTo: alone ? cardFile(item.id) : null,
@@ -286,7 +296,7 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
       onFailed: (code) => {
         const field = manualFieldError(code);
         if (field === null || (draftsNow.current.get(item.id) ?? EMPTY_DRAFT)[field] !== draft[field]) return false;
-        setFieldError(item.id, field);
+        setFieldError(item.id, { field, alert: alone ? !focusStillOn(origin) : null });
         return true;
       },
     });
@@ -305,13 +315,15 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
     const sends = openManual.filter((card) => !sending.current.has(card.item.id)).map((card) => ({ id: card.item.id, sent: save(card.item, false) }));
     if (sends.length === 0) return;
     const missing = sends.find((entry) => entry.sent === null);
-    if (missing !== undefined) {
-      focus(titleField(missing.id));
-      return;
-    }
+    if (missing !== undefined) focus(titleField(missing.id));
     void Promise.all(sends.map((entry) => entry.sent)).then((results) => {
       const failedAt = results.findIndex((outcome) => outcome === "failed");
       const sentAt = results.findIndex((outcome) => outcome === "sent");
+      // 年份、DOI 的錯：焦點等一下會移過去的那一張不唸，其他張的要唸（焦點只到得了一張）。
+      const focused = missing === undefined && failedAt >= 0 && focusStillOn(origin) ? sends[failedAt]!.id : null;
+      const ids = new Set(sends.map((entry) => entry.id));
+      setFieldErrors((current) => new Map([...current].map(([id, problem]) => [id, problem.alert === null && ids.has(id) ? { ...problem, alert: id !== focused } : problem])));
+      if (missing !== undefined) return;
       if (failedAt >= 0) focusAfter(origin, ...saveFailedAt(sends[failedAt]!.id), cardFile(sends[failedAt]!.id));
       else if (sentAt >= 0) focusAfter(origin, cardFile(sends[sentAt]!.id));
     });
@@ -354,8 +366,9 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
   const setDraft = (id: string, change: Partial<ManualDraft>) => {
     setDrafts((current) => new Map(current).set(id, { ...(current.get(id) ?? EMPTY_DRAFT), ...change }));
     if (change.title !== undefined && change.title.trim() !== "") toggle(setMissingTitle, id, false);
-    const wrong = fieldErrors.get(id);
-    if (wrong !== undefined && change[wrong] !== undefined) setFieldError(id, null);
+    // 內容真的變了才拿掉（年份欄多打的字被濾掉、值沒變時，那一句還在）。
+    const wrong = fieldErrors.get(id)?.field;
+    if (wrong !== undefined && change[wrong] !== undefined && change[wrong] !== (drafts.get(id) ?? EMPTY_DRAFT)[wrong]) setFieldError(id, null);
   };
 
   return (
@@ -453,7 +466,7 @@ function CardBody({
   draft: ManualDraft;
   onDraft: (change: Partial<ManualDraft>) => void;
   missingTitle: boolean;
-  fieldError: ManualFieldError | null;
+  fieldError: FieldProblem | null;
   busy: boolean;
   failed: boolean;
   noSpace: { more: number; left: number } | null;
@@ -523,13 +536,13 @@ function CardBody({
             <Field id={item.id} name="authors" label={t("upload.confirm.authors")} value={draft.authors} onChange={(authors) => onDraft({ authors })} />
             <div className="flex flex-col gap-4 split:flex-row">
               <div className="split:w-[120px] split:flex-none">
-                <Field id={item.id} name="year" label={t("upload.confirm.year")} value={draft.year} onChange={(year) => onDraft({ year: yearInput(year) })} error={fieldError === "year" ? t("upload.confirm.badYear") : null} numeric />
+                <Field id={item.id} name="year" label={t("upload.confirm.year")} value={draft.year} onChange={(year) => onDraft({ year: yearInput(year) })} error={fieldError?.field === "year" ? t("upload.confirm.badYear") : null} alert={fieldError?.alert === true} numeric />
               </div>
               <div className="min-w-[0px] flex-1">
                 <Field id={item.id} name="venue" label={t("upload.confirm.venue")} value={draft.venue} onChange={(venue) => onDraft({ venue })} />
               </div>
             </div>
-            <Field id={item.id} name="doi" label={t("upload.confirm.doi")} value={draft.doi} onChange={(doi) => onDraft({ doi })} error={fieldError === "doi" ? t("upload.confirm.badDoi") : null} />
+            <Field id={item.id} name="doi" label={t("upload.confirm.doi")} value={draft.doi} onChange={(doi) => onDraft({ doi })} error={fieldError?.field === "doi" ? t("upload.confirm.badDoi") : null} alert={fieldError?.alert === true} />
           </div>
           <div className="mt-[20px] flex flex-wrap items-center gap-x-[20px] gap-y-[10px]">
             <SmButton fill data="save" disabled={busy} onClick={() => actions.save(item)}>
@@ -652,6 +665,7 @@ function Field({
   value,
   onChange,
   error = null,
+  alert = false,
   numeric = false,
 }: {
   id: string;
@@ -660,6 +674,8 @@ function Field({
   value: string;
   onChange: (value: string) => void;
   error?: string | null;
+  /** 那一句要唸出來（焦點沒有移到這一欄時，見 FieldProblem）。 */
+  alert?: boolean;
   numeric?: boolean;
 }) {
   const inputId = `upload-${name}-${id}`;
@@ -687,7 +703,8 @@ function Field({
         />
       </div>
       {error === null ? null : (
-        <div id={`${inputId}-error`} className="mt-[6px] text-s13 leading-normal text-danger">
+        // key：先畫出來、後來才決定要唸的（「全部儲存」），換成新的一塊，報讀器才會唸。
+        <div key={alert ? "alert" : "text"} id={`${inputId}-error`} role={alert ? "alert" : undefined} className="mt-[6px] text-s13 leading-normal text-danger">
           {error}
         </div>
       )}

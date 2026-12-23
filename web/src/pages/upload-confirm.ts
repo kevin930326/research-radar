@@ -21,11 +21,12 @@ export type CardView =
   | { kind: "added"; manual: boolean };
 
 /**
- * 對到的論文是不是自己的手填書目（表格與卡片的兩個標記共用）：清單說是（`is_manual_entry`，重新進頁、別的分頁存的都在），
- * 或這一頁剛存的（`saved`：項目 ID → 標題；清單還沒重讀、或回應沒有這一欄時也在）。
+ * 對到的論文是不是自己的手填書目（表格與卡片的兩個標記共用）：照清單的 `is_manual_entry`（重新進頁、別的分頁存的都在；
+ * 書目在別的分頁刪掉之後是 false，就沒有標記）。剛存的那一刻也在：狀態變成「已加入」的那一份清單同時帶著這一欄。
+ * 清單沒有這一欄（舊的回應）時才看這一頁剛存的（`saved`：項目 ID → 標題）。
  */
 export function savedAsManual(item: UploadListItemResponse, saved: ReadonlyMap<string, string>): boolean {
-  return item.is_manual_entry === true || saved.has(item.id);
+  return item.is_manual_entry ?? saved.has(item.id);
 }
 
 export function cardView(item: UploadListItemResponse, decline: DeclineEntry | undefined, manual: boolean, readAt: number): CardView {

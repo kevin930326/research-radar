@@ -23,7 +23,7 @@ export type TableRow =
       kind: "item";
       item: UploadListItemResponse;
       view: RowView;
-      /** 手填書目：多「使用者輸入」「未經 OpenAlex 驗證」兩個標記（清單的 `is_manual_entry`，或這一頁剛存的）。 */
+      /** 手填書目：多「使用者輸入」「未經 OpenAlex 驗證」兩個標記（清單的 `is_manual_entry`，見 savedAsManual）。 */
       manual: boolean;
     }
   | { key: string; filename: string; category: RowCategory; outOfScope: false; kind: "local"; local: LocalRow };

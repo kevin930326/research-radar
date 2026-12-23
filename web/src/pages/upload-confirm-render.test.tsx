@@ -140,6 +140,15 @@ describe("cards", () => {
     }
   });
 
+  it("a manual entry whose PDF was swapped, is a duplicate, or was not swapped has no marks in the table", () => {
+    for (const [status, prior, key] of [["matched", "replace_confirm", "replaced"], ["duplicate", "needs_manual", "duplicate"], ["declined", "replace_confirm", "kept"], ["expired", "replace_confirm", "kept"]] as const) {
+      const html = text(render([item(8, status, { prior_status: prior, paper: { ...paper, journal: null }, is_manual_entry: true })], 0));
+      expect(html, status).toContain(paper.title);
+      expect(html, status).toContain(say(`row.${key}`));
+      for (const mark of ["manual", "unverified"]) expect(html, status).not.toContain(say(`confirm.${mark}`));
+    }
+  });
+
   it("manual entry: five fields, save, only you see it, not added; two or more get 'save all (N)'", () => {
     const oneHtml = render([item(8, "needs_manual")], 1);
     expect(text(oneHtml)).toContain(["title", "authors", "year", "venue", "doi", "save", "saveNote", "decline"].map((key) => say(`confirm.${key}`)).join(" "));
