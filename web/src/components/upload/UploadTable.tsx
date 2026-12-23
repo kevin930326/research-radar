@@ -23,7 +23,7 @@ export type TableRow =
       kind: "item";
       item: UploadListItemResponse;
       view: RowView;
-      /** 這一頁剛存的手填書目：多「使用者輸入」「未經 OpenAlex 驗證」兩個標記（清單分不出手填的，重新整理後就沒有；PR 6 決定紀錄）。 */
+      /** 手填書目：多「使用者輸入」「未經 OpenAlex 驗證」兩個標記（清單的 `is_manual_entry`，見 savedAsManual）。 */
       manual: boolean;
     }
   | { key: string; filename: string; category: RowCategory; outOfScope: false; kind: "local"; local: LocalRow };
@@ -216,7 +216,7 @@ export function TitleLink({ paperId, title, large = false }: { paperId: string; 
   );
 }
 
-/** 標題下面那一行的標記（已加入、重複、已換成新的 PDF、沒有換）。`manual`：這一頁剛存的手填書目，多兩個標記（設計稿「確認完」）。 */
+/** 標題下面那一行的標記（已加入、重複、已換成新的 PDF、沒有換）。`manual`：手填書目，多兩個標記（設計稿「確認完」「要換 PDF 嗎」）。 */
 export function Mark({ view, outOfScope, manual = false }: { view: "added" | "duplicate" | "replaced" | "kept"; outOfScope: boolean; manual?: boolean }) {
   const { t } = useTranslation("upload");
   if (view === "duplicate" || view === "kept") {

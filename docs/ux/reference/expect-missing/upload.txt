@@ -5,13 +5,3 @@
 
 # 導覽列的連結：「關係排行表」的目的地還沒做（Epic 10，AR-67）
 關係排行表
-
-# 第三段候選比對的左欄「PDF 裡的標題」：上傳項目清單沒有讀出來的標題（PR 6 決定紀錄，等 Kevin 決定要不要補後端欄位）。
-PDF裡的標題
-DESIGNINGFORTRUSTINBLOCKCHAINPLATFORMS
-UNDERSTANDINGENGAGEMENTINONLINEHEALTHCOMMUNITIES:ATRUST-BASEDPERSPECTIVE
-
-# 「要換 PDF 嗎」「換的時候空間不夠」表格裡先前自己填書目的那一列的標記：清單沒有「是自己填的」這一欄，只在剛存的當下顯示
-# （PR 6 決定紀錄）；重新讀進來的那一列只有「已加入」「追蹤範圍外」。
-使用者輸入
-未經OpenAlex驗證

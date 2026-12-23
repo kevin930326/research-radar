@@ -346,7 +346,13 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
   // 記著另一筆就換成那一筆；沒有記的話，走過的那幾步（上一頁、下一頁）是空白頁，新的一步（再按一次導覽列的「問答」）畫面照舊、補上編號。
   // 離開這一頁、確認是誰的時候都不寫。
   const seenStep = useRef(address?.step);
+  // 這次掛上之後，用現在這一位的身分解除過停讀沒有：有過就輪到這一位自己的編號了。
+  const settled = useRef(false);
   const matchAddress = useEffectEvent(() => {
+    if (!switching) settled.current = true;
+    // 在這一頁上換了人（因此重新掛上）、還沒問到現在是誰：網址上的是上一位的編號，馬上拿掉（不讀任何資料）。等問到了才拿，
+    // 路由會為了那一次改網址再多問一次「我是誰」。換完之後這一位自己登出、過期時不拿：登入後要回得到他正在看的那一筆。
+    if (address !== null && paused && !openAddress && !checking && !settled.current) onEntry(null, address.step);
     if (address === null || switching) return;
     const moved = address.step !== seenStep.current;
     seenStep.current = address.step;

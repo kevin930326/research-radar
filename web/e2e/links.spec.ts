@@ -137,7 +137,9 @@ for (const site of SITES) {
       for (const index of buttonIndexes) {
         await open();
         const before = page.url();
-        await buttons.nth(index).click();
+        // 標了 aria-disabled 的按鈕（上傳頁擋著的「開始」）照樣按得下去、只是什麼都不發生：Playwright 會一直等它變成可以按，直接按。
+        const button = buttons.nth(index);
+        await button.click({ force: (await button.getAttribute("aria-disabled")) === "true" });
         // 換頁可能是非同步的（點完才發請求、才導航）：先短暫等網址離開原頁，等不到就當作沒換頁。
         try {
           await page.waitForURL((url) => url.toString() !== before, { timeout: BUTTON_NAVIGATION_WAIT_MS });

@@ -13,14 +13,23 @@ export function needsCard(item: UploadListItemResponse): boolean {
  * 一張卡片現在的樣子（照伺服器的狀態，再看這一頁按過的「不加入」；`readAt` 是清單讀到的時間，見 declineApplies）：
  * - `candidate`：是這一篇／不是；`manual`：手填書目；`replace`：要不要換。
  * - `declinedHere`：按了「不加入」、還沒送出（「沒有加入」＋「復原」）；`declined`：已經送出或別的地方不加入了（沒有「復原」）。
- * - 處理完的：`added`（已加入；這一頁剛存的手填書目多兩個標記）、`replaced`、`duplicate`、`kept`（沒有換）、`overQuota`。
+ * - 處理完的：`added`（已加入；手填書目多兩個標記，`manual` 由呼叫端用 savedAsManual 算）、`replaced`、`duplicate`、`kept`（沒有換）、`overQuota`。
  * - `gone`：其他（另一個分頁處理掉、7 天到期等）：卡片不畫。
  */
 export type CardView =
   | { kind: "candidate" | "manual" | "replace" | "declinedHere" | "declined" | "replaced" | "duplicate" | "kept" | "overQuota" | "gone" }
   | { kind: "added"; manual: boolean };
 
-export function cardView(item: UploadListItemResponse, decline: DeclineEntry | undefined, savedHere: boolean, readAt: number): CardView {
+/**
+ * 對到的論文是不是自己的手填書目（表格與卡片的兩個標記共用）：照清單的 `is_manual_entry`（重新進頁、別的分頁存的都在；
+ * 書目在別的分頁刪掉之後是 false，就沒有標記）。剛存的那一刻也在：狀態變成「已加入」的那一份清單同時帶著這一欄。
+ * 清單沒有這一欄（舊的回應）時才看這一頁剛存的（`saved`：項目 ID → 標題）。
+ */
+export function savedAsManual(item: UploadListItemResponse, saved: ReadonlyMap<string, string>): boolean {
+  return item.is_manual_entry ?? saved.has(item.id);
+}
+
+export function cardView(item: UploadListItemResponse, decline: DeclineEntry | undefined, manual: boolean, readAt: number): CardView {
   if (item.status === "needs_manual" && declineApplies(decline, readAt)) return { kind: undoable(decline) ? "declinedHere" : "declined" };
   switch (item.status) {
     case "needs_confirm":
@@ -30,7 +39,7 @@ export function cardView(item: UploadListItemResponse, decline: DeclineEntry | u
     case "replace_confirm":
       return { kind: "replace" };
     case "matched":
-      return item.prior_status === "replace_confirm" ? { kind: "replaced" } : { kind: "added", manual: savedHere };
+      return item.prior_status === "replace_confirm" ? { kind: "replaced" } : { kind: "added", manual };
     case "duplicate":
       return { kind: "duplicate" };
     case "declined":
@@ -85,6 +94,16 @@ export function manualBody(draft: ManualDraft): UploadManualEntryBody | null {
     venue: venue === "" ? null : venue,
     doi: doi === "" ? null : doi,
   };
+}
+
+/** 伺服器不收、在那一欄下面指得出來的兩欄（Kevin 2026-12-21 決定）。 */
+export type ManualFieldError = "year" | "doi";
+
+/** 存手填書目被拒（422）的錯誤代碼對到哪一欄；其他代碼（別的欄、整份不收、500）回 null，照舊寫通用的那一句。 */
+export function manualFieldError(code: string | null): ManualFieldError | null {
+  if (code === "upload_manual_year_invalid") return "year";
+  if (code === "upload_manual_doi_invalid") return "doi";
+  return null;
 }
 
 const MIB = 1024 * 1024;

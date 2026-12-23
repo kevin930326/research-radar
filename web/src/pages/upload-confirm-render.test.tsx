@@ -113,6 +113,42 @@ describe("cards", () => {
     expect(card).toContain(`scan0012.pdf ${say("confirm.inDatabase")} Designing for Trust in Blockchain Platforms TEM · 2020 ${say("confirm.yes")} ${say("confirm.no")}`);
   });
 
+  it("a candidate with the PDF's own title: it comes before the database paper, as plain text with its language", () => {
+    const card = (pdfTitle: string | null) => {
+      const html = render([item(7, "needs_confirm", { candidate: paper, filename: "scan0012.pdf", pdf_title: pdfTitle })], 1);
+      return html.slice(html.indexOf("data-confirm-card"));
+    };
+    const english = card("DESIGNING FOR TRUST");
+    expect(text(english)).toContain(`scan0012.pdf ${say("confirm.inPdf")} DESIGNING FOR TRUST ${say("confirm.inDatabase")} Designing for Trust in Blockchain Platforms`);
+    expect(/data-confirm-pdf-title.*?lang="([^"]*)"/.exec(english)?.[1]).toBe("en");
+    // 「平台信任」（測試裡不寫死中文）。
+    const chinese = card(String.fromCodePoint(0x5e73, 0x53f0, 0x4fe1, 0x4efb));
+    expect(/data-confirm-pdf-title.*?lang="([^"]*)"/.exec(chinese)?.[1]).toMatch(/^zh/);
+    expect(card("<b>x</b>")).toContain("&lt;b&gt;x&lt;/b&gt;");
+    for (const none of [null, ""]) {
+      expect(card(none)).not.toContain("data-confirm-pdf-title");
+      expect(text(card(none))).not.toContain(say("confirm.inPdf"));
+    }
+  });
+
+  it("the table marks a manual entry from the list alone (nothing saved on this page), and no other row", () => {
+    const row = (extra: Partial<UploadListItemResponse>) => text(render([item(8, "matched", { paper: { ...paper, journal: null }, ...extra })], 0));
+    for (const key of ["manual", "unverified"]) {
+      expect(row({ is_manual_entry: true })).toContain(say(`confirm.${key}`));
+      expect(row({ is_manual_entry: false })).not.toContain(say(`confirm.${key}`));
+      expect(row({})).not.toContain(say(`confirm.${key}`));
+    }
+  });
+
+  it("a manual entry whose PDF was swapped, is a duplicate, or was not swapped has no marks in the table", () => {
+    for (const [status, prior, key] of [["matched", "replace_confirm", "replaced"], ["duplicate", "needs_manual", "duplicate"], ["declined", "replace_confirm", "kept"], ["expired", "replace_confirm", "kept"]] as const) {
+      const html = text(render([item(8, status, { prior_status: prior, paper: { ...paper, journal: null }, is_manual_entry: true })], 0));
+      expect(html, status).toContain(paper.title);
+      expect(html, status).toContain(say(`row.${key}`));
+      for (const mark of ["manual", "unverified"]) expect(html, status).not.toContain(say(`confirm.${mark}`));
+    }
+  });
+
   it("manual entry: five fields, save, only you see it, not added; two or more get 'save all (N)'", () => {
     const oneHtml = render([item(8, "needs_manual")], 1);
     expect(text(oneHtml)).toContain(["title", "authors", "year", "venue", "doi", "save", "saveNote", "decline"].map((key) => say(`confirm.${key}`)).join(" "));

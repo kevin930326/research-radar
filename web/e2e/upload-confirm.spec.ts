@@ -5,6 +5,7 @@
 // 換人時不用新的人的身分送、表格的連結跳到那一張、可點範圍 44×44。PR 6 第一輪修正補：送出之後伺服器還是要手填書目時再按
 // 「不加入」、站內送到之後才重讀篇數（卡住替身的回應）、換人做完後 B 的上傳頁、空間不夠之後「不換」右欄恢復、「全部儲存」
 // 其中一筆被拒、候選變了重讀、送出中再按不送第二筆、送失敗後焦點、那一張不見之後焦點到標題。
+// epic-6g PR 5 補（最下面一組）：左欄「PDF 裡的標題」、手填書目兩個標記常駐、年份與 DOI 不能用時寫在那一欄下面。
 import type { Page } from "@playwright/test";
 
 import { MEMBERS, gate, type ApiMockState } from "./api-mock.ts";
@@ -806,5 +807,340 @@ test.describe("upload page: third section", () => {
     expect(await small()).toEqual([]);
     await card(page, MANUAL.id).getByRole("button", { name: text("upload:upload.confirm.undo") }).click();
     expect(await small()).toEqual([]);
+  });
+});
+
+test.describe("the PDF's own title beside the candidate (the list's pdf_title)", () => {
+  test("shows the title read from the PDF on the left, the database paper on the right", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    const left = card(page, SCAN.id).locator("[data-confirm-pdf-title]");
+    await expect(left).toContainText(text("upload:upload.confirm.inPdf"));
+    expect(SCAN.pdf_title).not.toBe(SCAN.candidate!.title);
+    const title = left.locator("[data-paper-text=title]");
+    await expect(title).toHaveText(SCAN.pdf_title!);
+    await expect(title).toHaveAttribute("lang", "en");
+    await expect(card(page, SCAN.id).getByRole("link", { name: SCAN.candidate!.title, exact: true })).toBeVisible();
+    // 桌機並排：PDF 的在左邊。
+    const [a, b] = [await left.boundingBox(), await card(page, SCAN.id).getByRole("link", { name: SCAN.candidate!.title, exact: true }).boundingBox()];
+    expect(a!.x + a!.width).toBeLessThanOrEqual(b!.x);
+  });
+
+  test("it is only text: markup in the PDF's title is shown as typed and makes no element; a long word wraps on a phone", async ({ page, apiMock }) => {
+    const items = uploadItems("done");
+    const markup = `<img src=x onerror="document.title='run'"><a href="/library">x</a>${"W".repeat(300)}`;
+    items.find((item) => item.id === SCAN.id)!.pdf_title = markup;
+    await open(page, apiMock, items);
+    const left = card(page, SCAN.id).locator("[data-confirm-pdf-title]");
+    await expect(left.locator("[data-paper-text=title]")).toHaveText(markup);
+    await expect(left.locator("img, a")).toHaveCount(0);
+    await expect(page).not.toHaveTitle("run");
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  });
+
+  for (const [name, value] of [["null", null], ["empty", ""], ["not sent by the server", undefined]] as const) {
+    test(`${name}: no left column, the database paper alone as before`, async ({ page, apiMock }) => {
+      const items = uploadItems("done");
+      const scan = items.find((item) => item.id === SCAN.id)!;
+      if (value === undefined) delete scan.pdf_title;
+      else scan.pdf_title = value;
+      await open(page, apiMock, items);
+      await expect(card(page, SCAN.id).getByRole("link", { name: SCAN.candidate!.title, exact: true })).toBeVisible();
+      await expect(card(page, SCAN.id).locator("[data-confirm-pdf-title]")).toHaveCount(0);
+      await expect(card(page, SCAN.id)).not.toContainText(text("upload:upload.confirm.inPdf"));
+    });
+  }
+});
+
+test.describe("the two marks of a manual entry stay (the list's is_manual_entry)", () => {
+  const marks = [text("upload:upload.confirm.manual"), text("upload:upload.confirm.unverified")];
+  const saveAs = async (page: Page, title: string) => {
+    await card(page, MANUAL.id).getByLabel(text("upload:upload.confirm.title"), { exact: true }).fill(title);
+    await card(page, MANUAL.id).getByRole("button", { name: text("upload:upload.confirm.save"), exact: true }).click();
+  };
+
+  test("saved here, then the page is loaded again: the table row still has both; other rows have none", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    await saveAs(page, "Platform trust");
+    for (const mark of marks) await expect(row(page, MANUAL.id)).toContainText(mark);
+    await page.reload();
+    await expect(row(page, MANUAL.id)).toContainText("Platform trust");
+    for (const mark of marks) await expect(row(page, MANUAL.id)).toContainText(mark);
+    for (const mark of marks) await expect(page.locator("[data-upload-table]").getByText(mark, { exact: true })).toHaveCount(1);
+  });
+
+  test("saved in another tab: the card and the row both get them from the list", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    await expect(card(page, MANUAL.id).getByLabel(text("upload:upload.confirm.title"), { exact: true })).toBeVisible();
+    // 另一個分頁先存了；這一頁按「儲存」回 409，重讀清單。
+    const item = apiMock.upload.items.find((entry) => entry.id === MANUAL.id)!;
+    Object.assign(item, { status: "matched", prior_status: "needs_manual", is_manual_entry: true, paper: { ...SCAN.candidate!, id: "00000000-0000-4000-8000-000000000999", title: "Saved elsewhere", journal: null } });
+    await saveAs(page, "Platform trust");
+    await expect(card(page, MANUAL.id)).toContainText(text("upload:upload.row.added"));
+    for (const mark of marks) {
+      await expect(card(page, MANUAL.id)).toContainText(mark);
+      await expect(row(page, MANUAL.id)).toContainText(mark);
+    }
+  });
+
+  test("the moment it is saved: the card and the row turn into 'added' with both marks already there", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    // 記下這一張、這一列第一次畫成「已加入」時的字（之後才補上標記的話，這裡就少了）。
+    await page.evaluate(
+      ([id, added]) => {
+        const seen: Record<string, string> = {};
+        (window as unknown as { __firstAdded: Record<string, string> }).__firstAdded = seen;
+        new MutationObserver(() => {
+          const file = document.querySelector(`[data-upload-table] [data-upload-file="${id!}"]`);
+          for (const [name, element] of [["card", document.getElementById(`upload-card-${id!}`)], ["row", file?.closest("[data-upload-row]")]] as const) {
+            if (seen[name] === undefined && element?.textContent.includes(added!)) seen[name] = element.textContent;
+          }
+        }).observe(document.body, { childList: true, subtree: true, characterData: true });
+      },
+      [MANUAL.id, text("upload:upload.row.added")],
+    );
+    await saveAs(page, "Platform trust");
+    await expect(card(page, MANUAL.id)).toContainText(text("upload:upload.row.added"));
+    await expect(row(page, MANUAL.id)).toContainText(text("upload:upload.row.added"));
+    const first = await page.evaluate(() => (window as unknown as { __firstAdded: Record<string, string> }).__firstAdded);
+    for (const mark of marks) {
+      expect(first.card).toContain(mark);
+      expect(first.row).toContain(mark);
+    }
+  });
+
+  test("saved here, then the entry is deleted in another tab: the list says it is not a manual entry, so both marks go away", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    await saveAs(page, "Platform trust");
+    for (const mark of marks) await expect(row(page, MANUAL.id)).toContainText(mark);
+    Object.assign(apiMock.upload.items.find((entry) => entry.id === MANUAL.id)!, { paper: null, is_manual_entry: false });
+    // 在這一頁處理另一張，清單就重讀了。
+    await card(page, SCAN.id).getByRole("button", { name: text("upload:upload.confirm.yes"), exact: true }).click();
+    await expect(card(page, SCAN.id)).toContainText(text("upload:upload.row.added"));
+    await expect(row(page, MANUAL.id)).toContainText(text("upload:upload.row.added"));
+    for (const mark of marks) {
+      await expect(row(page, MANUAL.id)).not.toContainText(mark);
+      await expect(card(page, MANUAL.id)).not.toContainText(mark);
+    }
+  });
+
+  test("just saved, and the list does not have the field at all (an older answer): the card and the row still show both", async ({ page, apiMock }) => {
+    apiMock.upload.manualFlag = false;
+    await open(page, apiMock);
+    await saveAs(page, "Platform trust");
+    await expect(card(page, MANUAL.id)).toContainText(text("upload:upload.row.added"));
+    for (const mark of marks) {
+      await expect(card(page, MANUAL.id)).toContainText(mark);
+      await expect(row(page, MANUAL.id)).toContainText(mark);
+    }
+  });
+});
+
+test.describe("the year or the DOI is refused by the server (422)", () => {
+  const FIELDS = [
+    { name: "year", other: "doi", code: "upload_manual_year_invalid", sentence: text("upload:upload.confirm.badYear"), bad: "1700", good: "2024" },
+    { name: "doi", other: "year", code: "upload_manual_doi_invalid", sentence: text("upload:upload.confirm.badDoi"), bad: "abc", good: "10.1234/abc" },
+  ] as const;
+  const input = (page: Page, itemId: string, name: string) => card(page, itemId).locator(`[data-confirm-field=${name}]`);
+  const saveButton = (page: Page, itemId: string) => card(page, itemId).getByRole("button", { name: text("upload:upload.confirm.save"), exact: true });
+  const GENERIC = text("upload:upload.row.sendFailed");
+
+  for (const field of FIELDS) {
+    test(`${field.name}: the sentence is under that field only, focus goes there, no general sentence; changing it takes it off`, async ({ page, apiMock }) => {
+      await open(page, apiMock);
+      const form = card(page, MANUAL.id);
+      await input(page, MANUAL.id, "title").fill("Platform trust");
+      await input(page, MANUAL.id, field.name).fill(field.bad);
+      apiMock.upload.decisionProblems[MANUAL.id] = [422, field.code];
+      await saveButton(page, MANUAL.id).click();
+      const wrong = input(page, MANUAL.id, field.name);
+      await expect(wrong).toBeFocused();
+      await expect(wrong).toHaveAttribute("aria-invalid", "true");
+      await expect(wrong).toHaveAccessibleDescription(field.sentence);
+      await expect(form.getByText(field.sentence, { exact: true })).toHaveCount(1);
+      await expect(wrong).toHaveValue(field.bad);
+      for (const other of [field.other, "title", "authors", "venue"]) await expect(input(page, MANUAL.id, other)).not.toHaveAttribute("aria-invalid");
+      await expect(form).not.toContainText(FIELDS.find((entry) => entry.name === field.other)!.sentence);
+      await expect(page.getByText(GENERIC, { exact: true })).toHaveCount(0);
+      // 改別的欄不拿掉；改那一欄就拿掉。
+      await input(page, MANUAL.id, "venue").fill("Somewhere");
+      await expect(wrong).toHaveAttribute("aria-invalid", "true");
+      await wrong.fill(field.good);
+      await expect(wrong).not.toHaveAttribute("aria-invalid");
+      await expect(form).not.toContainText(field.sentence);
+      await saveButton(page, MANUAL.id).click();
+      await expect(form).toContainText(text("upload:upload.row.added"));
+      expect(decisions(apiMock, "manual")).toHaveLength(2);
+    });
+
+    test(`${field.name}: saving again takes the sentence off while it is out; the same answer puts it back`, async ({ page, apiMock }) => {
+      await open(page, apiMock);
+      const form = card(page, MANUAL.id);
+      await input(page, MANUAL.id, "title").fill("Platform trust");
+      await input(page, MANUAL.id, field.name).fill(field.bad);
+      apiMock.upload.decisionProblems[MANUAL.id] = [422, field.code];
+      await saveButton(page, MANUAL.id).click();
+      await expect(form).toContainText(field.sentence);
+      const [held, release] = gate();
+      apiMock.upload.actionGate = held;
+      apiMock.upload.decisionProblems[MANUAL.id] = [422, field.code];
+      await saveButton(page, MANUAL.id).click();
+      await expect.poll(() => decisions(apiMock, "manual").length).toBe(2);
+      await expect(form).not.toContainText(field.sentence);
+      await expect(input(page, MANUAL.id, field.name)).not.toHaveAttribute("aria-invalid");
+      release();
+      await expect(form).toContainText(field.sentence);
+      await expect(input(page, MANUAL.id, field.name)).toBeFocused();
+      await expect(page.getByText(GENERIC, { exact: true })).toHaveCount(0);
+    });
+  }
+
+  test("both wrong: the server names the year first; with the year corrected it names the DOI, and only that one is marked", async ({ page, apiMock }) => {
+    const [year, doi] = FIELDS;
+    const sent = () => decisions(apiMock, "manual").map((decision) => { const { year: y, doi: d } = decision.body as { year: number; doi: string }; return [y, d]; });
+    await open(page, apiMock);
+    await input(page, MANUAL.id, "title").fill("Platform trust");
+    for (const field of FIELDS) await input(page, MANUAL.id, field.name).fill(field.bad);
+    apiMock.upload.decisionProblems[MANUAL.id] = [422, year.code];
+    await saveButton(page, MANUAL.id).click();
+    await expect(input(page, MANUAL.id, "year")).toHaveAttribute("aria-invalid", "true");
+    await expect(input(page, MANUAL.id, "doi")).not.toHaveAttribute("aria-invalid");
+    await input(page, MANUAL.id, "year").fill(year.good);
+    apiMock.upload.decisionProblems[MANUAL.id] = [422, doi.code];
+    await saveButton(page, MANUAL.id).click();
+    await expect(input(page, MANUAL.id, "doi")).toHaveAttribute("aria-invalid", "true");
+    await expect(input(page, MANUAL.id, "doi")).toBeFocused();
+    await expect(input(page, MANUAL.id, "year")).not.toHaveAttribute("aria-invalid");
+    await expect(card(page, MANUAL.id)).not.toContainText(year.sentence);
+    expect(sent()).toEqual([[Number(year.bad), doi.bad], [Number(year.good), doi.bad]]);
+  });
+
+  test("year: typing something the field does not take leaves the value as it is, so the sentence stays; a real change takes it off", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    const year = input(page, MANUAL.id, "year");
+    await input(page, MANUAL.id, "title").fill("Platform trust");
+    await year.fill("1700");
+    apiMock.upload.decisionProblems[MANUAL.id] = [422, FIELDS[0].code];
+    await saveButton(page, MANUAL.id).click();
+    await expect(year).toBeFocused();
+    await year.press("End");
+    // 第五個數字、英文字：都被濾掉。
+    for (const key of ["5", "a"]) {
+      await year.press(key);
+      await expect(year).toHaveValue("1700");
+      await expect(year).toHaveAttribute("aria-invalid", "true");
+      await expect(year).toHaveAccessibleDescription(FIELDS[0].sentence);
+    }
+    await year.press("Backspace");
+    await expect(year).toHaveValue("170");
+    await expect(year).not.toHaveAttribute("aria-invalid");
+    await expect(card(page, MANUAL.id)).not.toContainText(FIELDS[0].sentence);
+  });
+
+  for (const field of FIELDS) {
+    test(`${field.name}: focus moved to the field, the sentence is not announced twice; focus already elsewhere, it is announced and focus stays`, async ({ page, apiMock }) => {
+      await open(page, apiMock);
+      const alert = card(page, MANUAL.id).getByRole("alert");
+      await input(page, MANUAL.id, "title").fill("Platform trust");
+      await input(page, MANUAL.id, field.name).fill(field.bad);
+      apiMock.upload.decisionProblems[MANUAL.id] = [422, field.code];
+      await saveButton(page, MANUAL.id).click();
+      await expect(input(page, MANUAL.id, field.name)).toBeFocused();
+      await expect(card(page, MANUAL.id)).toContainText(field.sentence);
+      await expect(alert).toHaveCount(0);
+      // 再送一次，回來之前焦點先移到別欄。
+      const [held, release] = gate();
+      apiMock.upload.actionGate = held;
+      apiMock.upload.decisionProblems[MANUAL.id] = [422, field.code];
+      await saveButton(page, MANUAL.id).click();
+      await expect.poll(() => decisions(apiMock, "manual").length).toBe(2);
+      await input(page, MANUAL.id, "venue").focus();
+      release();
+      await expect(alert).toHaveText(field.sentence);
+      await expect(alert).toHaveCount(1);
+      await expect(input(page, MANUAL.id, field.name)).toHaveAccessibleDescription(field.sentence);
+      await expect(input(page, MANUAL.id, "venue")).toBeFocused();
+    });
+  }
+
+  for (const [status, code] of [[422, "request_invalid"], [422, "upload_manual_title_invalid"], [500, "internal_error"]] as const) {
+    test(`other refusals (${String(status)} ${code}) keep the general sentence, no field is marked, focus back on 'save'`, async ({ page, apiMock }) => {
+      await open(page, apiMock);
+      await input(page, MANUAL.id, "title").fill("Platform trust");
+      apiMock.upload.decisionProblems[MANUAL.id] = [status, code];
+      await saveButton(page, MANUAL.id).click();
+      await expect(card(page, MANUAL.id)).toContainText(GENERIC);
+      await expect(card(page, MANUAL.id).locator("[aria-invalid=true]")).toHaveCount(0);
+      await expect(saveButton(page, MANUAL.id)).toBeFocused();
+    });
+  }
+
+  test("a general failure after a field error: the field's sentence is gone, only the general one is left", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    await input(page, MANUAL.id, "title").fill("Platform trust");
+    apiMock.upload.decisionProblems[MANUAL.id] = [422, FIELDS[0].code];
+    await saveButton(page, MANUAL.id).click();
+    await expect(card(page, MANUAL.id)).toContainText(FIELDS[0].sentence);
+    apiMock.upload.decisionProblems[MANUAL.id] = [500, "internal_error"];
+    await saveButton(page, MANUAL.id).click();
+    await expect(card(page, MANUAL.id)).toContainText(GENERIC);
+    await expect(card(page, MANUAL.id)).not.toContainText(FIELDS[0].sentence);
+    // 反過來：再被說年份不能用，通用的那一句拿掉。
+    apiMock.upload.decisionProblems[MANUAL.id] = [422, FIELDS[0].code];
+    await saveButton(page, MANUAL.id).click();
+    await expect(card(page, MANUAL.id)).toContainText(FIELDS[0].sentence);
+    await expect(card(page, MANUAL.id)).not.toContainText(GENERIC);
+  });
+
+  test("the field was changed while the save was out: the answer is about the old text, so the field is not marked and the general sentence shows", async ({ page, apiMock }) => {
+    await open(page, apiMock);
+    await input(page, MANUAL.id, "title").fill("Platform trust");
+    await input(page, MANUAL.id, "year").fill("1700");
+    const [held, release] = gate();
+    apiMock.upload.actionGate = held;
+    apiMock.upload.decisionProblems[MANUAL.id] = [422, FIELDS[0].code];
+    await saveButton(page, MANUAL.id).click();
+    await expect.poll(() => decisions(apiMock, "manual").length).toBe(1);
+    await input(page, MANUAL.id, "year").fill("2024");
+    release();
+    await expect(card(page, MANUAL.id)).toContainText(GENERIC);
+    await expect(input(page, MANUAL.id, "year")).not.toHaveAttribute("aria-invalid");
+    await expect(card(page, MANUAL.id)).not.toContainText(FIELDS[0].sentence);
+  });
+
+  test("'save all' with one year refused: its sentence is under its own field and focus goes to that field", async ({ page, apiMock }) => {
+    await open(page, apiMock, uploadItems("many"));
+    const manual = UPLOAD_FIXTURES.scenarios.many.filter((item) => item.status === "needs_manual");
+    for (const entry of manual) await input(page, entry.id, "title").fill(`Title ${entry.id}`);
+    apiMock.upload.decisionProblems[manual[1]!.id] = [422, FIELDS[0].code];
+    await section(page).locator("[data-confirm=save-all]").click();
+    await expect(input(page, manual[1]!.id, "year")).toBeFocused();
+    await expect(section(page).getByText(FIELDS[0].sentence, { exact: true })).toHaveCount(1);
+    await expect(card(page, manual[1]!.id)).toContainText(FIELDS[0].sentence);
+    await expect(page.getByText(GENERIC, { exact: true })).toHaveCount(0);
+    for (const entry of manual.filter((_, index) => index !== 1)) await expect(card(page, entry.id)).toContainText(text("upload:upload.row.added"));
+  });
+
+  test("'save all' with two refused: focus goes to the first one, the other one's sentence is announced", async ({ page, apiMock }) => {
+    await open(page, apiMock, uploadItems("many"));
+    const manual = UPLOAD_FIXTURES.scenarios.many.filter((item) => item.status === "needs_manual");
+    for (const entry of manual) await input(page, entry.id, "title").fill(`Title ${entry.id}`);
+    apiMock.upload.decisionProblems[manual[1]!.id] = [422, FIELDS[0].code];
+    apiMock.upload.decisionProblems[manual[2]!.id] = [422, FIELDS[1].code];
+    await section(page).locator("[data-confirm=save-all]").click();
+    await expect(input(page, manual[1]!.id, "year")).toBeFocused();
+    await expect(card(page, manual[2]!.id).getByRole("alert")).toHaveText(FIELDS[1].sentence);
+    await expect(card(page, manual[1]!.id)).toContainText(FIELDS[0].sentence);
+    await expect(card(page, manual[1]!.id).getByRole("alert")).toHaveCount(0);
+  });
+
+  test("'save all' with one title missing and one year refused: focus stays on the missing title, the year's sentence is announced", async ({ page, apiMock }) => {
+    await open(page, apiMock, uploadItems("many"));
+    const manual = UPLOAD_FIXTURES.scenarios.many.filter((item) => item.status === "needs_manual");
+    for (const entry of manual.slice(1)) await input(page, entry.id, "title").fill(`Title ${entry.id}`);
+    apiMock.upload.decisionProblems[manual[1]!.id] = [422, FIELDS[0].code];
+    await section(page).locator("[data-confirm=save-all]").click();
+    await expect(card(page, manual[1]!.id).getByRole("alert")).toHaveText(FIELDS[0].sentence);
+    await expect(input(page, manual[0]!.id, "title")).toBeFocused();
   });
 });

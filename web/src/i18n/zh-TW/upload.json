@@ -88,6 +88,7 @@
     "confirm": {
       "heading": "要你確認的",
       "later": "可以先不處理，之後從我的文獻庫回來",
+      "inPdf": "PDF 裡的標題",
       "inDatabase": "資料庫裡的論文",
       "yes": "是這一篇",
       "no": "不是",
@@ -97,6 +98,8 @@
       "venue": "期刊或出處",
       "doi": "DOI（選填）",
       "needTitle": "請填標題",
+      "badYear": "年份請填四位數",
+      "badDoi": "DOI 格式不對",
       "save": "儲存",
       "saveNote": "儲存後只有你看得到",
       "saveAll": "全部儲存（{{count}} 篇）",

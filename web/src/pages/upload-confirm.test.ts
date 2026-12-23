@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { StorageUsageResponse, UploadListItemResponse, UploadStatus } from "../generated/model";
-import { EMPTY_DRAFT, cardView, manualBody, needsCard, replaceShortfall, splitAuthors, yearInput } from "./upload-confirm";
+import { EMPTY_DRAFT, cardView, manualBody, manualFieldError, needsCard, replaceShortfall, savedAsManual, splitAuthors, yearInput } from "./upload-confirm";
 
 const MIB = 1024 * 1024;
 // 全形的分隔字與一個中文字（程式裡不寫死中文，lint 規則）。
@@ -55,7 +55,7 @@ describe("cardView", () => {
     expect(cardView(item("needs_manual"), { sending: false, sentAt: 100 }, false, 150)).toEqual({ kind: "manual" });
   });
 
-  it("after a decision: added (manual tags only if saved on this page), replaced, kept, duplicate, over quota", () => {
+  it("after a decision: added (manual tags only for the member's own manual entry), replaced, kept, duplicate, over quota", () => {
     expect(cardView(item("matched", "needs_confirm"), undefined, false, 0)).toEqual({ kind: "added", manual: false });
     expect(cardView(item("matched", "needs_manual"), undefined, true, 0)).toEqual({ kind: "added", manual: true });
     expect(cardView(item("matched", "replace_confirm"), undefined, false, 0)).toEqual({ kind: "replaced" });
@@ -65,6 +65,12 @@ describe("cardView", () => {
     expect(cardView(item("duplicate", "needs_confirm"), undefined, false, 0)).toEqual({ kind: "duplicate" });
     expect(cardView(item("over_quota", "needs_manual"), undefined, false, 0)).toEqual({ kind: "overQuota" });
     expect(cardView(item("failed"), undefined, false, 0)).toEqual({ kind: "gone" });
+  });
+
+  it("a manual entry that is a duplicate, got a new PDF or kept its PDF has no manual tags", () => {
+    for (const [status, prior, kind] of [["duplicate", "needs_manual", "duplicate"], ["matched", "replace_confirm", "replaced"], ["declined", "replace_confirm", "kept"], ["expired", "replace_confirm", "kept"]] as const) {
+      expect(cardView(item(status, prior), undefined, true, 0), status).toEqual({ kind });
+    }
   });
 });
 
@@ -112,5 +118,31 @@ describe("replaceShortfall (numbers only from the server)", () => {
   it("the current PDF already gone counts as 0; a smaller new one is 0", () => {
     expect(replaceShortfall({ current: null, incoming: version(48 * MIB) }, storage).more).toBe(48);
     expect(replaceShortfall({ current: version(9 * MIB), incoming: version(3 * MIB) }, storage).more).toBe(0);
+  });
+});
+
+describe("savedAsManual", () => {
+  const one = item("matched", "needs_manual");
+
+  const here = new Map([[one.id, "Title"]]);
+
+  it("the list decides, also against what was saved on this page (the entry was deleted in another tab)", () => {
+    expect(savedAsManual({ ...one, is_manual_entry: true }, new Map())).toBe(true);
+    expect(savedAsManual({ ...one, is_manual_entry: false }, here)).toBe(false);
+    expect(savedAsManual({ ...one, is_manual_entry: false }, new Map())).toBe(false);
+  });
+
+  it("only a list without the field (an older answer) goes by what was just saved on this page", () => {
+    expect(savedAsManual(one, here)).toBe(true);
+    expect(savedAsManual(one, new Map())).toBe(false);
+    expect(savedAsManual(one, new Map([["another", "Title"]]))).toBe(false);
+  });
+});
+
+describe("manualFieldError", () => {
+  it("only the year and DOI codes name a field; everything else keeps the general sentence", () => {
+    expect(manualFieldError("upload_manual_year_invalid")).toBe("year");
+    expect(manualFieldError("upload_manual_doi_invalid")).toBe("doi");
+    for (const code of ["upload_manual_title_invalid", "request_invalid", "internal_error", "", null]) expect(manualFieldError(code), String(code)).toBeNull();
   });
 });

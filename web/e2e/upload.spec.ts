@@ -49,10 +49,17 @@ const summary = (page: Page) => page.locator("[data-upload-summary]");
 const rows = (page: Page) => page.locator("[data-upload-table] > [data-upload-row]");
 const start = (page: Page) => page.locator("[data-upload=start]");
 
-/** 「開始」擋著：看起來是不能按的樣子，按了也不會開始（第一段還在、沒有收起來；按得下去是因為站內連結檢查會點每個按鈕）。 */
-async function expectBlocked(page: Page) {
+/**
+ * 「開始」擋著：看起來是不能按的樣子、輔助工具報得出不能用（aria-disabled），按了也不會開始（第一段還在、沒有收起來，沒有開出批次）。
+ * 按得下去（不是原生 disabled，焦點與說明還在）：Playwright 會等 aria-disabled 變掉，所以直接按。
+ */
+async function expectBlocked(page: Page, apiMock: ApiMockState) {
   await expect(start(page)).toHaveAttribute("data-blocked", "true");
-  await start(page).click();
+  await expect(start(page)).toHaveAttribute("aria-disabled", "true");
+  const batches = apiMock.upload.batches.length;
+  await start(page).click({ force: true });
+  await syncPoint(page);
+  expect(apiMock.upload.batches).toHaveLength(batches);
   await expect(page.locator("[data-upload-form]")).toBeVisible();
   await expect(page.locator("[data-upload=again]")).toHaveCount(0);
 }
@@ -135,7 +142,7 @@ test.describe("upload page: first section", () => {
     await expect(page.getByText(text("upload:upload.drop.limits"))).toBeVisible();
     await expect(page.getByText(text("upload:upload.form.warning"))).toBeVisible();
     await expect(page.getByRole("heading", { level: 2, name: text("upload:upload.progress.heading") })).toHaveCount(0);
-    await expectBlocked(page);
+    await expectBlocked(page, apiMock);
     await expect(page.locator("[data-upload-storage]")).toContainText(fill(text("upload:upload.storage.value"), { used: "212 MB", limit: "1.5 GB" }));
     await expect(page.getByRole("main").getByRole("link", { name: text("upload:upload.page.back"), exact: true })).toHaveAttribute("href", "/library");
     expect(requests(apiMock, "POST", "/api/v1/uploads")).toEqual([]);
@@ -149,7 +156,7 @@ test.describe("upload page: first section", () => {
     await expect(page.locator("[data-upload-storage]")).toBeHidden();
   });
 
-  test("choosing shows 'N PDFs selected' with clear; the declaration explanation follows the checkbox", async ({ page }) => {
+  test("choosing shows 'N PDFs selected' with clear; the declaration explanation follows the checkbox", async ({ page, apiMock }) => {
     await open(page);
     await choose(page, [pdf("a.pdf"), pdf("b.pdf")]);
     await expect(page.locator("[data-upload-chosen]")).toHaveText(`${fill(text("upload:upload.chosen.count"), { count: 2 })}${text("upload:upload.chosen.clear")}`);
@@ -161,15 +168,63 @@ test.describe("upload page: first section", () => {
     await expect(page.getByText(text("upload:upload.form.share"))).toHaveCount(0);
     await page.locator("[data-upload=clear]").click();
     await expect(page.locator("[data-upload-chosen]")).toHaveCount(0);
-    await expectBlocked(page);
+    await expectBlocked(page, apiMock);
   });
 
   test("error: more than 100 is stopped before starting", async ({ page, apiMock }) => {
     await open(page);
     await choose(page, Array.from({ length: 101 }, (_, index) => pdf(`f${String(index)}.pdf`)));
     await expect(page.locator("[data-upload-limit]")).toHaveText(fill(text("upload:upload.limit.tooMany"), { count: 101 }));
-    await expectBlocked(page);
+    await expectBlocked(page, apiMock);
     expect(requests(apiMock, "POST", "/api/v1/uploads")).toEqual([]);
+  });
+
+  test("'start' while nothing can be sent: still reachable by keyboard and announced as unavailable, Enter / Space / click do nothing; choosing PDFs takes it off", async ({ page, apiMock, browserName }) => {
+    await open(page);
+    await expect(start(page)).toHaveAttribute("aria-disabled", "true");
+    // 不是原生 disabled：從前一個控制項（分享的勾選框）按 Tab 就到，按 Enter、空白鍵、點下去都沒有事。
+    // webkit 的 Tab 預設只走表單元件，Alt+Tab 才走全部（同 a11y-floor.spec.ts）。
+    await expect(start(page)).not.toHaveAttribute("disabled");
+    await page.locator("[data-upload=share]").focus();
+    await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+    await expect(start(page)).toBeFocused();
+    await start(page).press("Enter");
+    await start(page).press("Space");
+    // 焦點先看再點：WebKit 用滑鼠點按鈕本來就不會把焦點留在按鈕上。
+    await expect(start(page)).toBeFocused();
+    await start(page).click({ force: true });
+    await syncPoint(page);
+    expect(requests(apiMock, "POST", "/api/v1/uploads")).toEqual([]);
+    await expect(page.locator("[data-upload-limit]")).toHaveCount(0);
+    // 超過 100 個也擋；選了可以送的就拿掉，清掉又回來。
+    await choose(page, Array.from({ length: 101 }, (_, index) => pdf(`p${String(index)}.pdf`)));
+    await expect(start(page)).toHaveAttribute("aria-disabled", "true");
+    await choose(page, [pdf("a.pdf")]);
+    await expect(start(page)).not.toHaveAttribute("aria-disabled");
+    await page.locator("[data-upload=clear]").click();
+    await expect(start(page)).toHaveAttribute("aria-disabled", "true");
+    await choose(page, [pdf("a.pdf")]);
+    // 沒有 force：Playwright 自己等它可以按（還標著停用就會按不下去）。
+    await start(page).click();
+    await expect.poll(() => apiMock.upload.received).toEqual(["a.pdf"]);
+  });
+
+  test("the batch fails after the lock: 'start' is available again and the same PDFs can be sent (not left marked as unavailable)", async ({ page, apiMock }) => {
+    const [batchGate, releaseBatch] = gate();
+    apiMock.upload.batchGate = batchGate;
+    apiMock.upload.batchResult = "failed";
+    await open(page);
+    await choose(page, [pdf("a.pdf")]);
+    await start(page).click();
+    await expect(start(page)).toHaveAttribute("aria-disabled", "true");
+    await expect.poll(() => apiMock.upload.batches.length).toBe(1);
+    releaseBatch();
+    await expect(page.locator("[data-upload-limit]")).toHaveText(text("upload:upload.row.sendFailed"));
+    await expect(start(page)).not.toHaveAttribute("aria-disabled");
+    apiMock.upload.batchGate = null;
+    apiMock.upload.batchResult = "ok";
+    await start(page).click();
+    await expect.poll(() => apiMock.upload.received).toEqual(["a.pdf"]);
   });
 
   test("error: not enough space comes from the server (409): the sentence with N from the re-read storage, the rest still sent", async ({ page, apiMock }) => {

@@ -281,8 +281,8 @@ export function cancelUpload(key: string): File | null {
 }
 
 /**
- * 換人途中：快取的「我是誰」不是這一位（暫時沒有也算；換人流程清快取之後、寫回新的人之前）。上傳頁的 `paused`
- * （routes/member.tsx）和這裡發收檔前的檢查用同一個判斷。
+ * 換人途中：快取的「我是誰」不是這一位（暫時沒有也算；換人流程清快取之後、寫回新的人之前，畫面會先重畫一次）。
+ * 全站只有這一個判斷：各頁的 `paused`（routes/member.tsx 的 useMemberSwapPending）和這裡發收檔前的檢查都用它。
  */
 export function memberSwapInProgress(cachedMemberId: string | undefined, memberId: string): boolean {
   return cachedMemberId !== memberId;

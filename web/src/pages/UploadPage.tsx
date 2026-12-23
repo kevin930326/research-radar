@@ -30,7 +30,7 @@ import {
   type LocalRow,
 } from "../routes/upload-session";
 import { UploadConfirm, type ConfirmCard } from "./UploadConfirm";
-import { needsCard } from "./upload-confirm";
+import { needsCard, savedAsManual } from "./upload-confirm";
 import { splitTemplate } from "./paper-format";
 import { MAX_FILES, TOGGLE_DEFAULT_LIMIT, formatBytes, inProgress, notAdded, remainingMb, storageRatio, summarize, uploadRowView } from "./upload-rows";
 
@@ -79,8 +79,8 @@ function processingItem(item: UploadListItemResponse): boolean {
 }
 
 /** 把表格要列的列排好：先是後端清單裡不是這一頁傳的，再接這一頁傳的（照選的順序；收下了就照後端的狀態畫）。 */
-// 這一頁按了「不加入」的（還沒送出或剛送出、清單還沒重讀）照「沒有加入」畫、算進「沒有加入」（Story 6.9）；這一頁剛存的手填書目
-// 多兩個標記（清單沒有「手填的」這一欄，PR 6 決定紀錄）。
+// 這一頁按了「不加入」的（還沒送出或剛送出、清單還沒重讀）照「沒有加入」畫、算進「沒有加入」（Story 6.9）；手填書目多兩個標記：
+// 照清單的 `is_manual_entry`（重新進頁也在；Kevin 2026-12-21 決定；savedAsManual）。
 export function tableRows(
   items: readonly UploadListItemResponse[],
   local: readonly LocalRow[],
@@ -94,7 +94,7 @@ export function tableRows(
     const declinedHere = item.status === "needs_manual" && declineApplies(declines.get(item.id), readAt);
     const { view, category } = declinedHere ? uploadRowView("declined", "needs_manual") : uploadRowView(item.status, item.prior_status);
     const outOfScope = category === "added" && item.paper !== null && item.paper.journal === null;
-    const manual = category === "added" && saved.has(item.id);
+    const manual = category === "added" && savedAsManual(item, saved);
     return { key, filename: item.filename, category, outOfScope, manual, kind: "item", item, view };
   };
   const earlier = items.filter((item) => !mine.has(item.id)).map((item) => fromItem(item, item.id));
@@ -766,9 +766,9 @@ function UploadForm({ chosen, onChoose, declared, onDeclared, share, onShare, no
           type="button"
           data-upload="start"
           data-blocked={blocked || undefined}
-          // aria-disabled 只在鎖住（批次建立中）時加：沒選檔、超過 100 個擋著時也加的話，站內連結檢查（links.spec，點每個按鈕）
-          // 會一直等它能按（Playwright 把 aria-disabled 當成不能按），那條測試不在准改表上（PR 5 第三輪修正 H3，停下交 Kevin）。
-          aria-disabled={locked || undefined}
+          // 擋著（沒選檔、超過 100 個、批次建立中）就報成停用，焦點還到得了（不用原生 disabled）；可以開始、可以重試時拿掉
+          // （Kevin 2026-12-21 決定）。按了照樣進 onClick，在那裡擋掉。
+          aria-disabled={blocked || undefined}
           onClick={() => {
             if (blocked) return;
             picks.current += 1;
