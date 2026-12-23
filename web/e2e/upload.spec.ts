@@ -916,6 +916,17 @@ test.describe("upload page: progress", () => {
     await expect(file(11)).toBeFocused();
   });
 
+  test("focus moves once after an action: drawing again leaves it where the user put it", async ({ page, apiMock }) => {
+    apiMock.upload.items = uploadItems("done");
+    await open(page);
+    await page.locator("[data-upload=again]").press("Enter");
+    await expect(page.locator("[data-upload=pick]")).toBeFocused();
+    const declare = page.locator("[data-upload=declare]");
+    await declare.press("Space");
+    await expect(declare).toBeChecked();
+    await expect(declare).toBeFocused();
+  });
+
   test("buttons and links are at least 44×44 while choosing, uploading and when done", async ({ page, apiMock }) => {
     let release = () => {};
     apiMock.upload.send = "hold";
