@@ -17,7 +17,13 @@ import pytest
 from sqlalchemy.exc import OperationalError
 from structlog.testing import capture_logs
 
-from radar.domain.demo_export import MANIFEST_FILE, PREVIEW_DIR, DemoExportError, DemoExportFailure
+from radar.domain.demo_export import (
+    MANIFEST_FILE,
+    PREVIEW_DIR,
+    DemoExportError,
+    DemoExportFailure,
+    check_demo_titles,
+)
 from radar.domain.demo_site import DEMO_SITE_MANIFEST_KEY, DemoSiteStoreError
 from radar.repo.db import Database
 from radar.repo.demo_exports import DEMO_PUBLISH_LOCK_KEY
@@ -434,27 +440,40 @@ def test_a_failed_local_switch_leaves_the_public_site_alone(
     assert _state(db, tmp_path, site) == before
 
 
-@pytest.mark.parametrize("lost", ["database", "preview"])
+@pytest.mark.parametrize("lost", ["database", "database-while-checking", "preview"])
 def test_losing_the_lock_or_the_folder_while_reading_changes_nothing(
-    db: TestDatabase, database: Database, tmp_path: Path, site: ScriptedSite, lost: str
+    db: TestDatabase,
+    database: Database,
+    tmp_path: Path,
+    site: ScriptedSite,
+    monkeypatch: pytest.MonkeyPatch,
+    lost: str,
 ) -> None:
-    # 讀那一版的檔要一段時間：途中資料庫斷線（發佈鎖也掉了）或 preview/ 被搬走，就不能再換。
+    # 讀檔與重跑檢查要一段時間：途中資料庫斷線（發佈鎖也掉了）或 preview/ 被搬走，就不能再換。
     before = dict(site.objects)
     moved = tmp_path / "moved"
 
-    def lose(_step: int, _action: str, key: str) -> None:
-        if key != "data/2-1/titles.json":
-            return
-        if lost == "preview":
-            (tmp_path / PREVIEW_DIR).rename(moved)
-            return
+    def cut() -> None:
         with connect_admin(db.name) as admin:
             admin.execute(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
                 " WHERE datname = current_database() AND pid <> pg_backend_pid()"
             )
 
-    site.after = lose
+    def while_reading(_step: int, _action: str, key: str) -> None:
+        if key == "data/2-1/titles.json" and lost == "preview":
+            (tmp_path / PREVIEW_DIR).rename(moved)
+        elif key == "data/2-1/titles.json":
+            cut()
+
+    def while_checking(files: Any) -> list[str]:
+        cut()
+        return check_demo_titles(files)
+
+    if lost == "database-while-checking":
+        monkeypatch.setattr("radar.services.demo_point_to.check_demo_titles", while_checking)
+    else:
+        site.after = while_reading
 
     with pytest.raises(DemoExportError if lost == "preview" else OperationalError):
         point(database, tmp_path, site)

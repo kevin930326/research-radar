@@ -183,6 +183,7 @@ def _publish_lock_and_transactions(db: TestDatabase) -> tuple[bool, int]:
         [(open_transactions,)] = admin.execute(
             "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
             " AND pid <> pg_backend_pid() AND xact_start IS NOT NULL"
+            " AND backend_type = 'client backend'"  # 不算資料庫自己的自動清理
         ).fetchall()
     return not free, int(open_transactions)
 
