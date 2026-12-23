@@ -804,7 +804,7 @@ function libraryItem(id, addedAt = new Date(INITIAL_ADDED_AT).toISOString()) {
     added_at: addedAt,
     has_my_pdf: entry?.hasMyPdf === true || (PAPERS.papers[id] !== undefined && myPdfsOf(id).length > 0),
     is_manual_entry: entry?.manualEntry === true || PAPERS.papers[id]?.manualEntry !== undefined,
-    venue_name: row.journal !== null ? null : (entry?.venue ?? PAPERS.papers[id]?.manualEntry?.venue ?? null),
+    venue_name: row.journal !== null ? null : (PAPERS.papers[id]?.manualEntry?.venue ?? entry?.venue ?? null),
   };
 }
 
@@ -873,9 +873,9 @@ async function libraryChange(req, res, id, restore) {
     if (current === undefined) return problem(res, 404, "not_found");
     if (scenario.refuseRemove === "hasPdf") return problem(res, 409, "library_item_has_pdf");
     if (scenario.refuseRemove === "manualEntry") return problem(res, 409, "library_item_manual_entry");
-    // 有自己的 PDF、或是自己手填的書目：不移出（Story 6.7）。
-    if (PAPERS.papers[id]?.manualEntry !== undefined) return problem(res, 409, "library_item_manual_entry");
+    // 有自己的 PDF、或是自己手填的書目：不移出（Story 6.7）。兩種都符合時先回有 PDF（同後端 services/library.py）。
     if (myPdfsOf(id).length > 0) return problem(res, 409, "library_item_has_pdf");
+    if (PAPERS.papers[id]?.manualEntry !== undefined) return problem(res, 409, "library_item_manual_entry");
     library.items = library.items.filter((record) => record !== current);
     library.removed = [...library.removed, current];
     // 回移出前的那一筆，只有 in_my_library 是 false（和後端一樣，ADR-0053 更新 2026-11-21）。
@@ -1075,7 +1075,7 @@ function libraryIndex() {
     { label: "nearly-full", url: `${base}/__mock?uploadStorage=nearlyFull`, note: "先打開這個，再開 /library：已用 1.41 GB，超過九成（金色＋「快滿了…」）；normal 回來" },
     { label: "change-failed", url: `${base}/__mock?libraryChange=failed`, note: "加入、移出、復原都失敗（回到按之前的樣子）" },
     { label: "sending", url: `${base}/__mock?libraryChangeDelay=5000`, note: "移出、復原要等 5 秒才回（按鈕停用）" },
-    { label: "reset", url: `${base}/__mock?library=ok&libraryDelay=0&libraryTotal=0&libraryHang=0&libraryChange=ok&libraryChangeDelay=0&select=&removeRow=-1&removeRows=&awaiting=-1&uploadStorage=normal&openPicked=0&blockPopups=0&libraryEmpty=0&libraryAll=0`, note: "我的文獻庫每個情境都回到預設（文獻庫回到一開始那幾篇）" },
+    { label: "reset", url: `${base}/__mock?library=ok&libraryDelay=0&libraryTotal=0&libraryHang=0&libraryChange=ok&libraryChangeDelay=0&select=&removeRow=-1&removeRows=&awaiting=-1&uploadStorage=normal&openPicked=0&blockPopups=0&libraryEmpty=0&libraryAll=0&refuseRemove=&press=&pressOn=`, note: "我的文獻庫每個情境都回到預設（文獻庫回到一開始那幾篇）" },
   ];
 }
 
@@ -1370,13 +1370,13 @@ function pdfContent(req, res, id) {
 /** 論文頁我的 PDF 每一種狀態怎麼看：先打開 url，再開那一篇（手機一樣）。 */
 function myPdfIndex() {
   const base = `http://127.0.0.1:${args.port}`;
-  const reset = "myPdf=none&myPdfPick=&myPdfResult=ok&myPdfHang=-1&myPdfIdentifying=0&uploadStorage=normal&myPdfTitle=&myPdfDelete=ok";
+  const reset = "myPdf=none&myPdfPick=&myPdfResult=ok&myPdfHang=-1&myPdfIdentifying=0&uploadStorage=normal&myPdfTitle=&myPdfDelete=ok&refuseRemove=&press=&pressOn=";
   const rows = [
     ["none", "", "還沒上傳（按「換成我自己下載的版本」出現表單）"],
     ["has", "myPdf=has", "已上傳（按「刪除 PDF」再確認；按「移出」寫原因）"],
     ["picked", "myPdfPick=ok", "選到的 PDF 是這一篇：按「換成我自己下載的版本」就自動選好（再勾聲明、按「上傳」是成功）"],
     ["other", "myPdfPick=other", "選到的 PDF 是另一篇：勾聲明、按「上傳」"],
-    ["othertitle", "myPdfPick=other&myPdfTitle=Unveiling Knowledge Hiding in Interorganizational Projects", "是另一篇、PDF 讀出了標題：勾聲明、按「上傳」，兩句中間是標題"],
+    ["othertitle", "myPdfPick=other&myPdfTitle=Unveiling+Knowledge+Hiding+in+Interorganizational+Projects", "是另一篇、PDF 讀出了標題：勾聲明、按「上傳」，兩句中間是標題"],
     ["delfail", "myPdf=has&myPdfDelete=failed", "刪除 PDF、刪除這筆書目沒有成功：按「確定刪除」，下面「沒有刪除成功，再試一次」"],
     ["notpdf", "myPdfPick=notpdf", "選到的不是 PDF"],
     ["big", "myPdfPick=big", "選到的超過 50 MB"],
@@ -1396,7 +1396,7 @@ function myPdfIndex() {
 /** 上傳頁每一種狀態怎麼看（給人看的清單）：先打開 url，再開 /upload（手機一樣）。 */
 function uploadIndex() {
   const base = `http://127.0.0.1:${args.port}`;
-  const reset = "uploads=empty&uploadStorage=normal&uploadsUnseen=0&uploadIdentified=-1&uploadPick=0&uploadPickKb=64&uploadStart=0&uploadHang=-1&uploadCut=-1&uploadQuota=-1&uploadDeclare=0&uploadFill=&uploadFillYear=&uploadFillDoi=";
+  const reset = "uploads=empty&uploadStorage=normal&uploadsUnseen=0&uploadIdentified=-1&uploadPick=0&uploadPickKb=64&uploadStart=0&uploadHang=-1&uploadCut=-1&uploadQuota=-1&uploadDeclare=0&uploadFill=&uploadFillYear=&uploadFillDoi=&press=&pressOn=";
   const rows = [
     ["empty", "", "可以操作（只有第一段）"],
     ["chosen", "uploadPick=12", "選好 PDF：已選 12 個（勾了聲明：再點「這是我自己用學校權限下載的」）"],

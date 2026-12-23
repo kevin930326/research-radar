@@ -306,8 +306,6 @@ export function LibraryToggle({
     if (action === "remove") {
       setRemoving({ row, pending: true });
     } else {
-      // 之前寫過的原因不留到重新加入之後。
-      refusal?.onClose();
       setBusy(true);
     }
     void change(row.id, action).then((outcome) => {
@@ -365,12 +363,15 @@ export function LibraryToggle({
 
 /**
  * 找論文的一列。按「移出」被擋下（409）時，原因在這一列下面：900px 以上在書目下面、899px 以下在動作那一行下面（同我的文獻庫）。
- * 這一篇已經不在文獻庫裡就不畫；換了人整頁重新掛上（頁面的 key 含成員），不會留著上一位的。
+ * 這一篇變成不在文獻庫時（清單重讀：別的分頁移出了）原因就清掉，之後再加回來也不會跑回來；換了人整頁重新掛上（頁面的 key 含
+ * 成員），不會留著上一位的。
  */
 export function PaperRowItem({ row, names }: { row: PaperRow; names: DisplayNames | null }) {
   const doiUrl = externalUrl(row.doi_url);
   const regionId = useId();
   const [refused, setRefused] = useState<LibraryRemoveRefusal | null>(null);
+  // 在畫的時候改（React 的「依上一次畫的結果調整狀態」做法，同 paper-my-pdf.ts 的 confirmStale），這一次畫出來的已經沒有原因。
+  if (refused !== null && !row.in_my_library) setRefused(null);
   const reason = row.in_my_library ? refused : null;
   return (
     <li
@@ -386,9 +387,15 @@ export function PaperRowItem({ row, names }: { row: PaperRow; names: DisplayName
         <LibraryToggle row={row} refusal={{ regionId, shown: reason !== null, onRefused: setRefused, onClose: () => setRefused(null) }} />
         {doiUrl === null ? null : <OpenFullText href={doiUrl} />}
       </div>
-      {/* 一直在頁面上（role=status 要先在，換字時報讀器才會唸；同我的文獻庫的列）；沒有原因時是空的、不佔高度。 */}
-      <div role="status" id={regionId} data-library-why-region className="max-w-reading-width split:basis-full">
-        {reason === null ? null : <RemoveReason paperId={row.id} refusal={reason} />}
+      {/* 一直在頁面上（role=status 要先在，換字時報讀器才會唸；同我的文獻庫的列）；沒有原因時是空的、不佔高度。
+          900px 以上自己佔滿一行。寬度上限放在裡面那一層：外層有 max-width 時，瀏覽器用夾過的寬度（760）判斷要不要換行，
+          視窗 1200～1231px 時三塊會排在同一行、標題被擠到剩 0～31px。 */}
+      <div role="status" id={regionId} data-library-why-region className="split:basis-full">
+        {reason === null ? null : (
+          <div className="max-w-reading-width">
+            <RemoveReason paperId={row.id} refusal={reason} />
+          </div>
+        )}
       </div>
     </li>
   );

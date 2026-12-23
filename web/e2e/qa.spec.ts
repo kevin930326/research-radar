@@ -526,6 +526,32 @@ test.describe("today's questions are used up", () => {
   });
 });
 
+// epic-6g PR 6 第 1 輪修正 W1、W6：本月用完時列出的論文和找論文同一種列，移出被擋（409）也在那一列下面寫原因。
+test("this month's questions are used up: a found paper with my own PDF is not removed, the reason is under that row; titles keep their column from 1200 to 1232px", async ({ page, apiMock: state }) => {
+  state.qa.status = { ...state.qa.status, qa_retrieval_only: true };
+  state.libraryIds = state.listRows.map((entry) => entry.row.id);
+  await open(page);
+  await ask(page, "Trust");
+  const found = page.locator("[data-qa-found] [data-paper-row]");
+  await expect(found.first()).toBeVisible();
+  for (const width of [1200, 1210, 1231, 1232]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const current of await found.all()) {
+      const title = (await current.locator("h3").boundingBox())!;
+      const actions = (await current.locator("[data-library='add'], [data-library='added']").boundingBox())!;
+      expect(title.width, `${width} title`).toBeGreaterThan(400);
+      expect(actions.x, `${width} actions beside the title`).toBeGreaterThanOrEqual(title.x + title.width);
+    }
+  }
+  const id = (await found.first().getAttribute("data-paper-row"))!;
+  const row = page.locator(`[data-qa-found] [data-paper-row="${id}"]`);
+  state.myPdf.refuseRemove[id] = "library_item_has_pdf";
+  await row.locator("[data-library='remove']").click();
+  await expect(row.locator("[data-library-why]")).toHaveText(text("library:library.why.hasPdf"));
+  await expect(page.locator("[data-library-why]")).toHaveCount(1);
+  await expect(row.locator("[data-library='added']")).toBeVisible();
+});
+
 test.describe("my status cannot be read, is slow, or comes back old", () => {
   const openWithoutStatus = async (page: Page) => {
     await page.setViewportSize(DESKTOP);

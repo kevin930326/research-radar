@@ -830,7 +830,7 @@ test.describe("search rows: remove (second version)", () => {
     ["library_item_has_pdf", "hasPdf"],
     ["library_item_manual_entry", "manualEntry"],
   ] as const) {
-    test(`remove refused (${code}): still added, the reason and the link under that row; a second press folds it, a third asks again`, async ({ page, apiMock }) => {
+    test(`remove refused (${code}): still added, the reason and the link under that row; a second press folds it, a third asks again`, async ({ page, apiMock, browserName }) => {
       apiMock.myPdf.refuseRemove[mine] = code;
       await page.setViewportSize(DESKTOP);
       await page.goto(`${member.baseURL}/search?${QUERY}`);
@@ -862,6 +862,13 @@ test.describe("search rows: remove (second version)", () => {
       const box = (await why.boundingBox())!;
       expect(box.y).toBeGreaterThan(title.y + title.height);
       expect(Math.abs(box.x - title.x)).toBeLessThan(1);
+      // 按 Tab：同一列的「開啟全文」之後就是原因裡的連結，不會先跳到下一列（同我的文獻庫；webkit 要 Alt+Tab 才走連結）。
+      for (let step = 0; step < 3 && !(await link.evaluate((element) => element === document.activeElement)); step += 1) {
+        await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+        expect(await current.evaluate((element) => element.contains(document.activeElement))).toBe(true);
+      }
+      await expect(link).toBeFocused();
+      await remove.focus();
       // 再按一次收起來，不送出；高度回到原本的樣子。
       await page.keyboard.press("Enter");
       await expect(region).toBeEmpty();
@@ -877,6 +884,71 @@ test.describe("search rows: remove (second version)", () => {
       await expect(region).toBeEmpty();
     });
   }
+
+  // 第 1 輪修正 W1：1200～1231px 時外框左右各 48、清單寬 1104～1135，報讀區（原本寬度上限 760）會和標題、動作排在同一行，標題剩 0～31px。
+  test("from 1200 to 1232px wide: every title keeps its column and the actions sit beside it; the reason is a line of its own below", async ({ page, apiMock }) => {
+    apiMock.myPdf.refuseRemove[mine] = "library_item_has_pdf";
+    for (const width of [1200, 1210, 1231, 1232]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(`${member.baseURL}/search?${QUERY}`);
+      await expect(page.locator("[data-paper-row]")).toHaveCount(shown.length);
+      for (const entry of shown) {
+        const current = searchRow(page, entry.row.id);
+        const title = (await current.locator("h3").boundingBox())!;
+        const actions = (await current.locator("[data-library='add'], [data-library='added']").boundingBox())!;
+        expect(title.width, `${width} title`).toBeGreaterThan(600);
+        expect(actions.x, `${width} actions beside the title`).toBeGreaterThanOrEqual(title.x + title.width);
+        expect(Math.abs(actions.y - title.y), `${width} actions on the title's line`).toBeLessThan(20);
+      }
+      const current = searchRow(page, mine);
+      const before = (await current.locator("h3").boundingBox())!;
+      await current.locator("[data-library='remove']").click();
+      const why = current.locator("[data-library-why]");
+      await expect(why).toHaveText(text("library:library.why.hasPdf"));
+      const meta = (await current.locator("h3 + div").boundingBox())!;
+      const box = (await why.boundingBox())!;
+      expect(box.y, `${width} reason below the venue line`).toBeGreaterThanOrEqual(meta.y + meta.height);
+      expect(box.width, `${width} reason`).toBeLessThanOrEqual(760);
+      expect((await current.locator("h3").boundingBox())!.width, `${width} title with the reason`).toBe(before.width);
+    }
+  });
+
+  // 第 1 輪修正 W2：清單重讀成不在文獻庫（別的分頁移出了）時原因就清掉，之後不管怎麼加回來都不會跑回來。
+  test("the reason is dropped once a re-read says the paper left my library; adding it back, here or in another tab, does not bring it back", async ({ page, apiMock }) => {
+    await page.clock.install();
+    const before = [...apiMock.libraryIds];
+    const reread = async (ids: string[]) => {
+      apiMock.libraryIds = ids;
+      await page.clock.fastForward("06:00");
+      await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+    };
+    await page.setViewportSize(DESKTOP);
+    await page.goto(`${member.baseURL}/search?${QUERY}`);
+    const current = searchRow(page, mine);
+    const region = current.locator("[data-library-why-region]");
+    const refuse = async () => {
+      apiMock.myPdf.refuseRemove[mine] = "library_item_has_pdf";
+      await current.locator("[data-library='remove']").click();
+      await expect(region).toHaveText(text("library:library.why.hasPdf"));
+    };
+    await refuse();
+    await reread(before.filter((id) => id !== mine));
+    const add = current.locator("[data-library='add']");
+    await expect(add).toBeVisible();
+    await expect(region).toBeEmpty();
+    // 在這一頁加回來。
+    await add.click();
+    await expect(current.locator("[data-library='added']")).toBeVisible();
+    await expect(region).toBeEmpty();
+    // 再被擋一次；這次移出、加回來都在別的分頁。
+    await refuse();
+    await reread(before.filter((id) => id !== mine));
+    await expect(add).toBeVisible();
+    await reread(before);
+    await expect(current.locator("[data-library='added']")).toBeVisible();
+    await expect(region).toBeEmpty();
+    await expect(current.locator("[data-library='remove']")).not.toHaveAttribute("aria-expanded");
+  });
 
   test("remove refused on the phone: the reason under the row's actions, nothing sticks out sideways", async ({ page, apiMock }) => {
     apiMock.myPdf.refuseRemove[mine] = "library_item_has_pdf";

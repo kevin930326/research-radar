@@ -509,14 +509,16 @@ export function MyPdfBlock({ control, placement }: { control: MyPdfControl; plac
   // 這一塊裡最後拿到焦點的元素，和那時的樣子。
   const focused = useRef<{ element: HTMLElement; kind: MyPdfView["kind"] } | null>(null);
   // 每次畫完：記下的元素已經拿不住焦點（被拿掉、看不到或停用）、焦點掉到 body（不是使用者自己移到別處），而且這一塊看得到，
-  // 就移到新樣子該去的地方。找不到能按的（「辨認中…」）就先不動，下次換了樣子再試。
+  // 就移到新樣子該去的地方。找不到能按的（「辨認中…」、刪除送出中）就先不動，下次換了樣子再試。
+  // 同一個樣子裡只是送出中停用、現在又能按了（刪除沒有成功）：放回剛按的那一顆，才能照「再試一次」直接再按。
   useEffect(() => {
     const last = focused.current;
     const element = box.current;
     if (element === null) return;
     const active = document.activeElement;
-    if (last !== null && !holdsFocus(last.element) && element.offsetParent !== null && (active === null || active === document.body)) {
-      focusTarget(element, last.kind, kind)?.focus();
+    if (last !== null && element.offsetParent !== null && (active === null || active === document.body)) {
+      if (!holdsFocus(last.element)) focusTarget(element, last.kind, kind)?.focus();
+      else if (last.kind === kind) last.element.focus();
     }
     // 這一次畫完的焦點判斷做完了：把這一次畫的樣子（data-my-pdf-view）抄到 data-my-pdf-focus-checked。e2e 等兩個一樣
     // 才看焦點有沒有被拉回（看得到的同步點；第三輪修正 R4）。
