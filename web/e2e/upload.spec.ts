@@ -179,12 +179,14 @@ test.describe("upload page: first section", () => {
     expect(requests(apiMock, "POST", "/api/v1/uploads")).toEqual([]);
   });
 
-  test("'start' while nothing can be sent: still reachable by keyboard and announced as unavailable, Enter / Space / click do nothing; choosing PDFs takes it off", async ({ page, apiMock }) => {
+  test("'start' while nothing can be sent: still reachable by keyboard and announced as unavailable, Enter / Space / click do nothing; choosing PDFs takes it off", async ({ page, apiMock, browserName }) => {
     await open(page);
     await expect(start(page)).toHaveAttribute("aria-disabled", "true");
-    // 不是原生 disabled：聚焦得到，按 Enter、空白鍵、點下去都沒有事。
+    // 不是原生 disabled：從前一個控制項（分享的勾選框）按 Tab 就到，按 Enter、空白鍵、點下去都沒有事。
+    // webkit 的 Tab 預設只走表單元件，Alt+Tab 才走全部（同 a11y-floor.spec.ts）。
     await expect(start(page)).not.toHaveAttribute("disabled");
-    await start(page).focus();
+    await page.locator("[data-upload=share]").focus();
+    await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
     await expect(start(page)).toBeFocused();
     await start(page).press("Enter");
     await start(page).press("Space");
