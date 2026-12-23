@@ -11,6 +11,7 @@ import {
   formDeclaration,
   pickProblem,
   removeBlockedBy,
+  sendDelete,
   sendPaperUpload,
   uploadFromForm,
   type Mode,
@@ -30,10 +31,13 @@ function fakeSource({
   batch = { kind: "done", data: { id: "b-1" } },
   sent = { kind: "done", item: { id: "i-1", batch_id: "b-1", status: "received", size_bytes: 10 } },
   later = [] as (Status | "throw")[],
+  title,
 }: {
   batch?: unknown;
   sent?: unknown;
   later?: (Status | "throw")[];
+  /** 從 PDF 讀出的標題（那一項的 `pdf_title`）；沒給是沒有這一欄。 */
+  title?: string | null;
 } = {}) {
   const queue = [...later];
   const source = {
@@ -42,7 +46,7 @@ function fakeSource({
     batchItems: vi.fn(async () => {
       const status = queue.shift() ?? "identifying";
       if (status === "throw") throw new Error("GET upload-items: HTTP 503");
-      return { kind: "found", data: { items: [{ id: "i-1", status }], total: 1 } };
+      return { kind: "found", data: { items: [{ id: "i-1", status, ...(title === undefined ? {} : { pdf_title: title }) }], total: 1 } };
     }),
   };
   return source as typeof source & UploadSource;
@@ -87,13 +91,42 @@ describe("sendPaperUpload: the declaration", () => {
   });
 });
 
+describe("sendDelete: what the confirm shows afterwards", () => {
+  // usePaperWrite 的替身：照它的規則，成功回 apply 的結果，其他（含丟例外）回 null。
+  const write = (async (request: { write: (expected: string) => Promise<{ kind: string }>; apply: (done: never, expected: string) => unknown }) => {
+    try {
+      const result = await request.write(MEMBER);
+      return result.kind === "done" ? request.apply(result as never, MEMBER) : null;
+    } catch {
+      return null;
+    }
+  }) as unknown as Parameters<typeof sendDelete>[0];
+
+  it.each([
+    ["deleted", { kind: "done", data: {} }, "deleted"],
+    ["a server error", { kind: "failed", status: 500 }, "failed"],
+    ["the entry still has a PDF (409)", { kind: "failed", status: 409 }, "failed"],
+    ["already gone (404)", { kind: "failed", status: 404 }, "unchanged"],
+    ["signed out", { kind: "signedOut" }, "unchanged"],
+    ["another member", { kind: "memberChanged" }, "unchanged"],
+  ])("%s", async (_label, result, outcome) => {
+    const request = vi.fn(async () => result as never);
+    expect(await sendDelete(write, request)).toBe(outcome);
+    expect(request).toHaveBeenCalledExactlyOnceWith(MEMBER);
+  });
+
+  it("the network drops: failed", async () => {
+    expect(await sendDelete(write, () => Promise.reject(new TypeError("network")))).toBe("failed");
+  });
+});
+
 describe("sendPaperUpload: outcomes", () => {
   const ticked = () => declarationFromCheckbox(true, false);
 
   it.each([
     [["identifying", "matched"], { kind: "placed" }],
     [["duplicate"], { kind: "placed" }],
-    [["mismatch_confirm"], { kind: "mismatch", itemId: "i-1" }],
+    [["mismatch_confirm"], { kind: "mismatch", itemId: "i-1", pdfTitle: null }],
     [["over_quota"], { kind: "noSpace" }],
     [["needs_manual"], { kind: "failed", itemId: "i-1" }],
     [["failed"], { kind: "failed", itemId: "i-1" }],
@@ -102,6 +135,14 @@ describe("sendPaperUpload: outcomes", () => {
   ] as [Status[], unknown][])("waits through processing, then %j → %j", async (later, outcome) => {
     const source = fakeSource({ later });
     expect(await run(source, ticked())).toEqual({ kind: "done", outcome });
+  });
+
+  it.each([
+    ["a title", "A Title Read From the PDF"],
+    ["none (null)", null],
+  ])("another paper: the title read from the PDF comes along (%s)", async (_label, title) => {
+    const source = fakeSource({ later: ["identifying", "mismatch_confirm"], title });
+    expect(await run(source, ticked())).toEqual({ kind: "done", outcome: { kind: "mismatch", itemId: "i-1", pdfTitle: title } });
   });
 
   it("the quota is full when the file arrives (409 upload_quota_exceeded): no space", async () => {
@@ -154,7 +195,7 @@ describe("sendPaperUpload: outcomes", () => {
         expect(source.batchItems).toHaveBeenCalledTimes(reads);
       }
       await vi.advanceTimersByTimeAsync(0);
-      expect(settled).toEqual({ kind: "done", outcome: { kind: "mismatch", itemId: "i-1" } });
+      expect(settled).toEqual({ kind: "done", outcome: { kind: "mismatch", itemId: "i-1", pdfTitle: null } });
     });
 
     it("failing reads go on until the page is left (cancelled): aborted, nothing more is read", async () => {

@@ -29,7 +29,7 @@ test("lists the six kinds of components", async ({ page }) => {
     SECTIONS.focus,
   ]);
   await expect(page.locator("[data-color-token]")).toHaveCount(22);
-  await expect(page.locator("[data-type-token]")).toHaveCount(21);
+  await expect(page.locator("[data-type-token]")).toHaveCount(22);
 
   const buttons = page.locator("[data-dev-section='buttons'] button");
   await expect(buttons).toHaveText([EXAMPLES.primary, EXAMPLES.secondary, EXAMPLES.pending].map((text) => new RegExp(text)));

@@ -70,6 +70,12 @@ typography:
     fontWeight: '400'
     lineHeight: '1.25'
     letterSpacing: 0.005em
+  paper-title-zh:
+    fontFamily: 中文標題字體（待選；原型用 Songti TC）
+    fontSize: 30px
+    fontWeight: '300'
+    lineHeight: '1.45'
+    letterSpacing: 0.03em
   paper-title-hover:
     fontFamily: Instrument Serif
     fontSize: 25px
@@ -463,6 +469,7 @@ v1 的 Must 畫面裡只有示範站首頁是探索類。之後的 2D 鄰居圖�
 | `page-title-zh` | 40／1.3 | 閱讀類畫面的頁面標題 | 延伸 |
 | `paper-title` | 34／1.25 | 論文頁的論文標題 | 延伸 |
 | `finding-zh` | 32／1.35 | 發現卡的關係 | 首頁規格 |
+| `paper-title-zh` | 30／1.45 | 論文頁的中文論文標題（手填的中文論文） | 論文頁設計稿（Kevin 2026-12-21 決定加） |
 | `paper-title-hover` | 25／1.25 | 首頁資訊區的論文標題 | 首頁規格 |
 | `brand` | 24 | 品牌名 | 首頁規格 |
 | `section-title-zh` | 24／1.4 | 頁面裡的區塊標題 | 延伸 |
@@ -490,7 +497,7 @@ v1 的 Must 畫面裡只有示範站首頁是探索類。之後的 2D 鄰居圖�
 
 - 英文論文標題一律用 Instrument Serif，不翻成中文。
 - 英文原文摘要用系統無襯線字（`reading-en`），不用 Instrument Serif：那是展示用的字，小字長段不好讀。
-- 手機上 `display-zh` 與 `readout-number` 要縮小，數值在首頁手機版設計時決定；`page-title-zh` 在手機上是 28／1.3，`paper-title` 是 26／1.25。內文字級不縮。
+- 手機上 `display-zh` 與 `readout-number` 要縮小，數值在首頁手機版設計時決定；`page-title-zh` 在手機上是 28／1.3，`paper-title` 是 26／1.25（這兩個從 767px 以下縮）；`paper-title-zh` 是 24／1.45，照論文頁的設計稿從 899px 以下就縮（Kevin 2026-12-21 決定）。內文字級不縮。
 - 內文最小 13px，只有 DM Mono 的小標籤可以到 11px。
 
 ### 匯出檔

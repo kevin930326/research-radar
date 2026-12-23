@@ -475,6 +475,44 @@ test.describe("my library: rows and removing (Story 6.11)", () => {
     await expect(row(page, PLAIN).locator("[data-library-mark]")).toHaveCount(0);
   });
 
+  // epic-6g PR 6（題 28，Kevin 2026-12-21 決定）：出處在年份前面。
+  test("the venue before the year: outside journals and my own entries by name, tracked journals as before, no name leaves the year only", async ({ page, apiMock }) => {
+    setUpLibrary(apiMock);
+    const outside = new Set([MANUAL, OUT_OF_SCOPE, PLAIN]);
+    apiMock.listRows = ROWS.map((entry) => (outside.has(entry.row.id) ? { ...entry, row: { ...entry.row, journal: null, in_scope: false } } : entry));
+    apiMock.venueNames[OUT_OF_SCOPE] = "Journal of Marketing";
+    // 有期刊代號的後端不給名稱；就算給了，畫面也不看它（單元測試 row-meta.test.tsx）。
+    await openLibrary(page);
+    const year = (id: string) => String(ROWS.find((entry) => entry.row.id === id)!.row.publication_year);
+    const meta = (id: string) => row(page, id).locator("h3 + div");
+    await expect(meta(MANUAL)).toContainText(new RegExp(`^Test Venue\\s*·\\s*${year(MANUAL)}`));
+    await expect(meta(OUT_OF_SCOPE)).toContainText(new RegExp(`^Journal of Marketing\\s*·\\s*${year(OUT_OF_SCOPE)}`));
+    await expect(meta(PLAIN)).toContainText(new RegExp(`^${year(PLAIN)}`));
+    await expect(page.locator("[data-row-venue]")).toHaveCount(2);
+    // 和期刊名稱同一個樣子（閱讀字色 #D5D0C5）。
+    await expect(row(page, OUT_OF_SCOPE).locator("[data-row-venue]")).toHaveCSS("color", "rgb(213, 208, 197)");
+    // 標記照舊在後面。
+    await expect(row(page, MANUAL).locator("[data-library-mark]")).toHaveText([text("library:library.filters.outOfScope"), text("library:library.row.manual")]);
+  });
+
+  test("a very long venue, a venue with markup and a right-to-left venue: wrapped, plain text, and the year still comes after it", async ({ page, apiMock }) => {
+    setUpLibrary(apiMock);
+    const outside = new Set([OUT_OF_SCOPE, PLAIN]);
+    apiMock.listRows = ROWS.map((entry) => (outside.has(entry.row.id) ? { ...entry, row: { ...entry.row, journal: null, in_scope: false } } : entry));
+    apiMock.venueNames[OUT_OF_SCOPE] = `${"Proceedings".repeat(20)} <b>x</b>`;
+    apiMock.venueNames[PLAIN] = "\u05db\u05ea\u05d1 \u05e2\u05ea";
+    await openLibrary(page, PHONE);
+    await expect(row(page, OUT_OF_SCOPE).locator("[data-row-venue]")).toHaveText(apiMock.venueNames[OUT_OF_SCOPE]!);
+    await expect(row(page, OUT_OF_SCOPE).locator("[data-row-venue] b")).toHaveCount(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(PHONE.width);
+    await openLibrary(page, DESKTOP);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(DESKTOP.width);
+    // 由右到左的名稱：畫出來年份仍在它的右邊。
+    const venue = (await row(page, PLAIN).locator("[data-row-venue]").boundingBox())!;
+    const year = (await row(page, PLAIN).locator("h3 + div").getByText(String(ROWS.find((entry) => entry.row.id === PLAIN)!.row.publication_year)).last().boundingBox())!;
+    expect(year.x).toBeGreaterThanOrEqual(venue.x + venue.width);
+  });
+
   test("a paper with my PDF or my own entry is not removed: the reason under the row, a second press folds it; nothing is sent", async ({ page, apiMock }) => {
     setUpLibrary(apiMock);
     await openLibrary(page);
@@ -687,6 +725,29 @@ test.describe("my library: papers waiting for you (Story 6.11)", () => {
     await expect(heading).toBeFocused();
     // 只捲這一次：網址的片段捲完就拿掉（審查 T16）。
     await expect(page).toHaveURL(/\/upload$/);
+  });
+
+  // epic-6g PR 6（題 35，Kevin 2026-12-21 決定）：文獻庫是空的時也放。
+  test("an empty library: the same line above 'no papers yet' (desktop and phone); clearing the filters still puts the focus on 'upload or import'", async ({ page, apiMock }) => {
+    libraryOf(apiMock, FIRST).items = [];
+    apiMock.qa.status.awaiting_confirmation = 2;
+    apiMock.upload.items = uploadItems("done");
+    const awaiting = page.locator("[data-library-awaiting]");
+    for (const viewport of [DESKTOP, PHONE]) {
+      await openLibrary(page, viewport);
+      const empty = page.locator("[data-state='empty']");
+      await expect(empty).toBeVisible();
+      await expect(awaiting).toHaveText(fill(text("library:library.awaiting.count"), { count: 2 }));
+      const message = empty.getByText(text("library:library.empty.message"), { exact: true });
+      expect((await awaiting.boundingBox())!.y).toBeLessThan((await message.boundingBox())!.y);
+      await expect(page.locator("[data-library-filters]")).toHaveCount(0);
+    }
+    await openLibrary(page, DESKTOP, "?added_via=manual");
+    await page.locator("[data-state='no-match'] [data-library-clear]").focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator("[data-state='empty'] [data-library-upload]")).toBeFocused();
+    await awaiting.click();
+    await expect(page.locator("#upload-confirm")).toBeFocused();
   });
 
   test("none waiting: no line", async ({ page, apiMock }) => {

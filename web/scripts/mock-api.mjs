@@ -164,6 +164,14 @@
 //   http://127.0.0.1:4180/__mock?myPdfHang=40            送 PDF 停在這個百分比（看「上傳中」；-1 是不停）
 //   http://127.0.0.1:4180/__mock?myPdfIdentifying=1      讀那一批時一直是辨認中（看「辨認中…」）
 //   myPdfPick、myPdfHang 也是在頁面殼裡多載入 /__mock/inject.js。
+// epic-6g PR 6 加上（預設都不改變既有的回應，只多欄位）：文獻庫每一列的出處 venue_name（--list-file 的列多寫 venue、手填書目用
+// 自己填的出處；有期刊代號的是 null，同後端 ADR-0083）；「是另一篇」時從 PDF 讀出的標題；刪除與移出的失敗。
+//   http://127.0.0.1:4180/__mock?myPdfTitle=某個標題      論文頁上傳的 PDF 讀出來的標題（空字串是沒讀出）
+//   http://127.0.0.1:4180/__mock?myPdfDelete=failed      刪除 PDF、刪除這筆書目：ok／failed（500）／gone（404，已經不在了）
+//   http://127.0.0.1:4180/__mock?refuseRemove=hasPdf     按「移出」時後端拒絕（409）：hasPdf（有 PDF）／manualEntry（手填書目）；空字串是不拒絕
+//   http://127.0.0.1:4180/__mock?press=.a>>.b            打開頁面後照順序自動按這幾個（CSS 選擇器，`>>` 隔開；等它出現、按得到才按下一個；
+//                                                        只在 pressOn 這個路徑，例如 pressOn=/upload；空字串是不按）
+//   press 也是在頁面殼裡多載入 /__mock/inject.js。
 // 論文頁的我的 PDF：http://127.0.0.1:4180/__mock/my-pdf 列出每一種狀態怎麼看（啟動時也印出來）。
 // 參數可以一起給；回傳目前的情境（JSON）。
 /* global process, URL, URLSearchParams, setTimeout, Buffer, structuredClone */
@@ -352,6 +360,11 @@ const scenario = {
   myPdfResult: "ok",
   myPdfHang: -1,
   myPdfIdentifying: 0,
+  myPdfTitle: "",
+  myPdfDelete: "ok",
+  refuseRemove: "",
+  press: "",
+  pressOn: "",
   alwaysSignedIn: args.signedIn,
 };
 /** 每一篇的修正歷史（新的在前）與修正後的分類區塊（論文 ID → 那一篇的）。 */
@@ -791,6 +804,7 @@ function libraryItem(id, addedAt = new Date(INITIAL_ADDED_AT).toISOString()) {
     added_at: addedAt,
     has_my_pdf: entry?.hasMyPdf === true || (PAPERS.papers[id] !== undefined && myPdfsOf(id).length > 0),
     is_manual_entry: entry?.manualEntry === true || PAPERS.papers[id]?.manualEntry !== undefined,
+    venue_name: row.journal !== null ? null : (PAPERS.papers[id]?.manualEntry?.venue ?? entry?.venue ?? null),
   };
 }
 
@@ -857,9 +871,11 @@ async function libraryChange(req, res, id, restore) {
   }
   if (req.method === "DELETE" && !restore) {
     if (current === undefined) return problem(res, 404, "not_found");
-    // 有自己的 PDF、或是自己手填的書目：不移出（Story 6.7）。
-    if (PAPERS.papers[id]?.manualEntry !== undefined) return problem(res, 409, "library_item_manual_entry");
+    if (scenario.refuseRemove === "hasPdf") return problem(res, 409, "library_item_has_pdf");
+    if (scenario.refuseRemove === "manualEntry") return problem(res, 409, "library_item_manual_entry");
+    // 有自己的 PDF、或是自己手填的書目：不移出（Story 6.7）。兩種都符合時先回有 PDF（同後端 services/library.py）。
     if (myPdfsOf(id).length > 0) return problem(res, 409, "library_item_has_pdf");
+    if (PAPERS.papers[id]?.manualEntry !== undefined) return problem(res, 409, "library_item_manual_entry");
     library.items = library.items.filter((record) => record !== current);
     library.removed = [...library.removed, current];
     // 回移出前的那一筆，只有 in_my_library 是 false（和後端一樣，ADR-0053 更新 2026-11-21）。
@@ -1053,11 +1069,13 @@ function libraryIndex() {
     { label: "filters", url: `${base}/library?has_my_pdf=true`, note: "篩選寫在網址上（Story 6.11）：added_via=upload|shared_list|manual、has_my_pdf=true、out_of_scope=true；每列怎麼加入的、有沒有 PDF 照 --list-file 的 via、hasMyPdf、manualEntry" },
     { label: "no-match", url: `${base}/library?added_via=manual&has_my_pdf=true`, note: "篩到 0 篇：「沒有符合的論文」＋「清除篩選」（看 --list-file 有沒有這種組合）" },
     { label: "refused", url: `${base}/__mock?removeRows=0,1,6`, note: "先打開這個，再開 /library：自動按這幾列的「移出」（有 PDF、手填書目的寫原因，其他的移出了）；removeRows= 是不按" },
+    { label: "empty-await", url: `${base}/__mock?awaiting=2&libraryEmpty=1`, note: "先打開這個，再開 /library：空的，「還沒有論文」上面「有 2 篇等你確認」" },
+    { label: "search-refused", url: `${base}/__mock?refuseRemove=hasPdf`, note: "先打開這個，再開 /search：按已加入那一列的「移出」，那一列下面寫原因（manualEntry 是手填書目那一句）" },
     { label: "awaiting", url: `${base}/__mock?awaiting=2`, note: "先打開這個，再開 /library：清單上方「有 2 篇等你確認」；awaiting=-1 照上傳的假清單算" },
     { label: "nearly-full", url: `${base}/__mock?uploadStorage=nearlyFull`, note: "先打開這個，再開 /library：已用 1.41 GB，超過九成（金色＋「快滿了…」）；normal 回來" },
     { label: "change-failed", url: `${base}/__mock?libraryChange=failed`, note: "加入、移出、復原都失敗（回到按之前的樣子）" },
     { label: "sending", url: `${base}/__mock?libraryChangeDelay=5000`, note: "移出、復原要等 5 秒才回（按鈕停用）" },
-    { label: "reset", url: `${base}/__mock?library=ok&libraryDelay=0&libraryTotal=0&libraryHang=0&libraryChange=ok&libraryChangeDelay=0&select=&removeRow=-1&removeRows=&awaiting=-1&uploadStorage=normal&openPicked=0&blockPopups=0&libraryEmpty=0&libraryAll=0`, note: "我的文獻庫每個情境都回到預設（文獻庫回到一開始那幾篇）" },
+    { label: "reset", url: `${base}/__mock?library=ok&libraryDelay=0&libraryTotal=0&libraryHang=0&libraryChange=ok&libraryChangeDelay=0&select=&removeRow=-1&removeRows=&awaiting=-1&uploadStorage=normal&openPicked=0&blockPopups=0&libraryEmpty=0&libraryAll=0&refuseRemove=&press=&pressOn=`, note: "我的文獻庫每個情境都回到預設（文獻庫回到一開始那幾篇）" },
   ];
 }
 
@@ -1283,7 +1301,7 @@ function targetBatch(res, member, items, batchId) {
   for (const item of mine) {
     if (item.status !== "identifying" || item.target_paper === null || scenario.myPdfIdentifying > 0) continue;
     if (scenario.myPdfResult === "fail") Object.assign(item, { prior_status: "identifying", status: "failed" });
-    else if (scenario.myPdfPick === "other") Object.assign(item, { prior_status: "identifying", status: "mismatch_confirm" });
+    else if (scenario.myPdfPick === "other") Object.assign(item, { prior_status: "identifying", status: "mismatch_confirm", pdf_title: scenario.myPdfTitle === "" ? null : scenario.myPdfTitle });
     else {
       placePdf(member, item);
       Object.assign(item, { prior_status: "identifying", status: "matched", paper: item.target_paper });
@@ -1296,6 +1314,8 @@ async function myPdfDelete(req, res, kind, id) {
   const member = currentMember(req);
   if (member === null) return problem(res, 401, "not_authenticated");
   if (rejectExpectedMember(req, res, member)) return undefined;
+  if (scenario.myPdfDelete === "failed") return problem(res, 500, "internal_error");
+  if (scenario.myPdfDelete === "gone") return problem(res, 404, "not_found");
   if (kind === "pdf-files") {
     for (const [paperId, list] of myPdfs) {
       const found = list.find((pdf) => pdf.id === id);
@@ -1350,12 +1370,14 @@ function pdfContent(req, res, id) {
 /** 論文頁我的 PDF 每一種狀態怎麼看：先打開 url，再開那一篇（手機一樣）。 */
 function myPdfIndex() {
   const base = `http://127.0.0.1:${args.port}`;
-  const reset = "myPdf=none&myPdfPick=&myPdfResult=ok&myPdfHang=-1&myPdfIdentifying=0&uploadStorage=normal";
+  const reset = "myPdf=none&myPdfPick=&myPdfResult=ok&myPdfHang=-1&myPdfIdentifying=0&uploadStorage=normal&myPdfTitle=&myPdfDelete=ok&refuseRemove=&press=&pressOn=";
   const rows = [
     ["none", "", "還沒上傳（按「換成我自己下載的版本」出現表單）"],
     ["has", "myPdf=has", "已上傳（按「刪除 PDF」再確認；按「移出」寫原因）"],
     ["picked", "myPdfPick=ok", "選到的 PDF 是這一篇：按「換成我自己下載的版本」就自動選好（再勾聲明、按「上傳」是成功）"],
     ["other", "myPdfPick=other", "選到的 PDF 是另一篇：勾聲明、按「上傳」"],
+    ["othertitle", "myPdfPick=other&myPdfTitle=Unveiling+Knowledge+Hiding+in+Interorganizational+Projects", "是另一篇、PDF 讀出了標題：勾聲明、按「上傳」，兩句中間是標題"],
+    ["delfail", "myPdf=has&myPdfDelete=failed", "刪除 PDF、刪除這筆書目沒有成功：按「確定刪除」，下面「沒有刪除成功，再試一次」"],
     ["notpdf", "myPdfPick=notpdf", "選到的不是 PDF"],
     ["big", "myPdfPick=big", "選到的超過 50 MB"],
     ["uploading", "myPdfPick=ok&myPdfHang=40", "上傳中：勾聲明、按「上傳」，停在 40%"],
@@ -1374,7 +1396,7 @@ function myPdfIndex() {
 /** 上傳頁每一種狀態怎麼看（給人看的清單）：先打開 url，再開 /upload（手機一樣）。 */
 function uploadIndex() {
   const base = `http://127.0.0.1:${args.port}`;
-  const reset = "uploads=empty&uploadStorage=normal&uploadsUnseen=0&uploadIdentified=-1&uploadPick=0&uploadPickKb=64&uploadStart=0&uploadHang=-1&uploadCut=-1&uploadQuota=-1&uploadDeclare=0&uploadFill=&uploadFillYear=&uploadFillDoi=";
+  const reset = "uploads=empty&uploadStorage=normal&uploadsUnseen=0&uploadIdentified=-1&uploadPick=0&uploadPickKb=64&uploadStart=0&uploadHang=-1&uploadCut=-1&uploadQuota=-1&uploadDeclare=0&uploadFill=&uploadFillYear=&uploadFillDoi=&press=&pressOn=";
   const rows = [
     ["empty", "", "可以操作（只有第一段）"],
     ["chosen", "uploadPick=12", "選好 PDF：已選 12 個（勾了聲明：再點「這是我自己用學校權限下載的」）"],
@@ -1546,6 +1568,17 @@ function injectScript() {
       });
     }, 50);
   }
+  // 照順序自動按（press、pressOn）：每一個等它出現、看得到、沒停用才按，再等下一個；表單那一格（勾選框）也一樣。
+  const presses = ${JSON.stringify(String(scenario.press).split(">>").map((part) => part.trim()).filter((part) => part !== ""))};
+  if (presses.length > 0 && location.pathname === ${JSON.stringify(String(scenario.pressOn))}) {
+    const pressing = setInterval(() => {
+      const next = [...document.querySelectorAll(presses[0])].find((element) => element.getClientRects().length > 0 && !element.matches(":disabled"));
+      if (next === undefined) return;
+      presses.shift();
+      if (presses.length === 0) clearInterval(pressing);
+      next.click();
+    }, 120);
+  }
   const myPdfPick = ${JSON.stringify(String(scenario.myPdfPick))};
   const myPdfHang = ${Number(scenario.myPdfHang)};
   if (myPdfHang >= 0 && location.pathname.startsWith("/papers/")) {
@@ -1694,7 +1727,7 @@ function paperIndex() {
 }
 
 function control(res, query) {
-  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope", "qaHistory", "uploads", "uploadStorage", "uploadFill", "uploadFillYear", "uploadFillDoi", "myPdf", "myPdfPick", "myPdfResult", "removeRows"]) {
+  for (const key of ["login", "logout", "names", "list", "search", "similar", "cube", "library", "libraryChange", "select", "classificationFix", "fixReason", "summaryReport", "reportNote", "qa", "qaAsk", "qaScope", "qaHistory", "uploads", "uploadStorage", "uploadFill", "uploadFillYear", "uploadFillDoi", "myPdf", "myPdfPick", "myPdfResult", "removeRows", "myPdfTitle", "myPdfDelete", "refuseRemove", "press", "pressOn"]) {
     if (query.has(key)) scenario[key] = query.get(key);
   }
   for (const key of ["namesDelay", "searchAll", "loginDelay", "logoutDelay", "listDelay", "listDelayAfter", "listTotal", "listFailAfter", "cubeDelay", "libraryDelay", "libraryTotal", "libraryChangeDelay", "removeRow", "awaiting", "openPicked", "blockPopups", "libraryHang", "classificationFixDelay", "summaryReportDelay", "qaHang", "qaRetrieval", "qaRemaining", "qaHistoryFail", "qaDeleteFail", "qaOpen", "qaConfirm", "qaDeleteAll", "uploadsUnseen", "uploadIdentified", "uploadPick", "uploadPickKb", "uploadStart", "uploadHang", "uploadCut", "uploadQuota", "uploadDeclare", "myPdfHang", "myPdfIdentifying"]) {
@@ -1742,7 +1775,7 @@ function staticFile(res, path) {
   const type = TYPES[extname(target)] ?? "application/octet-stream";
   let body = readFileSync(target);
   // select、blockPopups：頁面殼多載入 /__mock/inject.js（同源的檔案，安全標頭的 CSP 照樣放行），放在最前面。
-  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.removeRows !== "" || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0 || scenario.qaOpen >= 0 || scenario.qaConfirm >= 0 || scenario.qaDeleteAll > 0 || scenario.uploadPick > 0 || scenario.uploadHang >= 0 || scenario.uploadCut >= 0 || scenario.uploadFill !== "" || scenario.uploadFillYear !== "" || scenario.uploadFillDoi !== "" || scenario.myPdfPick !== "" || scenario.myPdfHang >= 0)) {
+  if (target.endsWith("index.html") && (scenario.select !== "" || scenario.removeRow >= 0 || scenario.removeRows !== "" || scenario.openPicked > 0 || scenario.blockPopups > 0 || scenario.libraryHang > 0 || scenario.fixReason !== "" || scenario.reportNote !== "" || scenario.qaAsk !== "" || scenario.qaScope !== "" || scenario.qaHang > 0 || scenario.qaOpen >= 0 || scenario.qaConfirm >= 0 || scenario.qaDeleteAll > 0 || scenario.uploadPick > 0 || scenario.uploadHang >= 0 || scenario.uploadCut >= 0 || scenario.uploadFill !== "" || scenario.uploadFillYear !== "" || scenario.uploadFillDoi !== "" || scenario.myPdfPick !== "" || scenario.myPdfHang >= 0 || scenario.press !== "")) {
     body = Buffer.from(String(body).replace("<head>", '<head><script src="/__mock/inject.js"></script>'));
   }
   send(res, 200, body, { ...SECURITY_HEADERS, "Content-Type": type });

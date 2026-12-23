@@ -565,6 +565,23 @@ test.describe("home page", () => {
     await expect(page.locator("main h2")).toHaveText(order);
   });
 
+  // epic-6g PR 6 第 1 輪修正 W6：首頁第三步是另一種列，移出被擋（409）時照舊只退回按鈕、不寫原因。
+  test("step 3 remove refused (409, my own PDF): the row goes back to 'added' and no reason is written", async ({ page, apiMock }) => {
+    const target = expectedRows(apiMock.listRows, "topic=erp&has_abstract=true")[0]!.row;
+    apiMock.libraryIds = [target.id];
+    apiMock.myPdf.refuseRemove[target.id] = "library_item_has_pdf";
+    await openHome(page);
+    await chip(page, "erp").click();
+    const row = block(page, "start").locator(`[data-paper-row='${target.id}']`);
+    const before = await row.innerText();
+    const answered = nextAnswer(page, "DELETE", "/api/v1/library/");
+    await row.locator("[data-library='remove']").click();
+    expect((await answered).status).toBe(409);
+    await expect(row.locator("[data-library='remove']")).toBeFocused();
+    expect(await row.innerText()).toBe(before);
+    await expect(page.locator("[data-library-why]")).toHaveCount(0);
+  });
+
   // D 補審 #4：react-query 重讀失敗時留著上一次的資料（空的），不能一邊「已加入」一邊「還沒有論文」、又沒有「重新整理」。
   test("step 3 add succeeds but re-reading my library fails: only my library shows the bar, and retrying it shows the new count", async ({ page, apiMock }) => {
     apiMock.libraryIds = [];

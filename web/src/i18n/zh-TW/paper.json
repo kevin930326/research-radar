@@ -170,7 +170,8 @@
       "delete": "刪除 PDF",
       "deleteEntry": "刪除這筆書目",
       "cannotUndo": "刪除後無法復原",
-      "confirmDelete": "確定刪除"
+      "confirmDelete": "確定刪除",
+      "deleteFailed": "沒有刪除成功，再試一次"
     }
   }
 }

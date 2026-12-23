@@ -3,6 +3,7 @@ import { useEffect, useId, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ExternalArrow, NEW_TAB_NOTE_ID } from "../ExternalArrow";
+import { PaperTitle, titleLang } from "../PaperText";
 import { NoticeIcon } from "../search/parts";
 import { RAIL_LABEL_CLASS } from "./parts";
 
@@ -33,10 +34,12 @@ export type MyPdfView =
   /** 上傳中（`identifying`：收完了、等辨認，百分比停在 100、沒有「取消」）。 */
   | { kind: "uploading"; filename: string; percent: number; identifying: boolean }
   | { kind: "failed"; filename: string }
-  | { kind: "mismatch"; filename: string; busy: boolean }
+  /** `pdfTitle`：從 PDF 讀出的標題（外部輸入，只當純文字畫）；沒讀出是 null。 */
+  | { kind: "mismatch"; filename: string; pdfTitle: string | null; busy: boolean }
   | { kind: "has"; pdf: { filename: string; url: string } }
-  | { kind: "confirmDelete"; filename: string; busy: boolean }
-  | { kind: "deleteEntry"; busy: boolean };
+  /** `failed`：上一次「確定刪除」沒有成功（按鈕下面「沒有刪除成功，再試一次」）。 */
+  | { kind: "confirmDelete"; filename: string; busy: boolean; failed: boolean }
+  | { kind: "deleteEntry"; busy: boolean; failed: boolean };
 
 /** 「我的 PDF」的樣子與動作（routes/paper-my-pdf.ts 給）。 */
 export interface MyPdfControl {
@@ -281,16 +284,25 @@ function FormView({ control, view }: { control: MyPdfControl; view: Extract<MyPd
   );
 }
 
-/** 「是另一篇」：兩顆按鈕用 aria-describedby 指到那兩句（報讀器聽得出在問什麼；不加新字，P16）。 */
+/**
+ * 「是另一篇」：兩顆按鈕用 aria-describedby 指到那兩句（報讀器聽得出在問什麼；不加新字，P16）。
+ * 兩句中間是從 PDF 讀出的標題（設計稿：左邊一條細線、襯線字 16px／1.4）；沒讀出就只有兩句。
+ */
 function MismatchView({ control, view }: { control: MyPdfControl; view: Extract<MyPdfView, { kind: "mismatch" }> }) {
   const { t } = useTranslation("paper");
   const askId = useId();
   return (
     <div data-my-pdf-state="mismatch">
       <div className={FILENAME_CLASS}>{view.filename}</div>
-      {/* 設計稿在兩句中間引用 PDF 讀到的標題；API 沒有給那個標題（列給 Kevin 決定，PR 7 決定紀錄）。 */}
       <div id={askId} className="mt-3 text-s14 leading-170 text-text-primary">
         <div>{t("paper.myPdf.mismatch")}</div>
+        {view.pdfTitle === null || view.pdfTitle === "" ? null : (
+          <div data-my-pdf="pdf-title" className="my-[6px] border-l border-border pl-3">
+            <PaperTitle as="p" size="row" lang={titleLang(view.pdfTitle)}>
+              <span className="block text-s16 leading-140 tracking-0 text-wrap wrap-anywhere">{view.pdfTitle}</span>
+            </PaperTitle>
+          </div>
+        )}
         <div>{t("paper.myPdf.mismatchAsk")}</div>
       </div>
       <div className={ROW_CLASS}>
@@ -438,6 +450,7 @@ function Content({ control }: { control: MyPdfControl }) {
               {t("paper.myPdf.cancel")}
             </TextButton>
           </div>
+          {view.failed ? <Alert className="mt-[14px]">{t("paper.myPdf.deleteFailed")}</Alert> : null}
         </div>
       );
     case "deleteEntry":
@@ -453,6 +466,7 @@ function Content({ control }: { control: MyPdfControl }) {
               {t("paper.myPdf.cancel")}
             </TextButton>
           </div>
+          {view.failed ? <Alert className="mt-[14px]">{t("paper.myPdf.deleteFailed")}</Alert> : null}
         </div>
       );
   }
@@ -495,14 +509,16 @@ export function MyPdfBlock({ control, placement }: { control: MyPdfControl; plac
   // 這一塊裡最後拿到焦點的元素，和那時的樣子。
   const focused = useRef<{ element: HTMLElement; kind: MyPdfView["kind"] } | null>(null);
   // 每次畫完：記下的元素已經拿不住焦點（被拿掉、看不到或停用）、焦點掉到 body（不是使用者自己移到別處），而且這一塊看得到，
-  // 就移到新樣子該去的地方。找不到能按的（「辨認中…」）就先不動，下次換了樣子再試。
+  // 就移到新樣子該去的地方。找不到能按的（「辨認中…」、刪除送出中）就先不動，下次換了樣子再試。
+  // 同一個樣子裡只是送出中停用、現在又能按了（刪除沒有成功）：放回剛按的那一顆，才能照「再試一次」直接再按。
   useEffect(() => {
     const last = focused.current;
     const element = box.current;
     if (element === null) return;
     const active = document.activeElement;
-    if (last !== null && !holdsFocus(last.element) && element.offsetParent !== null && (active === null || active === document.body)) {
-      focusTarget(element, last.kind, kind)?.focus();
+    if (last !== null && element.offsetParent !== null && (active === null || active === document.body)) {
+      if (!holdsFocus(last.element)) focusTarget(element, last.kind, kind)?.focus();
+      else if (last.kind === kind) last.element.focus();
     }
     // 這一次畫完的焦點判斷做完了：把這一次畫的樣子（data-my-pdf-view）抄到 data-my-pdf-focus-checked。e2e 等兩個一樣
     // 才看焦點有沒有被拉回（看得到的同步點；第三輪修正 R4）。
