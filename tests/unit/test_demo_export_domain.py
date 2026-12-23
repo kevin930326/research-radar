@@ -576,6 +576,8 @@ def test_manifest_must_list_a_complete_export() -> None:
         "2-1/taxonomy.json",
         "2-1/papers-index.json",
         "2-1/titles.json",
+        "2-1/home.json",
+        "2-1/galaxy.json",
         "2-1/papers/000.json",
     ):
         partial = {**manifest, "files": [entry for entry in entries if entry["path"] != missing]}

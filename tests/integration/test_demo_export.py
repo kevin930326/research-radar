@@ -211,6 +211,8 @@ def test_export_writes_a_new_preview_directory_and_the_manifest_last(
             "2-1/papers-index.json",
             "2-1/titles.json",
             "2-1/cube.json",
+            "2-1/home.json",
+            "2-1/galaxy.json",
             "2-1/papers/000.json",
         ]
     )
@@ -500,6 +502,8 @@ def test_all_reads_happen_in_one_read_only_repeatable_read_transaction(
         "find_ai_block",
         "list_demo_full_paper_ids",
         "list_demo_publisher_facts",
+        "list_demo_withheld_abstracts",
+        "list_demo_withheld_ai_texts",
         "list_member_emails",
     )
     for name in names:
@@ -2147,14 +2151,15 @@ def test_waiting_too_long_for_the_output_lock_writes_nothing(
 def test_export_over_a_previous_format_manifest_upgrades_it(
     db: TestDatabase, database: Database, tmp_path: Path
 ) -> None:
-    # 升版（ADR-0062）：現在的 manifest 是上一版寫的（沒有 cube.json，其他都合法、檔案都完整）。
-    # 讀得懂它指向 2-1，照常寫 2-2、換成新版的 manifest；舊的 2-1 目錄不動。
+    # 升版（ADR-0062）：現在的 manifest 是格式版本 1 寫的（沒有 cube.json 與首頁的兩個檔，其他都
+    # 合法、檔案都完整）。讀得懂它指向 2-1，照常寫 2-2、換成新版的 manifest；舊的 2-1 目錄不動。
     _first_export(db, database, tmp_path)
     preview = tmp_path / PREVIEW_DIR
-    old_cube = f"2-1/{CUBE_FILE}"
-    (preview / old_cube).unlink()
+    newer = {f"2-1/{CUBE_FILE}", "2-1/home.json", "2-1/galaxy.json"}
+    for path in newer:
+        (preview / path).unlink()
     manifest = json.loads((preview / MANIFEST_FILE).read_bytes())
-    manifest["files"] = [entry for entry in manifest["files"] if entry["path"] != old_cube]
+    manifest["files"] = [entry for entry in manifest["files"] if entry["path"] not in newer]
     (preview / MANIFEST_FILE).write_bytes(json.dumps(manifest).encode())
     old_files = {
         path: content for path, content in _files(tmp_path).items() if path != MANIFEST_FILE
