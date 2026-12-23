@@ -357,6 +357,17 @@ def test_no_members_to_list(small_api: tuple[str, SmallApi], workdir: Path) -> N
     assert listed.stderr == "這套系統裡還沒有成員可以選\n"
 
 
+def test_listing_members_of_a_system_that_is_off_keeps_the_retries_off_stdout(
+    workdir: Path,
+) -> None:
+    listed = run_radar_mcp(closed_port_url(), workdir, "--list-members")
+
+    assert (listed.returncode, listed.stdout) == (1, "")
+    *retries, said = listed.stderr.splitlines()
+    assert [json.loads(line)["event"] for line in retries] == ["stamina.retry_scheduled"] * 2
+    assert said.startswith("連不上 Research Radar")
+
+
 def test_a_start_that_cannot_work_says_why(workdir: Path) -> None:
     away = run_radar_mcp("http://canary-user:canary@example.test:80", workdir)
     member = run_radar_mcp(closed_port_url(), workdir, "--member-id", "canary-member")

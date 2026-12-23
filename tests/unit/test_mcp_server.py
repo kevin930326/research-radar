@@ -15,6 +15,7 @@ import pytest
 import stamina
 from mcp import Client, MCPError
 from mcp.types import CallToolResult
+from structlog.testing import capture_logs
 
 from radar.adapters.local_api import LocalApiClient
 from radar.config import load_domain_config, load_taxonomy
@@ -462,7 +463,8 @@ def test_slow_citations_do_not_hold_the_answer_back(monkeypatch: pytest.MonkeyPa
     release = threading.Event()
 
     def slow() -> httpx2.Response:
-        assert release.wait(WAIT)
+        # 沒有人放行也照樣給（很晚）：答案要是等了它，這一筆就會有標題。
+        release.wait(WAIT)
         return page(papers[1])
 
     server.on("GET", f"{PAPERS}/{papers[1]}", slow)
@@ -536,13 +538,19 @@ def test_a_bug_becomes_a_plain_sentence_and_the_program_goes_on(
     async def twice(assistant: Client) -> list[str]:
         return [sentence(await assistant.call_tool(name, TOOL_ARGUMENTS[name])) for _ in range(2)]
 
-    with client_for(answering()) as client:
+    with client_for(answering()) as client, capture_logs() as ours:
         said = drive(client, twice, era=era)
 
     expected = mcp_tools.UNEXPECTED
     if name == "ask_question":
         expected = f"{expected}。{mcp_tools.MAYBE_RECORDED}"
     assert said == [expected] * 2
+    # 我們自己的紀錄只有這些欄位：沒有例外的內容，也沒有堆疊。
+    assert (
+        ours
+        == [{"event": "工具出錯", "log_level": "error", "tool": name, "error_type": "RuntimeError"}]
+        * 2
+    )
     assert_nothing_private(caplog)
 
 
@@ -554,9 +562,25 @@ def test_failures_are_logged_by_code_only(caplog: pytest.LogCaptureFixture) -> N
         ("read_paper", "GET", f"{PAPERS}/{PAPER_A}"),
         ("ask_question", "POST", QA),
     ):
-        for reply in (httpx2.ConnectError("canary-connect"), problem(500, "canary-code")):
-            sentence(call(answering().on(method, path, reply), name))
-        data(call(answering(), name))
+        for reply, code, status in (
+            (httpx2.ConnectError("canary-connect"), "unreachable", None),
+            (problem(500, "canary-code"), "server_error", 500),
+        ):
+            with capture_logs() as ours:
+                sentence(call(answering().on(method, path, reply), name))
+            assert [entry for entry in ours if entry["event"] == "工具沒有完成"] == [
+                {
+                    "event": "工具沒有完成",
+                    "log_level": "warning",
+                    "tool": name,
+                    "problem": code,
+                    "http_status": status,
+                }
+            ]
+            assert "canary" not in str(ours)
+        with capture_logs() as ours:
+            data(call(answering(), name))
+        assert ours == []
 
     assert_nothing_private(caplog)
 
