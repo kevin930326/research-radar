@@ -126,8 +126,10 @@ async function releaseDrop(page: Page) {
 interface AfterDelete {
   /** 「刪除」的按鈕解開的那一次畫完了（它的 effect 還沒跑）。 */
   drawn: boolean;
-  /** 重讀到的本文，一個路徑一個，還沒交給頁面。 */
-  reread: Map<string, () => void>;
+  /** 重讀到、還沒交給頁面的本文，照路徑分（同一個路徑可能讀不只一次）。 */
+  reread: Map<string, (() => void)[]>;
+  /** 重讀到的已經放行：後來的讀取不再扣住。 */
+  released: boolean;
   /** React 排在後面、還沒跑的工作。 */
   later: (() => void)[];
 }
@@ -138,7 +140,7 @@ interface AfterDelete {
  */
 async function holdAfterDelete(page: Page) {
   await page.addInitScript(() => {
-    const state: AfterDelete = { drawn: false, reread: new Map(), later: [] };
+    const state: AfterDelete = { drawn: false, reread: new Map(), released: false, later: [] };
     Object.assign(window, { __afterDelete: state });
     let deleting = false;
     new MutationObserver((changes) => {
@@ -168,7 +170,9 @@ async function holdAfterDelete(page: Page) {
     Response.prototype.text = async function (this: Response) {
       const body = await read.call(this);
       const path = new URL(this.url).pathname;
-      if (deleting && !path.endsWith("/decline")) await new Promise<void>((resolve) => state.reread.set(path, resolve));
+      if (deleting && !state.released && !path.endsWith("/decline")) {
+        await new Promise<void>((resolve) => state.reread.set(path, [...(state.reread.get(path) ?? []), resolve]));
+      }
       return body;
     };
   });
@@ -903,10 +907,14 @@ test.describe("upload page: progress", () => {
     const file = (index: number) => page.locator(`[data-upload-file="${items[index]!.id}"]`);
     await file(10).locator("xpath=..").locator("[data-upload=delete]").press("Enter");
     const state = await afterDelete(page);
-    await expect.poll(() => state.evaluate(({ drawn, reread }) => [drawn, ...[...reread.keys()].sort()])).toEqual([true, "/api/v1/me/status", "/api/v1/me/storage", "/api/v1/upload-items"]);
+    const paths = ["/api/v1/me/status", "/api/v1/me/storage", "/api/v1/upload-items"];
+    await expect.poll(() => state.evaluate(({ drawn, reread }, wanted) => [drawn, ...wanted.filter((path) => reread.has(path))], paths)).toEqual([true, ...paths]);
+    // 按鈕解開的那一次，effect 真的還扣著；沒有扣到的話，下面就不是要驗的順序。
+    await expect.poll(() => state.evaluate(({ later }) => later.length)).toBeGreaterThan(0);
     await expect(file(10)).toHaveCount(1);
-    await state.evaluate(({ reread }) => {
-      for (const deliver of reread.values()) deliver();
+    await state.evaluate((held) => {
+      held.released = true;
+      for (const waiting of held.reread.values()) for (const deliver of waiting) deliver();
     });
     await expect(file(10)).toHaveCount(0);
     await state.evaluate((held) => {
@@ -924,6 +932,8 @@ test.describe("upload page: progress", () => {
     const declare = page.locator("[data-upload=declare]");
     await declare.press("Space");
     await expect(declare).toBeChecked();
+    // 讓瀏覽器跑過一輪，再畫的那一次的 effect 才一定跑完了。
+    await syncPoint(page);
     await expect(declare).toBeFocused();
   });
 
