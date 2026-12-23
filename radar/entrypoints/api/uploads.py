@@ -62,9 +62,9 @@
     JSON**。沒登入（session 無效或過期）→ 303 到 `/login?next=<這個網址>`（ID 不是 UUID 時只到
     `/login`）；不是擁有者、已刪除、不存在、ID 不是 UUID、紀錄還在但物件不見了 → 同一個 303 到
     `PDF_NOT_FOUND_PATH`（狀態碼、標頭、本文都一樣，不分原因）。擁有者 → 200，一邊從物件儲存讀
-    一邊送（`PdfStreamResponse`，不管怎麼結束都關掉物件儲存的連線；因出錯結束時關連線的錯只記類別、
-    不蓋掉原本的錯），標頭照 ADR-0013「開啟 PDF」第 4 點整組固定（`pdf_content_headers`；不送
-    `Accept-Ranges`）。物件儲存連不上 → 500（不是「找不到」）。
+    一邊送（`PdfStreamResponse`，不管怎麼結束都關掉物件儲存的連線；關連線自己的錯只記類別，不蓋掉
+    原本的錯、也不讓送完的回應變成失敗），標頭照 ADR-0013「開啟 PDF」第 4 點整組固定
+    （`pdf_content_headers`；不送 `Accept-Ranges`）。物件儲存連不上 → 500（不是「找不到」）。
     GET 不檢查 `Origin` 也不比對預期成員（新分頁的導覽帶不了那個標頭）。檔名只進回應標頭，不寫日誌。
   - `DELETE /api/v1/pdf-files/{pdf_file_id}`（`delete_pdf_file`）：刪掉自己的 PDF，回 200 與
     `{id, paper_id, deleted_at}`；已經刪過的回同一個（重送一樣）。別人的、不存在、ID 不是 UUID →
@@ -72,11 +72,13 @@
 - 畫面要讀的（ADR-0013「2026-12-19 補：畫面要讀的端點」）：都是 `GET`、登入與預期成員的檢查和上面
   一樣、回應帶 `Cache-Control: no-store`。
   - `GET /api/v1/upload-items`（`list_upload_items`）：上傳頁要列的項目 `{items, total}`：還沒有
-    結果的不管哪一批，加上最近 `list_recent_days` 天建立的批次的全部項目（批次時間、批次內順序，
-    舊到新）；最多 `UPLOAD_LIST_LIMIT` 項，超過時還沒有結果的先挑、剩下的名額給新的，`total` 比
-    項數大。`batch_id` 只列那一批（不存在、別人的、不是 UUID → 同一個 404）。論文三欄只帶這位成員
-    現在看得到的，看不到是 null。
-    原始檔名只回給擁有者、不寫日誌。
+    結果的不管哪一批，加上最近 `list_recent_days` 天建立的批次的全部項目，以及最近
+    `list_recent_days` 天內到期的取代確認（批次時間、批次內順序，舊到新）；最多
+    `UPLOAD_LIST_LIMIT` 項，超過時還沒有結果的先挑、剩下的名額給新的，`total` 比項數大。
+    `batch_id` 只列那一批（不存在、別人的、不是 UUID → 同一個 404）。論文三欄只帶這位成員
+    現在看得到的，看不到是 null。每項另帶 PDF 讀出的標題（`pdf_title`；牽到的論文看不到了也是
+    null）與是不是自己手填的書目（`is_manual_entry`）。
+    原始檔名與 PDF 讀出的標題只回給擁有者、不寫日誌。
   - `GET /api/v1/me/storage`（`storage_usage`）：已用空間與上限（位元組）；已用的和配額檢查讀同一個
     查詢（`repo/uploads.count_upload_quota`）。
 - 上傳路由沒組（`openapi.json`、沒組上傳的測試，或 api 沒有物件儲存的設定）：全部端點照樣在，
@@ -539,7 +541,11 @@ class UploadListItemResponse(BaseModel):
     """上傳頁清單的一項。`status` 與 `prior_status` 一起決定那一列的字（前端的一個函式，ADR-0013
     「畫面怎麼分得出」）；`manual_reason` 是要手動處理的原因代碼。`paper`（對到的）、`candidate`
     （`needs_confirm` 現在最像的那一篇）、`target_paper`（論文頁上傳的目標）看不到或沒有時是 null；
-    `replace` 只有 `replace_confirm` 才有。`filename` 是原始檔名（只有擁有者讀得到）。"""
+    `replace` 只有 `replace_confirm` 才有。`filename` 是原始檔名（只有擁有者讀得到）。
+
+    `pdf_title` 是從 PDF 讀出的標題（和 `filename` 一樣只有擁有者讀得到；當使用者輸入驗過，前端當
+    純文字顯示）：沒讀出來，或 `paper`、`candidate`、`target_paper` 該有的那一篇看不到了，是 null。
+    `is_manual_entry`：`paper` 是不是自己手填的書目。兩個都有預設值。"""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -557,6 +563,8 @@ class UploadListItemResponse(BaseModel):
     candidate: UploadListPaperResponse | None
     target_paper: UploadListPaperResponse | None
     replace: UploadReplaceResponse | None
+    pdf_title: str | None = None
+    is_manual_entry: bool = False
 
 
 class UploadItemListResponse(BaseModel):
@@ -632,6 +640,8 @@ def upload_list_item_response(
         candidate=_listed_paper(entry.candidate, journal_key),
         target_paper=_listed_paper(entry.target_paper, journal_key),
         replace=replace,
+        pdf_title=entry.pdf_title,
+        is_manual_entry=entry.is_manual_entry,
     )
 
 
@@ -653,7 +663,7 @@ class PdfStreamResponse(StreamingResponse):
 
     `for_opened` 組的回應自己拿著物件儲存的連線：送完、送到一半斷線、還沒送第一段就斷線或被取消，
     `__call__` 結束時都呼叫 `OpenedPdf.close`（還沒開始的產生器關不到底層連線，見 `OpenedObject`）。
-    因為出錯而結束時，關連線自己出的錯只記類別、不蓋掉原本的例外（`_close_after_error`）。
+    關連線自己出的錯只記類別：不蓋掉原本的例外，也不讓已經送完的回應變成失敗（`_close_quietly`）。
     組回應時出錯由路由關掉。不改 `__init__`：FastAPI 產生 OpenAPI 時看它的參數。"""
 
     media_type = PDF_MEDIA_TYPE
@@ -670,17 +680,16 @@ class PdfStreamResponse(StreamingResponse):
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
             await super().__call__(scope, receive, send)
-        except BaseException:
+        finally:
             if self._close is not None:
-                _close_after_error(self._close)
-            raise
-        if self._close is not None:
-            self._close()
+                _close_quietly(self._close)
 
 
-def _close_after_error(close: Callable[[], None]) -> None:
-    """已經有例外在路上時關掉物件儲存的連線：關的時候自己出錯只記錯誤類別（不帶訊息），不蓋掉原本的
-    例外（斷線、取消、組回應失敗），日誌照樣看得到真正的原因。"""
+def _close_quietly(close: Callable[[], None]) -> None:
+    """關掉物件儲存的連線：關的時候自己出錯只記錯誤類別（不帶訊息），不往外丟。已經有例外在路上時
+    不蓋掉它（斷線、取消、組回應失敗），日誌照樣看得到真正的原因；已經送完時結果照樣是成功。
+    S3 那一層關本文也照同一個做法、用同一個事件名稱（`adapters/object_store`；入口不能 import
+    adapters，所以各寫一份）。"""
     try:
         close()
     except Exception as exc:
@@ -1377,7 +1386,7 @@ def install_upload_routes(app: FastAPI, routes: UploadRoutes, auth_routes: AuthR
         try:
             return PdfStreamResponse.for_opened(opened)
         except BaseException:
-            _close_after_error(opened.close)  # 組回應時出錯：回應還沒拿到連線，這裡關
+            _close_quietly(opened.close)  # 組回應時出錯：回應還沒拿到連線，這裡關
             raise
 
     @router.delete("/pdf-files/{pdf_file_id}", responses=_DELETE_PDF_RESPONSES)

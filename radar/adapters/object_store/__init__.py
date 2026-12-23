@@ -25,7 +25,8 @@
 - `open_stream`（Story 6.7 開啟 PDF）：`get_object` 照 `_with_retry` 重試，回大小與一段一段
   （`GET_CHUNK_BYTES`）讀的內容；讀到一半斷掉不重試，換成不含網址的 `ObjectStoreUnavailableError`，
   讀完或關掉時放掉連線；`close` 直接關掉回應本文（還沒開始讀也關得到）。拿到本文之後、交出去之前
-  出錯（大小欄位缺了或不是整數）先關本文再丟。
+  出錯（大小欄位缺了或不是整數）先關本文再丟。這裡自己關本文時出的錯只記錯誤類別（訊息可能帶端點
+  網址）：不蓋掉原本的錯，也不讓已經讀完的內容變成失敗（`_close_quietly`）。
 - 定時清理（Story 6.6）：`list_objects` 列上傳的兩區之一（`ListObjectsV2`，一頁一頁接著列）；
   `list_pending_uploads` 列暫存區沒完成的分段上傳（`ListMultipartUploads`）；`abort_pending_upload`
   中止一個、`discard_tmp_leftover` 刪暫存區底下檔名不合格式的物件（兩個都只收暫存區底下的鍵；
@@ -41,6 +42,7 @@ from typing import Any
 
 import boto3
 import stamina
+import structlog
 from boto3.exceptions import S3UploadFailedError
 from boto3.s3.transfer import TransferConfig
 from botocore.config import Config
@@ -68,6 +70,8 @@ from radar.domain.storage_keys import (
     is_upload_tmp_area_key,
     is_upload_tmp_key,
 )
+
+log = structlog.get_logger(__name__)
 
 # `put_stream` 的分段大小與並行數：一次只在記憶體放一段（容器有 mem_limit，AD-17）。
 STREAM_PART_BYTES = 8 * 1024 * 1024
@@ -361,7 +365,7 @@ class S3ObjectStore:
                 size=int(response["ContentLength"]), chunks=_chunks(body), close=body.close
             )
         except BaseException:
-            body.close()  # 大小欄位缺了或轉不成整數：還沒交出去，這裡關
+            _close_quietly(body)  # 大小欄位缺了或轉不成整數：還沒交出去，這裡關
             raise
 
     def discard_tmp(self, key: str) -> None:
@@ -605,6 +609,15 @@ def _retry_after_header(error: Exception) -> str | None:
     return None
 
 
+def _close_quietly(body: Any) -> None:
+    """關掉要開啟的 PDF 的回應本文：關的時候自己出錯只記錯誤類別（不帶訊息），不往外丟（同 api 開啟
+    PDF 的 `_close_quietly`，事件名稱也一樣）。"""
+    try:
+        body.close()
+    except Exception as exc:
+        log.warning("關掉 PDF 的連線時出錯", error_type=type(exc).__name__)
+
+
 def _chunks(body: Any) -> Generator[bytes]:
     """一段一段（每段最多 `GET_CHUNK_BYTES`）讀 `get_object` 的回應；讀完、丟錯或被關掉時放掉連線。
 
@@ -617,6 +630,6 @@ def _chunks(body: Any) -> Generator[bytes]:
     except (ClientError, BotoCoreError) as exc:
         error = ObjectStoreUnavailableError(type(exc).__name__, retried=False)
     finally:
-        body.close()
+        _close_quietly(body)
     if error is not None:
         raise error from None

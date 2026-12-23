@@ -4809,6 +4809,22 @@
                 "type": "null"
               }
             ]
+          },
+          "pdf_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pdf Title"
+          },
+          "is_manual_entry": {
+            "type": "boolean",
+            "title": "Is Manual Entry",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -4830,7 +4846,7 @@
           "replace"
         ],
         "title": "UploadListItemResponse",
-        "description": "上傳頁清單的一項。`status` 與 `prior_status` 一起決定那一列的字（前端的一個函式，ADR-0013\n「畫面怎麼分得出」）；`manual_reason` 是要手動處理的原因代碼。`paper`（對到的）、`candidate`\n（`needs_confirm` 現在最像的那一篇）、`target_paper`（論文頁上傳的目標）看不到或沒有時是 null；\n`replace` 只有 `replace_confirm` 才有。`filename` 是原始檔名（只有擁有者讀得到）。"
+        "description": "上傳頁清單的一項。`status` 與 `prior_status` 一起決定那一列的字（前端的一個函式，ADR-0013\n「畫面怎麼分得出」）；`manual_reason` 是要手動處理的原因代碼。`paper`（對到的）、`candidate`\n（`needs_confirm` 現在最像的那一篇）、`target_paper`（論文頁上傳的目標）看不到或沒有時是 null；\n`replace` 只有 `replace_confirm` 才有。`filename` 是原始檔名（只有擁有者讀得到）。\n\n`pdf_title` 是從 PDF 讀出的標題（和 `filename` 一樣只有擁有者讀得到；當使用者輸入驗過，前端當\n純文字顯示）：沒讀出來，或 `paper`、`candidate`、`target_paper` 該有的那一篇看不到了，是 null。\n`is_manual_entry`：`paper` 是不是自己手填的書目。兩個都有預設值。"
       },
       "UploadListPaperResponse": {
         "properties": {

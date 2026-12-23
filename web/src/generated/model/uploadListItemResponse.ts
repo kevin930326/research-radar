@@ -14,6 +14,10 @@ import type { UploadStatus } from './uploadStatus.ts';
  * 「畫面怎麼分得出」）；`manual_reason` 是要手動處理的原因代碼。`paper`（對到的）、`candidate`
  * （`needs_confirm` 現在最像的那一篇）、`target_paper`（論文頁上傳的目標）看不到或沒有時是 null；
  * `replace` 只有 `replace_confirm` 才有。`filename` 是原始檔名（只有擁有者讀得到）。
+ *
+ * `pdf_title` 是從 PDF 讀出的標題（和 `filename` 一樣只有擁有者讀得到；當使用者輸入驗過，前端當
+ * 純文字顯示）：沒讀出來，或 `paper`、`candidate`、`target_paper` 該有的那一篇看不到了，是 null。
+ * `is_manual_entry`：`paper` 是不是自己手填的書目。兩個都有預設值。
  */
 export interface UploadListItemResponse {
   id: string;
@@ -30,4 +34,6 @@ export interface UploadListItemResponse {
   candidate: UploadListPaperResponse | null;
   target_paper: UploadListPaperResponse | null;
   replace: UploadReplaceResponse | null;
+  pdf_title?: string | null;
+  is_manual_entry?: boolean;
 }
