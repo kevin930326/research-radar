@@ -1782,7 +1782,8 @@ def list_upload_items(
     一個讀的交易、只用 `viewer` 自己的身分：對到的論文、`needs_confirm` 的候選（和「是這一篇」重算
     的是同一段程式）、批次的目標論文都只帶這位成員**現在**看得到的（`repo/paper_rows.find_paper_rows`
     帶可見條件；看不到的是 None，例如移出文獻庫的私人論文、刪掉的手填書目）。`replace_confirm`
-    另帶這位成員對那一篇還沒刪的 PDF（取代確認的「原本的」）。每項另帶 PDF 讀出的標題
+    另帶這位成員對那一篇還沒刪的 PDF（取代確認的「原本的」）；到期的取代確認另帶現在還有沒有
+    （`has_my_pdf`，ADR-0013「畫面怎麼分得出」），兩種同一句查詢。每項另帶 PDF 讀出的標題
     （`_shown_pdf_title`）與「對到的是不是自己手填的書目」（`repo/papers.find_library_paper_venues`，
     整份清單一句）。
 
@@ -1820,7 +1821,8 @@ def list_upload_items(
         replacing = {
             row.item.paper_id
             for row in listed
-            if row.item.status is UploadStatus.REPLACE_CONFIRM and row.item.paper_id is not None
+            if row.item.paper_id is not None
+            and (row.item.status is UploadStatus.REPLACE_CONFIRM or _expired_replace(row.item))
         }
         current = {
             pdf.paper_id: pdf
@@ -1844,11 +1846,17 @@ def list_upload_items(
                 ),
                 pdf_title=_shown_pdf_title(row, papers, candidates.get(row.item.id)),
                 is_manual_entry=row.item.paper_id in manual,
+                has_my_pdf=row.item.paper_id in current if _expired_replace(row.item) else None,
             )
             for row in listed
         ),
         total=total,
     )
+
+
+def _expired_replace(item: UploadItem) -> bool:
+    """等確認取代滿 7 天沒有決定、到期的那一種（ADR-0013「畫面怎麼分得出」的對照表）。"""
+    return item.status is UploadStatus.EXPIRED and item.prior_status is UploadStatus.REPLACE_CONFIRM
 
 
 def _shown_pdf_title(

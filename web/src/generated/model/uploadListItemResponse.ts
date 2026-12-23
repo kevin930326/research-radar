@@ -17,7 +17,10 @@ import type { UploadStatus } from './uploadStatus.ts';
  *
  * `pdf_title` 是從 PDF 讀出的標題（和 `filename` 一樣只有擁有者讀得到；當使用者輸入驗過，前端當
  * 純文字顯示）：沒讀出來，或 `paper`、`candidate`、`target_paper` 該有的那一篇看不到了，是 null。
- * `is_manual_entry`：`paper` 是不是自己手填的書目。兩個都有預設值。
+ * `is_manual_entry`：`paper` 是不是自己手填的書目。
+ *
+ * `has_my_pdf`：自己在這一篇現在還有沒有 PDF；只有到期的取代確認（`expired`、上一個狀態
+ * `replace_confirm`）才有真／假，其他是 null。這三個都有預設值。
  */
 export interface UploadListItemResponse {
   id: string;
@@ -36,4 +39,5 @@ export interface UploadListItemResponse {
   replace: UploadReplaceResponse | null;
   pdf_title?: string | null;
   is_manual_entry?: boolean;
+  has_my_pdf?: boolean | null;
 }
