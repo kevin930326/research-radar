@@ -64,7 +64,11 @@ from radar.domain.ai_outputs import (
     RunKey,
     RunStatus,
 )
-from radar.domain.demo_text_check import WITHHELD_ABSTRACT_SOURCES, WithheldText
+from radar.domain.demo_text_check import (
+    WITHHELD_ABSTRACT_SOURCES,
+    WITHHELD_INPUT_KINDS,
+    WithheldText,
+)
 from radar.domain.llm_batches import BATCH_TASKS
 from radar.domain.papers import AbstractSource
 from radar.domain.run_reports import RunOutcomeRow, RunScope, run_outcome
@@ -785,7 +789,7 @@ def list_demo_withheld_ai_texts(
     rows = connection.execute(
         text(
             "WITH runs AS (SELECT r.id FROM derivation_run AS r"
-            " WHERE r.paper_id = ANY(CAST(:ids AS uuid[])) AND r.input_kind <> 'fulltext'"
+            " WHERE r.paper_id = ANY(CAST(:ids AS uuid[])) AND r.input_kind = ANY(:kinds)"
             " AND (r.abstract_source IS NULL OR r.abstract_source = ANY(:sources)))"
             " SELECT paper.id, paper.title, t.content FROM paper JOIN ("
             " SELECT h.paper_id, v.content FROM zh_summary AS h JOIN runs ON runs.id = h.run_id"
@@ -803,6 +807,7 @@ def list_demo_withheld_ai_texts(
         ),
         {
             "ids": list(paper_ids),
+            "kinds": [kind.value for kind in WITHHELD_INPUT_KINDS],
             "sources": [source.value for source in WITHHELD_ABSTRACT_SOURCES],
         },
     )

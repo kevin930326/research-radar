@@ -84,7 +84,7 @@
     "/{export_id}/titles.json": {
       "get": {
         "operationId": "getDemoTitles",
-        "summary": "`titles.json`：論文標題與識別碼，列順序和 `papers-index.json` 相同（用標題裡的字篩選；首頁在",
+        "summary": "`titles.json`：論文標題與識別碼，列順序和 `papers-index.json` 相同。",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -171,7 +171,7 @@
     "/{export_id}/galaxy.json": {
       "get": {
         "operationId": "getDemoGalaxy",
-        "summary": "`galaxy.json`：首頁星系圖的一篇一點，一欄一個陣列，列順序和 `papers-index.json`、",
+        "summary": "`galaxy.json`：首頁星系圖的一篇一點，一欄一個陣列，列順序和 `papers-index.json` 相同。",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -797,7 +797,7 @@
       },
       "DemoGalaxy": {
         "additionalProperties": false,
-        "description": "`galaxy.json`：首頁星系圖的一篇一點，一欄一個陣列，列順序和 `papers-index.json`、\n`titles.json` 相同（首頁規格 §5.2）。只有畫星星要的四欄，**不含標題、摘要、識別碼**。\n\n- `journal`：這一篇的期刊在 `home.json` 的 `journals` 裡的位置；沒對到追蹤的期刊是 null。\n- `cited_by_count`：累計被引用次數（沒有資料是 null）。平均每年的次數與空心圈由前端算，不存。",
+        "description": "`galaxy.json`：首頁星系圖的一篇一點，一欄一個陣列，列順序和 `papers-index.json` 相同。\n\n`titles.json` 也是同一個順序（首頁規格 §5.2）。只有畫星星要的四欄，**不含標題、摘要、識別碼**。\n\n- `journal`：這一篇的期刊在 `home.json` 的 `journals` 裡的位置；沒對到追蹤的期刊是 null。\n- `cited_by_count`：累計被引用次數（沒有資料是 null）。平均每年的次數與空心圈由前端算，不存。",
         "properties": {
           "snapshot": {
             "$ref": "#/components/schemas/SnapshotRef"
@@ -1568,7 +1568,7 @@
       },
       "DemoTitles": {
         "additionalProperties": false,
-        "description": "`titles.json`：論文標題與識別碼，列順序和 `papers-index.json` 相同（用標題裡的字篩選；首頁在\n背景載入，逐列核對識別碼之後才把標題配到星星上）。",
+        "description": "`titles.json`：論文標題與識別碼，列順序和 `papers-index.json` 相同。\n\n論文清單用標題裡的字篩選；首頁在背景載入，逐列核對識別碼之後才把標題配到星星上。",
         "properties": {
           "snapshot": {
             "$ref": "#/components/schemas/SnapshotRef"

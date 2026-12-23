@@ -11,9 +11,9 @@
 - **自我檢查**（`check_demo_files`，寫 manifest 之前）：ADR-0007 第 1、2、3 項，與第 6 項的分片
   與索引部分（排除清單裡的出版社或期刊的論文沒有完整內容）；第 4 項的計數方塊部分（`cube.json`
   每一格用 `papers-index.json` 重算，Story 3.15）；第 4 項的首頁讀數、第 5 項與第 6 項的首頁部分，
-  以及首頁兩個檔與標題檔的逐列核對（Story 13.1）。第 4 項的趨勢、關係部分、第 5 項與第 6 項的
-  關係、問答部分由之後的 Story 補（ADR-0061「留到之後」）。排除清單的論文的摘要與 AI 產出有沒有
-  出現在別的地方，由 `domain/demo_text_check.py` 檢查。
+  以及首頁兩個檔與標題檔的逐列核對（Story 13.1；標題是不是那一篇的在 `check_demo_titles`）。第 4 項
+  的趨勢、關係部分、第 5 項與第 6 項的關係、問答部分由之後的 Story 補（ADR-0061「留到之後」）。排除
+  清單的論文的摘要與 AI 產出有沒有出現在別的地方，由 `domain/demo_text_check.py` 檢查。
 - 這裡只有純函式與模型；讀資料庫、寫檔在 `services/demo_export.py`。
 """
 
@@ -739,8 +739,10 @@ _LABEL_COLUMNS: Final = (
 
 
 class DemoTitles(BaseModel):
-    """`titles.json`：論文標題與識別碼，列順序和 `papers-index.json` 相同（用標題裡的字篩選；首頁在
-    背景載入，逐列核對識別碼之後才把標題配到星星上）。"""
+    """`titles.json`：論文標題與識別碼，列順序和 `papers-index.json` 相同。
+
+    論文清單用標題裡的字篩選；首頁在背景載入，逐列核對識別碼之後才把標題配到星星上。
+    """
 
     model_config = _WHITELIST
 
@@ -880,8 +882,9 @@ class DemoHome(BaseModel):
 
 
 class DemoGalaxy(BaseModel):
-    """`galaxy.json`：首頁星系圖的一篇一點，一欄一個陣列，列順序和 `papers-index.json`、
-    `titles.json` 相同（首頁規格 §5.2）。只有畫星星要的四欄，**不含標題、摘要、識別碼**。
+    """`galaxy.json`：首頁星系圖的一篇一點，一欄一個陣列，列順序和 `papers-index.json` 相同。
+
+    `titles.json` 也是同一個順序（首頁規格 §5.2）。只有畫星星要的四欄，**不含標題、摘要、識別碼**。
 
     - `journal`：這一篇的期刊在 `home.json` 的 `journals` 裡的位置；沒對到追蹤的期刊是 null。
     - `cited_by_count`：累計被引用次數（沒有資料是 null）。平均每年的次數與空心圈由前端算，不存。
@@ -1320,7 +1323,8 @@ def check_demo_files(
        放在哪個欄位，都要是 `full_paper_ids` 的論文，而且不在 `excluded_paper_ids`。
     10～12 也核對那三個檔的快照與匯出編號和索引相同；直接看 JSON，不經過模型。
 
-    「不公開的文字有沒有出現在別的地方」要另外讀資料庫，由 `domain/demo_text_check.py` 檢查。
+    「不公開的文字有沒有出現在別的地方」（第 13 項）要另外讀資料庫，由 `domain/demo_text_check.py`
+    檢查；標題是不是那一篇的（第 14 項）由 `check_demo_titles` 檢查。匯出時三個都要跑。
     """
     allowed = frozenset(full_paper_ids)
     eligible = frozenset(eligible_paper_ids)
@@ -1560,7 +1564,7 @@ def _row_problem(path: str, what: str, bad: Sequence[int], ids: Sequence[object]
     """`bad`（哪幾列不對）合成一句：整欄位移時會有上萬列，只印幾列與第一列是哪一篇。"""
     if not bad:
         return []
-    who = _who(_as_uuid(ids[bad[0]]), bad[0])
+    who = paper_label(_as_uuid(ids[bad[0]]), bad[0])
     return [f"{path}：{what}（{len(bad)} 列，第一個是{who}）"]
 
 
@@ -1581,19 +1585,49 @@ def _titles_problems(files: Mapping[str, bytes]) -> list[str]:
     return problems
 
 
-def _shard_citations(files: Mapping[str, bytes], export_id: str) -> dict[uuid.UUID, object]:
-    """同一次匯出的分片檔書目：論文 ID → 被引用次數（一次只解開一個分片）。"""
-    citations: dict[uuid.UUID, object] = {}
+def check_demo_titles(files: Mapping[str, bytes]) -> list[str]:
+    """自我檢查第 14 項：`titles.json` 的標題逐列等於分片檔書目裡同一篇的。識別碼都對（第 10 項）、
+    只有標題那一欄錯開時，訪客會看到別篇的標題，標題搜尋也會找到別篇。
+
+    回傳失敗原因（空的＝通過），只寫幾列與第一列是哪一篇，不印標題。檔壞掉或列數不對時不重複報，
+    `check_demo_files` 已經報了。
+    """
+    problems: list[str] = []
+    for path, data, index, _ in _with_index(files, DemoTitles):
+        titles, ids = data.get("titles"), index.get("id")
+        if not isinstance(titles, list) or not isinstance(ids, list) or len(titles) != len(ids):
+            continue
+        shown = _shard_column(files, path.partition("/")[0], "title")
+        bad = _unlike_shards(titles, ids, shown)
+        problems.extend(_row_problem(path, "標題和分片檔的書目不同", bad, ids))
+    return problems
+
+
+def _shard_column(files: Mapping[str, bytes], export_id: str, name: str) -> dict[uuid.UUID, object]:
+    """同一次匯出的分片檔書目的一個欄位：論文 ID → 值（一次只解開一個分片）。"""
+    values: dict[uuid.UUID, object] = {}
     for path in sorted(files):
         if model_for_path(path) is not DemoPaperShard or path.partition("/")[0] != export_id:
             continue
         shard = _json_object(files[path])
         papers = None if shard is None else shard.get("papers")
         for item in papers if isinstance(papers, list) else []:
-            paper_id = _paper_id_of(item)
+            paper_id = paper_id_of(item)
             if paper_id is not None:
-                citations[paper_id] = item["biblio"]["biblio"].get("cited_by_count")
-    return citations
+                values[paper_id] = item["biblio"]["biblio"].get(name)
+    return values
+
+
+def _unlike_shards(
+    column: Sequence[object], ids: Sequence[object], shown: Mapping[uuid.UUID, object]
+) -> list[int]:
+    """`column` 裡和分片檔書目（`shown`）同一篇的值不同的是哪幾列；分片檔裡沒有那一篇也算。"""
+    bad: list[int] = []
+    for i, value in enumerate(column):
+        paper_id = _as_uuid(ids[i])
+        if paper_id is None or paper_id not in shown or not _same(value, shown[paper_id]):
+            bad.append(i)
+    return bad
 
 
 def _home_journal_keys(files: Mapping[str, bytes], export_id: str) -> list[object] | None:
@@ -1649,12 +1683,7 @@ def _galaxy_problems(files: Mapping[str, bytes]) -> list[str]:
             problems.extend(
                 _row_problem(path, f"期刊換回代號和 {PAPERS_INDEX_FILE} 不同", different, ids)
             )
-        citations = _shard_citations(files, export_id)
-        bad = []
-        for i, value in enumerate(cited):
-            paper_id = _as_uuid(ids[i])
-            if paper_id not in citations or not _same(value, citations[paper_id]):
-                bad.append(i)
+        bad = _unlike_shards(cited, ids, _shard_column(files, export_id, "cited_by_count"))
         problems.extend(_row_problem(path, "被引用次數和分片檔的書目不同", bad, ids))
     return problems
 
@@ -1676,7 +1705,7 @@ def _home_problems(
         for paper_id in sorted(mentioned):
             if paper_id in allowed and paper_id not in excluded:
                 continue
-            reason = _reason(paper_id, excluded, _who(paper_id, 0))
+            reason = _reason(paper_id, excluded, paper_label(paper_id, 0))
             problems.append(f"{path}：{reason}出現在首頁的資料裡")
     return problems
 
@@ -1882,8 +1911,8 @@ def _full_content_problems(
     if model is DemoPaperShard:
         papers = data.get("papers") if isinstance(data, dict) else None
         for position, item in enumerate(papers if isinstance(papers, list) else []):
-            paper_id = _paper_id_of(item)
-            who = _who(paper_id, position)
+            paper_id = paper_id_of(item)
+            who = paper_label(paper_id, position)
             full = item.get("full") if isinstance(item, dict) else None
             if isinstance(full, dict) and _as_uuid(full.get("paper_id")) != paper_id:
                 problems.append(f"{path}：{who} 的完整內容不是它自己的（paper_id 對不上）")
@@ -1901,7 +1930,7 @@ def _full_content_problems(
                 paper_id = _as_uuid(raw_id)
                 if flag is False or (paper_id in allowed and paper_id not in excluded):
                     continue
-                who = _who(paper_id, position)
+                who = paper_label(paper_id, position)
                 problems.append(f"{path}：{_reason(paper_id, excluded, who)}標成有完整內容")
     return problems
 
@@ -1920,12 +1949,12 @@ def _eligible_problems(
     problems: list[str] = []
     papers = data.get("papers") if isinstance(data, dict) else None
     for position, item in enumerate(papers if isinstance(papers, list) else []):
-        paper_id = _paper_id_of(item)
+        paper_id = paper_id_of(item)
         biblio = item.get("biblio") if isinstance(item, dict) else None
         flag = biblio.get("demo_eligible") if isinstance(biblio, dict) else None
         if flag is False or (flag is True and paper_id in eligible and paper_id not in excluded):
             continue
-        who = _who(paper_id, position)
+        who = paper_label(paper_id, position)
         if flag is True:
             problems.append(
                 f"{path}：{_eligible_reason(paper_id, excluded, who)}標成 demo_eligible"
@@ -1935,7 +1964,7 @@ def _eligible_problems(
     return problems
 
 
-def _who(paper_id: uuid.UUID | None, position: int) -> str:
+def paper_label(paper_id: uuid.UUID | None, position: int) -> str:
     """失敗原因裡指一篇論文：看得懂的 ID 照印；看不懂的只印第幾列（不印原字串）。"""
     return f"論文 {paper_id}" if paper_id is not None else f"第 {position} 列（ID 看不懂）的論文"
 
@@ -1952,7 +1981,7 @@ def _eligible_reason(paper_id: uuid.UUID | None, excluded: frozenset[uuid.UUID],
     return f"授權不允許轉載的{who} "
 
 
-def _paper_id_of(item: object) -> uuid.UUID | None:
+def paper_id_of(item: object) -> uuid.UUID | None:
     if not isinstance(item, dict):
         return None
     biblio = item.get("biblio")

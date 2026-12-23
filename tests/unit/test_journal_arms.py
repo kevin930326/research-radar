@@ -1,5 +1,5 @@
 """`config/journals.yaml` 給首頁星系用的兩個選填欄位：簡稱與旋臂順序（Story 13.1、首頁規格
-§5.3）。"""
+§5.2）。"""
 
 from pathlib import Path
 
@@ -19,7 +19,7 @@ def _journal(key: str, issn_l: str, **extra: object) -> Journal:
 def test_the_configured_journals_follow_the_order_in_the_design() -> None:
     journals = load_domain_config({"RADAR_CONFIG_DIR": str(CONFIG)}).journals
 
-    # 首頁規格 §5.3 的順序，寫死在這裡。
+    # 首頁規格 §5.2 的順序，寫死在這裡。
     assert [journal.display_short_name for journal in journals.arm_journals()] == [
         "MISQ",
         "DSS",

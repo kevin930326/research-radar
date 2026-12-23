@@ -17,8 +17,11 @@
    還是 true，也不給完整內容（ADR-0007 第 6 項）。自我檢查另外讀 `demo_full_paper` 名單、出版社
    欄位與成員 email（**成員 email 是唯一用系統身分讀的東西**，只拿來比對、不寫進任何檔，ADR-0061），
    `domain/demo_export.check_demo_files` 檢查全部的檔。排除清單的論文的摘要與 AI 產出也在這個交易裡
-   分批讀（訪客身分，只記指紋、原文不留），交易結束後 `domain/demo_text_check.check_withheld_text`
-   確認它們沒有出現在任何檔。任何一項沒過就丟 `DemoExportCheckError`，**什麼都不寫**。
+   分批讀（訪客身分，只記指紋、原文不留；在開始檢查之前讀完，讀取出錯時才不會蓋掉已經找到的問題）。
+   交易結束後，`check_demo_titles` 確認標題檔的每一列是那一篇的標題，
+   `domain/demo_text_check.check_withheld_text` 確認排除清單的論文的文字沒有出現在任何檔。任何一項
+   沒過就丟 `DemoExportCheckError`，**什麼都不寫**。排除清單沒有對到任何論文時只記警告、不擋（清單
+   沒錯時也可能剛好沒有）。
    首頁的發現卡（`home.json` 的 `discovery`）現在固定是空的：記一筆警告，照常匯出（AR-60）。
 4. 交易結束後，在一個短交易裡拿資料庫的發佈鎖（CLI 與 worker 共用）、確認這一筆仍是自己接手的，再拿
    `preview/` 這個資料夾本身的**檔案鎖**（`fcntl.flock` 鎖打開的目錄 fd，不另外建鎖檔；資料庫斷線
@@ -110,6 +113,7 @@ from radar.domain.demo_export import (
     ForbiddenText,
     build_demo_client_config,
     check_demo_files,
+    check_demo_titles,
     data_file_path,
     demo_eligible_for,
     demo_eligible_paper_ids,
@@ -189,8 +193,8 @@ class DemoExportSetup:
 class DemoExportResult:
     """一次成功的匯出：匯出編號、論文篇數、有完整內容的篇數、manifest 的位置。
 
-    `has_discovery_card`：首頁有沒有發現卡。`withheld`：全文比對涵蓋的篇數；補記成功（上一次就匯出
-    好的）時這一次沒有比對，是 None。
+    `has_discovery_card`：首頁有沒有發現卡。`excluded_count`：排除清單對到幾篇論文；`withheld`：
+    全文比對讀到多少、比了多少。補記成功（上一次就匯出好的）時這一次沒有比對，兩個都是 None。
     """
 
     export_id: str
@@ -198,6 +202,7 @@ class DemoExportResult:
     full_content_count: int
     manifest_path: Path
     has_discovery_card: bool = False
+    excluded_count: int | None = None
     withheld: WithheldCoverage | None = None
 
 
@@ -466,6 +471,10 @@ def _build_and_check(
             ),
         )
         files[data_file_path(export_id, CUBE_FILE)] = dump_demo_file(cube)
+        summary = _summary(papers)
+        # 後面只看 `files`：整份論文物件（每一篇的摘要與 AI 內容）先放掉，不和檢查用的東西疊在
+        # 記憶體裡。
+        del facts, papers
         manifest = DemoManifest(
             snapshot=ref,
             export_id=export_id,
@@ -474,7 +483,7 @@ def _build_and_check(
                 DemoFileEntry(path=path, sha256=demo_file_sha256(content), size=len(content))
                 for path, content in files.items()
             ),
-            summary=_summary(papers),
+            summary=summary,
             client_config=build_demo_client_config(),
         )
         files[MANIFEST_FILE] = dump_demo_file(manifest)
@@ -483,6 +492,7 @@ def _build_and_check(
         publisher_facts = list_demo_publisher_facts(viewer, connection)
         excluded = excluded_publisher_paper_ids(publisher_facts, setup.exclusions)
         eligible_ids = demo_eligible_paper_ids(publisher_facts, setup.exclusions)
+        withheld = _withheld_texts(viewer, connection, excluded)
         forbidden = [ForbiddenText("金絲雀字串", canary) for canary in setup.canaries]
         forbidden += _member_email_checks(actor, connection)
         problems = check_demo_files(
@@ -493,27 +503,32 @@ def _build_and_check(
             excluded_paper_ids=excluded,
             journal_keys=[journal.key for journal in setup.journals.journals],
         )
-        withheld = _withheld_texts(viewer, connection, excluded)
-    # 比對只看記憶體裡的檔與指紋，不用資料庫：交易結束之後才做，不多佔著它。
+    # 這兩項只看記憶體裡的檔與指紋，不用資料庫：交易結束之後才做，不多佔著它。
+    problems += check_demo_titles(files)
     problems += check_withheld_text(files, withheld, excluded_paper_ids=excluded)
     coverage = withheld.coverage
     log.info(
         "示範站匯出比對了排除清單的論文的摘要與 AI 產出",
         export_id=export_id,
+        excluded=len(excluded),
         papers=coverage.papers,
-        skipped_short=coverage.skipped_short,
-        skipped_title=coverage.skipped_title,
+        papers_not_compared=coverage.papers_not_compared,
+        ai_texts=coverage.ai_texts,
+        ai_texts_compared=coverage.ai_texts_compared,
     )
+    if not excluded:
+        log.warning("示範站的排除清單沒有對到任何論文，請確認清單的內容", export_id=export_id)
     if problems:
         raise DemoExportCheckError(problems)
     if home.discovery is None:
         log.warning("這次示範站匯出沒有發現卡", export_id=export_id)
     return files, DemoExportResult(
         export_id=export_id,
-        paper_count=len(papers),
-        full_content_count=sum(1 for paper in papers if paper.full is not None),
+        paper_count=summary.paper_count,
+        full_content_count=summary.full_content_count,
         manifest_path=Path(PREVIEW_DIR) / MANIFEST_FILE,
         has_discovery_card=home.discovery is not None,
+        excluded_count=len(excluded),
         withheld=coverage,
     )
 

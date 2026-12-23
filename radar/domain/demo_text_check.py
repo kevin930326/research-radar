@@ -13,26 +13,31 @@
   雜湊。這樣幾千篇摘要不用留在記憶體，也不用一篇一篇掃過全部的檔。很多段的開頭一樣時（摘要常用
   同一句開場），同一個位置每一種長度只算一次雜湊，不隨段數變慢。
 - **不比的兩種**（會誤擋）：正規化後不到 `MIN_COMPARED_CHARS` 個字；和這一篇自己的標題一樣、或整段
-  被標題包含（標題本來就公開）。摘要因此沒比到的論文有幾篇，由 `WithheldTextIndex.coverage` 回報。
+  被標題包含（標題本來就公開）。讀到多少、真的比了多少，由 `WithheldTextIndex.coverage` 回報。
 - **不能空轉**：索引說有摘要的排除論文，每一篇的摘要都要真的讀到；少一篇就算失敗。
 
-找不到的情況（已知限制，ADR-0061）：被截斷、改寫或翻譯過才放進別處的文字。
+找到時，失敗原因寫是哪一篇的哪一種文字（`WithheldKind`）；在分片檔裡找到的，再寫是在哪一篇論文裡
+（只在找到時才多走一次）。找不到的情況與可能的誤擋見 ADR-0061「已知限制」。
 """
 
-import contextlib
 import json
 import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Final
 from urllib.parse import unquote
 
+from radar.domain.ai_outputs import InputKind
 from radar.domain.demo_export import (
     PAPERS_INDEX_FILE,
+    DemoPaperShard,
     DemoPapersIndex,
     fold_text,
     json_strings,
     model_for_path,
+    paper_id_of,
+    paper_label,
 )
 from radar.domain.fingerprints import demo_text_sha256
 from radar.domain.papers import AbstractSource
@@ -43,6 +48,19 @@ MIN_COMPARED_CHARS: Final = 40
 # 要讀的摘要來源（AI 產出也只讀看這兩種摘要或只看標題做的）：兩個公開的來源。成員上傳的 PDF
 # （`uploaded_pdf`）不讀——訪客身分不讀成員上傳的內容，它也永遠不是目前的摘要。
 WITHHELD_ABSTRACT_SOURCES: Final = (AbstractSource.OPENALEX, AbstractSource.SEMANTIC_SCHOLAR)
+# 只讀看標題或摘要做的 AI 產出。列允許的，不列排除的：以後多一種輸入（例如成員給的內容）時預設不讀。
+WITHHELD_INPUT_KINDS: Final = (InputKind.TITLE, InputKind.ABSTRACT)
+
+
+class WithheldKind(StrEnum):
+    """不公開的文字是哪一種；值就是失敗原因裡的固定字樣。"""
+
+    ABSTRACT = "摘要"
+    AI_TEXT = "AI 產出的文字"
+
+
+# 找到的一段不公開的文字：哪一篇論文的、哪一種。
+type WithheldFinding = tuple[uuid.UUID, WithheldKind]
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,12 +75,16 @@ class WithheldText:
 
 @dataclass(frozen=True, slots=True)
 class WithheldCoverage:
-    """全文比對涵蓋了多少（只有篇數）：讀到摘要的排除論文幾篇，其中有摘要因為太短、因為和標題一樣
-    （或被標題包含）而沒比的各幾篇。"""
+    """全文比對涵蓋了多少（只有數字）。太短、和標題一樣（或被標題包含）的文字讀到了但不比。
+
+    - `papers`：讀到摘要的排除論文幾篇；`papers_not_compared`：其中一筆摘要都沒比到的幾篇。
+    - `ai_texts`：讀到的 AI 產出的文字幾段（一欄算一段）；`ai_texts_compared`：其中比了幾段。
+    """
 
     papers: int
-    skipped_short: int
-    skipped_title: int
+    papers_not_compared: int
+    ai_texts: int
+    ai_texts_compared: int
 
 
 def comparable_text(text: str) -> str:
@@ -74,35 +96,36 @@ class WithheldTextIndex:
     """要找的文字的指紋。分批加進來（`add_abstracts`、`add_ai_texts`），原文不留。"""
 
     def __init__(self) -> None:
-        # 開頭 MIN_COMPARED_CHARS 個字 → 整段的長度 → 整段的雜湊 → 哪幾篇論文的。
-        self._by_prefix: dict[str, dict[int, dict[bytes, set[uuid.UUID]]]] = {}
+        # 開頭 MIN_COMPARED_CHARS 個字 → 整段的長度 → 整段的雜湊 → 哪幾篇論文的哪一種文字。
+        self._by_prefix: dict[str, dict[int, dict[bytes, set[WithheldFinding]]]] = {}
         self._abstract_papers: set[uuid.UUID] = set()
-        self._short: set[uuid.UUID] = set()
-        self._in_title: set[uuid.UUID] = set()
+        self._compared_papers: set[uuid.UUID] = set()
+        self._ai_texts = 0
+        self._ai_texts_compared = 0
 
     def add_abstracts(self, items: Iterable[WithheldText]) -> None:
-        """加進摘要：記下讀到哪幾篇的，太短或和標題一樣的不比、記下是哪幾篇。"""
+        """加進摘要，記下讀到哪幾篇的、哪幾篇有比到。"""
         for item in items:
             self._abstract_papers.add(item.paper_id)
-            text = comparable_text(item.text)
-            if len(text) < MIN_COMPARED_CHARS:
-                self._short.add(item.paper_id)
-            elif text in comparable_text(item.title):
-                self._in_title.add(item.paper_id)
-            else:
-                self._add(item.paper_id, text)
+            if self._add(item, WithheldKind.ABSTRACT):
+                self._compared_papers.add(item.paper_id)
 
     def add_ai_texts(self, items: Iterable[WithheldText]) -> None:
-        """加進 AI 產出的文字：不比的條件和摘要一樣，不另外計篇數（很多欄位本來就短）。"""
+        """加進 AI 產出的文字，記下讀到幾段、比了幾段。"""
         for item in items:
-            text = comparable_text(item.text)
-            if len(text) >= MIN_COMPARED_CHARS and text not in comparable_text(item.title):
-                self._add(item.paper_id, text)
+            self._ai_texts += 1
+            if self._add(item, WithheldKind.AI_TEXT):
+                self._ai_texts_compared += 1
 
-    def _add(self, paper_id: uuid.UUID, text: str) -> None:
+    def _add(self, item: WithheldText, kind: WithheldKind) -> bool:
+        """記下一段文字的指紋；太短、和標題一樣（或整段被標題包含）的不記。回傳有沒有記。"""
+        text = comparable_text(item.text)
+        if len(text) < MIN_COMPARED_CHARS or text in comparable_text(item.title):
+            return False
         by_length = self._by_prefix.setdefault(text[:MIN_COMPARED_CHARS], {})
         by_digest = by_length.setdefault(len(text), {})
-        by_digest.setdefault(demo_text_sha256(text), set()).add(paper_id)
+        by_digest.setdefault(demo_text_sha256(text), set()).add((item.paper_id, kind))
+        return True
 
     @property
     def abstract_paper_ids(self) -> frozenset[uuid.UUID]:
@@ -113,14 +136,15 @@ class WithheldTextIndex:
     def coverage(self) -> WithheldCoverage:
         return WithheldCoverage(
             papers=len(self._abstract_papers),
-            skipped_short=len(self._short),
-            skipped_title=len(self._in_title),
+            papers_not_compared=len(self._abstract_papers - self._compared_papers),
+            ai_texts=self._ai_texts,
+            ai_texts_compared=self._ai_texts_compared,
         )
 
-    def papers_in(self, content: bytes) -> frozenset[uuid.UUID]:
-        """`content`（一個輸出檔）裡出現了哪幾篇論文的不公開文字。"""
-        found: set[uuid.UUID] = set()
-        for text in _comparable_strings(content):
+    def found_in(self, value: object) -> frozenset[WithheldFinding]:
+        """`value`（JSON 解開後的內容）的每一個字串裡，出現了哪幾篇論文的哪一種不公開的文字。"""
+        found: set[WithheldFinding] = set()
+        for text in _comparable_strings(value):
             for start in range(len(text) - MIN_COMPARED_CHARS + 1):
                 by_length = self._by_prefix.get(text[start : start + MIN_COMPARED_CHARS])
                 if by_length is None:
@@ -132,17 +156,23 @@ class WithheldTextIndex:
         return frozenset(found)
 
 
-def _comparable_strings(content: bytes) -> Iterable[str]:
-    """一個輸出檔 JSON 解開後的每一個字串（鍵與值，跳脫過的寫法已經還原），帶 `%` 的再多一份百分比
-    編碼還原後的寫法；不是合法的 JSON 時看原始文字。"""
+def _decoded(content: bytes) -> object:
+    """一個輸出檔 JSON 解開後的內容；不是合法的 JSON 時是原始文字。"""
     raw = content.decode("utf-8", errors="replace")
-    strings: Iterable[str] = (raw,)
-    with contextlib.suppress(ValueError):
-        strings = json_strings(json.loads(raw))
-    for text in strings:
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def _comparable_strings(value: object) -> Iterable[str]:
+    """`value` 裡的每一個字串（鍵與值，跳脫過的寫法在解開 JSON 時已經還原）；有百分比編碼的再多一份
+    還原後的寫法（「25%」這種還原後一樣的不重複看）。"""
+    for text in json_strings(value):
         yield comparable_text(text)
-        if "%" in text:
-            yield comparable_text(unquote(text))
+        decoded = unquote(text)
+        if decoded != text:
+            yield comparable_text(decoded)
 
 
 def check_withheld_text(
@@ -156,11 +186,36 @@ def check_withheld_text(
     原因，不印找到的文字。"""
     problems = _unread_problems(files, withheld, frozenset(excluded_paper_ids))
     for path in sorted(files):
+        data = _decoded(files[path])
+        found = withheld.found_in(data)
+        places = _places(path, data, withheld) if found else {}
         problems.extend(
-            f"{path}：出現排除清單裡的出版社或期刊的論文 {paper_id} 的摘要或 AI 產出的文字"
-            for paper_id in sorted(withheld.papers_in(files[path]))
+            f"{path}：出現排除清單裡的出版社或期刊的論文 {paper_id} 的不公開文字"
+            f"（{kind}{_where(places.get((paper_id, kind), []))}）"
+            for paper_id, kind in sorted(found)
         )
     return problems
+
+
+def _places(
+    path: str, data: object, withheld: WithheldTextIndex
+) -> dict[WithheldFinding, list[str]]:
+    """分片檔裡找到的文字各在哪幾篇論文裡；不是分片檔時是空的（那些檔不是一篇一段）。"""
+    places: dict[WithheldFinding, list[str]] = {}
+    papers = data.get("papers") if isinstance(data, dict) else None
+    if model_for_path(path) is not DemoPaperShard or not isinstance(papers, list):
+        return places
+    for position, item in enumerate(papers):
+        for finding in withheld.found_in(item):
+            places.setdefault(finding, []).append(paper_label(paper_id_of(item), position))
+    return places
+
+
+def _where(labels: list[str]) -> str:
+    if not labels:
+        return ""
+    more = f" 等 {len(labels)} 篇" if len(labels) > 1 else " "
+    return f"，在{labels[0]}{more}裡找到"
 
 
 def _unread_problems(

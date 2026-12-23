@@ -12,8 +12,8 @@
 manifest 已經換好、狀態卻沒記上時（`DemoExportPublishedUnrecordedError`）印「已發佈、狀態待補記」，
 退出碼 1（不用重跑，之後由 worker 接手補記）。
 
-成功時另外印：排除清單的論文全文比對了幾篇、幾篇的摘要沒比（太短、和標題一樣），以及這次沒有發現卡
-（現在固定沒有，匯出照常）。
+成功時另外印：排除清單對到幾篇論文（0 篇時多印一行提醒）、全文比對讀到多少與比了多少（太短、和標題
+一樣的不比），以及這次沒有發現卡（現在固定沒有，匯出照常）。
 
 輸出與日誌只有匯出編號、篇數與原因，不印連線字串或資料內容。設定錯誤（`ConfigError`）印出每一條
 原因（照設計只有環境變數或設定檔的名稱與原因，不含設定值）；其他錯誤只記類別名稱（和 worker 一樣）。
@@ -137,10 +137,14 @@ def export_demo() -> None:
     typer.echo(f"示範站匯出完成：{result.export_id}")
     typer.echo(f"論文：{result.paper_count} 篇，其中有完整內容 {result.full_content_count} 篇")
     if result.withheld is not None:
+        typer.echo(f"排除清單的論文：共 {result.excluded_count} 篇")
+        if not result.excluded_count:
+            typer.echo("排除清單沒有對到任何論文：請確認 config/demo_publishers.yaml 沒有寫錯")
         typer.echo(
-            f"排除清單的論文全文比對：讀到 {result.withheld.papers} 篇的摘要，"
-            f"其中太短沒比 {result.withheld.skipped_short} 篇、"
-            f"和標題一樣沒比 {result.withheld.skipped_title} 篇；其餘都沒有出現在輸出檔"
+            f"全文比對：讀到 {result.withheld.papers} 篇的摘要，"
+            f"其中 {result.withheld.papers_not_compared} 篇一筆都沒比（太短或和標題一樣）；"
+            f"AI 產出的文字讀到 {result.withheld.ai_texts} 段、"
+            f"比了 {result.withheld.ai_texts_compared} 段。比過的都沒有整段出現在輸出檔"
         )
     if not result.has_discovery_card:
         typer.echo("這次沒有發現卡")

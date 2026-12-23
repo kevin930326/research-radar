@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from radar.domain.demo_export import (
     MANIFEST_FILE,
+    PREVIEW_DIR,
     DemoGalaxy,
     DemoHome,
     DemoManifest,
@@ -23,10 +24,15 @@ from radar.domain.demo_export import (
     DemoManifestV2,
     DemoTitles,
     check_demo_files,
+    check_demo_titles,
 )
+from radar.services import demo_export as service
 
 ROOT = Path(__file__).resolve().parents[2]
 PREVIEW = ROOT / "web" / "e2e" / "fixtures" / "demo-preview"
+# 真的由舊版程式寫出來的範例 manifest（假論文），從 git 歷史逐字取出：格式 1 是 b8298c2e、格式 2 是
+# d340a7ee 的 `web/e2e/fixtures/demo-preview/manifest.json`。
+OLD_MANIFESTS = ROOT / "tests" / "fixtures" / "demo_manifests"
 INDEX = "2-1/papers-index.json"
 TITLES = "2-1/titles.json"
 HOME = "2-1/home.json"
@@ -113,6 +119,30 @@ def test_titles_whose_ids_are_not_the_index_rows_fail() -> None:
     ]
 
 
+def test_titles_on_the_wrong_rows_fail() -> None:
+    # 識別碼都對、只有標題對調：訪客會看到別篇的標題。原因不印標題。
+    first = _load(INDEX)["id"][0]
+    swapped = _edited(TITLES, _swap("titles"))
+
+    assert _problems(swapped) == []  # 識別碼的核對看不出來
+    assert check_demo_titles(swapped) == [
+        f"{TITLES}：標題和分片檔的書目不同（2 列，第一個是論文 {first}）"
+    ]
+    assert check_demo_titles(_files()) == []
+
+
+def test_titles_are_compared_with_the_shards_of_every_paper() -> None:
+    # 分片檔裡沒有那一篇也算不同；標題檔壞掉、少一列時由識別碼那一項報，這裡不重複報。
+    files = _files()
+    without_shards = {path: content for path, content in files.items() if path != SHARD}
+    count = len(_load(INDEX)["id"])
+
+    (problem,) = check_demo_titles(without_shards)
+    assert problem.startswith(f"{TITLES}：標題和分片檔的書目不同（{count} 列")
+    assert check_demo_titles({**files, TITLES: b"not json"}) == []
+    assert check_demo_titles(_edited(TITLES, lambda data: data["titles"].pop())) == []
+
+
 def test_a_missing_title_row_fails_even_when_the_model_accepts_it() -> None:
     def drop(data: dict[str, Any]) -> None:
         data["id"].pop()
@@ -176,21 +206,37 @@ def test_a_galaxy_row_that_does_not_match_fails(change: _Change, reason: str) ->
     ]
 
 
-def test_values_the_model_would_also_refuse_fail_the_row_check() -> None:
-    # 直接看 JSON，不靠模型：True 不等於 1、2025.0 不等於 2025、負的位置不會從清單尾端數回來。
-    for change, reason in (
+def _retype(column: str, before: object, after: object) -> _Change:
+    """第一列原本是 `before`，換成相等、但型別不同的 `after`。"""
+
+    def change(data: dict[str, Any]) -> None:
+        assert data[column][0] == before == after
+        assert type(data[column][0]) is type(before) is not type(after)
+        data[column][0] = after
+
+    return change
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
         (_set("journal", -1), "期刊的位置不在 home.json 的期刊清單裡"),
         (_set("journal", True), "期刊的位置不在 home.json 的期刊清單裡"),
-        (_set("has_abstract", 1, _load(GALAXY)["has_abstract"].index(False)), "has_abstract 和"),
+        (_retype("has_abstract", True, 1), "has_abstract 和 papers-index.json 不同"),
+        (_retype("year", 2025, 2025.0), "year 和 papers-index.json 不同"),
         (_set("cited_by_count", "0"), "被引用次數和分片檔的書目不同"),
-    ):
-        problems = _problems(_edited(GALAXY, change))
-        assert [p for p in problems if "白名單模型" not in p and reason in p], reason
+    ],
+    ids=["負的位置", "位置是 True", "1 當成 True", "2025.0 當成 2025", "次數是字串"],
+)
+def test_values_the_model_would_also_refuse_fail_the_row_check(
+    change: _Change, reason: str
+) -> None:
+    # 直接看 JSON，不靠模型：True 不等於 1、2025.0 不等於 2025、負的位置不會從清單尾端數回來。
+    first = _load(INDEX)["id"][0]
 
-    def as_float(data: dict[str, Any]) -> None:
-        data["year"][0] = float(data["year"][0])
+    problems = [p for p in _problems(_edited(GALAXY, change)) if "白名單模型" not in p]
 
-    assert any("year 和 papers-index.json 不同" in p for p in _problems(_edited(GALAXY, as_float)))
+    assert problems == [f"{GALAXY}：{reason}（1 列，第一個是論文 {first}）"]
 
 
 def test_a_galaxy_with_one_row_missing_fails() -> None:
@@ -356,3 +402,22 @@ def test_each_manifest_format_is_read_by_its_own_model_only(
     for other in {DemoManifest, DemoManifestV2, DemoManifestV1} - {model}:
         with pytest.raises(ValidationError, match="不齊全"):
             other.model_validate(old)
+
+
+@pytest.mark.parametrize(
+    ("name", "model"),
+    [("format-1.json", DemoManifestV1), ("format-2.json", DemoManifestV2)],
+    ids=["格式 1", "格式 2"],
+)
+def test_manifests_written_by_older_versions_are_read(
+    tmp_path: Path, name: str, model: type[DemoManifest]
+) -> None:
+    # 上一條的舊格式是拿新版刪欄位造的；這裡讀真的舊檔。
+    (tmp_path / PREVIEW_DIR).mkdir()
+    (tmp_path / PREVIEW_DIR / MANIFEST_FILE).write_bytes((OLD_MANIFESTS / name).read_bytes())
+
+    with service._open_output(tmp_path) as out:
+        manifest = service._read_manifest(out)
+
+    assert type(manifest) is model
+    assert (manifest.export_id, manifest.summary.paper_count) == ("2-1", 60)

@@ -10,9 +10,11 @@
 """
 
 import dataclasses
+import gc
 import json
 import logging
 import uuid
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ from radar.domain.demo_export import (
     MANIFEST_FILE,
     PREVIEW_DIR,
     DemoExportFailure,
+    check_demo_files,
 )
 from radar.domain.demo_text_check import MIN_COMPARED_CHARS, WithheldText
 from radar.domain.papers import AbstractSource
@@ -182,8 +185,18 @@ def _problems(database: Database, output: Path) -> list[str]:
     return caught.value.problems
 
 
-def _withheld_reason(paper_id: uuid.UUID, path: str = "2-2/papers/000.json") -> str:
-    return f"{path}：出現排除清單裡的出版社或期刊的論文 {paper_id} 的摘要或 AI 產出的文字"
+def _withheld_reason(
+    ids: dict[str, uuid.UUID],
+    path: str = "2-2/papers/000.json",
+    *,
+    of: str = "ieee",
+    kind: str = "摘要",
+) -> str:
+    """`of` 那一篇的文字，在可以公開的那一篇（`open`）裡找到。"""
+    return (
+        f"{path}：出現排除清單裡的出版社或期刊的論文 {ids[of]} 的不公開文字"
+        f"（{kind}，在論文 {ids['open']} 裡找到）"
+    )
 
 
 def _cli(db: TestDatabase, output: Path) -> Result:
@@ -299,9 +312,10 @@ def test_an_ieee_paper_has_only_biblio_and_labels(
     text = _all_text(tmp_path)
     for secret in ("widget", "Widget", "假資料一", "假資料二", "假資料三", "假資料四"):
         assert secret not in text
-    # 比對真的讀到了這一篇的摘要，沒有跳過。
+    # 比對真的讀到了這一篇的摘要與七段 AI 產出，沒有跳過。
+    assert result.excluded_count == 1
     assert result.withheld is not None
-    assert dataclasses.astuple(result.withheld) == (1, 0, 0)
+    assert dataclasses.astuple(result.withheld) == (1, 0, 7, 7)
 
 
 def _as_is(text: str) -> str:
@@ -342,9 +356,11 @@ def test_an_ieee_abstract_inside_another_paper_fails_the_check(
     with capture_logs() as logs:
         problems = _problems(database, tmp_path)
 
-    assert problems == [_withheld_reason(ids["ieee"])]
+    assert problems == [_withheld_reason(ids)]
     _assert_unchanged(db, tmp_path, before)
-    # 摘要的內容不進日誌。
+    # 日誌記了這次失敗與原因，但沒有摘要的內容。
+    failed = [entry["problems"] for entry in logs if entry["event"] == "示範站匯出失敗"]
+    assert failed == [problems]
     assert "widget" not in repr(logs).casefold()
 
 
@@ -360,10 +376,58 @@ def test_other_withheld_texts_inside_another_paper_fail_the_check(
     ids = _ieee_and_open(db, database)
     _export(database, tmp_path)
     before = _files(tmp_path)
-    _leak(monkeypatch, ids["open"], IEEE_OLD_ABSTRACT if name == "old_abstract" else AI_TEXTS[name])
+    old = name == "old_abstract"
+    _leak(monkeypatch, ids["open"], IEEE_OLD_ABSTRACT if old else AI_TEXTS[name])
 
-    assert _problems(database, tmp_path) == [_withheld_reason(ids["ieee"])]
+    kind = "摘要" if old else "AI 產出的文字"
+    assert _problems(database, tmp_path) == [_withheld_reason(ids, kind=kind)]
     _assert_unchanged(db, tmp_path, before)
+
+
+def _another(text: str) -> str:
+    """另一篇的文字：中間插兩個字，兩段互相不包含。"""
+    return f"{text[:20]}乙乙{text[20:]}"
+
+
+@pytest.mark.parametrize("batch", ["第一批", "最後一批"])
+@pytest.mark.parametrize("kind", ["摘要", "AI 產出的文字"])
+def test_every_batch_of_excluded_papers_is_compared(
+    db: TestDatabase,
+    database: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    batch: str,
+    kind: str,
+) -> None:
+    # 正式的資料有好幾千篇排除論文，分很多批讀。這裡一批一篇、兩篇 IEEE（文字各不相同），第一批與
+    # 最後一批那一篇的摘要、AI 產出放進可以公開的那一篇，都要擋下。
+    ieee = PaperSpec("ieee", 1, issn_l=IO, publisher_id=IEEE_ID, publisher_name=IEEE_NAME)
+    specs = [ieee, dataclasses.replace(ieee, name="other", number=2), PaperSpec("open", 3)]
+    ids = seed_papers(db, database, specs, snapshots=publish_snapshots(db))
+    texts = {
+        "ieee": (IEEE_ABSTRACT, AI_TEXTS),
+        "other": (_another(IEEE_ABSTRACT), {key: _another(AI_TEXTS[key]) for key in AI_TEXTS}),
+    }
+    for name, (abstract, ai_texts) in texts.items():
+        _set_abstract(db, ids[name], abstract)
+        _add_ai_texts(db, ids[name], ai_texts)
+    sizes: list[int] = []
+
+    def spy(viewer: Any, connection: Any, paper_ids: Any) -> list[WithheldText]:
+        sizes.append(len(paper_ids))
+        return list_demo_withheld_ai_texts(viewer, connection, paper_ids)
+
+    monkeypatch.setattr(service, "_WITHHELD_BATCH_SIZE", 1)
+    monkeypatch.setattr(service, "list_demo_withheld_ai_texts", spy)
+    in_order = sorted(texts, key=lambda name: ids[name])  # 一批一批讀的順序
+    leaked = in_order[0 if batch == "第一批" else -1]
+    abstract, ai_texts = texts[leaked]
+    _leak(monkeypatch, ids["open"], abstract if kind == "摘要" else ai_texts["findings"])
+
+    problems = _problems(database, tmp_path)
+
+    assert problems == [_withheld_reason(ids, "2-1/papers/000.json", of=leaked, kind=kind)]
+    assert sizes == [1, 1]
 
 
 def test_nothing_else_catches_the_leaked_abstract(
@@ -393,16 +457,39 @@ def test_the_command_fails_and_names_the_paper_and_the_file(
 
     assert result.exit_code == 1
     assert "自我檢查沒過，沒有寫任何檔、manifest.json 沒換：" in result.output
-    assert f"- {_withheld_reason(ids['ieee'])}" in result.output
+    assert f"- {_withheld_reason(ids)}" in result.output
     assert "widget" not in result.output.casefold()
     _assert_unchanged(db, tmp_path, before)
+
+
+def test_titles_on_the_wrong_rows_fail_the_export(
+    db: TestDatabase, database: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 組檔那一側出錯：標題檔的識別碼都對，只有標題對調。
+    seed_papers(db, database, preview_specs(count=3), snapshots=publish_snapshots(db))
+    real = service._data_files
+
+    def wrong(*args: Any) -> dict[str, bytes]:
+        files = real(*args)
+        titles = json.loads(files["2-1/titles.json"])
+        titles["titles"][:2] = titles["titles"][1::-1]
+        return {**files, "2-1/titles.json": json.dumps(titles).encode("utf-8")}
+
+    monkeypatch.setattr(service, "_data_files", wrong)
+
+    (problem,) = _problems(database, tmp_path)
+
+    assert problem.startswith("2-1/titles.json：標題和分片檔的書目不同（2 列，第一個是論文 ")
+    assert "Fake Paper" not in problem
+    assert _files(tmp_path) == {}
 
 
 def test_ignoring_the_exclusion_list_while_building_fails_the_command(
     db: TestDatabase, database: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 拿掉組檔那一側的排除設定（資料庫裡又留著舊的 demo_eligible = true）：IEEE 那一篇會帶著完整
-    # 內容。這一種由既有的第 6、7 項擋下（全文比對也會報）。
+    # 組檔那一側漏看排除設定（資料庫裡又留著舊的 demo_eligible = true）：IEEE 那一篇會帶著完整
+    # 內容。這一種由既有的第 6、7 項擋下（全文比對也會報）。設定檔本身被清空時不是這樣：自我檢查用
+    # 同一份清單，擋不住；正式的設定一定有 IEEE 由 tests/unit/test_demo_eligible.py 鎖住。
     ids = _ieee_and_open(db, database)
     _export(database, tmp_path)
     before = _files(tmp_path)
@@ -448,15 +535,89 @@ def test_excluded_papers_without_abstracts_are_fine(
 
     result = _export(database, tmp_path)
 
+    assert result.excluded_count == 1
     assert result.withheld is not None
-    assert dataclasses.astuple(result.withheld) == (0, 0, 0)
+    assert dataclasses.astuple(result.withheld) == (0, 0, 0, 0)
+
+
+def test_an_exclusion_list_that_matches_nothing_is_pointed_out(
+    db: TestDatabase, database: Database, tmp_path: Path
+) -> None:
+    # 清單寫錯、一篇都沒對到時，和排除清單有關的檢查都沒有東西可以比。清單沒錯時也可能剛好沒有，
+    # 所以不擋，只在日誌與指令的輸出說一聲。
+    seed_papers(db, database, [PaperSpec("open", 1)], snapshots=publish_snapshots(db))
+
+    with capture_logs() as logs:
+        result = _export(database, tmp_path)
+
+    assert result.excluded_count == 0
+    warnings = [entry["event"] for entry in logs if entry["log_level"] == "warning"]
+    assert "示範站的排除清單沒有對到任何論文，請確認清單的內容" in warnings
+    printed = _cli(db, tmp_path)
+    assert printed.exit_code == 0, printed.output
+    lines = printed.output.splitlines()
+    assert "排除清單的論文：共 0 篇" in lines
+    assert "排除清單沒有對到任何論文：請確認 config/demo_publishers.yaml 沒有寫錯" in lines
+
+
+def test_the_withheld_texts_are_read_before_any_check(
+    db: TestDatabase, database: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 讀要比對的文字時出錯，會丟別的例外；那時還沒開始檢查，才不會有已經找到的問題跟著不見。
+    _ieee_and_open(db, database)
+    checked: list[str] = []
+
+    def check(files: dict[str, bytes], **_kwargs: Any) -> list[str]:
+        checked.extend(files)
+        return []
+
+    def broken(*_args: Any) -> list[WithheldText]:
+        raise RuntimeError("made up")
+
+    monkeypatch.setattr(service, "list_demo_withheld_ai_texts", broken)
+    monkeypatch.setattr(service, "check_demo_files", check)
+    run = queue_demo_export(SYSTEM, database)
+
+    with pytest.raises(RuntimeError, match="made up"):
+        run_demo_export(SYSTEM, database, demo_setup(), run.id, tmp_path, clock=_clock)
+
+    assert checked == []
+
+
+def test_paper_objects_are_released_before_the_checks(
+    db: TestDatabase, database: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 一萬篇論文的物件不和檢查用的東西同時留在記憶體裡：開始檢查時都已經放掉。
+    _ieee_and_open(db, database)
+    made: list[weakref.ref[Any]] = []
+    alive: list[int] = []
+    real_paper = service._paper
+
+    def paper(*args: Any) -> Any:
+        built = real_paper(*args)
+        made.append(weakref.ref(built))
+        return built
+
+    def check(*args: Any, **kwargs: Any) -> list[str]:
+        gc.collect()
+        alive.append(sum(1 for ref in made if ref() is not None))
+        return check_demo_files(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_paper", paper)
+    monkeypatch.setattr(service, "check_demo_files", check)
+
+    result = _export(database, tmp_path)
+
+    assert (len(made), alive) == (2, [0])
+    assert (result.paper_count, result.full_content_count) == (2, 1)
 
 
 def test_texts_that_are_too_short_or_the_title_are_skipped_and_counted(
     db: TestDatabase, database: Database, tmp_path: Path
 ) -> None:
-    # 三篇 IEEE：摘要太短的、摘要就是標題的、一般的。前兩篇不比（標題與短句會合法地出現在輸出檔），
-    # 篇數印在指令的輸出與日誌裡。
+    # 三篇 IEEE：摘要太短的、摘要就是標題的、一般的。前兩篇一筆都沒比（標題與短句會合法地出現在
+    # 輸出檔）；第三篇另外有一筆太短的舊摘要，還是算有比。AI 產出七段、一段太短。數字印在指令的輸出
+    # 與日誌裡。
     title = "Fake Paper 2: a made up title that is clearly longer than forty characters"
     specs = [
         PaperSpec("short", 1, issn_l=TEM),
@@ -468,16 +629,30 @@ def test_texts_that_are_too_short_or_the_title_are_skipped_and_counted(
     _set_abstract(db, ids["short"], "No abstract.")
     _set_abstract(db, ids["title"], title.upper())
     _set_abstract(db, ids["long"], IEEE_ABSTRACT)
+    execute(
+        db,
+        "INSERT INTO paper_abstract (paper_id, source, content, is_current)"
+        " VALUES (%s, 'semantic_scholar', 'Too short.', false)",
+        ids["long"],
+    )
+    _add_ai_texts(db, ids["long"], AI_TEXTS | {"method": "短的一欄"})
     _set_abstract(db, ids["open"], "No abstract. This one is open and says something else.")
 
     with capture_logs() as logs:
         _export(database, tmp_path)
-    (entry,) = [item for item in logs if "skipped_short" in item]
-    assert (entry["papers"], entry["skipped_short"], entry["skipped_title"]) == (3, 1, 1)
-    # 指令的輸出也有同樣的三個數字。
+    (entry,) = [item for item in logs if "papers_not_compared" in item]
+    assert (entry["excluded"], entry["papers"], entry["papers_not_compared"]) == (3, 3, 2)
+    assert (entry["ai_texts"], entry["ai_texts_compared"]) == (7, 6)
+    # 指令的輸出也有同樣的數字；清單有對到論文，不印提醒。
     result = _cli(db, tmp_path)
     assert result.exit_code == 0, result.output
-    assert "讀到 3 篇的摘要，其中太短沒比 1 篇、和標題一樣沒比 1 篇" in result.output
+    lines = result.output.splitlines()
+    assert "排除清單的論文：共 3 篇" in lines
+    assert (
+        "全文比對：讀到 3 篇的摘要，其中 2 篇一筆都沒比（太短或和標題一樣）；"
+        "AI 產出的文字讀到 7 段、比了 6 段。比過的都沒有整段出現在輸出檔"
+    ) in lines
+    assert "排除清單沒有對到任何論文" not in result.output
 
 
 # --- 給全文比對用的兩個讀取函式 ------------------------------
@@ -519,10 +694,20 @@ def test_withheld_ai_texts_leave_out_what_members_uploaded(
     db: TestDatabase, database: Database
 ) -> None:
     ids = _ieee_and_open(db, database)
-    # 被取代的舊中文重點也讀；看成員上傳的 PDF 或全文做的不讀。
+    # 被取代的舊中文重點、只看標題做的也讀；看成員上傳的 PDF 或全文做的不讀。
     old_run = insert_run(db, ids["ieee"], "zh_summary")
     insert_header(
         db, ids["ieee"], "zh_summary", {"method": "舊的一筆"}, status="superseded", run_id=old_run
+    )
+    title_run = insert_run(db, ids["ieee"], "zh_summary", input_kind="title")
+    insert_header(
+        db,
+        ids["ieee"],
+        "zh_summary",
+        {"method": "只看標題做的一筆"},
+        status="superseded",
+        run_id=title_run,
+        input_kind="title",
     )
     pdf_run = insert_run(db, ids["ieee"], "zh_summary")
     execute(db, "UPDATE derivation_run SET abstract_source = 'uploaded_pdf' WHERE id = %s", pdf_run)
@@ -541,7 +726,9 @@ def test_withheld_ai_texts_leave_out_what_members_uploaded(
     found = _read(database, list_demo_withheld_ai_texts, ids["ieee"])
 
     assert {paper_id for paper_id, _ in found} == {ids["ieee"]}
-    assert sorted(text for _, text in found) == sorted([*AI_TEXTS.values(), "舊的一筆"])
+    assert sorted(text for _, text in found) == sorted(
+        [*AI_TEXTS.values(), "舊的一筆", "只看標題做的一筆"]
+    )
 
 
 def test_the_test_texts_are_long_enough_to_be_compared() -> None:
@@ -602,7 +789,9 @@ def test_nothing_derived_from_a_semantic_scholar_abstract_is_exported(
 def test_an_export_without_a_discovery_card_completes_and_says_so(
     db: TestDatabase, database: Database, tmp_path: Path
 ) -> None:
-    seed_papers(db, database, [PaperSpec("a", 1)], snapshots=publish_snapshots(db))
+    # 有一篇在排除清單裡，才不會多一筆「清單沒有對到任何論文」的警告。
+    specs = [PaperSpec("a", 1), PaperSpec("ieee", 2, issn_l=TEM)]
+    seed_papers(db, database, specs, snapshots=publish_snapshots(db))
 
     with capture_logs() as logs:
         result = _export(database, tmp_path)
@@ -633,6 +822,6 @@ def test_failures_are_recorded_as_a_failed_self_check(
 
     problems = _problems(database, tmp_path)
 
-    assert problems == [_withheld_reason(ids["ieee"], "2-1/papers/000.json")]
+    assert problems == [_withheld_reason(ids, "2-1/papers/000.json")]
     assert _files(tmp_path) == {}
     assert _rows(db) == [(1, "failed", DemoExportFailure.SELF_CHECK_FAILED.value)]
