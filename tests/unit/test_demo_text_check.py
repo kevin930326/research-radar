@@ -76,7 +76,22 @@ def test_texts_with_the_same_beginning_are_told_apart() -> None:
     assert withheld.papers_in(_file(longer)) == {PAPER, OTHER}
 
 
+def test_the_same_text_names_every_paper_that_has_it() -> None:
+    # 兩篇存著一模一樣的文字：兩篇都要報；開頭與長度一樣、內容不同的第三篇不報。
+    similar = SECRET[:-2] + "6."
+    third = uuid.UUID(int=3)
+    withheld = _index(
+        WithheldText(PAPER, "t", SECRET),
+        WithheldText(OTHER, "t", SECRET.upper()),
+        WithheldText(third, "t", similar),
+    )
+
+    assert withheld.papers_in(_file(SECRET)) == {PAPER, OTHER}
+    assert withheld.papers_in(_file(similar)) == {third}
+
+
 def test_short_texts_and_the_paper_s_own_title_are_skipped() -> None:
+    assert MIN_COMPARED_CHARS == 40  # ADR-0061 寫的門檻：要改就兩邊一起改
     title = "A made up title that is clearly longer than the forty character limit"
     exactly = "x" * MIN_COMPARED_CHARS
     withheld = _index(
