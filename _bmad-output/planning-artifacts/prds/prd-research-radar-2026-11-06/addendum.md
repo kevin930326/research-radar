@@ -76,7 +76,7 @@ PRD 的 NFR-7～NFR-17 只寫驗收條件，具體做法如下，架構階段可
 
 ### MCP 範圍（phase 2 Could，報告第 7 節第 23 點）
 
-Python SDK v2 的 `MCPServer`；本機 stdio＋個人存取 token，或公開唯讀遠端；只暴露 search_papers、get_paper、find_construct、topic_trend、ask_library 等 3–6 個工具。遠端存取私有資料需要完整的 OAuth 2.1 資源伺服器，列為 Later。
+Python SDK v2 的 `MCPServer`；本機 stdio＋個人存取 token，或公開唯讀遠端；只暴露 search_papers、get_paper、find_construct、topic_trend、ask_library 等 3–6 個工具。遠端存取私有資料需要完整的 OAuth 2.1 資源伺服器，列為 Later。（2026-12-24 註：MCP 第一版的做法見 FR-51、修訂 R13 與 ADR-0084。）
 
 ## 硬體與部署
 

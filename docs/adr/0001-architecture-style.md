@@ -84,7 +84,7 @@ import-linter 只能禁止套件的最上層名稱（可以禁 `sqlalchemy`，�
 | C1 加資料來源 | ✗ 匯入流程裡到處是 OpenAlex 的欄位名 | ✓ | ✓ | 新增 `adapters/arxiv/`；設定檔加一筆來源 |
 | C2 換 LLM 供應商 | ✗ 每個呼叫 SDK 的功能都要改 | ✓ | ✓ | 新增 `adapters/<供應商>/`；`config/models.yaml` 加模型與價格 |
 | C3 換 embedding 模型 | △ | ✓ | ✓ | `config/models.yaml` 加模型；跑 `radar embed --model <新的>` 回填；改設定切換。資料表不用改（一篇論文可以同時存兩個模型的向量） |
-| C4 加入口（MCP） | △ 流程寫在 API 處理函式裡的話要搬出來 | ✓ | ✓ | 新增 `entrypoints/mcp/`，呼叫既有的 services 函式 |
+| C4 加入口（MCP） | △ 流程寫在 API 處理函式裡的話要搬出來 | ✓ | ✓ | 新增 `entrypoints/mcp/`，呼叫既有的 services 函式（2026-12-24 註：MCP 第一版的做法見 FR-51、修訂 R13 與 ADR-0084。） |
 | C5 離線測試 | ✗ 要用 mock 蓋掉 SDK，容易漏 | ✓ | ✓ | 測試組裝時傳入 `adapters/fake/`；CI 用 pytest-socket 封鎖網路 |
 | 換資料庫（不在五個情境內） | △ | ✓ | ✗ | repo 與遷移全部重寫。接受：PostgreSQL 的全文檢索、pgvector、工作佇列都用上了，本來就不打算換 |
 | 類別／檔案數 | 最少 | 最多（每張表多一個 port 和一個記憶體版實作） | 中間 | |
