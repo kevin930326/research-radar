@@ -448,12 +448,15 @@ const searchRoute = createRoute({
 
 /**
  * 換人進行中：快取裡「我是誰」已經是另一位（loadMember、換人流程問到的），路由的 context 還是上一位（路由還沒重跑完）。
- * 這段期間找論文、我的文獻庫不讀成員專屬的資料（清單是骨架）：用 context 的成員讀一定是 409，還會再觸發一輪換人流程
- * （審查 fix2 N1）。路由換成新的人之後頁面因 key 重新掛上，一掛上就用新的人讀。快取裡沒有「我是誰」（登出、清快取的途中）不算。
+ * 這段期間各頁不讀成員專屬的資料（清單是骨架）：用 context 的成員讀一定是 409，還會再觸發一輪換人流程
+ * （審查 fix2 N1）。路由換成新的人之後頁面因 key 重新掛上，一掛上就用新的人讀。
+ * 全站只有一個判斷（memberSwapInProgress，routes/upload-session.ts；Kevin 2026-12-21 決定，ADR-0055 補記）：首頁、找論文、
+ * 我的文獻庫、問答、上傳頁都用這個 hook，外框與共用的上傳排程直接用同一個函式。快取裡暫時沒有「我是誰」也算（清快取之後、
+ * 寫回新的人之前；登出、登入過期清完快取、還沒到登入頁）。不會誤停：進頁與重新整理時路由先問完「我是誰」才畫這些頁面，
+ * 快取裡一定有；清了快取的每一條路都會重問「我是誰」或離開到登入頁。
  */
 function useMemberSwapPending(queryClient: QueryClient, memberId: string): boolean {
-  const cached = useCachedMemberId(queryClient);
-  return cached !== undefined && cached !== memberId;
+  return memberSwapInProgress(useCachedMemberId(queryClient), memberId);
 }
 
 /**
@@ -712,7 +715,7 @@ const libraryRoute = createRoute({
 });
 
 // 上傳與匯入（Story 6.8）：資料在頁面裡讀；第一次讀就 401 照登入過期、409 照「發現換人」處理（輪詢再讀時不處理）。
-// 換了人時整頁重新掛上（同我的文獻庫），上一位這一頁選的 PDF、勾選框都不留；換人進行中不讀（memberSwapInProgress，見下面）。
+// 換了人時整頁重新掛上（同我的文獻庫），上一位這一頁選的 PDF、勾選框都不留；換人進行中不讀（useMemberSwapPending）。
 // 寫入（建批次、重試、刪除）回 409 時，換人流程已經做完之後才回來的舊回應不再跑一次（alreadyFollowed，同 useLibraryChange）；
 // 收檔的 401、409 由外框（useUploadRefusals）接手。換人途中（paused）頁面不讀、不送寫入。
 const uploadRoute = createRoute({
@@ -726,10 +729,7 @@ const uploadRoute = createRoute({
     const swaps = useMemberSwaps(queryClient);
     const { member } = uploadRoute.useRouteContext();
     const follow = useFollowMemberChange();
-    // 換人途中：快取的「我是誰」不是路由的這一位。和 useMemberSwapPending 不同，快取裡暫時沒有「我是誰」也算（換人流程清快取
-    // 之後、寫回新的人之前，畫面會先重畫一次；這時讀會用上一位的身分送出，PR 5 第二輪修正 G4 量到的）。
-    // 共用的上傳排程發收檔前用同一個判斷（memberSwapInProgress）。
-    const paused = memberSwapInProgress(useCachedMemberId(queryClient), member.member_id);
+    const paused = useMemberSwapPending(queryClient, member.member_id);
     const routeMember = () => (router.state.matches.at(-1)?.context as { member?: Member } | undefined)?.member?.member_id;
     return (
       <UploadPage

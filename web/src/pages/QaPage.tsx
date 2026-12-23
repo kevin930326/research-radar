@@ -347,6 +347,9 @@ export function QaPage({ memberId, paused, onSignedOut, onMemberChanged, history
   // 離開這一頁、確認是誰的時候都不寫。
   const seenStep = useRef(address?.step);
   const matchAddress = useEffectEvent(() => {
+    // 在這一頁上換了人、還沒問到現在是誰：網址上的是上一位的編號，馬上拿掉（不讀任何資料）。等問到了才拿，路由會為了那一次
+    // 改網址再多問一次「我是誰」。
+    if (address !== null && paused && !openAddress && !checking) onEntry(null, address.step);
     if (address === null || switching) return;
     const moved = address.step !== seenStep.current;
     seenStep.current = address.step;

@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { StorageUsageResponse, UploadListItemResponse, UploadStatus } from "../generated/model";
-import { EMPTY_DRAFT, cardView, manualBody, needsCard, replaceShortfall, splitAuthors, yearInput } from "./upload-confirm";
+import { EMPTY_DRAFT, cardView, manualBody, manualFieldError, needsCard, replaceShortfall, savedAsManual, splitAuthors, yearInput } from "./upload-confirm";
 
 const MIB = 1024 * 1024;
 // 全形的分隔字與一個中文字（程式裡不寫死中文，lint 規則）。
@@ -112,5 +112,28 @@ describe("replaceShortfall (numbers only from the server)", () => {
   it("the current PDF already gone counts as 0; a smaller new one is 0", () => {
     expect(replaceShortfall({ current: null, incoming: version(48 * MIB) }, storage).more).toBe(48);
     expect(replaceShortfall({ current: version(9 * MIB), incoming: version(3 * MIB) }, storage).more).toBe(0);
+  });
+});
+
+describe("savedAsManual", () => {
+  const one = item("matched", "needs_manual");
+
+  it("the list says so (loaded again, saved in another tab), or it was just saved on this page", () => {
+    expect(savedAsManual({ ...one, is_manual_entry: true }, new Map())).toBe(true);
+    expect(savedAsManual(one, new Map([[one.id, "Title"]]))).toBe(true);
+    expect(savedAsManual({ ...one, is_manual_entry: false }, new Map([[one.id, "Title"]]))).toBe(true);
+  });
+
+  it("neither: no marks, also when the server did not send the field", () => {
+    expect(savedAsManual(one, new Map())).toBe(false);
+    expect(savedAsManual({ ...one, is_manual_entry: false }, new Map([["another", "Title"]]))).toBe(false);
+  });
+});
+
+describe("manualFieldError", () => {
+  it("only the year and DOI codes name a field; everything else keeps the general sentence", () => {
+    expect(manualFieldError("upload_manual_year_invalid")).toBe("year");
+    expect(manualFieldError("upload_manual_doi_invalid")).toBe("doi");
+    for (const code of ["upload_manual_title_invalid", "request_invalid", "internal_error", "", null]) expect(manualFieldError(code), String(code)).toBeNull();
   });
 });

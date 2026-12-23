@@ -4,18 +4,31 @@ import { useTranslation } from "react-i18next";
 
 import { UploadAlert } from "../components/upload/UploadAlert";
 import { Mark, OverQuota, TitleLink, cardAnchor } from "../components/upload/UploadTable";
+import { PaperTitle, titleLang } from "../components/PaperText";
 import { taipeiDate } from "../components/taipei-date";
 import type { UploadWrite } from "../datasource/types";
 import type { StorageUsageResponse, UploadListItemResponse, UploadListPaperResponse, UploadPdfVersionResponse } from "../generated/model";
 import { uploadSource } from "../routes/upload-queries";
 import { declineLater, undoDecline, type DeclineEntry } from "../routes/upload-session";
-import { EMPTY_DRAFT, cardView, manualBody, replaceShortfall, yearInput, type CardView, type ManualDraft } from "./upload-confirm";
+import {
+  EMPTY_DRAFT,
+  cardView,
+  manualBody,
+  manualFieldError,
+  replaceShortfall,
+  savedAsManual,
+  yearInput,
+  type CardView,
+  type ManualDraft,
+  type ManualFieldError,
+} from "./upload-confirm";
 
 // 上傳頁第三段「要你確認的」（Story 6.9；EXPERIENCE.md 畫面 14 第三段、State Patterns「14. 上傳與匯入」；設計稿 upload.html
 // 「沒填標題」「確認完」「不加入」「一次 25 個」「要換 PDF 嗎」「換的時候空間不夠」）。每個要確認的 PDF 一張，最上面是檔名。
-// - 候選比對：「是這一篇」「不是」（按「不是」當下就送，原地換成手填書目）。左欄「PDF 裡的標題」沒有畫：清單 API 沒有讀出的標題
-//   （PR 6 決定紀錄，要 Kevin 決定）。
-// - 手填書目：五個欄位、「儲存」、「不加入」。沒填標題不存，欄位下「請填標題」、焦點到那一欄；兩張以上還沒存時「全部儲存（N 篇）」。
+// - 候選比對：「是這一篇」「不是」（按「不是」當下就送，原地換成手填書目）。左欄「PDF 裡的標題」是從 PDF 讀出來的
+//   （清單的 `pdf_title`，當使用者輸入、只當純文字畫）；讀不出來時只有右欄。
+// - 手填書目：五個欄位、「儲存」、「不加入」。沒填標題不存，欄位下「請填標題」、焦點到那一欄；伺服器不收年份、DOI 時同樣寫在
+//   那一欄下面（不另外寫「沒有送出成功」），一改內容或重新送出就拿掉。兩張以上還沒存時「全部儲存（N 篇）」。
 // - 「不加入」不送請求，記在全站共用的上傳狀態（routes/upload-session.ts）；「復原」拿掉，已經填的內容在這裡的草稿，還在。
 // - 要不要換：「換成新的」「不換」（「不換」按下去就送，沒有復原）。伺服器說空間不夠時兩份都不動、按鈕還在，數字只用伺服器給的。
 // - 處理完的那一張留在原地（這一次進頁看過的才留；離開再回來就不列）。換人途中（paused）什麼都不送。
@@ -97,7 +110,14 @@ function focusStillOn(control: Element | null): boolean {
 export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved, onSaved, awaiting, storage, refresh, refreshStorage, onSignedOut, onMemberChanged, onNoSpace }: UploadConfirmProps) {
   const { t } = useTranslation("upload");
   const [drafts, setDrafts] = useState<ReadonlyMap<string, ManualDraft>>(new Map());
+  // 現在的草稿（送出之後、回應回來之前可能又改過；欄位的錯只寫在沒改過的那一欄）。
+  const draftsNow = useRef(drafts);
+  useLayoutEffect(() => {
+    draftsNow.current = drafts;
+  }, [drafts]);
   const [missingTitle, setMissingTitle] = useState<ReadonlySet<string>>(new Set());
+  // 伺服器不收的那一欄（項目 ID → 年份或 DOI；兩欄都錯時照後端回的那一個）。
+  const [fieldErrors, setFieldErrors] = useState<ReadonlyMap<string, ManualFieldError>>(new Map());
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   // 正在送的卡片：送不送只看這個同步的鎖（busy 只用來畫，下一次畫面才更新；PR 6 第三輪修正 K1）。
   const sending = useRef(new Set<string>());
@@ -143,6 +163,8 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
   const titleField = (id: string) => `#${cardAnchor(id)} [data-confirm-field=title]`;
   const cardFile = (id: string) => `#${cardAnchor(id)} [data-confirm-file]`;
   const button = (id: string, name: string) => `#${cardAnchor(id)} [data-confirm=${name}]`;
+  /** 存手填書目沒有成功之後：標著有錯的那一欄，沒有就是「儲存」。 */
+  const saveFailedAt = (id: string) => [`#${cardAnchor(id)} [data-confirm-field][aria-invalid=true]`, button(id, "save")];
 
   const toggle = (set: (change: (current: ReadonlySet<string>) => ReadonlySet<string>) => void, id: string, on: boolean) =>
     set((current) => {
@@ -152,9 +174,17 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
       return next;
     });
 
+  const setFieldError = (id: string, field: ManualFieldError | null) =>
+    setFieldErrors((current) => {
+      const next = new Map(current);
+      if (field === null) next.delete(id);
+      else next.set(id, field);
+      return next;
+    });
+
   const views = cards
     .map((card) => {
-      const view = cardView(card.item, declines.get(card.item.id), saved.has(card.item.id), readAt);
+      const view = cardView(card.item, declines.get(card.item.id), savedAsManual(card.item, saved), readAt);
       // 伺服器說過空間不夠、還畫成「要不要換」（逐卡的狀態，和數字分開；右欄的金色只看這個；PR 6 第三輪修正 K3）。卡片那一句
       // 只在版本與已用空間都讀得到時寫（沒有數字的情況沒有原句可用）。
       const noSpaceSaid = view.kind === "replace" && noSpace.has(card.item.id);
@@ -168,14 +198,19 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
   useEffect(() => onNoSpace(noSpaceShown), [noSpaceShown, onNoSpace]);
 
   /**
-   * 送一個決定；成功之後重讀清單（那一張照新的狀態畫），焦點移到 `focusTo`。沒有送成：焦點回到按的那一顆（`from`；重讀之後
-   * 那一顆不在了就到那一張的檔名、再不在就到標題；`from` 是 null 時由呼叫的人移）。這段期間使用者把焦點移到別處，回來之後都不移。
+   * 送一個決定；成功之後重讀清單（那一張照新的狀態畫），焦點移到 `focusTo`。沒有送成：焦點到 `from` 裡第一個找得到的（按的
+   * 那一顆；存手填書目時先到有錯的那一欄），重讀之後都不在了就到那一張的檔名、再不在就到標題；`from` 是 null 時由呼叫的人移。這段期間使用者把焦點移到別處，回來之後都不移。
    * 同一張卡片的請求還沒回來時（`sending`），再按哪一顆都不送，回 "skipped"。
    */
   const decide = (
     item: UploadListItemResponse,
     send: () => Promise<UploadWrite<unknown>>,
-    { from, focusTo, onDone, onFailed }: { from: string | null; focusTo: string | null; onDone?: () => void; onFailed?: (code: string | null) => Promise<boolean> | boolean },
+    {
+      from,
+      focusTo,
+      onDone,
+      onFailed,
+    }: { from: readonly string[] | null; focusTo: string | null; onDone?: () => void; onFailed?: (code: string | null) => Promise<boolean> | boolean },
   ): Promise<Outcome> => {
     if (paused || sending.current.has(item.id)) return Promise.resolve("skipped");
     const origin = document.activeElement;
@@ -183,7 +218,7 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
     toggle(setBusy, item.id, true);
     toggle(setFailed, item.id, false);
     const back = () => {
-      if (from !== null) focusAfter(origin, from, cardFile(item.id));
+      if (from !== null) focusAfter(origin, ...from, cardFile(item.id));
     };
     const failedHere = (): Outcome => {
       toggle(setFailed, item.id, true);
@@ -222,28 +257,37 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
 
   const confirm = (item: UploadListItemResponse, candidate: UploadListPaperResponse) =>
     void decide(item, () => uploadSource().confirmCandidate(item.id, candidate.id, memberId), {
-      from: button(item.id, "yes"),
+      from: [button(item.id, "yes")],
       focusTo: cardFile(item.id),
       onDone: () => void refreshStorage(),
     });
   const reject = (item: UploadListItemResponse) =>
-    void decide(item, () => uploadSource().rejectCandidate(item.id, memberId), { from: button(item.id, "no"), focusTo: titleField(item.id) });
+    void decide(item, () => uploadSource().rejectCandidate(item.id, memberId), { from: [button(item.id, "no")], focusTo: titleField(item.id) });
 
   /**
    * 存一張手填書目；沒填標題的不送，回 null（畫面寫「請填標題」）。`alone`：只按了這一張的「儲存」——存好之後焦點到那一張的檔名、
-   * 沒有送成時回到那一張的「儲存」；全部儲存時焦點由 saveAll 等全部回來之後再移。
+   * 沒有送成時到有錯的那一欄或那一張的「儲存」；全部儲存時焦點由 saveAll 等全部回來之後再移。
+   * 伺服器說年份或 DOI 不能用：句子寫在那一欄下面，不寫通用的「沒有送出成功」。送出之後那一欄又改過的話，那個錯說的是舊的內容，
+   * 不標欄位、照舊寫通用的那一句。
    */
   const save = (item: UploadListItemResponse, alone: boolean): Promise<Outcome> | null => {
     const draft = drafts.get(item.id) ?? EMPTY_DRAFT;
     const body = manualBody(draft);
     toggle(setMissingTitle, item.id, body === null);
     if (body === null) return null;
+    setFieldError(item.id, null);
     return decide(item, () => uploadSource().saveManual(item.id, body, memberId), {
-      from: alone ? button(item.id, "save") : null,
+      from: alone ? saveFailedAt(item.id) : null,
       focusTo: alone ? cardFile(item.id) : null,
       onDone: () => {
         onSaved(item.id, body.title);
         void refreshStorage();
+      },
+      onFailed: (code) => {
+        const field = manualFieldError(code);
+        if (field === null || (draftsNow.current.get(item.id) ?? EMPTY_DRAFT)[field] !== draft[field]) return false;
+        setFieldError(item.id, field);
+        return true;
       },
     });
   };
@@ -253,8 +297,8 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
   };
   // 全部儲存：沒填標題的不存、各自寫「請填標題」，焦點到第一張沒填標題的標題欄；其餘照常存。按了「不加入」的不動。
   // 還在送的那幾張略過（和 decide 看同一個 `sending`；沒有送，不算送失敗；PR 6 第二輪修正 J4、第三輪修正 K1）。
-  // 都有填標題時，等全部回來再移焦點（同 decide，照 focusStillOn）：有送失敗的就到第一張送失敗的「儲存」
-  // （要再按的是它；「全部儲存」可能跟著不見），不然到第一張送成的檔名；沒送的不算。
+  // 都有填標題時，等全部回來再移焦點（同 decide，照 focusStillOn）：有送失敗的就到第一張送失敗的那一欄或「儲存」
+  // （要改、要再按的是它；「全部儲存」可能跟著不見），不然到第一張送成的檔名；沒送的不算。
   const saveAll = () => {
     if (paused) return;
     const origin = document.activeElement;
@@ -268,14 +312,14 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
     void Promise.all(sends.map((entry) => entry.sent)).then((results) => {
       const failedAt = results.findIndex((outcome) => outcome === "failed");
       const sentAt = results.findIndex((outcome) => outcome === "sent");
-      if (failedAt >= 0) focusAfter(origin, button(sends[failedAt]!.id, "save"), cardFile(sends[failedAt]!.id));
+      if (failedAt >= 0) focusAfter(origin, ...saveFailedAt(sends[failedAt]!.id), cardFile(sends[failedAt]!.id));
       else if (sentAt >= 0) focusAfter(origin, cardFile(sends[sentAt]!.id));
     });
   };
 
   const swap = (item: UploadListItemResponse) =>
     void decide(item, () => uploadSource().confirmReplace(item.id, memberId), {
-      from: button(item.id, "swap"),
+      from: [button(item.id, "swap")],
       focusTo: cardFile(item.id),
       onDone: () => {
         toggle(setNoSpace, item.id, false);
@@ -292,7 +336,7 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
   // 不換：按下去就送（ADR-0013「同一篇的第二份 PDF」第 5 點），沒有復原。
   const keep = (item: UploadListItemResponse) =>
     void decide(item, () => uploadSource().decline([item.id], memberId), {
-      from: button(item.id, "keep"),
+      from: [button(item.id, "keep")],
       focusTo: cardFile(item.id),
     });
 
@@ -310,6 +354,8 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
   const setDraft = (id: string, change: Partial<ManualDraft>) => {
     setDrafts((current) => new Map(current).set(id, { ...(current.get(id) ?? EMPTY_DRAFT), ...change }));
     if (change.title !== undefined && change.title.trim() !== "") toggle(setMissingTitle, id, false);
+    const wrong = fieldErrors.get(id);
+    if (wrong !== undefined && change[wrong] !== undefined) setFieldError(id, null);
   };
 
   return (
@@ -352,6 +398,7 @@ export function UploadConfirm({ memberId, paused, cards, declines, readAt, saved
               draft={drafts.get(item.id) ?? EMPTY_DRAFT}
               onDraft={(change) => setDraft(item.id, change)}
               missingTitle={missingTitle.has(item.id)}
+              fieldError={fieldErrors.get(item.id) ?? null}
               busy={busy.has(item.id) || paused}
               failed={failed.has(item.id)}
               noSpace={shortfall}
@@ -394,6 +441,7 @@ function CardBody({
   draft,
   onDraft,
   missingTitle,
+  fieldError,
   busy,
   failed,
   noSpace,
@@ -405,6 +453,7 @@ function CardBody({
   draft: ManualDraft;
   onDraft: (change: Partial<ManualDraft>) => void;
   missingTitle: boolean;
+  fieldError: ManualFieldError | null;
   busy: boolean;
   failed: boolean;
   noSpace: { more: number; left: number } | null;
@@ -426,10 +475,22 @@ function CardBody({
   switch (view.kind) {
     case "candidate": {
       const candidate = item.candidate;
+      const pdfTitle = item.pdf_title ?? "";
       return (
         <div>
           {candidate === null ? null : (
             <div className="flex flex-col gap-[20px] split:flex-row split:gap-[40px]">
+              {pdfTitle === "" ? null : (
+                <div data-confirm-pdf-title className="min-w-[0px] flex-1">
+                  <div className={MONO_LABEL}>{t("upload.confirm.inPdf")}</div>
+                  {/* 經全站的 PaperTitle 加 lang（ADR-0010 第 17 點）；字照設計稿的內文字，寫在裡面那一層（同 TitleLink 的做法）。 */}
+                  <div className="mt-2">
+                    <PaperTitle as="p" size="row" lang={titleLang(pdfTitle)}>
+                      <span className="block font-body text-s16 leading-160 tracking-0 text-wrap wrap-anywhere text-text-reading">{pdfTitle}</span>
+                    </PaperTitle>
+                  </div>
+                </div>
+              )}
               <div className="min-w-[0px] flex-1">
                 <div className={MONO_LABEL}>{t("upload.confirm.inDatabase")}</div>
                 <div className="mt-2">
@@ -462,13 +523,13 @@ function CardBody({
             <Field id={item.id} name="authors" label={t("upload.confirm.authors")} value={draft.authors} onChange={(authors) => onDraft({ authors })} />
             <div className="flex flex-col gap-4 split:flex-row">
               <div className="split:w-[120px] split:flex-none">
-                <Field id={item.id} name="year" label={t("upload.confirm.year")} value={draft.year} onChange={(year) => onDraft({ year: yearInput(year) })} numeric />
+                <Field id={item.id} name="year" label={t("upload.confirm.year")} value={draft.year} onChange={(year) => onDraft({ year: yearInput(year) })} error={fieldError === "year" ? t("upload.confirm.badYear") : null} numeric />
               </div>
               <div className="min-w-[0px] flex-1">
                 <Field id={item.id} name="venue" label={t("upload.confirm.venue")} value={draft.venue} onChange={(venue) => onDraft({ venue })} />
               </div>
             </div>
-            <Field id={item.id} name="doi" label={t("upload.confirm.doi")} value={draft.doi} onChange={(doi) => onDraft({ doi })} />
+            <Field id={item.id} name="doi" label={t("upload.confirm.doi")} value={draft.doi} onChange={(doi) => onDraft({ doi })} error={fieldError === "doi" ? t("upload.confirm.badDoi") : null} />
           </div>
           <div className="mt-[20px] flex flex-wrap items-center gap-x-[20px] gap-y-[10px]">
             <SmButton fill data="save" disabled={busy} onClick={() => actions.save(item)}>
