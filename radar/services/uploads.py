@@ -66,6 +66,7 @@ from radar.domain.uploads import (
     DECLINABLE_STATUSES,
     PENDING_STATUSES,
     UPLOAD_LIST_LIMIT,
+    ListedUploadItem,
     ManualEntry,
     ManualReason,
     PdfFile,
@@ -82,6 +83,7 @@ from radar.domain.uploads import (
     UploadListEntry,
     UploadsConfig,
     UploadStatus,
+    checked_read_title,
     counted_quota_allows,
     decode_upload_filename,
     expires_with_tmp,
@@ -102,6 +104,7 @@ from radar.repo.library import create_upload_library_item, find_library_item
 from radar.repo.paper_rows import find_paper_rows
 from radar.repo.papers import (
     create_manual,
+    find_library_paper_venues,
     find_paper_excluded_reason,
     find_paper_ids_by_dois,
     find_paper_processing_facts,
@@ -1771,14 +1774,17 @@ def list_upload_items(
     batch_id: uuid.UUID | None = None,
 ) -> UploadList:
     """上傳頁要列的項目（ADR-0013「2026-12-19 補：畫面要讀的端點」）：還沒有結果的不管哪一批，加上
-    最近 `list_recent_days` 天建立的批次的全部項目；給了 `batch_id` 時是那一批的全部項目。最多
+    最近 `list_recent_days` 天建立的批次的全部項目，再加上最近 `list_recent_days` 天內到期的取代
+    確認；給了 `batch_id` 時是那一批的全部項目。最多
     `UPLOAD_LIST_LIMIT` 項（舊到新；超過時還沒有結果的先挑、剩下的名額給新的，見
     `repo/uploads.list_upload_page_items`）、`total` 是全部的數目。
 
     一個讀的交易、只用 `viewer` 自己的身分：對到的論文、`needs_confirm` 的候選（和「是這一篇」重算
     的是同一段程式）、批次的目標論文都只帶這位成員**現在**看得到的（`repo/paper_rows.find_paper_rows`
     帶可見條件；看不到的是 None，例如移出文獻庫的私人論文、刪掉的手填書目）。`replace_confirm`
-    另帶這位成員對那一篇還沒刪的 PDF（取代確認的「原本的」）。
+    另帶這位成員對那一篇還沒刪的 PDF（取代確認的「原本的」）。每項另帶 PDF 讀出的標題
+    （`_shown_pdf_title`）與「對到的是不是自己手填的書目」（`repo/papers.find_library_paper_venues`，
+    整份清單一句）。
 
     Raises:
         UploadBatchNotFoundError: 給了 `batch_id`，但不存在或是別人的。
@@ -1808,6 +1814,9 @@ def list_upload_items(
         papers = find_paper_rows(
             viewer, connection, [paper_id for paper_id in paper_ids if paper_id is not None]
         )
+        matched = {row.item.paper_id for row in listed}
+        own = find_library_paper_venues(viewer, connection, [p for p in papers if p in matched])
+        manual = {paper_id for paper_id, found in own.items() if found.is_manual_entry}
         replacing = {
             row.item.paper_id
             for row in listed
@@ -1833,11 +1842,36 @@ def list_upload_items(
                     and row.item.paper_id is not None
                     else None
                 ),
+                pdf_title=_shown_pdf_title(row, papers, candidates.get(row.item.id)),
+                is_manual_entry=row.item.paper_id in manual,
             )
             for row in listed
         ),
         total=total,
     )
+
+
+def _shown_pdf_title(
+    row: ListedUploadItem,
+    papers: Mapping[uuid.UUID, PaperRowFacts],
+    candidate_id: uuid.UUID | None,
+) -> str | None:
+    """清單上這一項要回的「PDF 讀出的標題」（只有上傳者本人讀得到這份清單）。
+
+    - 對到的論文、論文頁上傳的目標：看不到了（例如刪掉的手填書目）一定回 None，就算讀出的標題和手填
+      的一模一樣。目標**不管這一項現在是哪個狀態**，之後手填成別篇而 `matched` 的也一樣。
+    - `needs_confirm` 的候選：沒有存，每次重算，所以只在**現在沒有候選**時回 None（進這個狀態時一定
+      有候選，現在沒有就是那一篇看不到、被排除或刪掉了）。候選換成另一篇、按了「不是」、按「是這一
+      篇」但超過配額之後，照回，就算原本的候選已經刪掉、標題和它一樣：那是本人自己那份 PDF 的字。
+    - 沒有牽到任何論文的照回。"""
+    linked = [
+        paper_id for paper_id in (row.item.paper_id, row.target_paper_id) if paper_id is not None
+    ]
+    if any(paper_id not in papers for paper_id in linked):
+        return None
+    if row.item.status is UploadStatus.NEEDS_CONFIRM and candidate_id not in papers:
+        return None
+    return checked_read_title(row.item.title)
 
 
 def _paper_of(

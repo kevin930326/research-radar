@@ -422,7 +422,8 @@ class UploadsConfig(BaseModel):
     # （從開始等確認起算）到期變成 `expired`、放掉新的那一份。
     retention_days: int = Field(default=7, ge=1, le=365, strict=True)
     # 畫面要讀的端點（ADR-0013「2026-12-19 補：畫面要讀的端點」）：上傳頁列出最近幾天建立的批次的
-    # 全部項目（還沒有結果的不管哪一批都列）；前端查上傳進度的間隔（秒，`client-config` 給前端）。
+    # 全部項目（還沒有結果的不管哪一批都列），到期的取代確認也是到期後列這麼多天（從到期那一刻算）；
+    # 前端查上傳進度的間隔（秒，`client-config` 給前端）。
     list_recent_days: int = Field(default=7, ge=1, le=90, strict=True)
     status_poll_seconds: int = Field(
         default=DEFAULT_UPLOAD_STATUS_POLL_SECONDS, ge=1, le=300, strict=True
@@ -517,7 +518,12 @@ class UploadListEntry:
     """上傳頁清單的一項加上畫面要的資料（`services/uploads.list_upload_items`）。三篇論文只放這位
     成員**現在**看得到的（看不到是 None）：`paper` 是項目對到的、`candidate` 是 `needs_confirm`
     現在最像的那一篇、`target_paper` 是批次的目標。`current_pdf` 只在 `replace_confirm`、而且這位
-    成員對那一篇還有沒刪的 PDF 時才有（取代確認的「原本的」；「新的」就是 `item`）。"""
+    成員對那一篇還有沒刪的 PDF 時才有（取代確認的「原本的」；「新的」就是 `item`）。
+
+    `pdf_title` 是從 PDF 讀出的標題（驗過的，`checked_read_title`）；沒讀出來，或這一項牽到的論文有
+    一篇現在看不到了（例如刪掉的手填書目；候選的例外見 `services/uploads._shown_pdf_title`），是
+    None。`is_manual_entry`：`paper` 是不是這位成員自己
+    手填的書目。畫面只用這兩個值，不用 `item.title`。"""
 
     item: UploadItem
     declared: bool
@@ -525,6 +531,8 @@ class UploadListEntry:
     candidate: PaperRowFacts | None = None
     target_paper: PaperRowFacts | None = None
     current_pdf: PdfFile | None = None
+    pdf_title: str | None = None
+    is_manual_entry: bool = False
 
 
 @dataclass(frozen=True)
@@ -778,13 +786,27 @@ def _encodes(text: str) -> bool:
     return True
 
 
+def checked_read_title(value: object) -> str | None:
+    """從 PDF 讀出的標題合不合格（當使用者輸入驗證；全站只有這一份）：1～`MAX_READ_TITLE_LENGTH` 個
+    字元、不是空白、不含控制字元與看不見的格式字元、編得成 UTF-8 的字串，合格就原樣回；其他（含
+    None）回 None。存進去之前（`parse_pdf_head`）與回給畫面之前都經過這裡。"""
+    if (
+        not isinstance(value, str)
+        or len(value) > MAX_READ_TITLE_LENGTH
+        or looks_blank(value)
+        or any(is_rejected_character(char) for char in value)
+        or not _encodes(value)
+    ):
+        return None
+    return value
+
+
 def parse_pdf_head(payload: bytes) -> PdfHead:
     """子行程的輸出 → `PdfHead`（當使用者輸入驗證：長度、型別、頁數範圍）。
 
     輸出要是一個 JSON 物件，鍵剛好是 `doi`、`title`、`page_count`：
     - `page_count`：整數（不收布林）、1～`MAX_READ_PAGE_COUNT`。
-    - `title`：null，或 1～`MAX_READ_TITLE_LENGTH` 個字元、不是空白、不含控制字元與看不見的格式字元
-      的字串。
+    - `title`：null，或 `checked_read_title` 收的字串。
     - `doi`：null，或最多 `MAX_READ_DOI_LENGTH` 個字元的字串；用 `normalize_doi` 正規化，看不懂的
       當成沒有（規則式比對本來就可能抓到不是 DOI 的字）。
     - 字串都要編得成 UTF-8（JSON 的 `\\uD800` 這種跳脫會解出落單的代理字元，資料庫存不進去）。
@@ -809,18 +831,13 @@ def parse_pdf_head(payload: bytes) -> PdfHead:
         or not 1 <= page_count <= MAX_READ_PAGE_COUNT
     ):
         raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
-    title = value["title"]
-    if title is not None and (
-        not isinstance(title, str)
-        or len(title) > MAX_READ_TITLE_LENGTH
-        or looks_blank(title)
-        or any(is_rejected_character(char) for char in title)
-    ):
+    title = checked_read_title(value["title"])
+    if title is None and value["title"] is not None:
         raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
     raw_doi = value["doi"]
     if raw_doi is not None and (not isinstance(raw_doi, str) or len(raw_doi) > MAX_READ_DOI_LENGTH):
         raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
-    if not all(_encodes(text) for text in (title, raw_doi) if text is not None):
+    if raw_doi is not None and not _encodes(raw_doi):
         raise PdfReadError(PdfReadFailure.OUTPUT_INVALID)
     doi: str | None = None
     if raw_doi is not None:

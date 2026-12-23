@@ -9,8 +9,9 @@
   不是 UUID 同一個 404；乙看甲的清單是空的。論文只帶現在看得到的：對到的、候選、
   論文頁上傳的目標各自帶，變成看不到（移出文獻庫的私人論文、刪掉的手填書目）就是 null、
   回應裡沒有它的文字；別人的私人論文不會是候選。取代確認帶原本的與新的兩份（檔名、頁數、上傳時間、
-  大小各不同），原本的被刪了是 null（不會拿到別人的）。真的過了 7 天：預設清單沒有那一項，
-  用 `batch_id` 讀是 `expired`、上一個狀態 `replace_confirm`，舊的那一份還開得到（PR 2 轉來）。
+  大小各不同），原本的被刪了是 null（不會拿到別人的）。真的過了 7 天、剛到期：預設清單與
+  `batch_id` 都列那一項，是 `expired`、上一個狀態 `replace_confirm`，舊的那一份還開得到（PR 2 轉來；
+  2026-12-23 改成也列，超過 7 天就不列的測試在 `test_upload_items_wrapup.py`）。
   沒勾聲明的照樣回檔名給本人。檔名、標題、DOI 都不進日誌。
 - 已用空間：上傳、等確認取代（不算）、確認取代、刪 PDF、超過配額（從低於上限開始，經收檔的粗檢查、
   辨認時才成為 `over_quota`）之後，每一步都和配額檢查讀的 `count_upload_quota().counted` 同一個
@@ -392,6 +393,8 @@ def test_the_list_keeps_pending_items_of_old_batches_and_everything_of_recent_on
         "candidate": None,
         "target_paper": None,
         "replace": None,
+        "pdf_title": None,
+        "is_manual_entry": False,
     }
     # 已經對到、但批次超過 7 天的不列；那一批用 batch_id 還是讀得到。
     old_batch = api.items(api.alice_token, _batch_of(db, old_done))
@@ -665,8 +668,8 @@ def test_after_seven_days_an_expired_replace_leaves_the_default_list_but_its_bat
     db: TestDatabase, database: Database, store: FakeObjectStore, api: Api
 ) -> None:
     # PR 2 轉來，照真的時間：等確認取代滿 7 天時，那一批也已經建立超過 7 天。保留期過了之後項目有了
-    # 結果，預設清單（還沒有結果的＋7 天內的批次）就不列它；用那一批的 batch_id 讀是 `expired`、
-    # 上一個狀態 `replace_confirm`；舊的那一份還開得到。
+    # 結果；到期 7 天內預設清單照樣列它（Kevin 2026-12-21 決定；函式名稱是改之前取的，准改表只准改
+    # 斷言）；兩邊讀到的都是 `expired`、上一個狀態 `replace_confirm`；舊的那一份還開得到。
     _paper, old, new = _old_and_new(database, store, api.alice)
     _age_batch(db, new, 7 + 2 / 1440)
     _purge(database, store, later=timedelta(days=7, minutes=1))
@@ -675,7 +678,7 @@ def test_after_seven_days_an_expired_replace_leaves_the_default_list_but_its_bat
     (listed,) = api.items(api.alice_token, _batch_of(db, new))["items"]
     opened = api.get(f"/api/v1/pdf-files/{_pdf_id(db, old)}/content", api.alice_token)
 
-    assert str(new) not in _ids(default)
+    assert _by_id(default)[str(new)] == listed
     assert str(old) in _ids(default)
     assert (listed["id"], listed["status"], listed["prior_status"]) == (
         str(new),
