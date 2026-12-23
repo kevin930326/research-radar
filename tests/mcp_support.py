@@ -115,12 +115,13 @@ class McpProcess:
         return result
 
     def initialize(self) -> Self:
-        self.request(
+        reply = self.request(
             "initialize",
             protocolVersion=PROTOCOL_VERSION,
             capabilities={},
             clientInfo={"name": "test", "version": "0"},
         )
+        assert reply["result"]["serverInfo"]["name"] == "research-radar"
         self.notify("notifications/initialized")
         return self
 

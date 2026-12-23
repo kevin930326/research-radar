@@ -52,7 +52,7 @@ MONTH_LIMIT: Final = (  # qa.month.message
     "本月問答額度用完，下個月恢復。現在送出只找相關論文，不產生回答"
 )
 
-DAILY_LIMIT: Final = "今天的問答題數用完了，明天恢復。這一題沒有送出"
+DAILY_LIMIT: Final = "今天的問答題數用完了，明天恢復。系統沒有回答這一題"
 COUNT_REDIRECT: Final = "問數量的題目不在這裡回答，請到網頁的趨勢頁看統計"
 RESEARCH_QUESTION: Final = "這個系統不產生研究問題，可以改問某個方向已有的研究"
 ZH_SUMMARY_NOT_READY: Final = "還沒有中文重點"
@@ -168,7 +168,7 @@ ASK: Final = Tool(
         "可能要等幾十秒。route 是這一題的結果：answer 有答案（answer）與出處（citations，編號和"
         "答案裡的 [1] 對得上）；not_found 找不到依據；count_redirect 是問數量的題目；"
         "research_question 是要系統出研究題目的；retrieval_only 是本月問答額度用完，只給相關論文。"
-        "今天的題數用完時只有 daily_limit_reached，沒有 route，那一題沒有送出、也不記。"
+        "今天的題數用完時只有 daily_limit_reached，沒有 route，系統沒有回答那一題，也不記。"
         "沒有標題的出處用 read_paper 查，不要自己補。"
         "remaining_questions 是今天還能問幾題。每一題都是獨立的，不會接著上一題。"
         "這個工具會留下紀錄：問完會在成員的問答紀錄記一筆"
