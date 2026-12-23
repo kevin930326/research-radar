@@ -306,7 +306,9 @@ test.describe("my PDF on the paper page", () => {
     await open(page, apiMock);
     await action(page, "delete").click();
     await expect(state(page, "confirm-delete")).toContainText("my-copy.pdf");
-    // 另一個分頁先刪掉了。
+    // 另一個分頁先刪掉了（標題也換一個，看得出重讀回來了）。
+    const fixture = paperPage("normal");
+    apiMock.paperByMember[A] = { ...fixture, paper: { ...fixture.paper, title: "Reread: gone" }, my_pdfs: [] };
     apiMock.myPdf.pdfs[NORMAL] = [];
     const reads = () => apiMock.requests.filter((request) => request.method === "GET" && request.path === `/api/v1/papers/${NORMAL}`).length;
     const before = reads();
@@ -318,11 +320,10 @@ test.describe("my PDF on the paper page", () => {
     await expect(action(page, "replace")).toBeFocused();
     await expect(block(page).locator("[data-my-pdf-status]")).toHaveText("");
     await expect(block(page).getByRole("alert")).toHaveCount(0);
-    // 只送一次刪除、只重讀一次（再換一次頁、讀完另一篇之後才數）。
-    await expect.poll(reads).toBe(before + 1);
-    await page.locator("header").getByRole("link", { name: text("nav:nav.links.library") }).click();
-    await expect(page.getByRole("heading", { level: 1, name: text("library:library.page.title") })).toBeVisible();
-    expect(reads()).toBe(before + 1);
+    // 只送一次刪除、只重讀一次：重讀回來之後，自己再讓這一頁重讀一次才數，多出來的那一次就看得到。
+    await expect(page.locator("main h1")).toHaveText("Reread: gone");
+    await rereadPaper(page, apiMock);
+    expect(reads()).toBe(before + 2);
     expect(apiMock.myPdf.writes).toEqual([{ kind: "deletePdf", id: PDF_ID, expected: A }]);
   });
 
@@ -344,13 +345,16 @@ test.describe("my PDF on the paper page", () => {
     await action(page, "delete").click();
     const reads = () => apiMock.requests.filter((request) => request.method === "GET" && request.path === `/api/v1/papers/${NORMAL}`).length;
     const before = reads();
+    const stale = apiMock.paperByMember[A];
+    apiMock.paperByMember[A] = { ...stale, paper: { ...stale.paper, title: "Reread: still listed" } };
     await action(page, "confirm-delete").click();
-    await expect.poll(reads).toBe(before + 1);
+    await expect(page.locator("main h1")).toHaveText("Reread: still listed");
     await expect(state(page, "none")).toBeVisible();
     await expect(block(page)).not.toContainText("my-copy.pdf");
-    await page.locator("header").getByRole("link", { name: text("nav:nav.links.library") }).click();
-    await expect(page.getByRole("heading", { level: 1, name: text("library:library.page.title") })).toBeVisible();
-    expect(reads()).toBe(before + 1);
+    // 自己再讓這一頁重讀一次才數；那一份還是不顯示。
+    await rereadPaper(page, apiMock);
+    expect(reads()).toBe(before + 2);
+    await expect(block(page)).not.toContainText("my-copy.pdf");
     expect(apiMock.myPdf.writes).toHaveLength(1);
   });
 
