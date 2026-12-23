@@ -135,6 +135,29 @@ def test_a_second_401_is_a_login_failure() -> None:
     assert len(server.calls(QA)) == 2
 
 
+@pytest.mark.parametrize(("answers", "sent"), [([False], 0), ([True, False], 1)])
+def test_a_question_no_longer_wanted_is_not_sent(answers: list[bool], sent: int) -> None:
+    """每一次送出之前都問一次還要不要：第一次、401 重新登入之後那一次。"""
+    server = signed_in_server().on("POST", QA, problem(401, "not_authenticated"))
+    waiting = list(answers)
+    logins: list[int] = []
+
+    def still_wanted() -> bool:
+        logins.append(server.calls().count(("POST", LOGIN)))
+        return waiting.pop(0)
+
+    with client_for(server) as client, pytest.raises(LocalApiError) as caught:
+        client.ask(QUESTION, still_wanted=still_wanted)
+
+    assert (caught.value.problem, caught.value.maybe_recorded) == (
+        LocalApiProblem.QA_INCOMPLETE,
+        False,
+    )
+    assert len(server.calls(QA)) == sent
+    # 登入做完、正要送的時候才問，不是一開始就問。
+    assert logins == list(range(1, sent + 2))
+
+
 def test_todays_questions_used_up_is_its_own_result() -> None:
     # 附表「429 qa_daily_limit_reached」。
     server = signed_in_server().on("POST", QA, problem(429, "qa_daily_limit_reached"))
@@ -166,7 +189,8 @@ def test_todays_questions_used_up_is_its_own_result() -> None:
         (httpx2.ConnectError("x"), LocalApiProblem.UNREACHABLE, False),
         (httpx2.ConnectTimeout("x"), LocalApiProblem.UNREACHABLE, False),
         # 送出去了才失敗：可能已經記了一筆。
-        (httpx2.ReadTimeout("x"), LocalApiProblem.TIMED_OUT, True),
+        (httpx2.ReadTimeout("x"), LocalApiProblem.QA_INCOMPLETE, True),
+        (httpx2.WriteTimeout("x"), LocalApiProblem.QA_INCOMPLETE, True),
         (httpx2.ReadError("x"), LocalApiProblem.QA_INCOMPLETE, True),
         (httpx2.WriteError("x"), LocalApiProblem.QA_INCOMPLETE, True),
         # 還沒回標頭就正常關掉連線。

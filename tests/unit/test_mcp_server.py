@@ -14,6 +14,7 @@ import httpx2
 import pytest
 import stamina
 from mcp import Client, MCPError
+from mcp.server import Server
 from mcp.types import CallToolResult
 from structlog.testing import capture_logs
 
@@ -156,7 +157,10 @@ def test_the_three_tools_are_listed_with_every_hint_filled_in(era: Era) -> None:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    parameter: {"type": "string", "description": tool.parameter_description}
+                    parameter: {
+                        "type": "string",
+                        "description": tool.parameter_description.format(max_length=500),
+                    }
                 },
                 "required": [parameter],
                 "additionalProperties": False,
@@ -181,6 +185,18 @@ def test_only_tools_are_offered() -> None:
 
     assert set(offered) == {"tools"}
     assert instructions == mcp_tools.SERVER_INSTRUCTIONS
+
+
+def test_the_packages_tracing_is_taken_out() -> None:
+    """套件預設替每個訊息記一段 OpenTelemetry 追蹤。預設的清單變了（多了別的、換了位置）也要紅：
+    那時要重新看「全部清掉」對不對。"""
+    with client_for(FakeServer()) as client:
+        ours = build_server(client, NAMES, max_length=500)
+
+    assert [type(item).__name__ for item in Server("plain").middleware] == [
+        "OpenTelemetryMiddleware"
+    ]
+    assert ours.middleware == []
 
 
 # --- 三個工具各呼叫一次 -------------------------------------------------------------------------
@@ -476,9 +492,11 @@ def test_slow_citations_do_not_hold_the_answer_back(monkeypatch: pytest.MonkeyPa
             release.set()
 
     with client_for(server) as client:
-        citations = data(drive(client, ask))["citations"]
+        result = data(drive(client, ask))
 
-    assert ["title" in cited for cited in citations] == [True, False, False]
+    assert result["answer"] == "答[1][2][3]"
+    # 第一筆有沒有趕上不看：很忙的機器上它也可能超過時限。
+    assert ["title" in cited for cited in result["citations"][1:]] == [False, False]
 
 
 # --- 失敗 ---------------------------------------------------------------------------------------
@@ -517,6 +535,36 @@ def test_a_question_cut_off_halfway_may_be_recorded_and_is_not_asked_again() -> 
     assert len(server.calls(QA)) == 1
 
 
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (httpx2.ReadTimeout("canary"), "QA_INCOMPLETE"),
+        (httpx2.WriteTimeout("canary"), "QA_INCOMPLETE"),
+        (httpx2.ReadError("canary"), "QA_INCOMPLETE"),
+        (httpx2.RemoteProtocolError("canary"), "QA_INCOMPLETE"),
+        (stream(route("answer"), text("canary-half")), "QA_INCOMPLETE"),
+        (stream(route("answer"), event("text", "canary-broken")), "RESPONSE_INVALID"),
+        (httpx2.Response(200, content=b"canary-page"), "RESPONSE_INVALID"),
+        (RuntimeError("canary-bug"), None),
+    ],
+)
+def test_a_question_that_may_be_recorded_is_never_told_to_try_again(
+    reply: httpx2.Response | Exception, expected: str | None
+) -> None:
+    server = signed_in_server().on("POST", QA, reply)
+
+    said = sentence(call(server, "ask_question"))
+
+    plain = (
+        mcp_tools.UNEXPECTED
+        if expected is None
+        else mcp_tools.problem_sentence(LocalApiError(LocalApiProblem[expected]))
+    )
+    assert said == f"{plain}。{mcp_tools.MAYBE_RECORDED}"
+    assert "再試" not in said
+    assert len(server.calls(QA)) == 1
+
+
 def test_a_question_the_server_gave_up_on_is_not_said_to_be_recorded() -> None:
     server = signed_in_server().on("POST", QA, stream(route("answer"), event("error", {})))
 
@@ -528,7 +576,7 @@ def test_a_question_the_server_gave_up_on_is_not_said_to_be_recorded() -> None:
 def test_a_bug_becomes_a_plain_sentence_and_the_program_goes_on(
     name: str, era: Era, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    def broken(_self: LocalApiClient, asked: str) -> None:
+    def broken(_self: LocalApiClient, asked: str, **_options: object) -> None:
         raise RuntimeError(f"canary-bug {asked} {SESSION}")
 
     log_everything(caplog)

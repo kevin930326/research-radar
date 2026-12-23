@@ -1,5 +1,5 @@
 """官方 `mcp` 套件只在成員自己的電腦上用（Story 15.1、ADR-0084）：不在執行依賴裡，正式的映像不會有
-它；只有 `mcp_server.py` 匯入它；沒有它時別的指令照常能用。
+它；只有 `mcp_server.py` 匯入它。沒有它時別的指令照常能用：`tests/integration/test_mcp_stdio.py`。
 """
 
 import re
@@ -11,17 +11,7 @@ from typing import Any
 
 import pytest
 
-from tests.mcp_support import make_workdir
-
 ROOT = Path(__file__).resolve().parents[2]
-# 讓子行程裡像沒有裝 `mcp` 一樣。
-WITHOUT_MCP = (
-    "import sys\n"
-    "sys.modules['mcp'] = None\n"
-    "sys.modules['mcp_types'] = None\n"
-    "from radar.entrypoints.cli import main\n"
-    "main()\n"
-)
 
 
 def _toml(name: str) -> dict[str, Any]:
@@ -107,27 +97,6 @@ def test_the_cli_does_not_load_mcp_until_it_is_asked_to() -> None:
     )
 
     assert ran.stdout.splitlines() == ["['typer']", "False"]
-
-
-def test_without_mcp_other_commands_work_and_this_one_says_how_to_install(
-    tmp_path: Path,
-) -> None:
-    workdir = make_workdir(tmp_path)
-
-    def run(command: list[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            command, cwd=workdir, capture_output=True, encoding="utf-8", check=False
-        )
-
-    version = run([sys.executable, "-c", WITHOUT_MCP, "version"])
-    # 埠 1 沒有人聽；套件檢查在連線之前，根本不會連。
-    started = run([sys.executable, "-c", WITHOUT_MCP, "mcp", "--base-url", "http://127.0.0.1:1"])
-
-    assert (version.returncode, version.stderr) == (0, "")
-    assert (started.returncode, started.stdout) == (1, "")
-    assert started.stderr == (
-        "沒有安裝 AI 助理接口要用的 mcp 套件。在專案資料夾執行 uv sync --locked，再試一次\n"
-    )
 
 
 @pytest.mark.parametrize("name", ["radar/entrypoints/api", "radar/entrypoints/worker"])

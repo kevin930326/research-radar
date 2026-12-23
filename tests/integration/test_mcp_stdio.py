@@ -4,8 +4,8 @@
 - 接真的 api＋真的 PostgreSQL：找論文、讀一篇、問一題走完；私人論文、手填書目讀不到；只登入一次。
 - 標準輸出的每一行都是協定的 JSON：成功、重試、連不上、參數錯、收到壞掉的一行都一樣；標準錯誤看不到
   問題、搜尋字、論文內容、答案、登入憑證。
-- 等問答時照樣回應 ping 與別的工具；取消之後不重送、不再替出處補書目。
-- 不讀工作資料夾裡的 `.env`。
+- 等問答時照樣回應 ping 與別的工具；取消之後不重送、不再替出處補書目；還沒送出的問題不會送。
+- 不讀工作資料夾裡的 `.env`；`MCP_` 開頭的環境變數不影響它。沒有裝 `mcp` 時說怎麼裝。
 """
 
 import json
@@ -50,6 +50,7 @@ from tests.local_api_support import (
     done,
     paper_list,
     paper_page,
+    problem,
     route,
     row,
     session_cookie,
@@ -169,11 +170,16 @@ def test_search_read_and_ask_from_a_real_process_to_a_real_api(
 
 
 class SmallApi:
-    """會登入成功的小伺服器：`members` 是可以選的成員；問答等 `release` 才回。"""
+    """會登入成功的小伺服器：`members` 是可以選的成員；登入等 `let_in`（一開始就放行）、問答等
+    `release` 才回。`expired` 是真時，下一次問答回 401（只有一次）。"""
 
     def __init__(self) -> None:
         self.seen: list[tuple[str, str]] = []
         self.members = [{"member_id": str(MEMBER), "display_name": "測試成員"}]
+        self.logging_in = threading.Event()
+        self.let_in = threading.Event()
+        self.let_in.set()
+        self.expired = False
         self.asked = threading.Event()
         self.release = threading.Event()
         self.answered = threading.Event()
@@ -196,8 +202,8 @@ class SmallApi:
 class _Handler(BaseHTTPRequestHandler):
     api: SmallApi
 
-    def _reply(self, body: bytes, **headers: str) -> None:
-        self.send_response(200)
+    def _reply(self, body: bytes, status: int = 200, **headers: str) -> None:
+        self.send_response(status)
         for name, value in {**headers, "Content-Length": str(len(body))}.items():
             self.send_header(name.replace("_", "-"), value)
         self.end_headers()
@@ -212,9 +218,16 @@ class _Handler(BaseHTTPRequestHandler):
         self.api.seen.append(("POST", self.path))
         self.rfile.read(int(self.headers["Content-Length"]))
         if self.path == LOGIN:
+            self.api.logging_in.set()
+            assert self.api.let_in.wait(WAIT)
             self._reply(b'{"next": "/"}', Set_Cookie=session_cookie(SESSION))
             return
-        self._reply(self.api.answer(), Content_Type="text/event-stream")
+        answer = self.api.answer()
+        if self.api.expired:
+            self.api.expired = False
+            self._reply(problem(401, "not_authenticated").content, 401)
+            return
+        self._reply(answer, Content_Type="text/event-stream")
         self.api.answered.set()
 
     def log_message(self, *_args: object) -> None:
@@ -230,6 +243,7 @@ def small_api() -> Iterator[tuple[str, SmallApi]]:
     try:
         yield f"http://127.0.0.1:{server.server_address[1]}", api
     finally:
+        api.let_in.set()
         api.release.set()
         server.shutdown()
         server.server_close()
@@ -283,6 +297,87 @@ def test_a_cancelled_question_is_not_sent_again(
     assert question not in [json.loads(line)["id"] for line in program.lines]
     assert_only_protocol(program)
     assert "canary" not in program.stderr
+
+
+def cancel(program: McpProcess, request_id: int) -> None:
+    """取消一個呼叫，等到小程式處理完：訊息照順序處理，後面的 ping 有回就是處理過了。"""
+    program.notify("notifications/cancelled", requestId=request_id, reason="canary-reason")
+    assert program.request("ping")["result"] == {}
+
+
+def test_a_question_cancelled_during_login_is_never_sent(
+    small_api: tuple[str, SmallApi], workdir: Path
+) -> None:
+    base_url, api = small_api
+    api.let_in.clear()
+
+    with radar_mcp(base_url, workdir) as program:
+        program.initialize()
+        question = program.start_tool("ask_question", question="canary-question")
+        assert api.logging_in.wait(WAIT)
+        cancel(program, question)
+        api.let_in.set()
+        # 登入有鎖：搜尋有結果時，那一題的執行緒已經登入完、往下走了。
+        for _ in range(2):
+            data(program.tool("search_papers", query="canary-words"))
+        assert program.finish() == 0
+
+    assert api.seen.count(("POST", LOGIN)) == 1
+    assert api.seen.count(("POST", QA)) == 0
+    assert question not in [json.loads(line)["id"] for line in program.lines]
+    assert_only_protocol(program)
+    assert "canary" not in program.stderr
+
+
+def test_a_question_cancelled_before_a_401_is_not_sent_a_second_time(
+    small_api: tuple[str, SmallApi], workdir: Path
+) -> None:
+    base_url, api = small_api
+    api.expired = True
+
+    with radar_mcp(base_url, workdir) as program:
+        program.initialize()
+        question = program.start_tool("ask_question", question="canary-question")
+        assert api.asked.wait(WAIT)
+        cancel(program, question)
+        api.logging_in.clear()
+        api.release.set()
+        assert api.logging_in.wait(WAIT)  # 收到 401，正在重新登入
+        for _ in range(2):
+            data(program.tool("search_papers", query="canary-words"))
+        assert program.finish() == 0
+
+    assert api.seen.count(("POST", LOGIN)) == 2
+    assert api.seen.count(("POST", QA)) == 1
+    assert_only_protocol(program)
+    assert "canary" not in program.stderr
+
+
+def test_a_call_of_the_wrong_shape_says_nothing_about_what_was_sent(
+    small_api: tuple[str, SmallApi], workdir: Path
+) -> None:
+    """套件自己擋下的（還沒到我們的工具）：回固定的一句，不帶收到的值、網址與堆疊。"""
+    base_url, api = small_api
+
+    with radar_mcp(base_url, workdir) as program:
+        program.initialize()
+        errors = [
+            program.request("tools/call", **params)["error"]
+            for params in (
+                {"name": "search_papers", "arguments": "canary-text"},
+                {"name": "search_papers", "arguments": ["canary-list"]},
+                {"name": "ask_question", "arguments": 7},
+                {"arguments": {"query": "canary-no-name"}},
+                {"name": ["canary-name"], "arguments": {"query": "canary-words"}},
+            )
+        ]
+        assert program.finish() == 0
+
+    assert errors == [{"code": -32602, "message": "Invalid request parameters", "data": ""}] * 5
+    assert api.seen == []
+    assert_only_protocol(program)
+    for hidden in ("canary", base_url, "Traceback"):
+        assert hidden not in program.stdout + program.stderr
 
 
 def test_the_output_stays_clean_when_everything_goes_wrong(workdir: Path) -> None:
@@ -373,14 +468,21 @@ def test_a_start_that_cannot_work_says_why(workdir: Path) -> None:
     member = run_radar_mcp(closed_port_url(), workdir, "--member-id", "canary-member")
 
     assert (away.returncode, away.stdout) == (1, "")
-    assert away.stderr == "網址只能是這台電腦的 http://127.0.0.1:埠 或 http://localhost:埠\n"
+    assert away.stderr == (
+        "網址只能是這台電腦的 http://127.0.0.1:埠 或 http://localhost:埠，"
+        "用 localhost 不行時改寫 127.0.0.1\n"
+    )
     assert (member.returncode, member.stdout) == (1, "")
     assert member.stderr == "成員 ID 的格式不對，請用 radar mcp --list-members 查\n"
 
 
-def test_the_env_file_is_never_opened(small_api: tuple[str, SmallApi], workdir: Path) -> None:
-    """Python 開任何檔案都會通知稽核掛勾：把路徑記下來，`.env` 不在裡面。"""
-    base_url, _api = small_api
+def test_the_env_file_is_never_opened_and_mcp_variables_change_nothing(
+    small_api: tuple[str, SmallApi], workdir: Path
+) -> None:
+    """Python 開任何檔案都會通知稽核掛勾：從啟動到三個工具各呼叫一次都把路徑記下來，`.env` 不在
+    裡面。同時帶著 `MCP_` 開頭的環境變數：連的還是參數給的網址，結果與日誌也一樣。"""
+    base_url, api = small_api
+    api.release.set()
     opened = workdir / "opened.txt"
     script = (
         "import sys\n"
@@ -389,32 +491,74 @@ def test_the_env_file_is_never_opened(small_api: tuple[str, SmallApi], workdir: 
         "from radar.entrypoints.cli import main\n"
         "main()\n"
     )
-    request = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-11-25",
-            "capabilities": {},
-            "clientInfo": {"name": "test", "version": "0"},
-        },
-    }
 
-    ran = subprocess.run(
-        [sys.executable, "-c", script, "mcp", "--base-url", base_url],
+    with radar_mcp(
+        base_url,
+        workdir,
+        command=[sys.executable, "-c", script],
+        extra_environment={
+            "MCP_BASE_URL": closed_port_url(),
+            "MCP_SERVER_URL": closed_port_url(),
+            "MCP_MEMBER_ID": str(OTHER_MEMBER),
+            "MCP_LOG_LEVEL": "DEBUG",
+            "MCP_DEBUG": "true",
+            "MCP_ENV_FILE": ".env",
+            "MCP_SERVER_NAME": "test-mcp-value",
+        },
+    ) as program:
+        program.initialize()
+        found = data(program.tool("search_papers", query="canary-words"))["papers"]
+        read = data(program.tool("read_paper", paper_id=str(PAPER_A)))["paper"]
+        asked = data(program.tool("ask_question", question="canary-question"))
+        assert program.finish() == 0
+
+    assert [paper["paper_id"] for paper in found] == [str(PAPER_A)]
+    assert read["paper_id"] == str(PAPER_A)
+    assert asked["answer"] == "canary-answer [1][2]"
+    assert api.seen == [
+        ("GET", LOGIN),
+        ("POST", LOGIN),
+        ("GET", PAPERS),
+        ("GET", f"{PAPERS}/{PAPER_A}"),
+        ("POST", QA),
+        ("GET", f"{PAPERS}/{PAPER_A}"),
+        ("GET", f"{PAPERS}/{PAPER_B}"),
+    ]
+    assert_only_protocol(program)
+    assert program.stderr == ""
+    assert "test-mcp-value" not in program.stdout
+    paths = opened.read_text(encoding="utf-8").splitlines()
+    assert any(path.endswith("local_api.yaml") for path in paths)  # 掛勾真的有在記
+    assert any("/mcp/server/" in path for path in paths)
+    assert [path for path in paths if Path(path).name.startswith(".env")] == []
+    assert ENV_FILE_CANARY not in program.stdout
+
+
+def test_without_mcp_other_commands_work_and_this_one_says_how_to_install(workdir: Path) -> None:
+    # 讓子行程裡像沒有裝 `mcp` 一樣。
+    script = (
+        "import sys\n"
+        "sys.modules['mcp'] = None\n"
+        "sys.modules['mcp_types'] = None\n"
+        "from radar.entrypoints.cli import main\n"
+        "main()\n"
+    )
+    without_mcp = [sys.executable, "-c", script]
+
+    version = subprocess.run(
+        [*without_mcp, "version"],
         cwd=workdir,
         env=clean_environment(workdir),
-        input=json.dumps(request) + "\n",
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         encoding="utf-8",
         timeout=WAIT,
         check=False,
     )
+    started = run_radar_mcp(closed_port_url(), workdir, command=without_mcp)
 
-    assert (ran.returncode, ran.stderr) == (0, "")
-    assert json.loads(ran.stdout)["result"]["serverInfo"]["name"] == "research-radar"
-    paths = opened.read_text(encoding="utf-8").splitlines()
-    assert any(path.endswith("local_api.yaml") for path in paths)  # 掛勾真的有在記
-    assert any("/mcp/server/" in path for path in paths)
-    assert [path for path in paths if Path(path).name.startswith(".env")] == []
-    assert ENV_FILE_CANARY not in ran.stdout + ran.stderr
+    assert (version.returncode, version.stderr) == (0, "")
+    assert (started.returncode, started.stdout) == (1, "")
+    assert started.stderr == (
+        "沒有安裝 AI 助理接口要用的 mcp 套件。在專案資料夾執行 uv sync --locked，再試一次\n"
+    )

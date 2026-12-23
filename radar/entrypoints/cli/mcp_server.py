@@ -6,7 +6,8 @@
 - 用低階的 `Server`，不用高階的 `MCPServer`：高階的會自己設日誌，參數不對或工具出錯時把例外的原文
   回給助理。低階的不檢查參數，由 `mcp_tools.read_argument` 檢查。
 - 用戶端是同步的，每一次呼叫都放到另一條執行緒：等問答時照樣回應 ping 與別的工具。助理取消時不等那條
-  執行緒，也不會再送出任何請求（包含替出處補書目）；已經送出的問題收不回來。
+  執行緒：還沒送出的問題不會送（每次送之前都看有沒有取消，含重新登入後那一次），也不再補搜尋、補書目；
+  登入（含重新登入）照樣會做完。已經送出的問題收不回來；剛看完、正要送的那一瞬間才取消，也還是會送出去。
 - 三個工具共用一個用戶端，只登入一次。
 - 任何失敗都變成固定的一句（`isError`），小程式不會因此結束。沒有預期的例外只記類別名稱：例外的內容
   與堆疊裡可能有問題與登入憑證。
@@ -19,6 +20,7 @@ from importlib.metadata import version as package_version
 from typing import TYPE_CHECKING, Any, Final
 
 import anyio
+import anyio.from_thread
 import anyio.to_thread
 import structlog
 from mcp import MCPError, stdio_server, types
@@ -58,6 +60,24 @@ _ONE_PAPER_ONLY: Final = frozenset(
 async def _in_thread[T](call: Callable[[], T]) -> T:
     """在另一條執行緒跑用戶端的一個動作；取消時不等它。"""
     return await anyio.to_thread.run_sync(call, abandon_on_cancel=True)
+
+
+def _still_wanted_check() -> Callable[[], bool]:
+    """給用戶端在另一條執行緒問「助理還要不要這一題」的函式：那一次呼叫被取消了就回假。
+
+    取消旗標在事件迴圈收到取消時就立起來；`abandon_on_cancel=True`、已經不等那條執行緒之後也
+    看得到。
+    """
+    cancelled = anyio.get_cancelled_exc_class()  # 只有在事件迴圈裡問得到
+
+    def still_wanted() -> bool:
+        try:
+            anyio.from_thread.check_cancelled()
+        except cancelled:
+            return False
+        return True
+
+    return still_wanted
 
 
 def _note_failure(tool: Tool, exc: Exception) -> str:
@@ -109,7 +129,8 @@ class RadarTools:
         return await _in_thread(lambda: self._client.read_paper(paper_id))
 
     async def _ask(self, question: str) -> Result:
-        reply = await _in_thread(lambda: self._client.ask(question))
+        still_wanted = _still_wanted_check()
+        reply = await _in_thread(lambda: self._client.ask(question, still_wanted=still_wanted))
         if isinstance(reply, LocalQaDailyLimit):
             return mcp_tools.daily_limit_result(reply.remaining_questions)
         if reply.route is QaRoute.ANSWER:
@@ -143,13 +164,13 @@ def _error(sentence: str) -> types.CallToolResult:
     )
 
 
-def _listed(tool: Tool) -> types.Tool:
+def _listed(tool: Tool, *, max_length: int) -> types.Tool:
     """列給助理看的樣子。標註四項都明確填：沒填時規格的預設是「可能破壞資料、會碰外部」。"""
     return types.Tool(
         name=tool.name,
         title=tool.title,
         description=tool.description,
-        input_schema=tool.input_schema(),
+        input_schema=tool.input_schema(max_length=max_length),
         annotations=types.ToolAnnotations(
             title=tool.title,
             read_only_hint=tool.read_only,
@@ -167,7 +188,9 @@ def build_server(client: LocalApiClient, names: Names, *, max_length: int) -> Se
     async def list_tools(
         _ctx: ServerRequestContext[Any], _params: types.PaginatedRequestParams | None
     ) -> types.ListToolsResult:
-        return types.ListToolsResult(tools=[_listed(tool) for tool in mcp_tools.TOOLS.values()])
+        return types.ListToolsResult(
+            tools=[_listed(tool, max_length=max_length) for tool in mcp_tools.TOOLS.values()]
+        )
 
     async def call_tool(
         _ctx: ServerRequestContext[Any], params: types.CallToolRequestParams

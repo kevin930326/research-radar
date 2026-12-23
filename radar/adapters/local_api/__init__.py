@@ -11,7 +11,7 @@
   不寫檔、不進日誌、不進例外、不進回傳值。伺服器的 cookie 帶 `Secure`，HTTP 用戶端的 cookie 罐不會在
   `http://` 送出，所以自己從回應取值、每個請求明確帶上；cookie 罐設成什麼都不收。
 - **重試**：GET 只在連不上時重試。401：重新登入一次、再送一次；問答也是（開串流前的 401 還沒留
-  紀錄、沒扣題數）。問答的其他情況一律不重送。每個請求用新的連線（不留閒置的連線），不會撞到
+  紀錄、沒扣題數）。問答的其他情況一律不重送；每次送問題之前都先問呼叫的人還要不要。每個請求用新的連線（不留閒置的連線），不會撞到
   「伺服器剛好把閒置的連線關掉」而分不出送到了沒有。
 - **例外與日誌**：往外只丟 `LocalApiError`，在 `except` 外面重新建一個，`__cause__`、`__context__`
   都是空的（底下的例外可能帶網址或回應原文）。HTTP 套件自己的日誌會寫完整網址（搜尋字在裡面）與回應
@@ -247,16 +247,21 @@ class LocalApiClient:
         """
         return _outcome(lambda: self._read(paper_id))
 
-    def ask(self, question: str) -> LocalQaResult:
+    def ask(
+        self, question: str, *, still_wanted: Callable[[], bool] = lambda: True
+    ) -> LocalQaResult:
         """問一題，等整段答完才回。會留問答紀錄、扣題數（伺服器的既有行為）。
 
         只有開串流前的 401 會重新登入再送一次，其他情況一律不重送。`retrieval_only` 不會自動補
         搜尋：由呼叫的人另外叫 `search_papers`。
 
+        `still_wanted`：每一次送出問題之前（第一次、重新登入後那一次）都問一次，回假就不送，丟
+        `qa_incomplete`（不標「可能已經記了一筆」）。送出之後不再問。
+
         Raises:
             LocalApiError: 見 `LocalApiProblem`；`maybe_recorded` 是真時伺服器可能已經記了一筆。
         """
-        return _outcome(lambda: self._ask(question))
+        return _outcome(lambda: self._ask(question, still_wanted))
 
     # --- 登入 ---
 
@@ -345,9 +350,15 @@ class LocalApiClient:
 
     # --- 問答 ---
 
-    def _ask(self, question: str) -> LocalQaResult:
+    def _ask(self, question: str, still_wanted: Callable[[], bool]) -> LocalQaResult:
         _check_sendable(question)
-        reply = self._as_member(lambda headers: self._ask_once(question, headers))
+
+        def send(headers: dict[str, str]) -> LocalQaReply | _Refused:
+            if not still_wanted():
+                raise LocalApiError(LocalApiProblem.QA_INCOMPLETE)
+            return self._ask_once(question, headers)
+
+        reply = self._as_member(send)
         if isinstance(reply, _Refused):
             if (reply.status, reply.code) == (429, "qa_daily_limit_reached"):
                 return LocalQaDailyLimit()
@@ -373,8 +384,8 @@ class LocalApiClient:
         except QaNotRecordedError:
             raise
         except LocalApiError as exc:
-            # 還沒回標頭就斷線：和半路斷掉一樣，是「這一題沒有完成」。
-            broken = exc.problem is LocalApiProblem.UNREACHABLE
+            # 還沒回標頭就斷線或逾時：和半路斷掉一樣，是「這一題沒有完成」，不能說「等一下再試」。
+            broken = exc.problem in {LocalApiProblem.UNREACHABLE, LocalApiProblem.TIMED_OUT}
             problem = LocalApiProblem.QA_INCOMPLETE if broken else exc.problem
             raise LocalApiError(problem, status=exc.status, maybe_recorded=True) from None
 

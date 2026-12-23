@@ -1,10 +1,11 @@
 """AI 助理接口（`radar mcp`）的測試共用的東西（Story 15.1、ADR-0084）。
 
-- `radar_mcp(base_url, workdir)`：啟動真的 `radar mcp` 子行程的入口（跑一次就結束的是
-  `run_radar_mcp`），基底網址是必填的，指向測試自己開的隨機埠。子行程不受 pytest
-  的連線限制，忘了給就會連到開發者正在用的系統。
+- 所有啟動 `radar mcp` 的測試都走這裡的兩個入口：`radar_mcp(base_url, workdir)` 開著、一行一行來回，
+  `run_radar_mcp` 跑一次就結束（輸入是關掉的）。基底網址是必填的，指向測試自己開的隨機埠。子行程不受
+  pytest 的連線限制，忘了給就會連到開發者正在用的系統；指到那個埠時在啟動之前就拒絕
+  （`tests/running_system.py`）。要換一種方式跑起 `radar`（例如先掛稽核掛勾）用 `command`。
 - 子行程的工作資料夾是暫存的：裡面有 `config/`、`prompts/`（連到 repo 的）與一個假的
-  `.env`；環境變數只有 `PATH`、`HOME`，沒有 `RADAR_` 開頭的。
+  `.env`；環境變數只有 `PATH`、`HOME` 與測試明確給的，沒有 `RADAR_` 開頭的。等待都有時限。
 """
 
 import json
@@ -13,14 +14,15 @@ import queue
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, Any, Self
 
 from tests.database import ROOT
+from tests.running_system import refuse_running_system
 
-RADAR = Path(sys.executable).parent / "radar"
+RADAR = (str(Path(sys.executable).parent / "radar"),)
 WAIT = 60.0  # 等一行輸出或等行程結束最多幾秒；等不到就讓測試失敗，不會整輪掛住
 ENV_FILE_CANARY = "canary-env-file-value"
 PROTOCOL_VERSION = "2025-11-25"
@@ -40,6 +42,12 @@ def make_workdir(directory: Path) -> Path:
 
 def clean_environment(workdir: Path) -> dict[str, str]:
     return {"PATH": os.environ["PATH"], "HOME": str(workdir)}
+
+
+def _command(command: Sequence[str], base_url: str, options: Sequence[str]) -> list[str]:
+    words = [*command, "mcp", "--base-url", base_url, *options]
+    refuse_running_system(words)
+    return words
 
 
 class McpProcess:
@@ -135,12 +143,18 @@ class McpProcess:
 
 
 @contextmanager
-def radar_mcp(base_url: str, workdir: Path, *options: str) -> Iterator[McpProcess]:
+def radar_mcp(
+    base_url: str,
+    workdir: Path,
+    *options: str,
+    command: Sequence[str] = RADAR,
+    extra_environment: Mapping[str, str] | None = None,
+) -> Iterator[McpProcess]:
     """啟動真的 `radar mcp`；離開時一定結束它。"""
     process = subprocess.Popen(
-        [str(RADAR), "mcp", "--base-url", base_url, *options],
+        _command(command, base_url, options),
         cwd=workdir,
-        env=clean_environment(workdir),
+        env=clean_environment(workdir) | dict(extra_environment or {}),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -153,10 +167,12 @@ def radar_mcp(base_url: str, workdir: Path, *options: str) -> Iterator[McpProces
         process.wait(timeout=WAIT)
 
 
-def run_radar_mcp(base_url: str, workdir: Path, *options: str) -> subprocess.CompletedProcess[str]:
+def run_radar_mcp(
+    base_url: str, workdir: Path, *options: str, command: Sequence[str] = RADAR
+) -> subprocess.CompletedProcess[str]:
     """跑一次會自己結束的 `radar mcp`（列成員、啟動不了）；輸入是空的。"""
     return subprocess.run(
-        [str(RADAR), "mcp", "--base-url", base_url, *options],
+        _command(command, base_url, options),
         cwd=workdir,
         env=clean_environment(workdir),
         stdin=subprocess.DEVNULL,

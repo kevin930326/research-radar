@@ -30,7 +30,7 @@ class LocalApiProblem(StrEnum):
 
     BASE_URL_INVALID = "base_url_invalid"  # 基底網址不是本機的那兩種寫法，或 localhost 不是本機
     UNREACHABLE = "unreachable"  # 連不上（系統沒開），或還沒回應就斷線
-    TIMED_OUT = "timed_out"  # 連上了，太久沒有回應
+    TIMED_OUT = "timed_out"  # 連上了，太久沒有回應（問題送出之後的逾時是 `qa_incomplete`）
     LOCAL_LOGIN_OFF = "local_login_off"  # 這套系統沒有開本機登入（假登入）
     ORIGIN_REJECTED = "origin_rejected"  # 伺服器不接受這個基底網址當來源（403）
     NO_MEMBERS = "no_members"  # 可以選的成員一位都沒有
@@ -44,7 +44,8 @@ class LocalApiProblem(StrEnum):
     SEARCH_QUOTA_EXHAUSTED = "search_quota_exhausted"  # 搜尋今天的額度用完（503）
     SEARCH_UNAVAILABLE = "search_unavailable"  # 搜尋暫時連不上（503）
     QA_NOT_CONFIGURED = "qa_not_configured"  # 這套系統沒有設定問答（503）
-    QA_INCOMPLETE = "qa_incomplete"  # 這一題沒有完成（error 事件、半路斷掉、太久沒資料、太長）
+    # 這一題沒有完成（error 事件、半路斷掉、太久沒資料、太長，或送出之前呼叫的人就不要了）
+    QA_INCOMPLETE = "qa_incomplete"
     RESPONSE_INVALID = "response_invalid"  # 回應的形狀不對，看不懂
     SERVER_ERROR = "server_error"  # 其他狀態碼（含轉址）
 

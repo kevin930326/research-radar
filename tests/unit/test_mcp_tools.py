@@ -111,8 +111,8 @@ def test_the_origin_sentence_names_the_two_accepted_addresses() -> None:
 
 
 def test_a_question_that_may_be_recorded_says_so() -> None:
-    error = LocalApiError(LocalApiProblem.TIMED_OUT, maybe_recorded=True)
-    plain = mcp_tools.problem_sentence(LocalApiError(LocalApiProblem.TIMED_OUT))
+    error = LocalApiError(LocalApiProblem.RESPONSE_INVALID, maybe_recorded=True)
+    plain = mcp_tools.problem_sentence(LocalApiError(LocalApiProblem.RESPONSE_INVALID))
 
     assert mcp_tools.problem_sentence(error) == f"{plain}。{mcp_tools.MAYBE_RECORDED}"
     assert "可能已經記了一筆" in mcp_tools.MAYBE_RECORDED
@@ -128,14 +128,17 @@ def test_each_tool_takes_one_text_and_has_no_scope() -> None:
         "ask_question": "question",
     }
     for tool in TOOLS.values():
-        assert tool.input_schema() == {
+        schema = tool.input_schema(max_length=37)
+        description = schema["properties"][tool.parameter].pop("description")
+        assert schema == {
             "type": "object",
-            "properties": {
-                tool.parameter: {"type": "string", "description": tool.parameter_description}
-            },
+            "properties": {tool.parameter: {"type": "string"}},
             "required": [tool.parameter],
             "additionalProperties": False,
         }
+        # 上限的數字從設定帶進來；論文編號沒有上限。
+        assert re.findall(r"\d+", description) == ([] if tool is READ else ["37"])
+        assert "{" not in description
 
 
 def test_the_question_tool_says_what_it_leaves_behind() -> None:
@@ -143,6 +146,15 @@ def test_the_question_tool_says_what_it_leaves_behind() -> None:
     assert "算進每日題數" in ASK.description
     for route in QaRoute:
         assert route.value in ASK.description
+    # 今天的題數用完時沒有 `route`；出處沒有標題時去哪裡查。
+    assert "只有 daily_limit_reached，沒有 route" in ASK.description
+    assert "沒有標題的出處用 read_paper 查，不要自己補" in ASK.description
+
+
+def test_the_search_tool_says_what_is_left_out() -> None:
+    # 匯入的論文剛好在追蹤的期刊裡時會出現，所以不能說「匯入的都不在裡面」。
+    assert "成員的私人論文與手填的書目不在裡面" in SEARCH.description
+    assert "匯入" not in SEARCH.description
 
 
 @pytest.mark.parametrize("tool", TOOLS.values(), ids=lambda tool: tool.name)
@@ -352,8 +364,10 @@ def test_the_month_limit_with_and_without_papers() -> None:
 
 
 def test_hidden_characters_are_removed_everywhere_but_line_breaks_stay() -> None:
-    dirty = "a\x00b\x1bc\x85d\u202ee\u2066f\u200fg\U000e0041h\ti\nj"
-    clean = "abcdefgh\ti\nj"
+    dirty = (
+        "a\x00b\x1bc\x85d\u202ee\u2066f\u200fg\U000e0041h\ti\nj\U000e0100k\U000e01efl\u2028m\u2029n"
+    )
+    clean = "abcdefgh\ti\njkl\nm\nn"
 
     paper = mcp_tools.paper_result(
         replace(FULL, title=dirty, authors=(dirty,), abstract=dirty, volume=dirty), NAMES
@@ -368,5 +382,6 @@ def test_hidden_characters_are_removed_everywhere_but_line_breaks_stay() -> None
     assert (row["title"], row["doi"]) == (clean, clean)
     answer = reply(QaRoute.ANSWER, answer=dirty, citations=(LocalCitation(1, PAPER),))
     assert mcp_tools.answer_result(answer, {}, NAMES)["answer"] == clean
-    # 一般的字、表情符號與組合用的字不動。
-    assert mcp_tools.clean("中文 é 👩‍🔬 “quote”") == "中文 é 👩‍🔬 “quote”"
+    # 一般的字、表情符號與組合用的字（零寬連接字、一般的變體選擇符）不動。
+    for kept in ("中文 é 👩‍🔬 “quote”", "\u2764\ufe0f\u200d\U0001f525", "\U000e00ff\U000e01f0"):
+        assert mcp_tools.clean(kept) == kept
