@@ -300,15 +300,76 @@ test.describe("my PDF on the paper page", () => {
     expect(apiMock.myPdf.writes).toHaveLength(3);
   });
 
-  test("deleting my PDF when it is already gone (404): as before, the confirm stays and nothing is said", async ({ page, apiMock }) => {
-    apiMock.paperByMember[A] = { ...paperPage("normal"), my_pdfs: [{ id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" }] };
+  // mcp-1225 PR 1（題 5，Kevin 2026-12-23 決定）：別的分頁先刪掉了，這一頁自己變成刪除後的樣子；不是這一頁刪的，不寫「已刪除 PDF」。
+  test("deleting my PDF when it is already gone (404): read again once, back to no PDF, and it does not say this page deleted it", async ({ page, apiMock }) => {
+    apiMock.myPdf.pdfs[NORMAL] = [{ id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" }];
     await open(page, apiMock);
     await action(page, "delete").click();
+    await expect(state(page, "confirm-delete")).toContainText("my-copy.pdf");
+    // 另一個分頁先刪掉了。
+    apiMock.myPdf.pdfs[NORMAL] = [];
+    const reads = () => apiMock.requests.filter((request) => request.method === "GET" && request.path === `/api/v1/papers/${NORMAL}`).length;
+    const before = reads();
     const answered = page.waitForResponse((response) => response.request().method() === "DELETE");
     await action(page, "confirm-delete").click();
     expect((await answered).status()).toBe(404);
-    await expect(action(page, "confirm-delete")).toBeEnabled();
-    await expect(state(page, "confirm-delete").getByRole("alert")).toHaveCount(0);
+    await expect(state(page, "none")).toBeVisible();
+    await expect(state(page, "confirm-delete")).toHaveCount(0);
+    await expect(action(page, "replace")).toBeFocused();
+    await expect(block(page).locator("[data-my-pdf-status]")).toHaveText("");
+    await expect(block(page).getByRole("alert")).toHaveCount(0);
+    // 只送一次刪除、只重讀一次（再換一次頁、讀完另一篇之後才數）。
+    await expect.poll(reads).toBe(before + 1);
+    await page.locator("header").getByRole("link", { name: text("nav:nav.links.library") }).click();
+    await expect(page.getByRole("heading", { level: 1, name: text("library:library.page.title") })).toBeVisible();
+    expect(reads()).toBe(before + 1);
+    expect(apiMock.myPdf.writes).toEqual([{ kind: "deletePdf", id: PDF_ID, expected: A }]);
+  });
+
+  test("deleting my PDF when another tab replaced it (404): the new one shows, nothing else is deleted", async ({ page, apiMock }) => {
+    apiMock.myPdf.pdfs[NORMAL] = [{ id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" }];
+    await open(page, apiMock);
+    await action(page, "delete").click();
+    apiMock.myPdf.pdfs[NORMAL] = [{ id: OTHER_PDF_ID, filename: "other-copy.pdf", uploaded_at: "2026-12-02T00:00:00Z" }];
+    await action(page, "confirm-delete").click();
+    await expect(state(page, "has")).toContainText("other-copy.pdf");
+    await expect(block(page).locator("[data-my-pdf-status]")).toHaveText("");
+    expect(apiMock.myPdf.writes).toEqual([{ kind: "deletePdf", id: PDF_ID, expected: A }]);
+  });
+
+  test("already gone (404) but the reread still lists it: it is not shown again, and it neither deletes nor reads in a loop", async ({ page, apiMock }) => {
+    // 後端的論文頁資料還是舊的（這裡固定回這一份），刪除回 404：照「刪除成功後重讀沒有成功」一樣，不再顯示那一份。
+    apiMock.paperByMember[A] = { ...paperPage("normal"), my_pdfs: [{ id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" }] };
+    await open(page, apiMock);
+    await action(page, "delete").click();
+    const reads = () => apiMock.requests.filter((request) => request.method === "GET" && request.path === `/api/v1/papers/${NORMAL}`).length;
+    const before = reads();
+    await action(page, "confirm-delete").click();
+    await expect.poll(reads).toBe(before + 1);
+    await expect(state(page, "none")).toBeVisible();
+    await expect(block(page)).not.toContainText("my-copy.pdf");
+    await page.locator("header").getByRole("link", { name: text("nav:nav.links.library") }).click();
+    await expect(page.getByRole("heading", { level: 1, name: text("library:library.page.title") })).toBeVisible();
+    expect(reads()).toBe(before + 1);
+    expect(apiMock.myPdf.writes).toHaveLength(1);
+  });
+
+  test("deleting a PDF that is already gone after I deleted one here: the 'deleted' line from before goes away", async ({ page, apiMock }) => {
+    apiMock.myPdf.pdfs[NORMAL] = [{ id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" }];
+    await open(page, apiMock);
+    await action(page, "delete").click();
+    await action(page, "confirm-delete").click();
+    const status = block(page).locator("[data-my-pdf-status]");
+    await expect(status).toHaveText(text("paper:paper.myPdf.deleted"));
+    // 別的分頁又放上一份，這一頁重讀看到它；按刪除之前別的分頁又刪掉了。
+    await rereadPaper(page, apiMock, { title: "Reread: another copy", pdfs: [{ id: OTHER_PDF_ID, filename: "other-copy.pdf", uploaded_at: "2026-12-02T00:00:00Z" }] });
+    await action(page, "delete").click();
+    await expect(state(page, "confirm-delete")).toContainText("other-copy.pdf");
+    apiMock.myPdf.pdfs[NORMAL] = [];
+    apiMock.paperByMember[A] = { ...paperPage("normal"), my_pdfs: [] };
+    await action(page, "confirm-delete").click();
+    await expect(state(page, "none")).toBeVisible();
+    await expect(status).toHaveText("");
   });
 
   test("delete PDF: confirm in place; afterwards it says the PDF was deleted", async ({ page, apiMock }) => {
@@ -899,6 +960,27 @@ test.describe("manual entry on the paper page", () => {
     apiMock.myPdf.writeResult = "ok";
     await action(page, "confirm-delete-entry").click();
     await expect(page).toHaveURL(`${member.baseURL}/library`);
+  });
+
+  // mcp-1225 PR 1（題 5，Kevin 2026-12-23 決定）：和刪除成功走同一條路。
+  test("deleting my entry when it is already gone (404): back to my library, that row is not there, sent once", async ({ page, apiMock }) => {
+    inLibrary(apiMock, MANUAL);
+    apiMock.myPdf.manualEntries[MANUAL] = { venue: "Test Venue", doi: null };
+    await open(page, apiMock, MANUAL);
+    await action(page, "delete-entry").click();
+    await expect(state(page, "delete-entry")).toBeVisible();
+    // 另一個分頁先刪掉了：書目不在，也移出了文獻庫，論文頁讀不到。
+    delete apiMock.myPdf.manualEntries[MANUAL];
+    apiMock.myPdf.deletedEntries.push(MANUAL);
+    libraryOf(apiMock, A).items = libraryOf(apiMock, A).items.filter((record) => record.id !== MANUAL);
+    const answered = page.waitForResponse((response) => response.request().method() === "DELETE");
+    await action(page, "confirm-delete-entry").click();
+    expect((await answered).status()).toBe(404);
+    await expect(page).toHaveURL(`${member.baseURL}/library`);
+    await expect(page.getByRole("heading", { level: 1, name: text("library:library.page.title") })).toBeVisible();
+    await expect(page.locator("[data-library-row]").first()).toBeVisible();
+    await expect(page.locator(`[data-library-row="${MANUAL}"]`)).toHaveCount(0);
+    expect(apiMock.myPdf.writes).toEqual([{ kind: "deleteEntry", id: MANUAL, expected: A }]);
   });
 
   test("a Chinese paper title: 30px / 1.45 / 0.03em / 300 from 900px, 24px from 899px down (not only below 768px)", async ({ page, apiMock }) => {

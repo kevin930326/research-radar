@@ -167,7 +167,8 @@
 // epic-6g PR 6 加上（預設都不改變既有的回應，只多欄位）：文獻庫每一列的出處 venue_name（--list-file 的列多寫 venue、手填書目用
 // 自己填的出處；有期刊代號的是 null，同後端 ADR-0083）；「是另一篇」時從 PDF 讀出的標題；刪除與移出的失敗。
 //   http://127.0.0.1:4180/__mock?myPdfTitle=某個標題      論文頁上傳的 PDF 讀出來的標題（空字串是沒讀出）
-//   http://127.0.0.1:4180/__mock?myPdfDelete=failed      刪除 PDF、刪除這筆書目：ok／failed（500）／gone（404，已經不在了）
+//   http://127.0.0.1:4180/__mock?myPdfDelete=failed      刪除 PDF、刪除這筆書目：ok／failed（500）／gone（404，已經不在了；下一次讀就沒有那一份、
+//                                                        那筆書目，像別的分頁先刪掉了）
 //   http://127.0.0.1:4180/__mock?refuseRemove=hasPdf     按「移出」時後端拒絕（409）：hasPdf（有 PDF）／manualEntry（手填書目）；空字串是不拒絕
 //   http://127.0.0.1:4180/__mock?press=.a>>.b            打開頁面後照順序自動按這幾個（CSS 選擇器，`>>` 隔開；等它出現、按得到才按下一個；
 //                                                        只在 pressOn 這個路徑，例如 pressOn=/upload；空字串是不按）
@@ -1315,13 +1316,15 @@ async function myPdfDelete(req, res, kind, id) {
   if (member === null) return problem(res, 401, "not_authenticated");
   if (rejectExpectedMember(req, res, member)) return undefined;
   if (scenario.myPdfDelete === "failed") return problem(res, 500, "internal_error");
-  if (scenario.myPdfDelete === "gone") return problem(res, 404, "not_found");
+  // gone：像別的分頁先刪掉了：照樣拿掉，但回 404。
+  const gone = scenario.myPdfDelete === "gone";
   if (kind === "pdf-files") {
     for (const [paperId, list] of myPdfs) {
       const found = list.find((pdf) => pdf.id === id);
       if (found === undefined) continue;
       myPdfs.set(paperId, list.filter((pdf) => pdf !== found));
       return json(res, 200, { id, paper_id: paperId, deleted_at: new Date().toISOString() });
+      if (gone) return problem(res, 404, "not_found");
     }
     return problem(res, 404, "not_found");
   }
@@ -1330,6 +1333,7 @@ async function myPdfDelete(req, res, kind, id) {
   const library = libraryOf(member);
   library.items = library.items.filter((record) => record.id !== id);
   return json(res, 200, { paper_id: id });
+  if (gone) return problem(res, 404, "not_found");
 }
 /** 後端 ascii_filename() 的備用檔名規則（英數字、`.`、`_`、`-` 以外換成 `_`；主檔名沒有英數字時換成 document；審查 C7）。 */
 function asciiFilename(filename) {
@@ -1379,6 +1383,7 @@ function myPdfIndex() {
     ["othertitle", "myPdfPick=other&myPdfTitle=Unveiling+Knowledge+Hiding+in+Interorganizational+Projects", "是另一篇、PDF 讀出了標題：勾聲明、按「上傳」，兩句中間是標題"],
     ["delfail", "myPdf=has&myPdfDelete=failed", "刪除 PDF、刪除這筆書目沒有成功：按「確定刪除」，下面「沒有刪除成功，再試一次」"],
     ["notpdf", "myPdfPick=notpdf", "選到的不是 PDF"],
+    ["delgone", "myPdf=has&myPdfDelete=gone", "刪除時已經不見了（像別的分頁先刪了）：按「確定刪除」，PDF 變成還沒上傳的樣子、不寫「已刪除 PDF」；手填書目回到我的文獻庫"],
     ["big", "myPdfPick=big", "選到的超過 50 MB"],
     ["uploading", "myPdfPick=ok&myPdfHang=40", "上傳中：勾聲明、按「上傳」，停在 40%"],
     ["identifying", "myPdfPick=ok&myPdfIdentifying=1", "辨認中：勾聲明、按「上傳」"],

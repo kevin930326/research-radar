@@ -3,6 +3,8 @@
 // - 有自己的 PDF：檔名、「開啟 PDF」（一般連結、開新分頁；網址由資料來源層產生，不用程式抓 PDF，ADR-0013「開啟 PDF」第 5 點）、
 //   「刪除 PDF」→ 原地再確認一次 →「確定刪除」：刪掉之後回到還沒上傳的樣子，上面多一行「已刪除 PDF」。
 //   沒有刪除成功：再確認留著，下面「沒有刪除成功，再試一次」，再按一次時先拿掉（刪除手填書目也一樣；`sendDelete`）。
+//   後端說那一份已經不見了（404 `not_found`，例如別的分頁刪了）：不是這一頁刪的，不寫「已刪除 PDF」，其他和刪掉一樣
+//   （重讀這一篇；手填書目回到我的文獻庫）（Kevin 2026-12-23 決定）。
 // - 自己手填的書目、沒有 PDF：「刪除這筆書目」→ 原地再確認一次 →「確定刪除」：刪掉之後回到我的文獻庫（不顯示「復原」：
 //   那一篇已經不存在，快取裡的清單整份丟掉重讀，沒有本頁移出暫留的列）。
 // - 其他：「換成我自己下載的版本」→ 原地展開選 PDF、勾聲明、「上傳」。送出只收勾選框做出來的聲明（upload-session 的
@@ -195,7 +197,7 @@ type UploadWriteResult =
   | { kind: "done"; data: unknown }
   | { kind: "signedOut" }
   | { kind: "memberChanged" }
-  | { kind: "failed"; status: number };
+  | { kind: "failed"; status: number; code: string | null };
 
 /** 資料來源的寫入結果換成 paper-write.ts 的形狀（其他狀態都是「沒有成功」）。 */
 function toWrite(result: UploadWriteResult): PaperWriteResult<{ data: unknown }> {
@@ -207,25 +209,29 @@ function toWrite(result: UploadWriteResult): PaperWriteResult<{ data: unknown }>
 /**
  * 送出一次刪除（自己的 PDF、自己手填的書目）。經 `write`（usePaperWrite）送，401、換人照它的規則處理。
  * - "deleted"：刪掉了。
+ * - "gone"：後端說那一份已經不見了（404，而且代碼是 `not_found`）：畫面變成刪除後的樣子（Kevin 2026-12-23 決定）。
+ *   和 "deleted" 一樣只在送出之後沒有換人、登出時才回（`write` 的 `apply` 先比對世代號）。
  * - "failed"：伺服器或網路沒有成功：再確認下面寫「沒有刪除成功，再試一次」（Kevin 2026-12-21 決定，題 25）。
- * - "unchanged"：再確認留著、不寫字。已經不在了（404：再試也不會成功）照原本的樣子；401 回登入頁、換人整頁換掉，也不寫。
+ * - "unchanged"：再確認留著、不寫字。401 回登入頁、換人整頁換掉；代碼不是 `not_found` 的 404（不是後端說的「不見了」，例如中間
+ *   的代理）照原本的樣子。
  */
 export async function sendDelete(
   write: ReturnType<typeof usePaperWrite>,
   request: (expectedMemberId: string) => Promise<UploadWriteResult>,
-): Promise<"deleted" | "failed" | "unchanged"> {
+): Promise<"deleted" | "gone" | "failed" | "unchanged"> {
   let failed = false;
-  const done = await write<{ data: unknown }, true>({
+  let gone = false;
+  const done = await write<{ data: unknown }, "deleted" | "gone">({
     write: async (expected) => {
       failed = true;
       const result = await request(expected);
       failed = result.kind === "failed" && result.status !== 404;
-      return toWrite(result);
+      gone = result.kind === "failed" && result.status === 404 && result.code === "not_found";
+      return gone ? { kind: "done", data: null } : toWrite(result);
     },
-    apply: () => true,
+    apply: () => (gone ? "gone" : "deleted"),
   });
-  if (done === true) return "deleted";
-  return failed ? "failed" : "unchanged";
+  return done ?? (failed ? "failed" : "unchanged");
 }
 
 /**
@@ -466,12 +472,13 @@ export function usePaperMyPdf(page: PaperPage, readAs: ReadAs): { control: MyPdf
       setMode({ kind: "confirmDelete", id, filename, busy: true, failed: false });
       void (async () => {
         const result = await sendDelete(write, (expected) => uploadSource().deletePdf(id, expected));
-        if (result !== "deleted") {
+        if (result === "failed" || result === "unchanged") {
           setMode({ kind: "confirmDelete", id, filename, busy: false, failed: result === "failed" });
           return;
         }
         setDeletedId(id);
-        setGone(true);
+        // 已經不見了的不是這一頁刪的：不寫「已刪除 PDF」（之前刪過另一份時留著的那一行也拿掉）。
+        setGone(result === "deleted");
         setMode({ kind: "idle" });
         void queryClient.invalidateQueries({ queryKey: ["upload-storage"] });
         await reload();
@@ -484,7 +491,7 @@ export function usePaperMyPdf(page: PaperPage, readAs: ReadAs): { control: MyPdf
       setMode({ kind: "deleteEntry", busy: true, failed: false });
       void (async () => {
         const result = await sendDelete(write, (expected) => uploadSource().deleteManualEntry(paperId, expected));
-        if (result !== "deleted") {
+        if (result === "failed" || result === "unchanged") {
           setMode({ kind: "deleteEntry", busy: false, failed: result === "failed" });
           return;
         }
