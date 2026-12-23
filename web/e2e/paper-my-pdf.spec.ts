@@ -971,7 +971,19 @@ test.describe("manual entry on the paper page", () => {
   test("deleting my entry when it is already gone (404): back to my library, that row is not there, sent once", async ({ page, apiMock }) => {
     inLibrary(apiMock, MANUAL);
     apiMock.myPdf.manualEntries[MANUAL] = { venue: "Test Venue", doi: null };
-    await open(page, apiMock, MANUAL);
+    // 找論文的假清單也要有這一篇，範圍「我的文獻庫」才列得出來。
+    const title = paperPage("not-applicable").paper.title;
+    const others = LIST_FIXTURES.rows;
+    apiMock.listRows = [{ row: { ...others[0]!.row, id: MANUAL, title }, topics: [], this_week: false, lab: false, personal: false }, ...others];
+    // 先開過列著它的兩份清單（找論文的範圍「我的文獻庫」、我的文獻庫），之後都是站內換頁，暫存留著。
+    await page.setViewportSize(DESKTOP);
+    await page.goto(`${member.baseURL}/search?scope=personal`);
+    const found = page.locator(`[data-paper-row="${MANUAL}"]`);
+    await expect(found).toBeVisible();
+    await page.locator("header").getByRole("link", { name: text("nav:nav.links.library"), exact: true }).click();
+    const row = page.locator(`[data-library-row="${MANUAL}"]`);
+    await row.getByRole("link", { name: title }).click();
+    await expect(page).toHaveURL(`${member.baseURL}/papers/${MANUAL}`);
     await action(page, "delete-entry").click();
     await expect(state(page, "delete-entry")).toBeVisible();
     // 另一個分頁先刪掉了：書目不在，也移出了文獻庫，論文頁讀不到。
@@ -984,7 +996,13 @@ test.describe("manual entry on the paper page", () => {
     await expect(page).toHaveURL(`${member.baseURL}/library`);
     await expect(page.getByRole("heading", { level: 1, name: text("library:library.page.title") })).toBeVisible();
     await expect(page.locator("[data-library-row]").first()).toBeVisible();
-    await expect(page.locator(`[data-library-row="${MANUAL}"]`)).toHaveCount(0);
+    await expect(row).toHaveCount(0);
+    // 找論文那一份也丟掉了：站內換回去，範圍「我的文獻庫」照伺服器重讀，那一列不在（沒丟的話 5 分鐘內都會先用舊的）。
+    await page.locator("header").getByRole("link", { name: text("nav:nav.links.search"), exact: true }).click();
+    await page.getByRole("button", { name: text("search:search.scope.personal"), exact: true }).click();
+    await expect(page).toHaveURL(`${member.baseURL}/search?scope=personal`);
+    await expect(page.locator("[data-paper-row]")).toHaveCount(libraryOf(apiMock, A).items.length);
+    await expect(found).toHaveCount(0);
     expect(apiMock.myPdf.writes).toEqual([{ kind: "deleteEntry", id: MANUAL, expected: A }]);
   });
 

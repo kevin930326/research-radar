@@ -24,16 +24,26 @@ function setUp() {
 
 describe("sendDelete when the server says it is already gone", () => {
   it.each<[string, Answer, string]>([
-    ["404 not_found: gone", { kind: "failed", status: 404, code: "not_found" }, "gone"],
+    ["404 not_found: already gone", { kind: "failed", status: 404, code: "not_found" }, "alreadyGone"],
     ["404 with another code: as before", { kind: "failed", status: 404, code: "route_missing" }, "unchanged"],
-    ["404 whose body is not our JSON (no code): as before", { kind: "failed", status: 404, code: null }, "unchanged"],
+    ["404 without a code: as before", { kind: "failed", status: 404, code: null }, "unchanged"],
     ["another status with the same code: failed", { kind: "failed", status: 500, code: "not_found" }, "failed"],
-    ["deleted here: not gone", { kind: "done", data: {} }, "deleted"],
+    ["deleted here: not 'already gone'", { kind: "done", data: {} }, "deleted"],
   ])("%s", async (_label, answer, outcome) => {
     const { write, onSignedOut, onMemberChanged } = setUp();
     const request = vi.fn(async () => answer);
     expect(await sendDelete(write, request)).toBe(outcome);
     // 只送一次，不重試。
+    expect(request).toHaveBeenCalledExactlyOnceWith(MEMBER);
+    expect(onSignedOut).not.toHaveBeenCalled();
+    expect(onMemberChanged).not.toHaveBeenCalled();
+  });
+
+  it("404 whose body cannot be read as JSON (the request throws): failed, like a network error", async () => {
+    // 中間的代理回 404 加一頁 HTML：產生的用戶端 JSON.parse 丟 SyntaxError，不會走到上面看狀態碼那一段。
+    const { write, onSignedOut, onMemberChanged } = setUp();
+    const request = vi.fn(() => Promise.reject(new SyntaxError("not JSON")));
+    expect(await sendDelete(write, request)).toBe("failed");
     expect(request).toHaveBeenCalledExactlyOnceWith(MEMBER);
     expect(onSignedOut).not.toHaveBeenCalled();
     expect(onMemberChanged).not.toHaveBeenCalled();

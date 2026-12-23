@@ -209,27 +209,28 @@ function toWrite(result: UploadWriteResult): PaperWriteResult<{ data: unknown }>
 /**
  * 送出一次刪除（自己的 PDF、自己手填的書目）。經 `write`（usePaperWrite）送，401、換人照它的規則處理。
  * - "deleted"：刪掉了。
- * - "gone"：後端說那一份已經不見了（404，而且代碼是 `not_found`）：畫面變成刪除後的樣子（Kevin 2026-12-23 決定）。
+ * - "alreadyGone"：後端說那一份已經不見了（404，而且代碼是 `not_found`）：畫面變成刪除後的樣子（Kevin 2026-12-23 決定）。
  *   和 "deleted" 一樣只在送出之後沒有換人、登出時才回（`write` 的 `apply` 先比對世代號）。
- * - "failed"：伺服器或網路沒有成功：再確認下面寫「沒有刪除成功，再試一次」（Kevin 2026-12-21 決定，題 25）。
- * - "unchanged"：再確認留著、不寫字。401 回登入頁、換人整頁換掉；代碼不是 `not_found` 的 404（不是後端說的「不見了」，例如中間
- *   的代理）照原本的樣子。
+ * - "failed"：伺服器或網路沒有成功：再確認下面寫「沒有刪除成功，再試一次」（Kevin 2026-12-21 決定，題 25）。本文讀不成 JSON
+ *   的（例如中間的代理回 404 加一頁 HTML）也是：請求那一層讀本文時就丟例外，和網路錯誤一樣。
+ * - "unchanged"：再確認留著、不寫字。401 回登入頁、換人整頁換掉；404 但代碼不是 `not_found`、或沒有代碼（不是後端說的
+ *   「不見了」）照原本的樣子。
  */
 export async function sendDelete(
   write: ReturnType<typeof usePaperWrite>,
   request: (expectedMemberId: string) => Promise<UploadWriteResult>,
-): Promise<"deleted" | "gone" | "failed" | "unchanged"> {
+): Promise<"deleted" | "alreadyGone" | "failed" | "unchanged"> {
   let failed = false;
-  let gone = false;
-  const done = await write<{ data: unknown }, "deleted" | "gone">({
+  let alreadyGone = false;
+  const done = await write<{ data: unknown }, "deleted" | "alreadyGone">({
     write: async (expected) => {
       failed = true;
       const result = await request(expected);
       failed = result.kind === "failed" && result.status !== 404;
-      gone = result.kind === "failed" && result.status === 404 && result.code === "not_found";
-      return gone ? { kind: "done", data: null } : toWrite(result);
+      alreadyGone = result.kind === "failed" && result.status === 404 && result.code === "not_found";
+      return alreadyGone ? { kind: "done", data: null } : toWrite(result);
     },
-    apply: () => (gone ? "gone" : "deleted"),
+    apply: () => (alreadyGone ? "alreadyGone" : "deleted"),
   });
   return done ?? (failed ? "failed" : "unchanged");
 }
