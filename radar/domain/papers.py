@@ -3,11 +3,14 @@
 `ParsedPaper` 是寫進論文資料的唯一形狀：`repo.papers.upsert_by_external_id` 只收它。
 Story 1.5 定了識別碼、標題、期刊、出版年；Story 1.7 加了作者、卷期頁碼、類型、撤稿標記、
 摘要與來源、引用清單、被引用次數、關鍵字，以及指紋 `source_hash`（AD-25，算法在
-`domain/fingerprints.py`）；Story 3.7a 加了授權與出版社（ADR-0052，不算進指紋）。新欄位都有預設值。
+`domain/fingerprints.py`）；Story 3.7a 加了授權與出版社（ADR-0052，不算進指紋）；2026-12-23 加了
+期刊名稱（ADR-0083，不算進指紋）。新欄位都有預設值。
 Story 6.4a 讓 `source` 收 `crossref`（ADR-0082）：Crossref 的資料只有書目，見 `ParsedPaper` 的說明。
 """
 
 import dataclasses
+import re
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -32,6 +35,7 @@ from radar.domain.identifiers import (
     normalize_issn_l,
     normalize_openalex_id,
 )
+from radar.domain.member_text_characters import is_rejected_character, looks_blank
 
 
 def check_storable_text(value: str, field: str) -> None:
@@ -92,6 +96,12 @@ KEYWORD_KEY_MAX_LENGTH = 200
 WORK_TYPE_PATTERN = r"^[a-z][a-z0-9-]*$"
 # PostgreSQL integer 的上限。
 MAX_INT4 = 2_147_483_647
+# 期刊名稱（`paper.journal_name`）最多幾個字元（碼位；PostgreSQL 的 `char_length` 也是算碼位，CHECK
+# 用同一個數字）。和手填書目的出處（`domain/uploads.MAX_MANUAL_VENUE_LENGTH`）一樣是 300：兩者在我的
+# 文獻庫放在同一個位置（ADR-0083）。
+MAX_JOURNAL_NAME_LENGTH: Final = 300
+
+_WHITESPACE: Final = re.compile(r"\s+")
 
 
 def _clean_text(value: str, field: str) -> str:
@@ -101,6 +111,41 @@ def _clean_text(value: str, field: str) -> str:
         raise ValueError(f"「{field}」去掉空白後不能是空的")
     check_storable_text(stripped, field)
     return stripped
+
+
+def clean_journal_name(value: object) -> str | None:
+    """外部來源給的期刊名稱 → 存得進 `paper.journal_name` 的一行文字；不合格回 None（ADR-0083）。
+
+    **不丟錯**：名稱只拿來顯示，壞掉不該讓整篇論文解析失敗，更不該讓整批寫入失敗。依序：
+
+    1. 不是字串 → None。
+    2. 換行、Tab、U+0000 等控制字元（Cc）與行、段分隔符（Zl、Zp）換成空白（換行兩邊的字才不會黏在
+       一起）；看不見的格式字元（Cf：零寬空白、BOM、雙向控制字元 U+202A～U+202E、
+       U+2066～U+2069 等）拿掉。放行的只有零寬連接 U+200D，和成員輸入框同一份清單
+       （`member_text_characters`）。
+    3. NFC、連續空白縮成一個、去頭尾。
+    4. 看起來是空的、超過 `MAX_JOURNAL_NAME_LENGTH` 個字元（不截斷：截一半的名稱看起來像另一本）、
+       有落單的代理字元（來源的文字已經壞了，資料庫也存不下）→ None。
+
+    做兩次等於做一次（暫存表讀出時會再驗一次）。
+    """
+    if not isinstance(value, str):
+        return None
+    kept: list[str] = []
+    for char in value:
+        if not is_rejected_character(char):
+            kept.append(char)
+            continue
+        category = unicodedata.category(char)
+        if category == "Cs":
+            return None
+        if category != "Cf":
+            kept.append(" ")
+    text = unicodedata.normalize("NFC", "".join(kept))
+    text = _WHITESPACE.sub(" ", text).strip()
+    if looks_blank(text) or len(text) > MAX_JOURNAL_NAME_LENGTH:
+        return None
+    return text
 
 
 class ParsedKeyword(BaseModel):
@@ -160,6 +205,14 @@ class ParsedPaper(BaseModel):
     primary_license: str | None = None
     publisher_ids: tuple[str, ...] = ()
     publisher_names: tuple[str, ...] = ()
+    # 2026-12-23 加（ADR-0083），有預設值、不算進 `source_hash`：期刊（或會議、典藏庫）的名稱，
+    # 只拿來顯示。不合格的值當作沒有、不丟錯（`clean_journal_name`）。
+    journal_name: str | None = None
+
+    @field_validator("journal_name", mode="before")
+    @classmethod
+    def _clean_journal_name(cls, value: object) -> str | None:
+        return clean_journal_name(value)
 
     @field_validator("doi")
     @classmethod

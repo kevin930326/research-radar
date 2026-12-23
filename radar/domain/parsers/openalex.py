@@ -61,6 +61,9 @@ def parse_openalex_work(content: bytes, *, fetched_at: datetime) -> ParsedPaper:
       `locations`（ADR-0052）。這三個欄位只拿來判定示範站可用，所以**不丟 `ParseError`**：
       型別不對、空白、存不進資料庫的值當作沒有（判定一律往「不可用」那邊走），不會讓一篇
       論文因為這幾個欄位而整篇解析失敗。
+    - `journal_name`←`primary_location.source.display_name`，不分追蹤範圍內外；同樣不丟
+      `ParseError`：型別不對、清完是空的、太長的當作沒有（`domain/papers.clean_journal_name`，
+      ADR-0083）。
 
     Raises:
         ParseError: 看不懂（訊息只有欄位路徑與原因，不含內容值）。
@@ -120,6 +123,7 @@ def _parse(content: bytes, fetched_at: datetime) -> ParsedPaper:
         "primary_license": _primary_license(work),
         "publisher_ids": _publisher_values(work, _PUBLISHER_ID_KEYS, _publisher_id),
         "publisher_names": _publisher_values(work, _PUBLISHER_NAME_KEYS, _publisher_name),
+        "journal_name": _journal_name(work),
     }
     try:
         return ParsedPaper.model_validate(values)
@@ -193,6 +197,12 @@ def _primary_source(work: Mapping[str, Any]) -> Mapping[str, Any] | None:
     if location is None:
         return None
     return _optional(location, "source", dict, "primary_location.source")
+
+
+def _journal_name(work: Mapping[str, Any]) -> object:
+    """來源給的期刊名稱原值；清洗與「不合格當作沒有」在 `ParsedPaper`（`clean_journal_name`）。"""
+    source = _primary_source(work)
+    return None if source is None else source.get("display_name")
 
 
 def _storable(value: object) -> str | None:

@@ -50,6 +50,7 @@ from radar.domain.llm_batches import PaperAiSource
 from radar.domain.paper_page import PaperPageFacts
 from radar.domain.papers import (
     ABSTRACT_SOURCE_PRIORITY,
+    MAX_JOURNAL_NAME_LENGTH,
     AbstractSource,
     KeywordSource,
     PaperOrigin,
@@ -85,7 +86,8 @@ from radar.repo.visibility import (
 log = structlog.get_logger(__name__)
 
 # --- 表的定義（`alembic check` 拿來和資料庫比對；遷移 0003 建表、0005 加欄位與兩張表、0007 加
-# `first_snapshot_id`、0009 加 `source_changed_at`、0021 加授權、出版社、`demo_eligible`） -----
+# `first_snapshot_id`、0009 加 `source_changed_at`、0021 加授權、出版社、`demo_eligible`、0035 加
+# `journal_name`） -----
 
 _EMPTY_TEXT_ARRAY = text("'{}'::text[]")
 
@@ -135,6 +137,9 @@ paper_table = Table(
     # 這裡（`paper` 是備份的共用資料，ADR-0051），記在稽核事件。
     Column("manual_venue", Text),
     Column("manual_doi", Text),
+    # 由遷移 0035 加（ADR-0083）：來源給的期刊名稱，只拿來顯示；NULL＝沒有名稱（含還沒重新寫過的
+    # 舊論文、Crossref 與手填的）。由 `upsert_by_external_id` 寫，不算進 `source_hash`、不進示範站。
+    Column("journal_name", Text),
     CheckConstraint(
         "origin IN ('tracked', 'expansion', 'import', 'manual')",
         name="origin",
@@ -158,6 +163,11 @@ paper_table = Table(
     ),
     CheckConstraint(
         "primary_license IS NULL OR primary_license <> ''", name="primary_license_not_empty"
+    ),
+    CheckConstraint(
+        "journal_name IS NULL"
+        f" OR char_length(journal_name) BETWEEN 1 AND {MAX_JOURNAL_NAME_LENGTH}",
+        name="journal_name_length",
     ),
     # 遷移 0032 加（Story 6.4）：上傳沒有 DOI 時用標題比對（`find_title_candidate`）的三連字元索引。
     Index(
@@ -1116,7 +1126,8 @@ def upsert_by_external_id(
     `expansion`；`origin` 只在新增時寫；`excluded_reason` 由呼叫端明確決定、整欄覆寫。
     `demo_eligible` 由 `is_demo_eligible` 算（授權、出版社、期刊 ISSN-L、`scope.demo_publishers`；
     ADR-0052），
-    和授權、出版社欄位在 CREATED／UPDATED 時一起整欄覆寫；STALE 時都不寫。
+    和授權、出版社欄位在 CREATED／UPDATED 時一起整欄覆寫；STALE 時都不寫。`journal_name` 也一樣
+    （這次的資料沒有名稱就改成空的，ADR-0083）。
 
     CREATED／UPDATED 時一併寫摘要（`_write_abstract`）：有摘要就「有就更新、沒有才新增」這個
     來源的那一列，沒有摘要就刪掉這個來源的那一列，接著重新決定這篇的 `is_current`。
@@ -1193,6 +1204,7 @@ def upsert_by_external_id(
         "publisher_ids": list(paper.publisher_ids),
         "publisher_names": list(paper.publisher_names),
         "demo_eligible": demo_eligible,
+        "journal_name": paper.journal_name,
     }
 
     owners = _find_owners(connection, ids)
@@ -1394,14 +1406,15 @@ def _insert_new(
                     " in_scope, excluded_reason, lab_visible, openalex_fetched_at,"
                     " work_type, is_retracted, volume, issue, first_page, last_page,"
                     " authors, referenced_works, cited_by_count, source_hash,"
-                    " primary_license, publisher_ids, publisher_names, demo_eligible)"
+                    " primary_license, publisher_ids, publisher_names, demo_eligible,"
+                    " journal_name)"
                     " VALUES (:origin, :title, :publication_year, :journal_issn_l, :in_scope,"
                     " :excluded_reason, :shares_with_lab, :fetched_at,"
                     " :work_type, :is_retracted, :volume, :issue, :first_page, :last_page,"
                     " CAST(:authors AS text[]), CAST(:referenced_works AS text[]),"
                     " :cited_by_count, :source_hash,"
                     " :primary_license, CAST(:publisher_ids AS text[]),"
-                    " CAST(:publisher_names AS text[]), :demo_eligible)"
+                    " CAST(:publisher_names AS text[]), :demo_eligible, :journal_name)"
                     " RETURNING id"
                 ),
                 {**values, "origin": origin.value},
@@ -1440,7 +1453,8 @@ def _update_existing(
 
     鎖論文時一起讀舊的 `source_hash`：要寫的不同（含舊的是 NULL）就把 `source_changed_at` 設成
     `clock_timestamp()`、結果的 `source_changed` 為真；相同就保留原值（ADR-0028）。被引用次數、
-    關鍵字、授權、出版社、`demo_eligible` 不在指紋裡，只改它們不算變動（照樣更新，不讓 AI 重做）。
+    關鍵字、授權、出版社、`demo_eligible`、期刊名稱不在指紋裡，只改它們不算變動
+    （照樣更新，不讓 AI 重做）。
 
     用 `clock_timestamp()`（這一句執行的時間）不用 `now()`（交易開始的時間）：這一句在拿到論文的
     列鎖之後才執行。等著每週套用放鎖的寫入，記下的時間會晚於那次快照的 `as_of`（也是
@@ -1513,6 +1527,7 @@ def _update_existing(
             " publisher_ids = CAST(:publisher_ids AS text[]),"
             " publisher_names = CAST(:publisher_names AS text[]),"
             " demo_eligible = :demo_eligible,"
+            " journal_name = :journal_name,"
             " updated_at = now()"
             " WHERE id = :id"
         ),
