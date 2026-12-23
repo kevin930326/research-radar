@@ -72,8 +72,10 @@ def at_0032(fresh_database: TestDatabase) -> TestDatabase:
     # 才加的欄位。
     _admin(
         fresh_database,
-        "INSERT INTO paper (origin, title, publication_year, journal_issn_l, in_scope, lab_visible)"
-        " VALUES ('tracked', 'A study of information systems', 2025, '0276-7783', true, true)",
+        "INSERT INTO paper (origin, title, publication_year, journal_issn_l, in_scope, lab_visible,"
+        " openalex_fetched_at, source_hash)"
+        " VALUES ('tracked', 'A study of information systems', 2025, '0276-7783', true, true,"
+        " '2026-11-01 03:00+00', repeat('c', 64))",
     )
     return fresh_database
 
