@@ -304,7 +304,8 @@ test.describe("my PDF on the paper page", () => {
   test("deleting my PDF when it is already gone (404): read again once, back to no PDF, and it does not say this page deleted it", async ({ page, apiMock }) => {
     apiMock.myPdf.pdfs[NORMAL] = [{ id: PDF_ID, filename: "my-copy.pdf", uploaded_at: "2026-12-01T00:00:00Z" }];
     await open(page, apiMock);
-    await action(page, "delete").click();
+    // 用鍵盤按：後面要看焦點，而 Safari 的按鈕用滑鼠按不會有焦點。
+    await action(page, "delete").press("Enter");
     await expect(state(page, "confirm-delete")).toContainText("my-copy.pdf");
     // 另一個分頁先刪掉了（標題也換一個，看得出重讀回來了）。
     const fixture = paperPage("normal");
@@ -313,7 +314,7 @@ test.describe("my PDF on the paper page", () => {
     const reads = () => apiMock.requests.filter((request) => request.method === "GET" && request.path === `/api/v1/papers/${NORMAL}`).length;
     const before = reads();
     const answered = page.waitForResponse((response) => response.request().method() === "DELETE");
-    await action(page, "confirm-delete").click();
+    await action(page, "confirm-delete").press("Enter");
     expect((await answered).status()).toBe(404);
     await expect(state(page, "none")).toBeVisible();
     await expect(state(page, "confirm-delete")).toHaveCount(0);
