@@ -5,7 +5,7 @@
   名稱壞掉的那一篇照樣寫進來，同一批的其他篇不受影響。重跑一次結果一樣。
 - 讀：我的文獻庫的清單、加入、移出、復原：追蹤範圍外的回期刊名稱、手填書目回成員填的出處、追蹤的期刊
   與沒有名稱的回 null；一整頁一句，不是每篇一句。
-- 別人讀不到手填的出處，也不能拿論文 ID 問出處；管理者也一樣。
+- 別人讀不到手填的出處與私下匯入的論文，也不能拿論文 ID 問出處；管理者也一樣。
 - 日誌沒有名稱與出處；示範站的匯出沒有。
 
 論文、名稱、出處都是測試自己編的。
@@ -27,6 +27,7 @@ from radar.adapters.fake import FakeObjectStore, FakePaperSource
 from radar.domain.domain_config import ExclusionRulesConfig
 from radar.domain.library import AddedVia, LibraryPaperVenue
 from radar.domain.papers import PaperOrigin, ParsedPaper, UpsertOutcome, UpsertResult
+from radar.domain.parsers.crossref import parse_crossref_work
 from radar.domain.parsers.openalex import parse_openalex_work
 from radar.domain.raw_records import RawRecord, RawSource, compress_raw
 from radar.domain.scope import ScopeSettings
@@ -83,6 +84,23 @@ def _parse(
     return parse_openalex_work(_content(number, name, issn_l=issn_l), fetched_at=fetched_at)
 
 
+def _parse_crossref(doi: str) -> ParsedPaper:
+    """一篇編的 Crossref 回應，`container-title` 有期刊名稱，經正式的解析函式。"""
+    message = {
+        "DOI": doi,
+        "title": ["A Made Up Crossref Study"],
+        "container-title": [NAME],
+        "issued": {"date-parts": [[2024]]},
+        "type": "journal-article",
+    }
+    body = {"status": "ok", "message-type": "work", "message": message}
+    paper = parse_crossref_work(
+        json.dumps(body).encode(), doi=doi, fetched_at=T1, journal_issn_ls=frozenset({TRACKED})
+    )
+    assert paper is not None
+    return paper
+
+
 def _write(
     database: Database, paper: ParsedPaper, origin: PaperOrigin = PaperOrigin.TRACKED
 ) -> UpsertResult:
@@ -129,7 +147,8 @@ def test_the_longest_name_the_program_keeps_fits_the_database(
     db: TestDatabase, database: Database
 ) -> None:
     # 程式的上限和資料庫的 CHECK 是同一個數字，都算碼位（中文、表情符號各算一個）。
-    for number, name in enumerate(("x" * 300, "刊" * 300, "\U0001f4d6" * 300), start=1):
+    names = ("x" * 300, "刊" * 300, "刊" + "\U0001f4d6" * 299)
+    for number, name in enumerate(names, start=1):
         assert _name_of(db, _write(database, _parse(number, name)).paper_id) == name
 
 
@@ -200,6 +219,7 @@ def test_reparse_fills_the_name_from_the_stored_raw_data_and_twice_is_the_same(
     assert _name_of(db, paper) == NAME
     assert first == second
     assert execute(db, "SELECT source_changed_at FROM paper") == [(None,)]
+    assert logs
     assert NAME not in repr(logs)
 
 
@@ -208,9 +228,13 @@ def test_an_uploaded_paper_found_outside_keeps_the_name_only_from_openalex(
     db: TestDatabase, database: Database, source: str, expected: str | None
 ) -> None:
     alice = new_member(db, "測試甲")
-    found = _parsed("10.1/name", source=source, issn=OUTSIDE if source == "openalex" else None)
+    # 兩個來源的原始內容都有名稱：OpenAlex 的存下來，Crossref 的 `container-title` 不讀。
     if source == "openalex":
-        found = ParsedPaper.model_validate({**found.model_dump(), "journal_name": NAME})
+        found = ParsedPaper.model_validate(
+            {**_parsed("10.1/name", issn=OUTSIDE).model_dump(), "journal_name": NAME}
+        )
+    else:
+        found = _parse_crossref("10.1/name")
     store = FakeObjectStore()
     item = _item(database, store, alice, declared=True, doi="10.1/name")
 
@@ -219,6 +243,7 @@ def test_an_uploaded_paper_found_outside_keeps_the_name_only_from_openalex(
 
     assert outcome is MatchOutcome.MATCHED
     assert execute(db, "SELECT origin, journal_name FROM paper") == [("import", expected)]
+    assert logs
     assert NAME not in repr(logs)
 
 
@@ -292,6 +317,9 @@ def test_the_library_list_gives_the_venue_only_where_there_is_no_journal_key(
         "manual": (None, VENUE),
         "manual_without_venue": (None, None),
     }
+    # 手填的出處只在 `manual_venue`，不會也寫進期刊名稱。
+    assert _name_of(db, scene["manual"]) is None
+    assert logs
     assert NAME not in repr(logs)
     assert VENUE not in repr(logs)
 
@@ -322,26 +350,35 @@ def test_adding_removing_and_restoring_give_the_same_venue_as_the_list(
     assert VENUE not in repr(logs)
 
 
-def test_another_member_never_reads_a_manual_venue(db: TestDatabase, database: Database) -> None:
+def test_another_member_never_reads_a_manual_venue_or_a_private_import(
+    db: TestDatabase, database: Database
+) -> None:
     api = Api(database)
     manual = _manual(database, api.owner_id, VENUE)
     shared = _write(database, _parse(3, NAME, issn_l=OUTSIDE), PaperOrigin.EXPANSION).paper_id
     _put(database, api.owner_id, shared)
+    private = _write(database, _parse(5, NAME, issn_l=OUTSIDE), PaperOrigin.IMPORT).paper_id
+    _put(database, api.owner_id, private)
+    # 場景自己的前提：私下匯入的那一篇有名稱、別人看不到。
+    assert execute(
+        db, "SELECT origin, lab_visible, journal_name FROM paper WHERE id = %s", private
+    ) == [("import", False, NAME)]
 
-    listed = api.list(api.other_token)
-    refused = [send(manual, api.other_token) for send in (api.add, api.remove, api.restore)]
-    missing = api.add(uuid.uuid7(), api.other_token)
-
-    assert listed.json() == {"items": [], "next_cursor": None, "total": 0}
-    for response in refused:
-        assert (response.status_code, response.json()) == (404, NOT_FOUND)
-        assert response.content == missing.content
-        assert VENUE not in response.text
+    for is_admin in (False, True):
+        execute(db, "UPDATE member SET is_admin = %s WHERE id = %s", is_admin, api.other_id)
+        listed = api.list(api.other_token)
+        assert listed.json() == {"items": [], "next_cursor": None, "total": 0}
+        for send in (api.add, api.remove, api.restore):
+            missing = send(uuid.uuid7(), api.other_token)
+            for paper_id in (manual, private):
+                response = send(paper_id, api.other_token)
+                assert (response.status_code, response.json()) == (404, NOT_FOUND)
+                assert response.content == missing.content
 
     # 直接問 repo：乙（就算是管理者）拿甲文獻庫裡的論文 ID 來問，什麼都拿不到，全實驗室看得到的那篇
     # 也一樣；甲自己拿得到。假裝手填書目哪天被標成全實驗室看得到，出處還是只有甲讀得到。
     execute(db, "UPDATE paper SET lab_visible = true WHERE id = %s", manual)
-    ids = [manual, shared]
+    ids = [manual, shared, private]
     with database.transaction() as connection:
         for is_admin in (False, True):
             other = MemberViewer(member_id=api.other_id, is_admin=is_admin)
@@ -352,6 +389,7 @@ def test_another_member_never_reads_a_manual_venue(db: TestDatabase, database: D
     assert mine == {
         manual: LibraryPaperVenue(is_manual_entry=True, venue_name=VENUE),
         shared: LibraryPaperVenue(is_manual_entry=False, venue_name=NAME),
+        private: LibraryPaperVenue(is_manual_entry=False, venue_name=NAME),
     }
 
 

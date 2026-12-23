@@ -35,7 +35,7 @@ from radar.domain.identifiers import (
     normalize_issn_l,
     normalize_openalex_id,
 )
-from radar.domain.member_text_characters import is_rejected_character, looks_blank
+from radar.domain.member_text_characters import is_rejected_character
 
 
 def check_storable_text(value: str, field: str) -> None:
@@ -102,6 +102,8 @@ MAX_INT4 = 2_147_483_647
 MAX_JOURNAL_NAME_LENGTH: Final = 300
 
 _WHITESPACE: Final = re.compile(r"\s+")
+# 類別是字母（L）、畫面上卻什麼都看不到的填充字：韓文字母的初聲、中聲填充，全形與半形的韓文填充。
+_INVISIBLE_LETTERS: Final = frozenset("\u115f\u1160\u3164\uffa0")
 
 
 def _clean_text(value: str, field: str) -> str:
@@ -124,8 +126,10 @@ def clean_journal_name(value: object) -> str | None:
        U+2066～U+2069 等）拿掉。放行的只有零寬連接 U+200D，和成員輸入框同一份清單
        （`member_text_characters`）。
     3. NFC、連續空白縮成一個、去頭尾。
-    4. 看起來是空的、超過 `MAX_JOURNAL_NAME_LENGTH` 個字元（不截斷：截一半的名稱看起來像另一本）、
-       有落單的代理字元（來源的文字已經壞了，資料庫也存不下）→ None。
+    4. 沒有任何一個看得見的字母或數字（Unicode 類別 L、N，填充字 `_INVISIBLE_LETTERS` 不算；空的、
+       只有空白、標點、變體選擇符或組合字元都是這一種）、超過 `MAX_JOURNAL_NAME_LENGTH` 個字元
+       （不截斷：截一半的名稱看起來像另一本）、有落單的代理字元（來源的文字已經壞了，資料庫也存
+       不下）→ None。
 
     做兩次等於做一次（暫存表讀出時會再驗一次）。
     """
@@ -143,9 +147,13 @@ def clean_journal_name(value: object) -> str | None:
             kept.append(" ")
     text = unicodedata.normalize("NFC", "".join(kept))
     text = _WHITESPACE.sub(" ", text).strip()
-    if looks_blank(text) or len(text) > MAX_JOURNAL_NAME_LENGTH:
+    if len(text) > MAX_JOURNAL_NAME_LENGTH or not any(map(_is_visible_letter_or_number, text)):
         return None
     return text
+
+
+def _is_visible_letter_or_number(char: str) -> bool:
+    return unicodedata.category(char)[0] in "LN" and char not in _INVISIBLE_LETTERS
 
 
 class ParsedKeyword(BaseModel):
@@ -169,6 +177,7 @@ class ParsedPaper(BaseModel):
 
     `source` 是 `crossref` 時（Story 6.4a、ADR-0082）只能有書目：一定要有 DOI，不能有 OpenAlex ID、
     撤稿標記、摘要、引用清單、被引用次數、關鍵字、授權與出版社（v1 的摘要來源只有 OpenAlex）。
+    期刊名稱算書目，不在這裡擋；Crossref 的解析不讀它，所以存的是空的（ADR-0083）。
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")

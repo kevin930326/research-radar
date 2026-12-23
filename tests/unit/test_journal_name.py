@@ -5,6 +5,7 @@
 """
 
 import json
+import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
@@ -43,10 +44,14 @@ CLEANED: dict[str, tuple[object, str | None]] = {
     "chinese": ("資訊管理學報", "資訊管理學報"),
     "newline": ("Journal\nof\r\nTests", "Journal of Tests"),
     "nul": ("Journal\x00of Tests", "Journal of Tests"),
-    "c1_control": ("Journal\x85of Tests", "Journal of Tests"),
+    "c1_next_line": ("Journal\x85of Tests", "Journal of Tests"),
+    # 這兩個不算空白（`str.isspace()` 是假）：控制字元沒擋的話，縮空白那一步救不了。
+    "c1_padding": ("Journal\x80of Tests", "Journal of Tests"),
+    "c1_control_sequence": ("Journal\x9bof Tests", "Journal of Tests"),
     "line_separator": ("Journal\u2028of\u2029Tests", "Journal of Tests"),
     "zero_width": ("Jour\u200bnal\ufeff of Tests\u2060", "Journal of Tests"),
     "bidi_override": ("\u202eJournal\u202c of \u2067Tests\u2069", "Journal of Tests"),
+    "bidi_marks": ("\u200eJournal \u200fof\u061c Tests", "Journal of Tests"),
     "soft_hyphen": ("Jour\u00adnal", "Journal"),
     "wide_space": ("Journal\u3000\u00a0of  Tests", "Journal of Tests"),
     "nfc": ("Re\u0301sume\u0301", "R\u00e9sum\u00e9"),
@@ -59,6 +64,17 @@ CLEANED: dict[str, tuple[object, str | None]] = {
     "only_controls": ("\x00\x01\n\x7f", None),
     "only_invisible": ("\u200b\u202e\u2066\ufeff", None),
     "only_joiner": ("\u200d", None),
+    # 不是空白、也不是格式字元，畫面上卻看不到字。
+    "only_hangul_filler": ("\u3164", None),
+    "only_hangul_choseong_filler": ("\u115f", None),
+    "only_hangul_jungseong_filler": ("\u1160", None),
+    "only_halfwidth_hangul_filler": ("\uffa0 \uffa0", None),
+    "only_blank_braille": ("\u2800", None),
+    "only_variation_selector": ("\ufe0f", None),
+    "only_combining_mark": ("\u0301", None),
+    "only_punctuation": ("- . -", None),
+    "one_letter": ("\u3164X", "\u3164X"),
+    "only_digits": ("2600", "2600"),
     "lone_surrogate": ("Journal \ud800 of Tests", None),
     "number": (7, None),
     "boolean": (True, None),
@@ -102,13 +118,15 @@ def test_the_limit_is_the_same_as_the_manual_venue() -> None:
     assert MAX_JOURNAL_NAME_LENGTH == MAX_MANUAL_VENUE_LENGTH == 300
 
 
-# 刻意多給會被清掉的字元；代理字元也給（`st.text` 預設不產生）。
-_RAW = st.text(
-    alphabet=st.one_of(
-        st.characters(exclude_categories=()),
-        st.sampled_from("\x00\n\u200b\u200d\u202e\u2066\u2028\ud800 \u0301e"),
+# 刻意多給會被清掉的字元。代理字元（`st.text` 預設不產生）另開一種字串：有一個就整個當作沒有名稱，
+# 混在一起會讓大部分的例子都是 None、什麼都沒驗到。
+_CLEANABLE = "\x00\n\x80\x9b\u061c\u200b\u200d\u200e\u202e\u2066\u2028\u3164 \u0301e"
+_RAW = st.one_of(
+    st.text(
+        alphabet=st.one_of(st.characters(codec="utf-8"), st.sampled_from(_CLEANABLE)),
+        max_size=330,
     ),
-    max_size=330,
+    st.text(alphabet=st.characters(exclude_categories=()), max_size=20),
 )
 
 
@@ -121,7 +139,10 @@ def test_property_a_cleaned_name_can_always_be_stored_and_stays_the_same(raw: st
     assert 1 <= len(cleaned) <= 300
     assert cleaned == cleaned.strip()
     cleaned.encode("utf-8")
-    assert not set(cleaned) & set("\x00\n\r\t\u200b\u202e\u2066\u2028\u2029")
+    # 看 Unicode 類別，不列字元：控制、代理、行與段分隔，以及零寬連接以外的格式字元一個都不留。
+    categories = {unicodedata.category(char) for char in cleaned if char != "\u200d"}
+    assert categories.isdisjoint({"Cc", "Cs", "Zl", "Zp", "Cf"})
+    assert any(category[0] in "LN" for category in categories)
     assert clean_journal_name(cleaned) == cleaned
 
 
