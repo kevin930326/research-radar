@@ -1,4 +1,4 @@
-// (2) 使用須知（畫面 17）：只有第 1 段（Story 5.5）、第 3、4 段，文字和 EXPERIENCE.md 逐字相同，h1 只有一個，
+// (2) 使用須知（畫面 17）：四段（第 1 段 Story 5.5、第 2 段 Story 6.11），文字和 EXPERIENCE.md 逐字相同，h1 只有一個，
 // 第 4 段最後一行的「資料涵蓋範圍」是連結（Story 3.15）。
 import { ABSENT, TEXT } from "./expected.ts";
 import { expect, test } from "./fixtures.ts";
@@ -13,7 +13,7 @@ test("member: / is the home page", async ({ page }) => {
   await expect(page.locator("h1")).toHaveText(TEXT["home:home.page.title"]);
 });
 
-test("member: notice shows only paragraphs 1, 3 and 4, word for word", async ({ page }) => {
+test("member: notice shows all four paragraphs, word for word", async ({ page }) => {
   await page.goto(`${member.baseURL}/notice`);
 
   const headings = page.locator("h1");
@@ -41,8 +41,12 @@ test("member: notice shows only paragraphs 1, 3 and 4, word for word", async ({ 
   await expect(sections.nth(0).locator("a")).toHaveCount(1);
   await expect(qa.nth(3).locator("a")).toHaveText(TEXT["nav:nav.account.history"]);
   await expect(qa.nth(3).locator("a")).toHaveAttribute("href", "/qa?tab=history");
-  // 第 2 段：EXPERIENCE.md 的兩句各一行，沒有連結。
-  await expect(sections.nth(1).locator("p")).toHaveText([TEXT["notice:notice.upload.kept"], TEXT["notice:notice.upload.noDownload"]]);
+  // 第 2 段：設計稿的三句各一行，沒有連結。
+  await expect(sections.nth(1).locator("p")).toHaveText([
+    TEXT["notice:notice.upload.kept"],
+    TEXT["notice:notice.upload.identifyOnly"],
+    TEXT["notice:notice.upload.noDownload"],
+  ]);
   await expect(sections.nth(1).locator("a")).toHaveCount(0);
   await expect(sections.nth(2).locator("p")).toHaveText([
     TEXT["notice:notice.limits.noQuestions"],

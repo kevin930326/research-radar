@@ -37,6 +37,7 @@ export const TYPE_SCALE: readonly string[] = [
   "font-title-zh text-display-zh",
   "font-title-zh text-page-title-zh",
   "font-title-zh text-finding-zh",
+  "font-title-zh text-paper-title-zh",
   "font-title-zh text-section-title-zh",
   "font-title-zh text-unit-zh",
   "font-display text-readout-number",

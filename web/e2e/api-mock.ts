@@ -217,10 +217,12 @@ export function libraryPage(rows: readonly ListFixtureRow[], records: readonly L
 
 /**
  * GET /api/v1/library 的回應（Story 6.11）：照網址的篩選（`added_via`、`has_my_pdf`、`out_of_scope`，同後端：先篩再分頁、
- * total 是符合的篇數），每一筆帶這位成員自己的 `has_my_pdf`、`is_manual_entry`（照 state.myPdf；同後端一律有值）。
+ * total 是符合的篇數），每一筆帶這位成員自己的 `has_my_pdf`、`is_manual_entry`（照 state.myPdf；同後端一律有值）與出處
+ * `venue_name`（epic-6g PR 6；有期刊代號的是 null，同後端 ADR-0083）。
  */
 function libraryAnswer(state: ApiMockState, records: readonly LibraryRecord[], params: URLSearchParams): LibraryPageResponse {
   const hasPdf = (id: string) => (state.myPdf.pdfs[id] ?? []).length > 0;
+  const venueOf = (row: PaperRow) => (row.journal !== null ? null : (state.myPdf.manualEntries[row.id]?.venue ?? state.venueNames[row.id] ?? null));
   const via = params.get("added_via");
   const rowOf = (id: string) => libraryItem(state.listRows, id)?.paper;
   const matching = records.filter(
@@ -232,7 +234,7 @@ function libraryAnswer(state: ApiMockState, records: readonly LibraryRecord[], p
   const page = libraryPage(state.listRows, matching, params.get("cursor"), state.clientConfig.library_page_size);
   return {
     ...page,
-    items: page.items.map((item) => ({ ...item, has_my_pdf: hasPdf(item.paper.id), is_manual_entry: state.myPdf.manualEntries[item.paper.id] !== undefined })),
+    items: page.items.map((item) => ({ ...item, has_my_pdf: hasPdf(item.paper.id), is_manual_entry: state.myPdf.manualEntries[item.paper.id] !== undefined, venue_name: venueOf(item.paper) })),
   };
 }
 
@@ -334,6 +336,8 @@ export interface ApiMockState {
   clientConfig: ClientConfig;
   /** 找論文的假清單（預設是 fixtures/paper-list.json 的每一列；測試可以換成別的）。 */
   listRows: ListFixtureRow[];
+  /** 追蹤範圍外的論文的期刊名稱（論文 ID → 名稱；文獻庫的 `venue_name`）。手填書目的出處在 myPdf.manualEntries。 */
+  venueNames: Record<string, string>;
   /** 每位成員的文獻庫與封存（成員 ID → 那一位的）。沒有的成員是空的。 */
   libraries: Record<string, MemberLibrary>;
   /**
@@ -454,6 +458,7 @@ export function createApiState(): ApiMockState {
     similar: "ok",
     clientConfig: LIST_FIXTURES.clientConfig,
     listRows: LIST_FIXTURES.rows,
+    venueNames: {},
     libraries: {
       [FIRST_MEMBER_ID]: {
         items: initialRecords(LIST_FIXTURES.rows.filter((entry) => entry.personal).map((entry) => entry.row.id)),

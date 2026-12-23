@@ -170,7 +170,7 @@ function expectedFont(fontFamily: string): { font: string; italic: boolean } {
 describe("DESIGN.md tokens equal the Tailwind theme", () => {
   it("reads the expected number of tokens from DESIGN.md", () => {
     expect(Object.keys(colors)).toHaveLength(22);
-    expect(Object.keys(typography)).toHaveLength(21);
+    expect(Object.keys(typography)).toHaveLength(22);
     // 18：ADR-0054 加了 page-max-width（2026-11-20）。
     expect(Object.keys(spacing)).toHaveLength(18);
     expect(Object.keys(rounded)).toHaveLength(2);
@@ -219,7 +219,7 @@ describe("DESIGN.md tokens equal the Tailwind theme", () => {
         }
       }
     }
-    // --text- 底下是 21 個角色加 26 個字級尺度（Tailwind 4 的字級類別只認 --text-），兩組不撞名、合起來不多不少。
+    // --text- 底下是 22 個角色加 26 個字級尺度（Tailwind 4 的字級類別只認 --text-），兩組不撞名、合起來不多不少。
     for (const name of Object.keys(fontSizes)) {
       expect(expected, name).not.toHaveProperty(name);
     }
@@ -313,6 +313,19 @@ describe("DESIGN.md tokens equal the Tailwind theme", () => {
     const mobile = /@media \(width < 768px\) \{\s*:root \{([\s\S]*?)\}/.exec(styles)?.[1] ?? "";
     expect(mobile).toContain("--text-page-title-zh: 28px;");
     expect(mobile).toContain("--text-paper-title: 26px;");
+  });
+
+  // paper-title-zh（epic-6g PR 6）：設計稿從 899px 以下就縮，不是 768px；放進上面那一塊的話 768–899px 會是 30px。
+  it("paper-title-zh shrinks from 899px down: not among the 768px overrides, 24px comes from max-split", () => {
+    const root = /@media \(width < 768px\) \{\s*:root \{([\s\S]*?)\}/.exec(styles)?.[1] ?? "";
+    expect(root).not.toBe("");
+    expect(root).not.toContain("--text-paper-title-zh");
+    expect(theme["--text-paper-title-zh"]).toBe("30px");
+    const source = readFileSync(fileURLToPath(new URL("./components/PaperText.tsx", import.meta.url)), "utf-8");
+    expect(source).toContain('"font-title-zh text-paper-title-zh max-split:text-s24"');
+    // DESIGN.md 的規則寫著同一個斷點。
+    const rule = design.split("\n").find((line) => line.startsWith("- ") && line.includes("`paper-title-zh`") && line.includes("899px"));
+    expect(rule).toBeDefined();
   });
 });
 

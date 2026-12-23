@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import { NEW_TAB_NOTE_ID, NewTabNote } from "../components/ExternalArrow";
 import { FilterSheet } from "../components/search/MobileFilters";
 import { ErrorBar, More } from "../components/search/ListParts";
-import { Meta, OpenFullText, RemoveText, RowTitle } from "../components/search/PaperRows";
+import { Meta, OpenFullText, RemoveReason, RemoveText, RowTitle } from "../components/search/PaperRows";
 import { FilterOption, NoticeIcon } from "../components/search/parts";
 import { DESKTOP_QUERY } from "../hooks/use-close-across-breakpoint";
 import { useDesktop } from "../hooks/use-desktop";
@@ -20,7 +20,9 @@ import { externalUrl, formatCount, splitTemplate } from "./paper-format";
 import { bytesParts, storageRatio } from "./upload-rows";
 
 // 我的文獻庫（Story 3.17；EXPERIENCE.md 畫面 13、State Patterns「13. 我的文獻庫」；設計稿 docs/ux/reference/screens/library.html）。
-// 標題、篇數、論文列（勾選框、標題、期刊 · 年份、「移出」＋「開啟全文」）、勾選後的選取列、再載入。
+// 標題、篇數、論文列（勾選框、標題、出處 · 年份、「移出」＋「開啟全文」）、勾選後的選取列、再載入。
+// 出處：追蹤的 14 本寫期刊名稱（代號對顯示名稱）；其他寫清單給的 `venue_name`（追蹤範圍外是 OpenAlex 的期刊名稱、手填書目是
+// 自己填的出處）；沒有名稱的只寫年份（Kevin 2026-12-21 決定）。
 // 2026-11-20 第二版（EXPERIENCE.md「Kevin 的決定」第 86～91 項；設計稿 library.html 第二版）：每列自己有「開啟全文」（不用勾；
 // 沒有 DOI 的沒有）；勾選框平常暗一階；選取列是「已選 N 篇」＋「開啟全文」＋「取消」；批次開啟的結果與說明桌機跟著選取列
 // 黏在上緣，手機在底部選取列的正上方。
@@ -31,7 +33,8 @@ import { bytesParts, storageRatio } from "./upload-rows";
 // - 每列的標記：「● 有我的 PDF」（`has_my_pdf`）、「追蹤範圍外」（`in_scope` 是假）、「使用者輸入」（`is_manual_entry`）。
 // - 有自己的 PDF 或手填書目的論文按「移出」不送出，在那一列下面寫原因與到論文頁的連結，再按一次收起來（兩種都符合時先刪 PDF）；
 //   畫面以為可以移出、後端卻拒絕（例如別的分頁剛上傳了 PDF）時也寫同一句。
-// - 清單上方「有 N 篇等你確認」（N＝useAwaitingConfirmation，全站只有一個算法），連到上傳頁第三段。
+// - 清單上方「有 N 篇等你確認」（N＝useAwaitingConfirmation，全站只有一個算法），連到上傳頁第三段。文獻庫是空的時也放，
+//   在「還沒有論文」上面（Kevin 2026-12-21 決定）。
 // - 右欄（手機：「上傳或匯入」在標題下面、儲存空間在頁面下方，照設計稿）：「上傳或匯入」、儲存空間「已用 N MB，上限 1.5 GB」
 //   （數字只用 /me/storage，寫法是上傳頁同一個 bytesParts）、超過九成變金色＋「快滿了…」、「看有 PDF 的論文」（打開「有我的 PDF」；
 //   已用空間是 0 時不放）。
@@ -326,7 +329,7 @@ export function LibraryPage({
       rail = <RailSkeleton />;
     }
   } else if (found.total === 0 && found.items.length === 0 && !filtered) {
-    body = <EmptyLibrary takeFocus={unfiltered} />;
+    body = <EmptyLibrary awaiting={awaiting} takeFocus={unfiltered} />;
     rail = (
       <aside data-library-rail className={RAIL_CLASS}>
         {storageFound === null ? null : <Storage usage={storageFound} withPdf={null} />}
@@ -761,7 +764,7 @@ function LibraryRow({ item, first, names, selected, refusal, gone, restorable, b
           </label>
           <div className="min-w-[0px] flex-1">
             <RowTitle id={paper.id} title={paper.title} />
-            <Meta row={paper} names={names} noAbstract={false} extra={<RowMarks item={item} />} />
+            <Meta row={paper} names={names} venue={item.venue_name} noAbstract={false} extra={<RowMarks item={item} />} />
             {/* 兩端對齊：「移出」靠左、「開啟全文」固定靠右（設計稿 2026-11-21 的小修改）。 */}
             <div className="mt-2 flex items-center justify-between gap-6 split:hidden">
               {remove("-ml-[9px]")}
@@ -790,38 +793,6 @@ function removeBlocked(item: LibraryItem): LibraryRemoveRefusal | null {
   if (item.has_my_pdf === true) return "hasPdf";
   if (item.is_manual_entry === true) return "manualEntry";
   return null;
-}
-
-/**
- * 不能直接移出的原因（設計稿 .why：上 12、圖示＋14px／1.7 的閱讀字色；後半句是到論文頁的金色連結）。
- * 放在那一列一直在的報讀區（role=status）裡；900px 以上在期刊 · 年份下面，899px 以下在「移出」那一行下面（設計稿）。
- */
-function RemoveReason({ paperId, refusal }: { paperId: string; refusal: LibraryRemoveRefusal }) {
-  const { t } = useTranslation("library");
-  const sentence = t(refusal === "hasPdf" ? "library.why.hasPdf" : "library.why.manualEntry");
-  const linkText = t(refusal === "hasPdf" ? "library.why.hasPdfLink" : "library.why.manualEntryLink");
-  const at = sentence.indexOf(linkText);
-  return (
-    <div data-library-why={refusal} className="mt-3 flex items-start gap-[10px] text-s14 leading-170 text-text-reading">
-      <span className="flex text-text-secondary">
-        <NoticeIcon className="mt-[6px]" />
-      </span>
-      <span>
-        {at < 0 ? (
-          sentence
-        ) : (
-          <>
-            {sentence.slice(0, at)}
-            {/* 行內連結：上下各補 13px 透明的可點範圍（ADR-0037，同使用須知的句中連結），不影響排版。 */}
-            <Link to="/papers/$paperId" params={{ paperId }} className="py-[13px] text-accent-gold no-underline decoration-1 underline-offset-4 hover:underline">
-              <span>{linkText}</span>
-            </Link>
-            {sentence.slice(at + linkText.length)}
-          </>
-        )}
-      </span>
-    </div>
-  );
 }
 
 /**
@@ -960,6 +931,30 @@ function RailSkeleton() {
   );
 }
 
+/** 「有 N 篇等你確認」（連到上傳頁第三段）；0 篇或還不知道時什麼都不放。清單上面與空的文獻庫共用。 */
+function AwaitingLink({ count }: { count: number | null }) {
+  const { t } = useTranslation("library");
+  if (count === null || count <= 0) return null;
+  return (
+    <div className="mt-[20px] split:mt-6">
+      {/* 看得到的 32px（設計稿 .pend），連結本身 44px（ADR-0037），負外距抵掉。 */}
+      <Link
+        to="/upload"
+        hash="upload-confirm"
+        data-library-awaiting
+        className={`-my-[6px] inline-flex min-h-tap-target items-center text-s15 tracking-002 ${GOLD_LINK_CLASS}`}
+      >
+        <span aria-hidden="true" className="mr-[10px] size-[5px] shrink-0 rounded-full bg-accent-gold" />
+        {/* 整句一段字（設計稿數字沒有自己一段；拆開放在 flex 裡，數字前後的空白會被吃掉）。 */}
+        {t("library.awaiting.count", { count: formatCount(count) })}
+        <svg width="16" height="8" viewBox="0 0 16 8" fill="none" aria-hidden="true" className="ml-2 shrink-0">
+          <path d="M0 4h14M11 1l3 3-3 3" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </Link>
+    </div>
+  );
+}
+
 /**
  * 清單上面：手機的「上傳或匯入」（標題下面 20px，設計稿 390）、「有 N 篇等你確認」（有才放）、篩選列。
  * `total`：目前條件的篇數（手機滿版篩選的「看 N 篇」；換篩選讀取中是 null，那顆按鈕寫「載入中」）。
@@ -975,7 +970,6 @@ function TopBar({
   onFilters: (filters: LibraryFilters) => void;
   total: number | null;
 }) {
-  const { t } = useTranslation("library");
   const desktop = useDesktop();
   return (
     <>
@@ -985,24 +979,7 @@ function TopBar({
           <UploadButton size="rail" />
         </div>
       )}
-      {awaiting === null || awaiting <= 0 ? null : (
-        <div className="mt-[20px] split:mt-6">
-          {/* 看得到的 32px（設計稿 .pend），連結本身 44px（ADR-0037），負外距抵掉。 */}
-          <Link
-            to="/upload"
-            hash="upload-confirm"
-            data-library-awaiting
-            className={`-my-[6px] inline-flex min-h-tap-target items-center text-s15 tracking-002 ${GOLD_LINK_CLASS}`}
-          >
-            <span aria-hidden="true" className="mr-[10px] size-[5px] shrink-0 rounded-full bg-accent-gold" />
-            {/* 整句一段字（設計稿數字沒有自己一段；拆開放在 flex 裡，數字前後的空白會被吃掉）。 */}
-            {t("library.awaiting.count", { count: formatCount(awaiting) })}
-            <svg width="16" height="8" viewBox="0 0 16 8" fill="none" aria-hidden="true" className="ml-2 shrink-0">
-              <path d="M0 4h14M11 1l3 3-3 3" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          </Link>
-        </div>
-      )}
+      <AwaitingLink count={awaiting} />
       <Filters filters={filters} onFilters={onFilters} total={total} pending={awaiting !== null && awaiting > 0} />
     </>
   );
@@ -1156,9 +1133,9 @@ function NoMatch({ onClear }: { onClear: () => void }) {
 
 /**
  * 空的（State Patterns「13. 我的文獻庫」）：訊息條「還沒有論文」、三種加入方法各一行、主要按鈕「上傳或匯入」（上 32；
- * 手機滿寬）。右欄只有儲存空間、沒有「看有 PDF 的論文」（LibraryPage）。
+ * 手機滿寬）。有等確認的論文時，最上面先放「有 N 篇等你確認」。右欄只有儲存空間、沒有「看有 PDF 的論文」（LibraryPage）。
  */
-function EmptyLibrary({ takeFocus }: { takeFocus: boolean }) {
+function EmptyLibrary({ awaiting, takeFocus }: { awaiting: number | null; takeFocus: boolean }) {
   const { t } = useTranslation("library");
   const ref = useRef<HTMLDivElement>(null);
   // 剛清掉篩選、焦點跟著篩選列一起不見（落在 body）時才移；其他時候（直接打開、焦點還在別處）不搶。
@@ -1168,6 +1145,7 @@ function EmptyLibrary({ takeFocus }: { takeFocus: boolean }) {
   }, [takeFocus]);
   return (
     <div ref={ref} data-state="empty">
+      <AwaitingLink count={awaiting} />
       <div role="status" className="mt-[36px] flex items-center gap-[14px] split:mt-12">
         <span className="flex text-text-secondary">
           <NoticeIcon />

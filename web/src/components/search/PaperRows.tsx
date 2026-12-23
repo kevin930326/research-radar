@@ -1,7 +1,8 @@
 import { Link } from "@tanstack/react-router";
-import { Fragment, useContext, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Fragment, useContext, useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
+import type { LibraryRemoveRefusal } from "../../datasource/types";
 import type { DisplayNames, PaperRow } from "../../generated/model";
 import { externalUrl } from "../../pages/paper-format";
 import { RowsReadAs, useLibraryChange } from "../../routes/library-change";
@@ -9,6 +10,7 @@ import { ExternalArrow, NEW_TAB_NOTE_ID } from "../ExternalArrow";
 import { PaperTitle } from "../PaperText";
 import { PlusIcon } from "../paper/LibraryBlock";
 import { journalName } from "./filters";
+import { NoticeIcon } from "./parts";
 
 // 論文列（找論文、我的文獻庫共用的零件；設計稿第二版 search-no-box.html 的 .prow、library.html 的 .lrow；
 // EXPERIENCE.md 畫面 12 第 4 點、畫面 13 第 3 點、「Kevin 的決定」第 86～88、92 項）：
@@ -20,8 +22,9 @@ import { journalName } from "./filters";
 // 900px 以上兩欄（文字最寬 760、右側動作）；899px 以下動作移到標題下方（EXPERIENCE.md Responsive）。
 // 目前不做的：每列第三行的「AI 整理」＋研究問題（Kevin 2026-11-20 決定目前不顯示，之後另開 Story）；
 // 期刊縮寫（EXPERIENCE 決定第 92 項：先顯示全名，太長換行）。
-// 有自己上傳的 PDF、手填書目的論文在找論文按「移出」：設計稿沒畫、EXPERIENCE 沒寫（README「2026-11-20 第二版的兩張」：做到時先問 Kevin；
-// Story 6.11 列給 Kevin 決定，PR 8 決定紀錄）。現在照「移出失敗」：後端回 409 時不顯示訊息、按鈕退回原樣。
+// 有自己上傳的 PDF、手填書目的論文在找論文按「移出」（Kevin 2026-12-21 決定）：後端回 409 時按鈕退回原樣，那一列下面寫原因與
+// 到論文頁的連結（RemoveReason，和我的文獻庫同一塊），再按一次收起來。其他失敗（500、斷線）照舊不出字。
+// 設計稿沒有畫找論文的這個樣子，字級、間距照 library.html 的 .why。
 // 和設計稿不同的地方：
 // - 沒有摘要的標「沒有摘要」（EXPERIENCE.md 第 4 點；900px 以上接在期刊 · 年份那一行後面，899px 以下自己一行、前面沒有「·」，設計稿同）。
 // - 可點範圍至少 44px（ADR-0037）：用透明的內距補，負外距讓版面和設計稿一樣（設計稿用 ::after 外擴，效果相同）。
@@ -47,18 +50,21 @@ export function RowTitle({ id, title }: { id: string; title: string }) {
 }
 
 /**
- * 期刊 · 年份（· 沒有摘要）。我的文獻庫、系統首頁第三步的列不標「沒有摘要」（`noAbstract` 給 false；設計稿 library.html、
+ * 期刊（或出處）· 年份（· 沒有摘要）。我的文獻庫、系統首頁第三步的列不標「沒有摘要」（`noAbstract` 給 false；設計稿 library.html、
  * home-member-two-step.html 沒有）。排法只有一種（找論文、我的文獻庫、系統首頁第三步都用；首頁 Kevin 2026-12-10 定案）：
  * 一般的行內文字，期刊全名換行時各行長度平均、「· 年份」綁在一起。
  */
 export function Meta({
   row,
   names,
+  venue = null,
   noAbstract = true,
   extra,
 }: {
   row: PaperRow;
   names: DisplayNames | null;
+  /** 不是追蹤期刊的出處名稱（我的文獻庫的 `venue_name`；外部輸入，只當純文字畫）。有期刊代號時不看它。 */
+  venue?: string | null;
   noAbstract?: boolean;
   /** 接在最後面的標記（我的文獻庫的「● 有我的 PDF」「追蹤範圍外」「使用者輸入」，Story 6.11）。 */
   extra?: ReactNode;
@@ -67,6 +73,16 @@ export function Meta({
   const parts: { key: string; node: ReactNode }[] = [];
   if (row.journal !== null) {
     parts.push({ key: "journal", node: <span className="text-text-reading">{journalName(names, row.journal)}</span> });
+  } else if (venue !== null && venue !== "") {
+    // bdi：由右到左的名稱（阿拉伯文、希伯來文）自成一段，不打亂後面「· 年份」的順序。沒有空白的長名稱也會斷行。
+    parts.push({
+      key: "venue",
+      node: (
+        <bdi data-row-venue className="wrap-anywhere text-text-reading">
+          {venue}
+        </bdi>
+      ),
+    });
   }
   if (row.publication_year !== null) {
     parts.push({ key: "year", node: <span>{row.publication_year}</span> });
@@ -179,6 +195,38 @@ export function RemoveText({
   );
 }
 
+/**
+ * 有自己的 PDF、手填書目的論文不能直接移出的原因（我的文獻庫、找論文共用；設計稿 library.html 的 .why：上 12、圖示＋14px／1.7 的閱讀字色；後半句是到論文頁的金色連結）。
+ * 放在那一列一直在的報讀區（role=status）裡；900px 以上在期刊 · 年份下面，899px 以下在「移出」那一行下面（設計稿）。
+ */
+export function RemoveReason({ paperId, refusal }: { paperId: string; refusal: LibraryRemoveRefusal }) {
+  const { t } = useTranslation("library");
+  const sentence = t(refusal === "hasPdf" ? "library.why.hasPdf" : "library.why.manualEntry");
+  const linkText = t(refusal === "hasPdf" ? "library.why.hasPdfLink" : "library.why.manualEntryLink");
+  const at = sentence.indexOf(linkText);
+  return (
+    <div data-library-why={refusal} className="mt-3 flex items-start gap-[10px] text-s14 leading-170 text-text-reading">
+      <span className="flex text-text-secondary">
+        <NoticeIcon className="mt-[6px]" />
+      </span>
+      <span>
+        {at < 0 ? (
+          sentence
+        ) : (
+          <>
+            {sentence.slice(0, at)}
+            {/* 行內連結：上下各補 13px 透明的可點範圍（ADR-0037，同使用須知的句中連結），不影響排版。 */}
+            <Link to="/papers/$paperId" params={{ paperId }} className="py-[13px] text-accent-gold no-underline decoration-1 underline-offset-4 hover:underline">
+              <span>{linkText}</span>
+            </Link>
+            {sentence.slice(at + linkText.length)}
+          </>
+        )}
+      </span>
+    </div>
+  );
+}
+
 /** 最後按下加入／移出的是哪一次（每次按一個新物件）。焦點因按鈕停用落到 body 時，只有最後按的那一列可以把焦點拿回去（審查 R5）。 */
 let lastPress: object | null = null;
 
@@ -201,12 +249,22 @@ const HOME_STACK_REMOVE_CLASS = "desktop:mr-[0px] desktop:ml-[1px] desktop:min-w
  * 後端回 404（已經不在）也一樣；失敗時退回「● 已加入」＋「移出」，不出字。
  * 焦點（設計稿 swapLib）：換出來的那一顆接手焦點，但只在焦點還在這一列的按鈕上、或因按鈕停用落到 body（而且這一列是最後按的）時才移，
  * 使用者已經移到別處就不拉回來（審查 R5）。
+ * 不能移出的（後端 409：有自己的 PDF、手填書目；`refusal` 有給才接）：按鈕照上面退回，原因交給 `onRefused`，由外面的列畫在下面；
+ * 正寫著原因時再按「移出」是收起來，不送出（同我的文獻庫）。沒給 `refusal` 的（系統首頁第三步）照舊只退回按鈕。
  * 同一個畫格連按兩下只送一次（sending 同步擋）。換人、登出、登入過期的情況由 sendLibraryChange 的世代號處理（回應是上一位的就不改快取）。
  */
-export function LibraryToggle({ row, homeStack = false }: { row: PaperRow; homeStack?: boolean }) {
+export function LibraryToggle({
+  row,
+  homeStack = false,
+  refusal,
+}: {
+  row: PaperRow;
+  homeStack?: boolean;
+  refusal?: { regionId: string; shown: boolean; onRefused: (reason: LibraryRemoveRefusal) => void; onClose: () => void };
+}) {
   const { t } = useTranslation("search");
   // 寫入帶「這幾列是用誰的身分讀的」（找論文放進 RowsReadAs；ADR-0055）。
-  const change = useLibraryChange(useContext(RowsReadAs));
+  const change = useLibraryChange(useContext(RowsReadAs), { onRefused: refusal?.onRefused });
   const [busy, setBusy] = useState(false);
   // 按了移出：送出中（pending）一律顯示成已經移出；成功後快取還沒換過來的那一下（列還是按的時候那一份資料）也一樣，不閃回「已加入」。
   // 之後這一列換了一份資料（快取改成不在、或之後又加回去）就照資料。
@@ -238,12 +296,18 @@ export function LibraryToggle({ row, homeStack = false }: { row: PaperRow; homeS
 
   const send = (action: "add" | "remove") => {
     if (sending.current) return;
+    if (action === "remove" && refusal?.shown === true) {
+      refusal.onClose();
+      return;
+    }
     sending.current = true;
     const press = {};
     lastPress = press;
     if (action === "remove") {
       setRemoving({ row, pending: true });
     } else {
+      // 之前寫過的原因不留到重新加入之後。
+      refusal?.onClose();
       setBusy(true);
     }
     void change(row.id, action).then((outcome) => {
@@ -273,6 +337,7 @@ export function LibraryToggle({ row, homeStack = false }: { row: PaperRow; homeS
           {t("search.row.added")}
         </span>
         <RemoveText title={row.title} label={t("search.row.remove")} busy={false} onRemove={() => send("remove")}
+          reason={refusal?.shown === true ? { id: refusal.regionId, expanded: true } : undefined}
           className={`ml-[9px] max-split:ml-[11px] ${homeStack ? HOME_STACK_REMOVE_CLASS : ""}`}
         />
       </span>
@@ -298,12 +363,19 @@ export function LibraryToggle({ row, homeStack = false }: { row: PaperRow; homeS
   );
 }
 
+/**
+ * 找論文的一列。按「移出」被擋下（409）時，原因在這一列下面：900px 以上在書目下面、899px 以下在動作那一行下面（同我的文獻庫）。
+ * 這一篇已經不在文獻庫裡就不畫；換了人整頁重新掛上（頁面的 key 含成員），不會留著上一位的。
+ */
 export function PaperRowItem({ row, names }: { row: PaperRow; names: DisplayNames | null }) {
   const doiUrl = externalUrl(row.doi_url);
+  const regionId = useId();
+  const [refused, setRefused] = useState<LibraryRemoveRefusal | null>(null);
+  const reason = row.in_my_library ? refused : null;
   return (
     <li
       data-paper-row={row.id}
-      className="group border-t border-hairline py-[22px] split:flex split:items-start split:justify-between split:gap-12 split:py-6"
+      className="group border-t border-hairline py-[22px] split:flex split:flex-wrap split:items-start split:justify-between split:gap-x-12 split:py-6"
     >
       <div className="min-w-[0px] split:max-w-reading-width split:flex-1">
         <RowTitle id={row.id} title={row.title} />
@@ -311,8 +383,12 @@ export function PaperRowItem({ row, names }: { row: PaperRow; names: DisplayName
       </div>
       {/* 899px 以下兩端對齊：文獻庫的動作靠左、「開啟全文」固定靠右，按「加入」前後不跳（設計稿 2026-11-21 的小修改）。 */}
       <div className="mt-[14px] flex items-center justify-between gap-[20px] split:mt-[0px] split:w-rail-width split:shrink-0 split:justify-start split:pt-px">
-        <LibraryToggle row={row} />
+        <LibraryToggle row={row} refusal={{ regionId, shown: reason !== null, onRefused: setRefused, onClose: () => setRefused(null) }} />
         {doiUrl === null ? null : <OpenFullText href={doiUrl} />}
+      </div>
+      {/* 一直在頁面上（role=status 要先在，換字時報讀器才會唸；同我的文獻庫的列）；沒有原因時是空的、不佔高度。 */}
+      <div role="status" id={regionId} data-library-why-region className="max-w-reading-width split:basis-full">
+        {reason === null ? null : <RemoveReason paperId={row.id} refusal={reason} />}
       </div>
     </li>
   );

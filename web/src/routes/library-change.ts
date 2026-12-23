@@ -5,7 +5,8 @@
 //   ADR-0049 復原取最新一筆；審查 F3）。
 // - 401：照登入過期處理（清快取、回登入頁），回 "failed"。清快取前後都再確認還是同一位（審查 G1）。
 // - 移出被拒（409 `library_item_has_pdf`／`library_item_manual_entry`，Story 6.7）：什麼都沒改、回 "failed"，原因交給 `onRefused`
-//   （論文頁照 State Patterns「8. 論文頁」最後兩列在「移出」下面寫原因，Story 6.10；沒給的畫面照舊回到按之前的樣子）。
+//   （論文頁照 State Patterns「8. 論文頁」最後兩列在「移出」下面寫原因，Story 6.10；我的文獻庫、找論文在那一列下面寫；
+//   沒給的畫面〔系統首頁第三步〕照舊回到按之前的樣子）。
 // - 其他失敗（加入／復原的 404、網路、伺服器錯誤）：回 "failed"，畫面回到按之前的樣子。
 //   State Patterns 沒有「加入／移出失敗」的句子，這一輪不顯示新的文字（列給 Kevin 決定，3.17 決定紀錄）。
 // - 送出之後才登出、登入過期或換了人（快取清過，世代號不同）：回應是上一位的，不改快取、回 "failed"（審查 F2）。
@@ -205,7 +206,7 @@ export function useFollowMemberChange(): () => Promise<void> {
  * 要換頁才恢復；不套用就是每次收到 409 member_changed 都照常跑換人流程（`alwaysFollow`：送出之後世代號變了也一樣；
  * epic-3l C 審查 X5）。後端照樣擋，不會寫錯人。
  * `onRefused`：移出被拒時叫（見 sendLibraryChange），多帶那一篇的 ID（我的文獻庫一頁有很多列，Story 6.11）；論文頁（Story 6.10）、
- * 我的文獻庫給，其他畫面不給、照舊只回 "failed"。
+ * 我的文獻庫、找論文給（找論文每一列自己一個），系統首頁第三步不給、照舊只回 "failed"。
  */
 export function useLibraryChange(
   readAs: ReadAs,

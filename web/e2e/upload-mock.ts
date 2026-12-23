@@ -1,5 +1,6 @@
 // e2e 用的上傳替身（Story 6.8）：上傳項目清單、已用空間、建一批、收一份 PDF、記成看過了、重試、刪除（「不加入」同一個端點）。
 // Story 6.9 加：是這一篇、不是、存手填書目、換成新的（等確認的項目處理掉時，我的狀態的等確認篇數跟著扣，照後端重算的結果）。
+// PR 6（epic-6g）加：收檔建的項目可以帶從 PDF 讀出的標題（receivedTitle；預設沒有）。
 // PR 5（epic-6g）加：清單的 pdf_title（從 PDF 讀出的標題）、is_manual_entry（存了手填書目之後是 true）。
 // api-mock.ts 先問這裡，不是上傳的路徑回 undefined、照原本的處理。規則照後端 entrypoints/api/uploads.py：先檢查登入、再比預期成員。
 // 「處理中」「做完還沒看」的數字在我的狀態（qa-mock.ts 的 state.qa.status），測試自己設；「做完還沒看」每一批幾個記在
@@ -49,6 +50,8 @@ export interface UploadMockState {
   putsHandled: number;
   /** 收下的項目一開始的狀態。 */
   receivedAs: UploadStatus;
+  /** 收檔建的項目從 PDF 讀出的標題（清單的 `pdf_title`）；沒讀出是 null。 */
+  receivedTitle: string | null;
   /** 重試、刪除的結果（等 actionGate 之後才看）。 */
   actionResult: Result;
   /** 設了就等它 resolve 才回重試、刪除。 */
@@ -100,6 +103,7 @@ export function createUploadState(): UploadMockState {
     putsStarted: 0,
     putsHandled: 0,
     receivedAs: "identifying",
+    receivedTitle: null,
     actionResult: "ok",
     actionGate: null,
     declineDrops: false,
@@ -231,7 +235,7 @@ export async function answerUploadRequest(
         candidate: null,
         target_paper: null,
         replace: null,
-        pdf_title: null,
+        pdf_title: state.receivedTitle,
         is_manual_entry: false,
       };
       state.items.push(item);

@@ -30,8 +30,8 @@ const HEADING_CLASS =
 const PARAGRAPH_CLASS = "text-s15 leading-190 tracking-002 text-pretty text-text-reading split:text-s16";
 // 第 1 段：設計稿一句一行，共六行。
 const QA_LINES = ["private", "admin", "anthropic", "delete", "backup", "evaluation"] as const;
-// 第 2 段：EXPERIENCE.md 的兩句各一行。
-const UPLOAD_LINES = ["kept", "noDownload"] as const;
+// 第 2 段：設計稿一句一行，共三行（Kevin 2026-12-21 決定）。
+const UPLOAD_LINES = ["kept", "identifyOnly", "noDownload"] as const;
 const LIMITS = ["noQuestions", "noPasteable", "screeningOnly"] as const;
 // 第 4 段的小段：小段之間一條髮線、上下各留 20px。
 const CAVEAT_CLASS = "border-t border-hairline py-[20px] first:border-t-0 first:pt-[0px]";

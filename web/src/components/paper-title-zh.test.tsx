@@ -25,9 +25,10 @@ describe("paper page title in Chinese", () => {
       </PaperTitle>,
     );
     expect(html).toMatch(/^<h1 lang="zh-Hant"/);
-    for (const name of ["font-title-zh", "text-s30", "leading-145", "tracking-003", "max-split:text-s24"]) expect(html).toContain(name);
+    for (const name of ["font-title-zh", "text-paper-title-zh", "max-split:text-s24"]) expect(html).toContain(name);
     expect(html).not.toContain("font-display");
-    expect(html).not.toContain("text-paper-title");
+    // 不是英文論文標題的角色（paper-title）。
+    expect(html).not.toMatch(/text-paper-title(?!-zh)/);
   });
 
   it("an English title keeps the paper title face; Chinese rows keep the row size", () => {

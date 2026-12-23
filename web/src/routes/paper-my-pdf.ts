@@ -2,12 +2,14 @@
 // docs/ux/reference/screens/paper-my-pdf.html）：狀態與送出。畫面在 components/paper/MyPdfBlock.tsx。
 // - 有自己的 PDF：檔名、「開啟 PDF」（一般連結、開新分頁；網址由資料來源層產生，不用程式抓 PDF，ADR-0013「開啟 PDF」第 5 點）、
 //   「刪除 PDF」→ 原地再確認一次 →「確定刪除」：刪掉之後回到還沒上傳的樣子，上面多一行「已刪除 PDF」。
+//   沒有刪除成功：再確認留著，下面「沒有刪除成功，再試一次」，再按一次時先拿掉（刪除手填書目也一樣；`sendDelete`）。
 // - 自己手填的書目、沒有 PDF：「刪除這筆書目」→ 原地再確認一次 →「確定刪除」：刪掉之後回到我的文獻庫（不顯示「復原」：
 //   那一篇已經不存在，快取裡的清單整份丟掉重讀，沒有本頁移出暫留的列）。
 // - 其他：「換成我自己下載的版本」→ 原地展開選 PDF、勾聲明、「上傳」。送出只收勾選框做出來的聲明（upload-session 的
 //   declarationFromCheckbox；`sendPaperUpload` 再檢查一次，不是就丟例外、什麼都不送）。
 //   上傳之後等辨認（帶 `target_paper_id` 的批次只和這一篇比，ADR-0013「2026-12-18 補」第 4 點）：
-//   matched／duplicate → 重讀這一篇（變成有 PDF、算在我的文獻庫裡）；mismatch_confirm →「這個 PDF 看起來是另一篇」；
+//   matched／duplicate → 重讀這一篇（變成有 PDF、算在我的文獻庫裡）；mismatch_confirm →「這個 PDF 看起來是另一篇」
+//   ＋從 PDF 讀出的標題（那一項的 `pdf_title`，不是資料庫那一篇的；沒讀出就不寫）；
 //   over_quota 或收檔時 409 `upload_quota_exceeded` →「空間剩 N MB，這個 PDF 放不下」；其他 →「沒有上傳成功」＋「重試」。
 // - 寫入一律經 paper-write.ts（帶畫面那份資料的 `readAs`、409 換人、401 回登入頁；ADR-0055）。
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
@@ -25,7 +27,8 @@ import { declarationFromCheckbox, isCheckboxDeclaration, looksLikePdf, type Decl
 /** 論文頁上傳的結果（`sendPaperUpload`）。 */
 export type PaperUploadOutcome =
   | { kind: "placed" }
-  | { kind: "mismatch"; itemId: string }
+  /** `pdfTitle`：從 PDF 讀出的標題（那一項的 `pdf_title`）；沒讀出是 null。 */
+  | { kind: "mismatch"; itemId: string; pdfTitle: string | null }
   | { kind: "noSpace" }
   /** `itemId`：伺服器上留著、可以「不加入」的那一項（failed、needs_manual、replace_confirm）；沒有是 null。 */
   | { kind: "failed"; itemId: string | null };
@@ -54,9 +57,9 @@ const PROCESSING: readonly UploadStatus[] = ["received", "identifying"];
  */
 const DECLINABLE: readonly UploadStatus[] = ["failed", "needs_manual", "replace_confirm"];
 
-function outcomeOf(status: UploadStatus, itemId: string): PaperUploadOutcome {
+function outcomeOf(status: UploadStatus, itemId: string, pdfTitle: string | null): PaperUploadOutcome {
   if (status === "matched" || status === "duplicate") return { kind: "placed" };
-  if (status === "mismatch_confirm") return { kind: "mismatch", itemId };
+  if (status === "mismatch_confirm") return { kind: "mismatch", itemId, pdfTitle };
   if (status === "over_quota") return { kind: "noSpace" };
   return { kind: "failed", itemId: DECLINABLE.includes(status) ? itemId : null };
 }
@@ -107,6 +110,7 @@ export async function sendPaperUpload(source: UploadSource, options: PaperUpload
     if (sent.kind !== "done") return failed;
     const itemId = sent.item.id;
     let status = sent.item.status;
+    let pdfTitle: string | null = null;
     let first = true;
     while (PROCESSING.includes(status)) {
       onIdentifying();
@@ -127,8 +131,9 @@ export async function sendPaperUpload(source: UploadSource, options: PaperUpload
       const item = read.data.items.find((entry) => entry.id === itemId);
       if (item === undefined) return failed;
       status = item.status;
+      pdfTitle = item.pdf_title ?? null;
     }
-    return { kind: "done", outcome: outcomeOf(status, itemId) };
+    return { kind: "done", outcome: outcomeOf(status, itemId, pdfTitle) };
   } catch {
     return signal.aborted ? { kind: "aborted" } : failed;
   }
@@ -171,10 +176,10 @@ export type Mode =
   | { kind: "form"; file: File | null; picked: PickedPdf | null; declared: boolean; noSpaceMb: number | null }
   | { kind: "uploading"; file: File; declared: boolean; percent: number; identifying: boolean }
   | { kind: "failed"; file: File; declared: boolean; itemId: string | null }
-  | { kind: "mismatch"; file: File; declared: boolean; itemId: string; busy: boolean }
-  /** 按「刪除 PDF」時記下的那一份（確認畫面與送出都用它，不取當下的資料；第一輪修正 P1）。 */
-  | { kind: "confirmDelete"; id: string; filename: string; busy: boolean }
-  | { kind: "deleteEntry"; busy: boolean };
+  | { kind: "mismatch"; file: File; declared: boolean; itemId: string; pdfTitle: string | null; busy: boolean }
+  /** 按「刪除 PDF」時記下的那一份（確認畫面與送出都用它，不取當下的資料；第一輪修正 P1）。`failed`：上一次「確定刪除」沒有成功。 */
+  | { kind: "confirmDelete"; id: string; filename: string; busy: boolean; failed: boolean }
+  | { kind: "deleteEntry"; busy: boolean; failed: boolean };
 
 /**
  * 「上傳」的處理函式（MyPdfControl.onUpload 叫它）：只在選了能傳的 PDF、勾了聲明時送出（畫面上的按鈕也停用；`declared` 只由
@@ -186,13 +191,41 @@ export function uploadFromForm(mode: Mode, send: (file: File, declaration: Decla
   send(mode.file, formDeclaration(mode));
 }
 
-type UploadWriteResult = { kind: "done"; data: unknown } | { kind: "signedOut" } | { kind: "memberChanged" } | { kind: "failed" };
+type UploadWriteResult =
+  | { kind: "done"; data: unknown }
+  | { kind: "signedOut" }
+  | { kind: "memberChanged" }
+  | { kind: "failed"; status: number };
 
 /** 資料來源的寫入結果換成 paper-write.ts 的形狀（其他狀態都是「沒有成功」）。 */
 function toWrite(result: UploadWriteResult): PaperWriteResult<{ data: unknown }> {
   if (result.kind === "done") return { kind: "done", data: result.data };
   if (result.kind === "failed") return { kind: "rejected" };
   return result;
+}
+
+/**
+ * 送出一次刪除（自己的 PDF、自己手填的書目）。經 `write`（usePaperWrite）送，401、換人照它的規則處理。
+ * - "deleted"：刪掉了。
+ * - "failed"：伺服器或網路沒有成功：再確認下面寫「沒有刪除成功，再試一次」（Kevin 2026-12-21 決定，題 25）。
+ * - "unchanged"：再確認留著、不寫字。已經不在了（404：再試也不會成功）照原本的樣子；401 回登入頁、換人整頁換掉，也不寫。
+ */
+export async function sendDelete(
+  write: ReturnType<typeof usePaperWrite>,
+  request: (expectedMemberId: string) => Promise<UploadWriteResult>,
+): Promise<"deleted" | "failed" | "unchanged"> {
+  let failed = false;
+  const done = await write<{ data: unknown }, true>({
+    write: async (expected) => {
+      failed = true;
+      const result = await request(expected);
+      failed = result.kind === "failed" && result.status !== 404;
+      return toWrite(result);
+    },
+    apply: () => true,
+  });
+  if (done === true) return "deleted";
+  return failed ? "failed" : "unchanged";
 }
 
 /**
@@ -316,7 +349,7 @@ export function usePaperMyPdf(page: PaperPage, readAs: ReadAs): { control: MyPdf
       if (outcome === null || outcome.kind === "failed") {
         setMode({ kind: "failed", file, declared, itemId: outcome?.kind === "failed" ? outcome.itemId : null });
       } else if (outcome.kind === "mismatch") {
-        setMode({ kind: "mismatch", file, declared, itemId: outcome.itemId, busy: false });
+        setMode({ kind: "mismatch", file, declared, itemId: outcome.itemId, pdfTitle: outcome.pdfTitle, busy: false });
       } else if (outcome.kind === "noSpace") {
         await showNoSpace(file, declared);
       } else {
@@ -345,17 +378,17 @@ export function usePaperMyPdf(page: PaperPage, readAs: ReadAs): { control: MyPdf
       view = { kind: "failed", filename: mode.file.name };
       break;
     case "mismatch":
-      view = { kind: "mismatch", filename: mode.file.name, busy: mode.busy };
+      view = { kind: "mismatch", filename: mode.file.name, pdfTitle: mode.pdfTitle, busy: mode.busy };
       break;
     case "confirmDelete":
       view = confirmStale
         ? pdf !== null
           ? { kind: "has", pdf: { filename: pdf.filename, url: uploadSource().pdfContentUrl(pdf.id) } }
           : { kind: "none", gone }
-        : { kind: "confirmDelete", filename: mode.filename, busy: mode.busy };
+        : { kind: "confirmDelete", filename: mode.filename, busy: mode.busy, failed: mode.failed };
       break;
     case "deleteEntry":
-      view = { kind: "deleteEntry", busy: mode.busy };
+      view = { kind: "deleteEntry", busy: mode.busy, failed: mode.failed };
       break;
   }
 
@@ -395,7 +428,7 @@ export function usePaperMyPdf(page: PaperPage, readAs: ReadAs): { control: MyPdf
     },
     onKeep: () => {
       if (mode.kind !== "mismatch" || mode.busy) return;
-      const { file, declared, itemId } = mode;
+      const { file, declared, itemId, pdfTitle } = mode;
       setMode({ ...mode, busy: true });
       void (async () => {
         const result = await write<{ data: unknown }, { status: UploadStatus }>({
@@ -403,7 +436,7 @@ export function usePaperMyPdf(page: PaperPage, readAs: ReadAs): { control: MyPdf
           apply: ({ data }) => data as { status: UploadStatus },
         });
         if (result === null) {
-          setMode({ kind: "mismatch", file, declared, itemId, busy: false });
+          setMode({ kind: "mismatch", file, declared, itemId, pdfTitle, busy: false });
         } else if (result.status === "over_quota") {
           await showNoSpace(file, declared);
         } else if (result.status === "matched" || result.status === "duplicate") {
@@ -423,20 +456,18 @@ export function usePaperMyPdf(page: PaperPage, readAs: ReadAs): { control: MyPdf
       setMode({ kind: "form", file: null, picked: null, declared: mode.declared, noSpaceMb: null });
     },
     onDelete: () => {
-      if (pdf !== null) setMode({ kind: "confirmDelete", id: pdf.id, filename: pdf.filename, busy: false });
+      if (pdf !== null) setMode({ kind: "confirmDelete", id: pdf.id, filename: pdf.filename, busy: false, failed: false });
     },
     onCancelDelete: () => setMode({ kind: "idle" }),
     onConfirmDelete: () => {
       if (mode.kind !== "confirmDelete" || mode.busy || confirmStale) return;
       const { id, filename } = mode;
-      setMode({ kind: "confirmDelete", id, filename, busy: true });
+      // 送出時先拿掉上一次的「沒有刪除成功」；又沒有成功再寫一次，報讀器才會再唸。
+      setMode({ kind: "confirmDelete", id, filename, busy: true, failed: false });
       void (async () => {
-        const result = await write<{ data: unknown }, true>({
-          write: async (expected) => toWrite(await uploadSource().deletePdf(id, expected)),
-          apply: () => true,
-        });
-        if (result === null) {
-          setMode({ kind: "confirmDelete", id, filename, busy: false });
+        const result = await sendDelete(write, (expected) => uploadSource().deletePdf(id, expected));
+        if (result !== "deleted") {
+          setMode({ kind: "confirmDelete", id, filename, busy: false, failed: result === "failed" });
           return;
         }
         setDeletedId(id);
@@ -446,18 +477,15 @@ export function usePaperMyPdf(page: PaperPage, readAs: ReadAs): { control: MyPdf
         await reload();
       })();
     },
-    onDeleteEntry: () => setMode({ kind: "deleteEntry", busy: false }),
+    onDeleteEntry: () => setMode({ kind: "deleteEntry", busy: false, failed: false }),
     onCancelDeleteEntry: () => setMode({ kind: "idle" }),
     onConfirmDeleteEntry: () => {
       if (mode.kind !== "deleteEntry" || mode.busy) return;
-      setMode({ kind: "deleteEntry", busy: true });
+      setMode({ kind: "deleteEntry", busy: true, failed: false });
       void (async () => {
-        const result = await write<{ data: unknown }, true>({
-          write: async (expected) => toWrite(await uploadSource().deleteManualEntry(paperId, expected)),
-          apply: () => true,
-        });
-        if (result === null) {
-          setMode({ kind: "deleteEntry", busy: false });
+        const result = await sendDelete(write, (expected) => uploadSource().deleteManualEntry(paperId, expected));
+        if (result !== "deleted") {
+          setMode({ kind: "deleteEntry", busy: false, failed: result === "failed" });
           return;
         }
         await navigate({ to: "/library", replace: true });
