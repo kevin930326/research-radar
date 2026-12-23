@@ -17,10 +17,8 @@ from typing import Any
 import psycopg
 import pytest
 
-from radar.repo.db import Database
 from tests.database import TestDatabase, connect_admin, head_revision
 from tests.integration.test_migration_0016 import _alembic
-from tests.llm_support import create_paper
 
 SHA = "b" * 64
 CHECKS = {
@@ -70,7 +68,13 @@ def _papers(db: TestDatabase) -> list[tuple[Any, ...]]:
 def at_0032(fresh_database: TestDatabase) -> TestDatabase:
     up = _alembic(fresh_database, "upgrade", "0032")
     assert up.returncode == 0, up.stdout + up.stderr
-    create_paper(Database(fresh_database.app_url, connect_timeout=5, pool_size=1), doi="10.1/o")
+    # 直接用 SQL 寫（同 `test_migration_0018._paper`）：這時停在 0032，現在的寫入函式會寫之後的遷移
+    # 才加的欄位。
+    _admin(
+        fresh_database,
+        "INSERT INTO paper (origin, title, publication_year, journal_issn_l, in_scope, lab_visible)"
+        " VALUES ('tracked', 'A study of information systems', 2025, '0276-7783', true, true)",
+    )
     return fresh_database
 
 
