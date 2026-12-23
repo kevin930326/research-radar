@@ -19,10 +19,8 @@ from typing import Any
 import psycopg
 import pytest
 
-from radar.repo.db import Database
 from tests.database import TestDatabase, connect_admin, head_revision
 from tests.integration.test_migration_0016 import _alembic
-from tests.llm_support import create_paper
 
 SHA = "a" * 64
 CHECKS = {
@@ -104,7 +102,15 @@ def _identifying(db: TestDatabase, member: uuid.UUID) -> uuid.UUID:
 def _seed(db: TestDatabase) -> tuple[uuid.UUID, uuid.UUID]:
     """一位成員、一篇論文、一批、一個 `identifying` 的項目、文獻庫一筆（0031 的欄位）。"""
     member = _member(db)
-    paper = create_paper(Database(db.app_url, connect_timeout=5, pool_size=1), doi="10.1/m")
+    # 直接用 SQL 寫（同 `test_migration_0018._paper`）：這時停在 0031，現在的寫入函式會寫之後的遷移
+    # 才加的欄位。
+    ((paper_id,),) = _admin(
+        db,
+        "INSERT INTO paper (origin, title, publication_year, journal_issn_l, in_scope, lab_visible)"
+        " VALUES ('tracked', 'A study of information systems', 2025, '0276-7783', true, true)"
+        " RETURNING id",
+    )
+    paper = uuid.UUID(str(paper_id))
     item = _identifying(db, member)
     _admin(
         db,
