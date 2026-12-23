@@ -1210,9 +1210,9 @@ async function upload(req, res, path, query) {
     const expected = { "confirm-candidate": "needs_confirm", "reject-candidate": "needs_confirm", "manual-entry": "needs_manual", "confirm-replace": "replace_confirm" }[decision[2]];
     if (item.status !== expected) return problem(res, 409, "upload_item_status_changed");
     if (decision[2] === "manual-entry" && (typeof body?.title !== "string" || body.title.trim() === "")) return problem(res, 422, "upload_manual_title_invalid");
-    // 年份、DOI（同後端的順序：先年份；1800～明年。DOI 是後端規則的簡化版）。
-    if (decision[2] === "manual-entry" && typeof body.year === "number" && (body.year < 1800 || body.year > new Date().getFullYear() + 1)) return problem(res, 422, "upload_manual_year_invalid");
-    if (decision[2] === "manual-entry" && typeof body.doi === "string" && !/^(https?:\/\/(dx\.)?doi\.org\/|doi:\s*)?10\.\d{4,9}\/\S+$/i.test(body.doi.trim())) return problem(res, 422, "upload_manual_doi_invalid");
+    // 年份、DOI（同後端 parse_manual_entry 的順序：先年份；沒給就不看。年份是整數、1800～明年；DOI 只有空白等於沒填，格式是後端規則的簡化版）。
+    if (decision[2] === "manual-entry" && body.year != null && (!Number.isInteger(body.year) || body.year < 1800 || body.year > new Date().getFullYear() + 1)) return problem(res, 422, "upload_manual_year_invalid");
+    if (decision[2] === "manual-entry" && body.doi != null && String(body.doi).trim() !== "" && !/^(https?:\/\/(dx\.)?doi\.org\/|doi:\s*)?10\.\d{4,9}\/\S+$/i.test(String(body.doi).trim())) return problem(res, 422, "upload_manual_doi_invalid");
     if (decision[2] === "confirm-replace") {
       // 換成新的：新的比原本的多的放不放得下（照這個替身的已用空間）。放不下兩份都不動。
       const storage = storageNow();
