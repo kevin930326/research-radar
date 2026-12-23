@@ -69,8 +69,8 @@ export function withMyPdf(state: MyPdfMockState, page: PaperPageResponse): Paper
 /** 移出這一篇時後端要不要拒絕（有自己的 PDF、是自己手填的書目、或測試指定）。 */
 export function removeRefusal(state: MyPdfMockState, paperId: string): string | null {
   if (state.refuseRemove[paperId] !== undefined) return state.refuseRemove[paperId];
-  if (state.manualEntries[paperId] !== undefined) return "library_item_manual_entry";
   if ((state.pdfs[paperId] ?? []).length > 0) return "library_item_has_pdf";
+  if (state.manualEntries[paperId] !== undefined) return "library_item_manual_entry";
   return null;
 }
 
