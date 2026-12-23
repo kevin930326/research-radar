@@ -736,6 +736,24 @@ def test_placing_hands_over_without_adding_to_the_quota(
     ]
 
 
+def test_placing_when_the_quota_is_exactly_full_is_still_a_handover(
+    db: TestDatabase, database: Database, alice: MemberViewer
+) -> None:
+    # 已用剛好 1,536（含這一份 30）：放在這一篇是交接，這一份不再算一次；多算一次就放不下。
+    paper = _tracked(database, DOI)
+    store = FakeObjectStore()
+    item = mismatched(database, store, alice, paper, size=30 * MIB)
+    counted_item(database, alice, mib=1506)
+    assert _counted(database, alice) == 1536 * MIB
+
+    decision = _place(alice, database, store, item)
+
+    assert decision == UploadDecision(item, UploadStatus.MATCHED, UploadStatus.MISMATCH_CONFIRM)
+    assert _counted(database, alice) == 1536 * MIB
+    assert _pdf_files(db, alice) == [(paper, item)]
+    assert stored_key(alice, item) in store.objects
+
+
 def test_placing_on_a_paper_with_a_different_pdf_waits_for_replace(
     db: TestDatabase, database: Database, alice: MemberViewer
 ) -> None:
