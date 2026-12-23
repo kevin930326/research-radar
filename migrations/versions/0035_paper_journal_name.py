@@ -4,7 +4,8 @@
 `primary_location.source.display_name`，清洗過（`domain/papers.clean_journal_name`）。只拿來顯示：我的文獻庫裡追蹤範圍外的論文沒有期刊代號，
 要靠它才寫得出是哪一本。不算進 `source_hash`、不進示範站的匯出。
 
-**不回填**：既有的列都是空的；之後每週更新、`radar reparse` 重新寫到那一篇時才會有值。
+**不回填**：既有的列都是空的；之後每週更新、`radar reparse` 重新寫到那一篇，或看不到那一篇
+的人上傳同一個 DOI、OpenAlex 查得到時，才會有值（ADR-0083 的已知限制）。
 
 CHECK：有值時是 1～300 個字元（`MAX_JOURNAL_NAME_LENGTH`，和程式同一個數字）。遷移裡寫死數字，不
 import 程式的常數：之後上限改了，這一步還是當時的樣子。
