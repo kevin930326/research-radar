@@ -634,6 +634,33 @@ test("stars can still be pointed at after the window changes size", async ({ pag
   await expect(title(page)).toHaveText(TITLES.titles[row]!);
 });
 
+test("in a window taller than the page the galaxy follows its own block when something above it grows", async ({ page, context }) => {
+  // 上下排、視窗比內容高：上面多一條離線提示時頁面高度不變，只有星系那一塊往下移。
+  await open(page, { width: 800, height: 1400 });
+  await page.evaluate(() => document.fonts.ready);
+  const measure = () =>
+    page.evaluate(() => {
+      const middle = (selector: string) => {
+        const { top, height } = document.querySelector(selector)!.getBoundingClientRect();
+        return top + height / 2;
+      };
+      return { slot: middle("[data-galaxy-slot]"), axis: middle("[data-galaxy-axis]"), page: document.querySelector("[data-demo-home]")!.clientHeight };
+    });
+  const apart = async () => {
+    const { slot, axis } = await measure();
+    return Math.abs(slot - axis);
+  };
+  await expect.poll(apart).toBeLessThan(0.5);
+  const before = await measure();
+
+  await context.setOffline(true);
+  await expect(page.getByText(common("states.offline.message"), { exact: true })).toBeVisible();
+  const after = await measure();
+  expect(after.page).toBe(before.page);
+  expect(after.slot).toBeGreaterThan(before.slot + 20);
+  await expect.poll(apart).toBeLessThan(0.5);
+});
+
 for (const width of [899, 500]) {
   test(`at ${width}px stars cannot be pointed at and the titles are not even read`, async ({ page }) => {
     const read: string[] = [];

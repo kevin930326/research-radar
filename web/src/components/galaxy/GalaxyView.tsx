@@ -35,6 +35,11 @@ export function usePageSize(pageRef: RefObject<HTMLElement | null>, slotRef: Ref
       );
     });
     observer.observe(page);
+    // 上下排時，星系那一塊上面的東西變高（字型載入、離線提示），它就往下移；視窗比內容高時頁面大小不變，所以也要看它們。
+    const slot = slotRef.current;
+    for (let block: Element | null = slot; block !== null && block.parentElement !== page; block = block.parentElement) {
+      for (let above = block.previousElementSibling; above !== null; above = above.previousElementSibling) observer.observe(above);
+    }
     return () => observer.disconnect();
   }, [pageRef, slotRef]);
   return size;
