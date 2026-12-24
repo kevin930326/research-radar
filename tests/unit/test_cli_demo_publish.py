@@ -278,7 +278,7 @@ def test_point_to_reports_what_to_watch_out_for(
     result = _invoke(tmp_path, "--point-to", "2-1")
 
     assert result.exit_code == 0, result.output
-    assert "已經是 2-1 這一版，沒有要換的" in result.output
+    assert "已經是 2-1 這一版，沒有要換的（沒有重新檢查內容）" in result.output
     assert "本機沒有這一版完整的檔" in result.output
     assert "還有 1 筆匯出沒做完" in result.output
 

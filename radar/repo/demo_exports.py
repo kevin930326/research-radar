@@ -110,10 +110,28 @@ def create_demo_export(connection: Connection) -> DemoExportRun | None:
     """為最新已發佈的快照新增一筆 `queued` 的匯出（`sequence`＝這個快照目前最大值＋1）；還沒有已發佈
     的快照時不新增、回 None。在呼叫端開好的交易裡做，不 commit。
 
+    新增之前先用一般的查詢看有沒有還沒結束的一筆：正在傳公開站的那一筆，它的列被還沒 commit 的交易
+    改過，直接新增會等那個交易結束、等到查詢逾時（`ON CONFLICT` 也要等）；一般的查詢不用等。
+
     Raises:
-        DemoExportBusyError: 這個快照已經有 `queued`／`running` 的一筆（部分唯一索引），或並行的
-            另一個交易剛好拿到同一個序號（`ON CONFLICT DO NOTHING`，沒有新增任何一列）。
+        DemoExportBusyError: 這個快照已經有 `queued`／`running` 的一筆（先查到，或同時新增時由部分
+            唯一索引擋下），或並行的另一個交易剛好拿到同一個序號（`ON CONFLICT DO NOTHING`，沒有新增
+            任何一列）。
     """
+    busy = DemoExportBusyError("最新的快照已經有一筆排隊中或執行中的匯出")
+    if connection.execute(
+        text(
+            "SELECT EXISTS (SELECT 1 FROM demo_export AS e WHERE e.status IN (:queued, :running)"
+            " AND e.snapshot_id = (SELECT id FROM snapshot WHERE status = :published"
+            " ORDER BY number DESC LIMIT 1))"
+        ),
+        {
+            "published": SnapshotStatus.PUBLISHED.value,
+            "queued": DemoExportStatus.QUEUED.value,
+            "running": DemoExportStatus.RUNNING.value,
+        },
+    ).scalar_one():
+        raise busy
     row = (
         connection.execute(
             text(
@@ -138,7 +156,7 @@ def create_demo_export(connection: Connection) -> DemoExportRun | None:
     if row is None:
         return None
     if row["id"] is None:
-        raise DemoExportBusyError("最新的快照已經有一筆排隊中或執行中的匯出")
+        raise busy
     return _run(row)
 
 
@@ -206,12 +224,15 @@ def update_demo_export_finished(
 ) -> bool:
     """把 `run_token` 這一次接手、還在 `running` 的那一筆改成 `succeeded`（`failure` 是 None，同時
     存下這一版 `manifest.json` 的原始位元組）或 `failed`（記原因代碼），記結束時間；回傳有沒有改到
-    （被別的行程接手或已經結束時改不到）。在呼叫端開好的交易裡做，不 commit。"""
+    （被別的行程接手或已經結束時改不到）。在呼叫端開好的交易裡做，不 commit。
+
+    結束時間是這一刻（`clock_timestamp()`），不是交易開始的時間（`now()`）：同一個交易前面可能等過
+    鎖、傳了幾十秒的檔，用 `now()` 的話「最近幾次」會照開始等鎖的順序排。"""
     status = DemoExportStatus.SUCCEEDED if failure is None else DemoExportStatus.FAILED
     result = connection.execute(
         text(
             "UPDATE demo_export SET status = :status, failure_reason = :reason,"
-            " manifest = :manifest, finished_at = now(), updated_at = now()"
+            " manifest = :manifest, finished_at = clock_timestamp(), updated_at = now()"
             " WHERE id = :id AND status = :running AND run_token = :token"
         ),
         {
@@ -265,18 +286,19 @@ def find_demo_export_manifest(
     return DemoExportStatus(status), None if manifest is None else bytes(manifest)
 
 
-def count_demo_exports_in_progress(viewer: SystemViewer, connection: Connection) -> int:
-    """排隊中與執行中的匯出有幾筆。只讀。"""
+def list_demo_exports_in_progress(viewer: SystemViewer, connection: Connection) -> list[str]:
+    """排隊中與執行中的匯出的編號（照快照編號與序號由舊到新）。只讀，不寫。"""
     visible = visible_to_system_only(viewer)
-    return int(
-        connection.execute(
-            text(
-                "SELECT count(*) FROM demo_export"
-                f" WHERE {visible} AND status IN (:queued, :running)"
-            ),
-            {
-                "queued": DemoExportStatus.QUEUED.value,
-                "running": DemoExportStatus.RUNNING.value,
-            },
-        ).scalar_one()
+    rows = connection.execute(
+        text(
+            "SELECT s.number, e.sequence FROM demo_export AS e"
+            " JOIN snapshot AS s ON s.id = e.snapshot_id"
+            f" WHERE {visible} AND e.status IN (:queued, :running)"
+            " ORDER BY s.number, e.sequence"
+        ),
+        {
+            "queued": DemoExportStatus.QUEUED.value,
+            "running": DemoExportStatus.RUNNING.value,
+        },
     )
+    return [export_id_for(number, sequence) for number, sequence in rows]

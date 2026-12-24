@@ -51,15 +51,20 @@ def weekly_demo_export(
     send_heartbeat: Callable[[str], None],
     site: ObjectStore | None = None,
 ) -> DemoExportResult | None:
-    """為最新已發佈的快照新增一筆匯出並做完。`site` 是公開站讀的儲存空間，`setup.publish` 開著時給。
+    """為最新已發佈的快照新增一筆匯出並做完。`site` 的規則同 `run_demo_export`，在新增之前就檢查。
 
     還沒有已發佈的快照、最新的快照已經有一筆在進行：記一行警告、正常結束（回 None），不送心跳。
 
     Raises:
+        ValueError: `setup.publish` 卻沒有給 `site`（沒有新增匯出）。
         DemoSiteUnavailableError: 讀不到公開站的儲存空間。先讀再新增，所以沒有多一筆匯出紀錄。
         其他見 `run_demo_export`；都不送心跳。
     """
-    if site is not None:
+    if not setup.publish:
+        site = None
+    elif site is None:
+        raise ValueError("RADAR_DEMO_PUBLISH 開著，但沒有示範站的儲存空間")
+    else:
         try:
             check_site_readable(site)
         except DemoSiteUnavailableError as exc:

@@ -733,7 +733,8 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
         retry_wait=settings.job_retry_wait,
     )
     # 示範站匯出不做工作層的重試：失敗時那一筆已經記成 failed，再跑一次要重新排一筆（自我檢查沒過
-    # 重跑也一樣）。每週的也不重試：等下一週，或由 Kevin 手動跑 `radar export-demo`。
+    # 重跑也一樣）。每週的也不重試：等下一週，或由 Kevin 手動排一次
+    # （`radar enqueue demo-export`）。
     register_job(
         app,
         WEEKLY_DEMO_EXPORT,

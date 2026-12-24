@@ -5,31 +5,42 @@
 傳檔本身的失敗時間點在 `test_demo_publish.py`。
 """
 
+import dataclasses
 import logging
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
+from sqlalchemy import text
 from structlog.testing import capture_logs
 from typer.testing import CliRunner, Result
 
 import radar.entrypoints.cli.demo_export as cli_module
 import radar.entrypoints.worker.tasks as worker_tasks
+from radar.config import ConfigError
 from radar.domain.demo_site import DEMO_SITE_MANIFEST_KEY, DemoSiteStoreError
 from radar.domain.jobs import RUN_DEMO_EXPORT, WEEKLY_DEMO_EXPORT, JobSpec
 from radar.domain.settings import Settings
-from radar.entrypoints.bootstrap import build_worker
+from radar.entrypoints.bootstrap import build_demo_site_store, build_worker
 from radar.entrypoints.cli import app
 from radar.entrypoints.worker.tasks import DemoExportJobError
 from radar.repo.db import Database
 from radar.repo.demo_exports import update_demo_export_finished, update_demo_export_if_owned
 from radar.services import demo_export as service
 from radar.services.demo_export import queue_demo_export
+from radar.services.demo_schedule import weekly_demo_export
 from tests.database import TestDatabase, migrate
-from tests.demo_export_support import PaperSpec, publish_snapshots, seed_papers
+from tests.demo_export_support import (
+    EXPORTED_AT,
+    PaperSpec,
+    demo_setup,
+    publish_snapshots,
+    seed_papers,
+)
 from tests.demo_site_support import ScriptedSite, fail_at, fail_on, site_version
 from tests.integration.test_demo_export import SYSTEM, _make_stale, _rows
 from tests.integration.test_demo_publish import local_export, publish_snapshot_3, site_export
@@ -244,7 +255,16 @@ def test_an_unfinished_export_sends_only_after_the_takeover(
 # --- 不送：不是這一次完成的 -----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("status", ["queued", "running"])
+@contextmanager
+def _row_being_changed(db: TestDatabase) -> Iterator[None]:
+    """像正在傳公開站的那一次：它那一列被還沒 commit 的交易改過。"""
+    database = Database(db.app_url, connect_timeout=5, pool_size=1)
+    with database.transaction() as connection:
+        connection.execute(text("UPDATE demo_export SET updated_at = now()"))
+        yield
+
+
+@pytest.mark.parametrize("status", ["queued", "running", "uploading"])
 @pytest.mark.parametrize("path", ["weekly", "cli"])
 def test_an_export_already_in_progress_sends_nothing(
     db: TestDatabase, paths: Callable[..., Paths], path: str, status: str
@@ -252,18 +272,24 @@ def test_an_export_already_in_progress_sends_nothing(
     # 也是 worker 做到一半被砍、sweep 把每週的工作重新排一次時的樣子。
     run = paths()
     _waiting_export(db)
-    if status == "running":
+    if status != "queued":
         execute(db, "UPDATE demo_export SET status = 'running', run_token = gen_random_uuid()")
-    if path == "weekly":
-        with capture_logs() as logs:
-            run.weekly()  # 正常結束：真正在做的那一筆會自己送
-        [log] = [entry for entry in logs if entry["log_level"] == "warning"]
-        assert "最新的快照已經有一筆匯出在進行" in log["event"]
-        assert "不送心跳" in log["event"]
-    else:
-        assert run.cli().exit_code == 1
+    with _row_being_changed(db) if status == "uploading" else nullcontext():
+        if path == "weekly":
+            with capture_logs() as logs:
+                run.weekly()  # 正常結束：真正在做的那一筆會自己送
+            [log] = [entry for entry in logs if entry["log_level"] == "warning"]
+            assert "最新的快照已經有一筆匯出在進行" in log["event"]
+            assert "不送心跳" in log["event"]
+        else:
+            result = run.cli()
+            assert result.exit_code == 1
+            assert "已經有一筆排隊中或執行中的匯出" in result.output
 
-    assert (run.sent, _rows(db)) == ([], [(1, status, None)])
+    assert (run.sent, _rows(db)) == (
+        [],
+        [(1, "queued" if status == "queued" else "running", None)],
+    )
     assert run.site.written == []
 
 
@@ -346,6 +372,52 @@ def test_a_failed_self_check_sends_nothing(
     assert run.site.written == []
 
 
+def test_a_takeover_that_fails_the_new_check_sends_nothing(
+    db: TestDatabase, paths: Callable[..., Paths], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 傳到一半停下，之後排除清單改了：那一版不再傳，也沒有完成發佈。
+    run = paths()
+    _stop_uploading(run, monkeypatch)
+    assert run.try_weekly() == "DemoSiteSyncPendingError"
+    run.site.before = lambda *_args: None
+    written = list(run.site.written)
+    with monkeypatch.context() as context:
+        context.setattr(service, "recheck_demo_version", lambda *_a, **_k: ["test problem"])
+
+        with pytest.raises(DemoExportJobError):
+            run.take_over()
+
+    assert (run.sent, _rows(db)) == ([], [(1, "failed", "self_check_failed")])
+    assert run.site.written == written
+    run.weekly()
+    assert run.sent == [(HEARTBEAT, "succeeded", "2-2")]
+
+
+@pytest.mark.parametrize("path", ["weekly", "cli", "takeover"])
+def test_an_incomplete_store_setting_sends_nothing(
+    db: TestDatabase, paths: Callable[..., Paths], monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    run = paths()
+    left: list[Any] = []
+    monkeypatch.setattr(worker_tasks, "build_demo_site_store", build_demo_site_store)
+    monkeypatch.setattr(cli_module, "build_demo_site_store", build_demo_site_store)
+
+    if path == "cli":
+        result = run.cli(RADAR_DEMO_OBJECT_STORE_BUCKET="")
+        assert result.exit_code == 1
+        assert "缺少環境變數 RADAR_DEMO_OBJECT_STORE_BUCKET" in result.output
+    elif path == "weekly":
+        with pytest.raises(ConfigError):
+            run.weekly()
+    else:
+        _waiting_export(db)
+        with pytest.raises(ConfigError):
+            run.take_over()
+        left = [(1, "queued", None)]
+
+    assert (run.sent, _rows(db)) == ([], left)
+
+
 @pytest.mark.parametrize("error_type", [TIMEOUT, "AccessDenied"])
 def test_an_unreachable_store_fails_the_weekly_job_without_a_new_export(
     db: TestDatabase, paths: Callable[..., Paths], error_type: str
@@ -382,6 +454,56 @@ def test_an_unreachable_store_sends_nothing_from_the_command_or_the_takeover(
         run.take_over()
 
     assert (run.sent, _rows(db)) == ([], [(1, "queued", None)])
+
+
+@pytest.mark.parametrize("path", ["weekly", "cli"])
+def test_a_store_that_goes_away_right_after_queueing_leaves_the_export_waiting(
+    db: TestDatabase, paths: Callable[..., Paths], path: str
+) -> None:
+    # 新增之前試讀得到、輪到自己開始做時又讀不到：那一筆已經排入，留給 sweep 接手。
+    run = paths()
+    run.site.before = fail_at(2, DemoSiteStoreError(TIMEOUT))
+
+    if path == "weekly":
+        assert run.try_weekly() == "DemoSiteUnavailableError"
+    else:
+        result = run.cli()
+        assert result.exit_code == 1
+        assert "已經排入，1 小時後由 worker 接手" in result.output
+
+    assert (run.sent, _rows(db)) == ([], [(1, "queued", None)])
+    assert run.site.written == []
+    run.site.before = lambda *_args: None
+    run.take_over()
+    assert run.sent == [(HEARTBEAT, "succeeded", "2-1")]
+
+
+def test_the_weekly_export_follows_the_switch_not_the_store_it_was_given(
+    db: TestDatabase, tmp_path: Path
+) -> None:
+    # 和 `run_demo_export` 同一個規則。現在的入口不會傳錯，守的是這個函式自己。
+    database = Database(db.app_url, connect_timeout=5, pool_size=2)
+    site = ScriptedSite()
+    sent: list[str] = []
+
+    def weekly(*, publish: bool, given: ScriptedSite | None) -> None:
+        weekly_demo_export(
+            SYSTEM,
+            database,
+            dataclasses.replace(demo_setup(), publish=publish),
+            tmp_path,
+            clock=lambda: EXPORTED_AT,
+            send_heartbeat=sent.append,
+            site=given,
+        )
+
+    with pytest.raises(ValueError, match="沒有示範站的儲存空間"):
+        weekly(publish=True, given=None)
+    assert (_rows(db), sent) == ([], [])  # 在新增那一筆之前就停下
+
+    weekly(publish=False, given=site)
+    assert site.site_calls == []
+    assert (_rows(db), sent) == ([(1, "succeeded", None)], [HEARTBEAT])
 
 
 @pytest.mark.parametrize("path", ["weekly", "cli"])

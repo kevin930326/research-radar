@@ -1788,6 +1788,43 @@ def list_demo_publisher_facts(
     ]
 
 
+def list_demo_recheck_facts(
+    viewer: SystemViewer, connection: Connection, paper_ids: Sequence[uuid.UUID]
+) -> list[DemoPublisherFacts]:
+    """`paper_ids` 裡資料庫還有的論文的出版社與期刊欄位，不管現在算不算進統計（之後被排除、移出追蹤
+    範圍的也查得到）；整列不在的不會出現在結果裡。
+
+    **只給「把以前匯出的一版再公開」之前的檢查用**（`services/demo_recheck.py`、ADR-0086）：那一版裡
+    的論文，訪客身分現在不一定看得到，所以用系統身分。呼叫端只拿來比排除清單，不寫進任何檔或日誌。
+    只讀，不寫。
+
+    Raises:
+        TypeError: `viewer` 不是 `SystemViewer`。
+    """
+    visible_to_system_only(viewer)
+    visible = visible_papers(viewer, alias="paper")
+    if not paper_ids:
+        return []
+    rows = connection.execute(
+        text(
+            "SELECT paper.id, paper.publisher_ids, paper.publisher_names, paper.journal_issn_l,"
+            f" paper.demo_eligible FROM paper WHERE {visible}"
+            " AND paper.id = ANY(CAST(:ids AS uuid[])) ORDER BY paper.id"
+        ),
+        {"ids": list(paper_ids)},
+    )
+    return [
+        DemoPublisherFacts(
+            paper_id=paper_id,
+            publisher_ids=tuple(publisher_ids),
+            publisher_names=tuple(publisher_names),
+            journal_issn_l=journal_issn_l,
+            demo_eligible=demo_eligible,
+        )
+        for paper_id, publisher_ids, publisher_names, journal_issn_l, demo_eligible in rows
+    ]
+
+
 def list_demo_full_paper_ids(viewer: PublicViewer, connection: Connection) -> frozenset[uuid.UUID]:
     """view `demo_full_paper` 裡、`viewer` 看得到的論文 id（示範站匯出的自我檢查用，Story 3.7）。
 

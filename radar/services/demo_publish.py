@@ -58,7 +58,14 @@ class DemoSiteUnavailableError(Exception):
 
 class DemoSiteRejectedError(DemoExportError):
     """這一版傳不上公開站，再試也不會好（同名的檔內容不同、公開站已經是更新的一版……）。公開站維持
-    原來那一版；那一筆記成失敗，要重新匯出或由人處理。"""
+    原來那一版；那一筆記成失敗，要重新匯出或由人處理。`problems`：重新檢查沒過時逐條的原因（只有檔名、
+    論文 ID、問題種類）。"""
+
+    def __init__(
+        self, failure: DemoExportFailure, message: str, problems: list[str] | None = None
+    ) -> None:
+        self.problems = problems
+        super().__init__(failure, message)
 
 
 class DemoSiteSyncPendingError(Exception):
@@ -207,9 +214,7 @@ def switch_site_manifest(site: ObjectStore, content: bytes) -> None:
     Raises:
         DemoSiteStoreError: 寫入或讀回失敗，或讀回來不一樣（`ReadBackMismatch`）。不知道換了沒有。
     """
-    site.write_site_object(DEMO_SITE_MANIFEST_KEY, content)
-    if _read(site, DEMO_SITE_MANIFEST_KEY) != content:
-        raise DemoSiteStoreError("ReadBackMismatch")
+    _write_and_read_back(site, DEMO_SITE_MANIFEST_KEY, content)
 
 
 def read_site_file(site: ObjectStore, path: str) -> bytes | None:
@@ -255,15 +260,20 @@ def _check_replaceable(current: SiteManifest, manifest: DemoManifest, content: b
     if current.manifest.export_id == manifest.export_id and current.content != content:
         raise DemoSiteRejectedError(
             DemoExportFailure.PUBLISH_CONFLICT,
-            f"公開站的 {MANIFEST_FILE} 也是 {manifest.export_id}，內容卻不同，不覆寫。"
-            "公開站沒有更新，請重新匯出一次",
+            f"公開站上已經有同一個編號（{manifest.export_id}）、內容不同的一版，不覆寫，請重新匯出一次",
         )
 
 
 def _put_file(
     site: ObjectStore, entry: DemoFileEntry, read_local: Callable[[str], bytes | None]
 ) -> int:
-    """確認公開站有這個檔、內容對；沒有就傳。回這次有沒有傳（0 或 1）。"""
+    """確認公開站有這個檔、內容對；沒有就傳。回這次有沒有傳（0 或 1）。
+
+    Raises:
+        DemoSiteRejectedError: 本機的檔不對，或公開站本來就有同名、內容不同的檔（不覆寫）。
+        DemoSiteStoreError: 讀寫失敗，或剛傳上去的讀回來不一樣（`ReadBackMismatch`）：可能只是這一次
+            讀寫出錯，下次接手時再確認；真的壞了，那時就是上面那一種。
+    """
     local = read_local(entry.path)
     if local is None or not matches_entry(local, entry):
         raise DemoSiteRejectedError(
@@ -273,16 +283,21 @@ def _put_file(
         )
     key = demo_site_key(entry.path)
     present = _read(site, key)
-    uploaded = 0
     if present is None:
-        site.write_site_object(key, local)
-        present, uploaded = _read(site, key), 1
+        _write_and_read_back(site, key, local)
+        return 1
     if present != local:
         raise DemoSiteRejectedError(
             DemoExportFailure.PUBLISH_CONFLICT,
             f"公開站的 {entry.path} 和這一版的不一樣，不覆寫。公開站沒有更新，請重新匯出一次",
         )
-    return uploaded
+    return 0
+
+
+def _write_and_read_back(site: ObjectStore, key: str, content: bytes) -> None:
+    site.write_site_object(key, content)
+    if _read(site, key) != content:
+        raise DemoSiteStoreError("ReadBackMismatch")
 
 
 # --- 保留最近幾次 -------------------------------------------------------------------------------

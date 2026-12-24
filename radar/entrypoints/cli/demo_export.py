@@ -258,7 +258,7 @@ def _point_to(settings: Settings, setup: DemoExportSetup, export_id: str, output
     typer.echo(
         f"示範站已經指到 {export_id}"
         if result.changed
-        else f"已經是 {export_id} 這一版，沒有要換的"
+        else f"已經是 {export_id} 這一版，沒有要換的（沒有重新檢查內容）"
     )
     if not result.local_complete:
         typer.echo("本機沒有這一版完整的檔，本機的預覽看不到內容")

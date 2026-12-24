@@ -9,6 +9,7 @@
 import dataclasses
 import json
 import shutil
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -38,13 +39,14 @@ from radar.services.demo_point_to import (
 from radar.services.demo_publish import DemoSiteSyncPendingError
 from tests.database import TestDatabase, connect_admin, migrate
 from tests.demo_export_support import (
+    ISR,
     MISQ,
     PaperSpec,
     demo_setup,
     publish_snapshots,
     seed_papers,
 )
-from tests.demo_site_support import ScriptedSite, fail_at, fail_on
+from tests.demo_site_support import ScriptedSite, excluding, fail_at, fail_on
 from tests.integration.test_demo_export import SYSTEM, _files, _lock_is_held, _rows
 from tests.integration.test_demo_publish import (
     _last_row,
@@ -330,31 +332,90 @@ def test_every_file_of_that_version_must_still_match(
     assert _state(db, tmp_path, site) == before
 
 
-def _excluding_misq(setup: DemoExportSetup) -> DemoExportSetup:
-    return dataclasses.replace(
-        setup,
-        exclusions=dataclasses.replace(
-            setup.exclusions, journal_issn_ls=setup.exclusions.journal_issn_ls | {MISQ}
-        ),
-    )
-
-
-@pytest.mark.parametrize("deleted", [False, True], ids=["in-database", "removed-from-database"])
+@pytest.mark.parametrize(
+    "added",
+    [{"ids": ["P9000000001"]}, {"names": ["Example Open Press"]}, {"journals": [MISQ]}],
+    ids=["publisher-id", "publisher-name", "journal"],
+)
+@pytest.mark.parametrize("moved_out", [False, True], ids=["counted", "not-counted-any-more"])
+@pytest.mark.parametrize("switch", ["on", "off"])
 def test_a_version_the_current_exclusions_forbid_is_refused(
-    db: TestDatabase, database: Database, tmp_path: Path, site: ScriptedSite, deleted: bool
+    db: TestDatabase,
+    database: Database,
+    tmp_path: Path,
+    site: ScriptedSite,
+    added: dict[str, list[str]],
+    moved_out: bool,
+    switch: str,
 ) -> None:
-    # 匯出之後排除清單加了這本期刊：指回去等於把已經下架的完整內容重新公開。論文之後從統計裡拿掉
-    # 也一樣（只剩檔案裡寫的期刊可以看）。
-    if deleted:
+    # 匯出之後排除清單加了這家出版社或這本期刊：指回去等於把已經下架的完整內容重新公開。論文之後
+    # 移出統計範圍也一樣：檔案裡沒有出版社，要照論文 ID 去資料庫查。
+    if moved_out:
         execute(db, "UPDATE paper SET first_snapshot_id = NULL")
+        assert execute(db, "SELECT count(*) FROM counted_paper") == [(0,)]
     before = _state(db, tmp_path, site)
 
-    error = _refused(database, tmp_path, site, setup=_excluding_misq(publishing()))
+    setup = excluding(publishing() if switch == "on" else demo_setup(), **added)
+    error = _refused(database, tmp_path, site, setup=setup)
 
     assert "用現在的規則檢查沒過" in str(error)
     assert any("排除清單裡的出版社或期刊的論文" in problem for problem in error.problems)
-    assert "Made up abstract" not in " ".join(error.problems)
+    text = " ".join(error.problems)
+    assert "Made up abstract" not in text
+    assert "Example Open Press" not in text
     assert _state(db, tmp_path, site) == before
+
+
+def test_the_journal_written_in_the_files_counts_too(
+    db: TestDatabase, database: Database, tmp_path: Path, site: ScriptedSite
+) -> None:
+    # 資料庫後來把這篇改成別的期刊：那一版的檔案裡寫的還是被排除的那一本。
+    execute(db, "UPDATE paper SET journal_issn_l = %s", ISR)
+    before = _state(db, tmp_path, site)
+
+    error = _refused(database, tmp_path, site, setup=excluding(publishing(), journals=[MISQ]))
+
+    assert any("排除清單裡的出版社或期刊的論文" in problem for problem in error.problems)
+    assert _state(db, tmp_path, site) == before
+
+
+def _remove_paper(db: TestDatabase, paper_id: uuid.UUID) -> None:
+    """把 `paper` 那一列整個拿掉（關掉外鍵檢查；正式的程式不會這樣做）。"""
+    with connect_admin(db.name) as admin:
+        admin.execute("SET session_replication_role = replica")
+        admin.execute("DELETE FROM paper WHERE id = %s", (paper_id,))
+
+
+def test_full_content_of_a_paper_the_database_no_longer_has_is_refused(
+    db: TestDatabase, database: Database, tmp_path: Path, site: ScriptedSite
+) -> None:
+    # 資料庫裡整列不在：查不出它是哪家出版社，不能當成沒被排除。
+    [(paper_id,)] = execute(db, "SELECT id FROM paper")
+    _remove_paper(db, paper_id)
+    before = _state(db, tmp_path, site)
+
+    error = _refused(database, tmp_path, site)
+
+    assert error.problems == [
+        f"論文 {paper_id} 有完整內容，但資料庫裡已經沒有這一篇，沒辦法確認出版社"
+    ]
+    assert _state(db, tmp_path, site) == before
+
+
+def test_a_missing_paper_with_only_its_biblio_does_not_block(
+    db: TestDatabase, database: Database, tmp_path: Path, site: ScriptedSite
+) -> None:
+    [old, latest] = [row[0] for row in execute(db, "SELECT id FROM snapshot ORDER BY number")]
+    ids = seed_papers(db, database, [PaperSpec("b", 2, license=None)], snapshots=(old, latest))
+    for _ in range(2):
+        publish(database, tmp_path, site)
+    summary = json.loads(site.objects[DEMO_SITE_MANIFEST_KEY])["summary"]
+    assert (summary["paper_count"], summary["full_content_count"]) == (2, 1)
+    _remove_paper(db, ids["b"])
+
+    assert point(database, tmp_path, site, "2-3").changed
+
+    assert (site_export(site), local_export(tmp_path)) == ("2-3", "2-3")
 
 
 def test_text_that_is_forbidden_now_is_refused(
@@ -421,23 +482,78 @@ def test_stopping_at_every_step_changes_nothing_or_can_be_redone(
         site.before = site.after = lambda *_args: None
 
 
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
 def test_a_failed_local_switch_leaves_the_public_site_alone(
     db: TestDatabase,
     database: Database,
     tmp_path: Path,
     site: ScriptedSite,
     monkeypatch: pytest.MonkeyPatch,
+    error: type[BaseException],
 ) -> None:
     def broken(*_args: Any) -> None:
-        raise OSError("disk")
+        raise error
 
     monkeypatch.setattr(service, "_replace_file", broken)
     before = _state(db, tmp_path, site)
 
-    with pytest.raises(OSError, match="disk"):
+    with pytest.raises(error):
         point(database, tmp_path, site)
 
     assert _state(db, tmp_path, site) == before
+
+
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+def test_stopping_right_after_the_local_switch_can_be_redone(
+    db: TestDatabase,
+    database: Database,
+    tmp_path: Path,
+    site: ScriptedSite,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[BaseException],
+) -> None:
+    # 本機的 manifest 換好了，寫到磁碟的那一步失敗或被中斷：公開站還沒動，重跑同一個指令補完。
+    def broken(_directory_fd: int) -> None:
+        raise error
+
+    monkeypatch.setattr("radar.services.demo_point_to._fsync_dir", broken)
+
+    with pytest.raises(error):
+        point(database, tmp_path, site)
+
+    assert (local_export(tmp_path), site_export(site)) == ("2-1", "2-2")
+    assert site.written == []
+    monkeypatch.undo()
+    assert point(database, tmp_path, site).changed
+    assert (local_export(tmp_path), site_export(site)) == ("2-1", "2-1")
+
+
+@pytest.mark.parametrize(
+    ("action", "key", "switched"),
+    [("read", "data/2-1/titles.json", False), ("write", DEMO_SITE_MANIFEST_KEY, True)],
+    ids=["reading", "switching"],
+)
+def test_an_interrupt_changes_nothing_or_can_be_redone(
+    db: TestDatabase,
+    database: Database,
+    tmp_path: Path,
+    site: ScriptedSite,
+    action: str,
+    key: str,
+    switched: bool,
+) -> None:
+    before = _state(db, tmp_path, site)
+    site.before = fail_on(action, key, KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        point(database, tmp_path, site)
+
+    assert site_export(site) == "2-2"
+    assert local_export(tmp_path) == ("2-1" if switched else "2-2")
+    assert switched or _state(db, tmp_path, site) == before
+    site.before = lambda *_args: None
+    assert point(database, tmp_path, site).changed
+    assert (local_export(tmp_path), site_export(site)) == ("2-1", "2-1")
 
 
 @pytest.mark.parametrize("lost", ["database", "database-while-checking", "preview"])
@@ -471,7 +587,7 @@ def test_losing_the_lock_or_the_folder_while_reading_changes_nothing(
         return check_demo_titles(files)
 
     if lost == "database-while-checking":
-        monkeypatch.setattr("radar.services.demo_point_to.check_demo_titles", while_checking)
+        monkeypatch.setattr("radar.services.demo_recheck.check_demo_titles", while_checking)
     else:
         site.after = while_reading
 

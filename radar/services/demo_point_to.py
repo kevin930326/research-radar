@@ -4,8 +4,8 @@
 匯出當時存進資料庫的那一份。`RADAR_DEMO_PUBLISH` 關著時只看、只換本機的。
 
 換之前全部先驗：那一次是成功的、存了 manifest、是現在的格式；每一個檔都還在，大小與雜湊都對；用
-**現在的**設定重跑自我檢查。舊版是照當時的規則通過的：排除清單之後加了出版社的話，指回去等於把已經
-下架的內容重新公開，所以要擋。沒重跑的（撤稿、授權之後才改、全文比對）見 ADR-0086。
+**現在的**設定重跑自我檢查（`services/demo_recheck.py`，和接手繼續傳的那一次匯出共用）。兩邊都已經
+是那一版時什麼都不換，也不重新檢查。
 
 順序是先換本機、再換公開站：反過來的話，停在中間時本機還指著原來那一版，等著接手的那一筆匯出會以為
 自己還在線上、又把公開站換回去。兩步都可以重跑同一個指令補完。
@@ -16,36 +16,27 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import structlog
-from pydantic import ValidationError
 
 from radar.domain.demo_export import (
     MANIFEST_FILE,
-    PAPERS_DIR,
     DemoExportStatus,
     DemoManifest,
-    DemoPaper,
-    DemoPaperShard,
-    ForbiddenText,
-    check_demo_files,
-    check_demo_titles,
-    excluded_publisher_paper_ids,
     export_order,
     is_current_format,
     parse_demo_manifest,
 )
 from radar.domain.demo_site import DemoSiteStoreError
-from radar.domain.viewer import PublicViewer, SystemViewer
+from radar.domain.viewer import SystemViewer
 from radar.ports import ObjectStore
 from radar.repo.db import Database, DbConnection
-from radar.repo.demo_exports import count_demo_exports_in_progress, find_demo_export_manifest
-from radar.repo.papers import list_demo_publisher_facts
+from radar.repo.demo_exports import find_demo_export_manifest, list_demo_exports_in_progress
 from radar.services.demo_export import (
     DemoExportSetup,
     _check_in_place,
     _files_intact,
+    _forbidden_texts,
     _fsync_dir,
     _locked,
-    _member_email_checks,
     _open_output,
     _Output,
     _Progress,
@@ -61,6 +52,7 @@ from radar.services.demo_publish import (
     read_site_manifest,
     switch_site_manifest,
 )
+from radar.services.demo_recheck import recheck_demo_version
 
 log = structlog.get_logger(__name__)
 
@@ -130,11 +122,20 @@ def point_demo_export(
             local_done = _read_at(out.preview_fd, MANIFEST_FILE) == content
             online_done = online is None or online.content == content
             local_complete = _files_intact(out, manifest)
-            in_progress = count_demo_exports_in_progress(actor, connection)
+            in_progress = len(list_demo_exports_in_progress(actor, connection))
             if local_done and online_done:
                 return PointToResult(export_id, False, local_complete, in_progress)
             files = _read_files(out, site, manifest)
-            _recheck(actor, connection, setup, {**files, MANIFEST_FILE: content})
+            problems = recheck_demo_version(
+                actor,
+                connection,
+                {**files, MANIFEST_FILE: content},
+                exclusions=setup.exclusions,
+                forbidden=_forbidden_texts(actor, connection, setup),
+                journal_keys=[journal.key for journal in setup.journals.journals],
+            )
+            if problems:
+                raise DemoPointToRefusedError("那一版用現在的規則檢查沒過：", problems)
             if online is not None and online.unreadable:
                 notify(f"公開站現在的 {MANIFEST_FILE} 讀不懂，會換成 {export_id}")
             # 讀檔要一段時間，資料庫連線可能已經斷了（鎖也掉了）：再拿一次，斷了會丟錯。
@@ -225,52 +226,6 @@ def _read_local(out: _Output, path: str) -> bytes | None:
         return _read_at(out.preview_fd, path)
     except OSError:  # 符號連結、不是一般檔案、讀不到：都當成不在
         return None
-
-
-def _recheck(
-    actor: SystemViewer,
-    connection: DbConnection,
-    setup: DemoExportSetup,
-    files: Mapping[str, bytes],
-) -> None:
-    """用現在的設定重跑自我檢查。排除清單看現在資料庫裡的出版社，再加上檔案自己寫的期刊 ISSN-L
-    （之後從資料庫拿掉的論文只剩這個可以看）。哪幾篇「可以有完整內容」以檔案自己標的為準：授權之後
-    變了的不在這裡擋。"""
-    papers = _papers(files)
-    excluded = excluded_publisher_paper_ids(
-        list_demo_publisher_facts(PublicViewer(), connection), setup.exclusions
-    ) | {
-        paper.biblio.biblio.id
-        for paper in papers
-        if setup.exclusions.matches((), (), journal_issn_l=paper.biblio.biblio.journal_issn_l)
-    }
-    forbidden = [ForbiddenText("金絲雀字串", canary) for canary in setup.canaries]
-    problems = check_demo_files(
-        files,
-        full_paper_ids={paper.biblio.biblio.id for paper in papers if paper.full is not None},
-        forbidden=[*forbidden, *_member_email_checks(actor, connection)],
-        eligible_paper_ids={
-            paper.biblio.biblio.id for paper in papers if paper.biblio.demo_eligible
-        },
-        excluded_paper_ids=excluded,
-        journal_keys=[journal.key for journal in setup.journals.journals],
-    )
-    problems += check_demo_titles(files)
-    if problems:
-        raise DemoPointToRefusedError("那一版用現在的規則檢查沒過：", problems)
-
-
-def _papers(files: Mapping[str, bytes]) -> list[DemoPaper]:
-    """分片檔裡的每一篇；讀不懂的分片略過（`check_demo_files` 會報）。"""
-    papers: list[DemoPaper] = []
-    for path, content in files.items():
-        if f"/{PAPERS_DIR}/" not in path:
-            continue
-        try:
-            papers.extend(DemoPaperShard.model_validate_json(content).papers)
-        except ValidationError:
-            continue
-    return papers
 
 
 def _switch_online(

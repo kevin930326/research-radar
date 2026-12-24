@@ -5,13 +5,18 @@
 下一次接手能不能做完。只看傳檔本身的測試在 `tests/unit/test_demo_publish.py`。
 """
 
+import contextlib
 import dataclasses
 import errno
 import hashlib
 import json
 import shutil
+import subprocess
+import sys
 import threading
+import time
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +27,12 @@ from structlog.testing import capture_logs
 
 import radar.entrypoints.worker.tasks as worker_tasks
 from radar.config import ConfigError
-from radar.domain.demo_export import MANIFEST_FILE, PREVIEW_DIR, DemoExportFailure
+from radar.domain.demo_export import (
+    MANIFEST_FILE,
+    PREVIEW_DIR,
+    DemoExportBusyError,
+    DemoExportFailure,
+)
 from radar.domain.demo_site import DEMO_SITE_MANIFEST_KEY, DemoSiteStoreError
 from radar.domain.jobs import RUN_DEMO_EXPORT
 from radar.domain.settings import Settings
@@ -52,15 +62,17 @@ from radar.services.demo_publish import (
 from tests.database import TestDatabase, connect_admin, migrate
 from tests.demo_export_support import (
     EXPORTED_AT,
+    MISQ,
     PaperSpec,
     demo_setup,
     publish_snapshots,
     seed_papers,
 )
-from tests.demo_site_support import Hook, ScriptedSite, fail_at, fail_on
+from tests.demo_site_support import Hook, ScriptedSite, excluding, fail_at, fail_on
 from tests.integration.test_demo_export import SYSTEM, _files, _lock_is_held, _make_stale, _rows
 from tests.llm_support import execute
 
+ROOT = Path(__file__).resolve().parents[2]
 TIMEOUT = "ReadTimeoutError"
 
 
@@ -85,11 +97,15 @@ def publishing(*, keep: int = 100) -> DemoExportSetup:
 
 
 def run_export(
-    database: Database, output: Path, run_id: Any, site: ScriptedSite, setup: DemoExportSetup
+    database: Database,
+    output: Path,
+    run_id: Any,
+    site: ScriptedSite,
+    setup: DemoExportSetup,
+    *,
+    at: datetime = EXPORTED_AT,
 ) -> DemoExportResult | None:
-    return run_demo_export(
-        SYSTEM, database, setup, run_id, output, clock=lambda: EXPORTED_AT, site=site
-    )
+    return run_demo_export(SYSTEM, database, setup, run_id, output, clock=lambda: at, site=site)
 
 
 def publish(
@@ -110,11 +126,12 @@ def take_over(
     site: ScriptedSite,
     *,
     setup: DemoExportSetup | None = None,
+    at: datetime = EXPORTED_AT,
 ) -> DemoExportResult | None:
     """6 小時後 sweep 補排，由（可能是另一個）行程接手。"""
     site.before = site.after = lambda *_args: None
     _make_stale(db)
-    return run_export(database, output, run_id, site, setup or publishing())
+    return run_export(database, output, run_id, site, setup or publishing(), at=at)
 
 
 def publish_snapshot_3(db: TestDatabase) -> None:
@@ -241,10 +258,18 @@ def test_an_unreachable_store_leaves_everything_as_it_was(
     site = ScriptedSite(before=fail_at(1, DemoSiteStoreError(error_type)))
     output = tmp_path / "out"
 
-    with pytest.raises(DemoSiteUnavailableError) as caught:
+    with capture_logs() as logs, pytest.raises(DemoSiteUnavailableError) as caught:
         run_export(database, output, run.id, site, publishing())
 
     assert caught.value.error_type == error_type
+    assert logs == [  # 不然日誌裡只看得到工作失敗，看不出是儲存空間的哪一種錯
+        {
+            "event": "讀不到示範站的儲存空間，這一次匯出還沒開始，之後再接手",
+            "log_level": "error",
+            "demo_export_id": str(run.id),
+            "error_type": error_type,
+        }
+    ]
     assert site.steps == 1
     assert execute(db, "SELECT * FROM demo_export") == before
     assert not output.exists()
@@ -325,6 +350,56 @@ def test_stopping_at_every_step_and_taking_over(
 
     assert seen == {"queued", "running", "succeeded"}
     assert not list((tmp_path / PREVIEW_DIR).glob(".*"))
+
+
+@pytest.mark.parametrize(
+    ("moment", "error"),
+    [("before", _timed_out), ("after", _killed)],
+    ids=["request-failed", "killed-after-it-landed"],
+)
+def test_stopping_a_takeover_at_every_step_and_taking_over_again(
+    db: TestDatabase,
+    database: Database,
+    tmp_path: Path,
+    moment: str,
+    error: Callable[[], BaseException],
+) -> None:
+    """傳到一半停下，接手的那一次在第 k 次操作又停下：公開站仍是完整的一版，第二次接手做得完。
+    總次數從一次正常的接手數出來。"""
+    site = ScriptedSite()
+    old = publish(database, tmp_path, site)
+    run_id = _stop_mid_upload(database, tmp_path, site, "2-2")
+    site.steps = 0
+    assert take_over(db, database, tmp_path, run_id, site) is not None
+    total, old = site.steps, "2-2"
+    seen: set[str] = set()
+
+    for step in range(1, total + 1):
+        new = f"2-{step + 2}"
+        run_id = _stop_mid_upload(database, tmp_path, site, new)
+        _make_stale(db)
+        site.steps = 0
+        setattr(site, moment, fail_at(step, error()))
+        with contextlib.suppress(
+            DemoSiteUnavailableError, DemoSiteSyncPendingError, KeyboardInterrupt
+        ):
+            run_export(database, tmp_path, run_id, site, publishing())
+        (_, status, reason) = _last_row(db)
+        seen.add(status)
+
+        assert site.steps == step or status == "succeeded"
+        assert reason is None
+        assert site_export(site) in (old, new)
+        assert local_export(tmp_path) == new
+        if status != "succeeded":
+            assert status == "running"
+            assert take_over(db, database, tmp_path, run_id, site) is not None
+        site.before = site.after = lambda *_args: None
+        assert (site_export(site), local_export(tmp_path)) == (new, new)
+        assert _last_row(db)[1:] == ("succeeded", None)
+        old = new
+
+    assert seen == {"running", "succeeded"}
 
 
 def test_a_lost_database_connection_stops_the_upload(
@@ -418,6 +493,62 @@ def test_a_local_failure_after_the_local_switch_leaves_the_site_untouched(
     assert site_export(site) == "2-2"
 
 
+# 另一個行程做到一半直接消失（`kill -9`、主機重開）：來不及清理，也來不及記失敗。
+_KILLED_EXPORT = """
+import os, sys, uuid
+from pathlib import Path
+from radar.repo.db import Database
+from radar.services import demo_export as service
+from tests.demo_site_support import ScriptedSite
+from tests.integration.test_demo_publish import publishing, run_export
+
+url, output, run_id, where = sys.argv[1:]
+setattr(service, where, lambda *_args: os._exit(9))
+database = Database(url, connect_timeout=5, pool_size=2)
+run_export(database, Path(output), uuid.UUID(run_id), ScriptedSite(), publishing())
+"""
+
+
+@pytest.mark.parametrize(
+    ("where", "redone"),
+    [("_rename_dir", True), ("_swap_manifest", False)],
+    ids=["before-the-folder-is-in-place", "folder-in-place"],
+)
+def test_a_process_killed_before_the_local_switch(
+    db: TestDatabase, database: Database, tmp_path: Path, where: str, redone: bool
+) -> None:
+    site = ScriptedSite()
+    publish(database, tmp_path, site)
+    run = queue_demo_export(SYSTEM, database)
+
+    done = subprocess.run(
+        [sys.executable, "-c", _KILLED_EXPORT, db.app_url, str(tmp_path), str(run.id), where],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert done.returncode == 9, done.stderr
+    assert (local_export(tmp_path), site_export(site)) == ("2-1", "2-1")
+    assert _last_row(db) == (2, "running", None)
+    assert len(_local_versions(tmp_path)) == 2  # 留下暫存目錄，或已經改好名的匯出目錄
+    if redone:
+        assert take_over(db, database, tmp_path, run.id, site) is not None
+        assert (local_export(tmp_path), site_export(site)) == ("2-2", "2-2")
+        assert _local_versions(tmp_path) == {"2-1", "2-2"}
+    else:
+        # 已經在的目錄不覆寫：記成失敗，下一次匯出照常。
+        with pytest.raises(service.DemoExportError) as caught:
+            take_over(db, database, tmp_path, run.id, site)
+        assert caught.value.failure is DemoExportFailure.OUTPUT_EXISTS
+        assert _last_row(db) == (2, "failed", "output_exists")
+        assert (local_export(tmp_path), site_export(site)) == ("2-1", "2-1")
+        assert publish(database, tmp_path, site) == "2-3"
+        assert (site_export(site), _local_versions(tmp_path)) == ("2-3", {"2-1", "2-3"})
+
+
 def test_an_interrupt_during_the_local_switch_is_finished_by_the_takeover(
     db: TestDatabase, database: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -495,6 +626,22 @@ def test_success_not_recorded_after_the_site_switched_is_recorded_later(
     assert execute(db, "SELECT manifest FROM demo_export") == [(_files(tmp_path)[MANIFEST_FILE],)]
 
 
+def test_the_finish_time_is_after_the_public_site_was_switched(
+    db: TestDatabase, database: Database, tmp_path: Path
+) -> None:
+    # 記成功的交易在傳檔之前就開始了：記交易開始的時間，「最近幾次」會照開始的順序排。
+    switched: list[Any] = []
+
+    def look(_step: int, action: str, key: str) -> None:
+        if (action, key) == ("write", DEMO_SITE_MANIFEST_KEY):
+            switched.extend(execute(db, "SELECT clock_timestamp()")[0])
+
+    publish(database, tmp_path, ScriptedSite(after=look))
+
+    [(finished,)] = execute(db, "SELECT finished_at FROM demo_export")
+    assert switched[0] < finished
+
+
 def test_a_failed_commit_after_the_site_switched_is_recorded_later(
     db: TestDatabase, database: Database, tmp_path: Path
 ) -> None:
@@ -527,14 +674,6 @@ def _other_content(site: ScriptedSite, _output: Path) -> None:
     site.objects["data/2-2/home.json"] = b"someone else's file"
 
 
-def _corrupted_on_the_way(site: ScriptedSite, _output: Path) -> None:
-    def corrupt(_step: int, action: str, key: str) -> None:
-        if (action, key) == ("write", "data/2-2/home.json"):
-            site.objects[key] = b"broken"
-
-    site.after = corrupt
-
-
 def _local_file_changed(site: ScriptedSite, output: Path) -> None:
     def change(_step: int, action: str, key: str) -> None:
         if (action, key) == ("write", "data/2-2/taxonomy.json"):
@@ -547,10 +686,9 @@ def _local_file_changed(site: ScriptedSite, output: Path) -> None:
     ("prepare", "failure"),
     [
         (_other_content, DemoExportFailure.PUBLISH_CONFLICT),
-        (_corrupted_on_the_way, DemoExportFailure.PUBLISH_CONFLICT),
         (_local_file_changed, DemoExportFailure.PUBLISH_SOURCE_MISMATCH),
     ],
-    ids=["other-content", "corrupted", "local-changed"],
+    ids=["other-content", "local-changed"],
 )
 def test_a_rejected_version_is_recorded_as_failed_and_the_next_export_works(
     db: TestDatabase,
@@ -577,6 +715,34 @@ def test_a_rejected_version_is_recorded_as_failed_and_the_next_export_works(
     site.after = lambda *_args: None
     assert publish(database, tmp_path, site) == "2-3"
     assert (local_export(tmp_path), site_export(site)) == ("2-3", "2-3")
+
+
+def test_a_file_corrupted_on_the_way_is_checked_again_by_the_takeover(
+    db: TestDatabase, database: Database, tmp_path: Path
+) -> None:
+    # 剛傳上去就讀回來不一樣：先當成這一次出錯，等接手。接手時還是不一樣，才記成失敗。
+    site = ScriptedSite()
+    publish(database, tmp_path, site)
+
+    def corrupt(_step: int, action: str, key: str) -> None:
+        if (action, key) == ("write", "data/2-2/home.json"):
+            site.objects[key] = b"broken"
+
+    site.after = corrupt
+    run = queue_demo_export(SYSTEM, database)
+    with pytest.raises(DemoSiteSyncPendingError) as caught:
+        run_export(database, tmp_path, run.id, site, publishing())
+    assert (caught.value.error_type, caught.value.unsure) == ("ReadBackMismatch", False)
+    assert (site_export(site), _last_row(db)) == ("2-1", (2, "running", None))
+
+    with pytest.raises(DemoSiteRejectedError) as rejected:
+        take_over(db, database, tmp_path, run.id, site)
+
+    assert rejected.value.failure is DemoExportFailure.PUBLISH_CONFLICT
+    assert site.objects["data/2-2/home.json"] == b"broken"
+    assert (site_export(site), _last_row(db)) == ("2-1", (2, "failed", "publish_conflict"))
+    assert publish(database, tmp_path, site) == "2-3"
+    assert site_export(site) == "2-3"
 
 
 def test_an_unreadable_site_manifest_is_kept_until_someone_looks(
@@ -658,6 +824,48 @@ def _stop_mid_upload(database: Database, output: Path, site: ScriptedSite, expor
     return run.id
 
 
+@pytest.mark.parametrize(
+    "added",
+    [{"ids": ["P9000000001"]}, {"names": ["Example Open Press"]}, {"journals": [MISQ]}],
+    ids=["publisher-id", "publisher-name", "journal"],
+)
+@pytest.mark.parametrize("finished_by", ["this-process", "another-process"])
+def test_a_takeover_is_checked_with_the_current_exclusions(
+    db: TestDatabase,
+    database: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    added: dict[str, list[str]],
+    finished_by: str,
+) -> None:
+    # 停下到接手的幾個小時之間，出版社或期刊加進了排除清單：那一版還有它的完整內容，不能再傳。
+    site = ScriptedSite()
+    publish(database, tmp_path, site)
+    run_id = _stop_mid_upload(database, tmp_path, site, "2-2")
+    objects, calls = dict(site.objects), len(site.site_calls)
+    setup = excluding(publishing(), **added)
+    if finished_by == "another-process":
+        # 接手時還看不到本機換好了，輪到自己要發佈時才發現別的行程已經換好。
+        monkeypatch.setattr(service, "_recover", lambda *_args: None)
+
+    with capture_logs() as logs, pytest.raises(DemoSiteRejectedError) as caught:
+        take_over(db, database, tmp_path, run_id, site, setup=setup)
+
+    assert caught.value.failure is DemoExportFailure.SELF_CHECK_FAILED
+    assert "公開站" not in str(caught.value)  # 上一次可能已經換好，不說有沒有更新
+    assert site.objects == objects
+    assert site.site_calls[calls:] == [("read", DEMO_SITE_MANIFEST_KEY)]  # 只有開始前的試讀
+    assert (site_export(site), _last_row(db)) == ("2-1", (2, "failed", "self_check_failed"))
+    [failed] = [entry for entry in logs if entry["event"] == "示範站匯出失敗"]
+    assert any("排除清單裡的出版社或期刊的論文" in problem for problem in failed["problems"])
+    # 重新匯出一次就好：新的一版沒有那篇的完整內容。
+    monkeypatch.undo()
+    assert publish(database, tmp_path, site, setup=setup) == "2-3"
+    assert site_export(site) == "2-3"
+    summary = json.loads(site.objects[DEMO_SITE_MANIFEST_KEY])["summary"]
+    assert (summary["paper_count"], summary["full_content_count"]) == (1, 0)
+
+
 def test_a_takeover_with_the_switch_turned_off_only_looks_at_the_local_files(
     db: TestDatabase, database: Database, tmp_path: Path
 ) -> None:
@@ -666,7 +874,9 @@ def test_a_takeover_with_the_switch_turned_off_only_looks_at_the_local_files(
     run_id = _stop_mid_upload(database, tmp_path, site, "2-2")
     calls = len(site.site_calls)
 
-    assert take_over(db, database, tmp_path, run_id, site, setup=demo_setup()) is not None
+    # 關著時照原本的規則補記，也不重新檢查（排除清單改了也一樣）。
+    off = excluding(demo_setup(), journals=[MISQ])
+    assert take_over(db, database, tmp_path, run_id, site, setup=off) is not None
 
     # 關著時的「成功」只代表本機：公開站停在原來那一版，再打開之後的下一次匯出才會更新。
     assert len(site.site_calls) == calls
@@ -689,9 +899,39 @@ def test_a_newer_export_published_while_an_older_one_waits(
 
     assert caught.value.failure is DemoExportFailure.SUPERSEDED
     assert (local_export(tmp_path), site_export(site)) == ("3-1", "3-1")
-    # 沒傳完的那一版沒有人指著：較新的一次成功後，兩邊都清掉了。
-    assert not any(key.startswith("data/2-2/") for key in site.objects)
-    assert {path.partition("/")[0] for path in _files(tmp_path)} == {"2-1", "3-1", MANIFEST_FILE}
+    # 沒傳完的那一版：還沒做完時不清；記成失敗之後，下一次成功時兩邊都清掉。
+    assert _versions(site) == _local_versions(tmp_path) == {"2-1", "2-2", "3-1"}
+    publish(database, tmp_path, site)
+    assert _versions(site) == _local_versions(tmp_path) == {"2-1", "3-1", "3-2"}
+
+
+def test_a_manifest_that_lands_late_still_points_to_complete_files(
+    db: TestDatabase, database: Database, tmp_path: Path
+) -> None:
+    # 換公開站的 manifest 時逾時，那個寫入拖到更新的一版發佈、清完舊的之後才生效：公開站被換回去，
+    # 但指到的檔都還在。
+    site = ScriptedSite()
+    publish(database, tmp_path, site)
+    site.before = fail_on("write", DEMO_SITE_MANIFEST_KEY, DemoSiteStoreError(TIMEOUT))
+    run = queue_demo_export(SYSTEM, database)
+    with pytest.raises(DemoSiteSyncPendingError) as caught:
+        run_export(database, tmp_path, run.id, site, publishing())
+    assert caught.value.unsure
+    site.before = lambda *_args: None
+    late = _files(tmp_path)[MANIFEST_FILE]
+    publish_snapshot_3(db)
+
+    assert publish(database, tmp_path, site, setup=publishing(keep=1)) == "3-1"
+
+    assert _versions(site) == _local_versions(tmp_path) == {"2-2", "3-1"}
+    site.objects[DEMO_SITE_MANIFEST_KEY] = late
+    assert site_export(site) == "2-2"  # 每個檔都在、內容都對
+    # 接手時本機已經是新的一版，記成失敗；下一次成功時公開站換成新的，也清掉它。
+    with pytest.raises(service.DemoExportError):
+        take_over(db, database, tmp_path, run.id, site)
+    assert publish(database, tmp_path, site, setup=publishing(keep=1)) == "3-2"
+    assert site_export(site) == "3-2"
+    assert _versions(site) == _local_versions(tmp_path) == {"3-2"}
 
 
 @pytest.mark.parametrize("changed", [False, True], ids=["same-data", "changed-data"])
@@ -713,6 +953,54 @@ def test_a_takeover_after_the_local_folder_was_lost(
     else:
         assert take_over(db, database, tmp_path, run_id, site) is not None
         assert (site_export(site), _last_row(db)) == ("2-2", (2, "succeeded", None))
+
+
+def test_a_takeover_after_the_manifest_landed_and_the_local_folder_was_lost(
+    db: TestDatabase, database: Database, tmp_path: Path
+) -> None:
+    # 公開站其實已經換好、只是沒收到回應，之後本機的資料夾又不見了：重做的那一份匯出時間不同，和公開
+    # 站上同一個編號的內容對不起來，不覆寫。
+    site = ScriptedSite()
+    publish(database, tmp_path, site)
+    site.after = fail_on("write", DEMO_SITE_MANIFEST_KEY, DemoSiteStoreError(TIMEOUT))
+    run = queue_demo_export(SYSTEM, database)
+    with pytest.raises(DemoSiteSyncPendingError):
+        run_export(database, tmp_path, run.id, site, publishing())
+    shutil.rmtree(tmp_path / PREVIEW_DIR)
+    before = dict(site.objects)
+
+    with pytest.raises(DemoSiteRejectedError) as caught:
+        take_over(db, database, tmp_path, run.id, site, at=EXPORTED_AT + timedelta(hours=7))
+
+    assert caught.value.failure is DemoExportFailure.PUBLISH_CONFLICT
+    assert "沒有更新" not in str(caught.value)
+    assert site.objects == before
+    assert (site_export(site), _last_row(db)) == ("2-2", (2, "failed", "publish_conflict"))
+    assert publish(database, tmp_path, site) == "2-3"
+    assert site_export(site) == "2-3"
+
+
+def test_a_second_export_is_refused_at_once_while_the_first_is_uploading(
+    db: TestDatabase, database: Database, tmp_path: Path
+) -> None:
+    # 傳檔的期間那一筆的列被還沒 commit 的交易改過：不能等它等到查詢逾時，要馬上說已經有一筆在做。
+    site = ScriptedSite()
+    other = Database(db.app_url, connect_timeout=5, pool_size=1)
+    refused: list[str] = []
+
+    def queue_another(_step: int, action: str, key: str) -> None:
+        if (action, key) == ("write", "data/2-1/taxonomy.json"):
+            try:
+                queue_demo_export(SYSTEM, other)
+            except Exception as exc:
+                refused.append(type(exc).__name__)
+
+    site.after = queue_another
+
+    assert publish(database, tmp_path, site) == "2-1"
+
+    assert refused == [DemoExportBusyError.__name__]
+    assert _rows(db) == [(1, "succeeded", None)]
 
 
 def test_two_snapshots_publish_one_after_the_other(
@@ -760,6 +1048,39 @@ def test_two_snapshots_publish_one_after_the_other(
     assert manifests[0] < first_of_newer
     assert (local_export(tmp_path), site_export(site)) == ("3-1", "3-1")
     assert [row[1] for row in _rows(db)] == ["succeeded", "succeeded"]
+
+
+@pytest.mark.parametrize("switch", ["on", "off"])
+def test_waiting_longer_than_a_query_may_take_still_publishes(
+    db: TestDatabase,
+    database: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    switch: str,
+) -> None:
+    # 別人（傳公開站，或 `--point-to` 讀完整版再檢查）拿著發佈鎖，比一句查詢最多能跑的時間還久：
+    # 開關關著也要等得到，不能被查詢逾時取消。
+    impatient = Database(db.app_url, connect_timeout=1, pool_size=2)  # 一句查詢最多 1 秒
+    real_try = Database.try_transaction_lock
+    started: list[float] = []
+    run = queue_demo_export(SYSTEM, database)
+
+    with connect_admin(db.name) as holder:
+        holder.execute("SELECT pg_advisory_lock(%s)", (DEMO_PUBLISH_LOCK_KEY,))
+
+        def try_lock(connection: Any, key: int) -> bool:
+            started.append(time.monotonic())
+            if started[-1] - started[0] > 1.5:
+                holder.execute("SELECT pg_advisory_unlock_all()")
+            return real_try(connection, key)
+
+        monkeypatch.setattr(Database, "try_transaction_lock", staticmethod(try_lock))
+        setup = publishing() if switch == "on" else demo_setup()
+        result = run_export(impatient, tmp_path, run.id, ScriptedSite(), setup)
+
+    assert result is not None
+    assert started[-1] - started[0] > 1.5
+    assert _rows(db) == [(1, "succeeded", None)]
 
 
 def test_waiting_too_long_for_the_database_lock_writes_nothing(
@@ -894,15 +1215,56 @@ def test_a_failed_cleanup_does_not_undo_the_success(
     with capture_logs() as logs:
         assert publish(database, tmp_path, site, setup=publishing(keep=1)) == "2-3"
 
-    assert [entry["error_type"] for entry in logs if "沒有清完" in entry["event"]] == [
-        "OSError" if side == "local" else "DemoSiteStoreError"
-    ]
+    failed = [(e["side"], e["error_type"]) for e in logs if "沒有清完" in e["event"]]
+    everything = {"2-1", "2-2", "2-3"}
+    if side == "local":
+        assert failed == [("本機", "OSError")]
+        # 一邊清不掉，另一邊照清。
+        assert (_versions(site), _local_versions(tmp_path)) == ({"2-3"}, everything)
+    else:
+        assert failed == [("公開站", "DemoSiteStoreError")]
+        assert (_versions(site), _local_versions(tmp_path)) == (everything, {"2-3"})
     assert (site_export(site), _last_row(db)) == ("2-3", (3, "succeeded", None))
     # 下一次成功時清完。
     monkeypatch.undo()
     site.before = lambda *_args: None
     publish(database, tmp_path, site, setup=publishing(keep=1))
     assert (_versions(site), _local_versions(tmp_path)) == ({"2-4"}, {"2-4"})
+
+
+def test_an_interrupted_cleanup_keeps_the_success_and_is_finished_next_time(
+    db: TestDatabase, database: Database, tmp_path: Path
+) -> None:
+    site = ScriptedSite()
+    for _ in range(2):
+        publish(database, tmp_path, site)
+    site.before = fail_on("remove", "data/2-1/titles.json", KeyboardInterrupt())
+    run = queue_demo_export(SYSTEM, database)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_export(database, tmp_path, run.id, site, publishing(keep=1))
+
+    assert (site_export(site), _last_row(db)) == ("2-3", (3, "succeeded", None))
+    site.before = lambda *_args: None
+    publish(database, tmp_path, site, setup=publishing(keep=1))
+    assert (_versions(site), _local_versions(tmp_path)) == ({"2-4"}, {"2-4"})
+
+
+def test_the_versions_both_sides_point_to_are_kept_on_both_sides(
+    db: TestDatabase, database: Database, tmp_path: Path
+) -> None:
+    # 指回舊版停在一半：公開站是 2-1、本機是 2-2。兩邊都要留這兩版，只清沒有人指著的 2-3。
+    site = ScriptedSite()
+    for _ in range(4):
+        publish(database, tmp_path, site)
+    stored = execute(db, "SELECT manifest FROM demo_export ORDER BY sequence")
+    [site.objects[DEMO_SITE_MANIFEST_KEY]] = stored[0]
+    (tmp_path / PREVIEW_DIR / MANIFEST_FILE).write_bytes(stored[1][0])
+
+    with service._open_output(tmp_path) as out:
+        service._clean_up_old_exports(SYSTEM, database, out, site, keep=1)
+
+    assert _versions(site) == _local_versions(tmp_path) == {"2-1", "2-2", "2-4"}
 
 
 @pytest.mark.parametrize("lock", ["file", "database"])

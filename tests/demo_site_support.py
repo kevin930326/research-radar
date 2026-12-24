@@ -4,8 +4,8 @@
 `tests/integration/test_demo_publish.py`。
 """
 
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass, field, replace
 
 from radar.adapters.fake import FakeObjectStore
 from radar.domain.contracts import SnapshotRef
@@ -28,6 +28,7 @@ from radar.domain.demo_export import (
 )
 from radar.domain.demo_site import DEMO_SITE_MANIFEST_KEY, demo_site_key
 from radar.domain.fingerprints import demo_file_sha256
+from radar.services.demo_export import DemoExportSetup
 from tests.demo_export_support import EXPORTED_AT, LATEST_AS_OF
 
 # 第幾次操作（從 1 起）、動作（list／read／write／remove）、鍵。
@@ -98,6 +99,26 @@ def fail_on(action: str, key: str, error: BaseException, *, nth: int = 1) -> Hoo
                 raise error
 
     return hook
+
+
+def excluding(
+    setup: DemoExportSetup,
+    *,
+    ids: Collection[str] = (),
+    names: Collection[str] = (),
+    journals: Collection[str] = (),
+) -> DemoExportSetup:
+    """排除清單多了這幾個出版社（ID、名稱）或期刊（ISSN-L）的匯出設定。"""
+    old = setup.exclusions
+    return replace(
+        setup,
+        exclusions=replace(
+            old,
+            ids=old.ids | set(ids),
+            names=old.names | set(names),
+            journal_issn_ls=old.journal_issn_ls | set(journals),
+        ),
+    )
 
 
 @dataclass(frozen=True)

@@ -238,17 +238,36 @@ def test_an_object_with_other_content_is_never_overwritten() -> None:
     assert _pointed(site) == OLD.content
 
 
-def test_a_file_that_reads_back_differently_never_switches_the_manifest() -> None:
+@pytest.mark.parametrize("found", [None, b"broken"], ids=["missing", "different"])
+def test_a_file_that_reads_back_differently_never_switches_the_manifest(
+    found: bytes | None,
+) -> None:
+    # 剛傳上去就讀回來不對：可能只是這一次讀寫出錯，留給下一次接手確認，不記成失敗。
     site = _old_site()
+    key = "data/12-3/titles.json"
 
-    def corrupt(_step: int, action: str, key: str) -> None:
-        if (action, key) == ("write", "data/12-3/titles.json"):
-            site.objects[key] = b"broken"
+    def corrupt(_step: int, action: str, current: str) -> None:
+        if (action, current) == ("write", key):
+            del site.objects[key]
+            if found is not None:
+                site.objects[key] = found
 
     site.after = corrupt
 
-    assert _rejected(site).failure is DemoExportFailure.PUBLISH_CONFLICT
+    with pytest.raises(DemoSiteSyncPendingError) as caught:
+        _sync(site)
+
+    assert (caught.value.error_type, caught.value.unsure) == ("ReadBackMismatch", False)
     assert _pointed(site) == OLD.content
+    # 下一次接手：沒有的補傳；已經有同名、內容真的不同的，不覆寫、記成失敗。
+    site.after = lambda *_args: None
+    if found is None:
+        _sync(site)
+        assert _pointed(site) == NEW.content
+    else:
+        assert _rejected(site).failure is DemoExportFailure.PUBLISH_CONFLICT
+        assert site.objects[key] == found
+        assert _pointed(site) == OLD.content
 
 
 @pytest.mark.parametrize("local", [None, b"changed"], ids=["missing", "changed"])
@@ -302,7 +321,11 @@ def test_the_same_number_with_other_content_is_not_replaced() -> None:
     other = site_version("12-3", marker="other")
     site = ScriptedSite(objects={DEMO_SITE_MANIFEST_KEY: other.content})
 
-    assert _rejected(site).failure is DemoExportFailure.PUBLISH_CONFLICT
+    error = _rejected(site)
+
+    assert error.failure is DemoExportFailure.PUBLISH_CONFLICT
+    assert "公開站上已經有同一個編號（12-3）" in str(error)
+    assert "沒有更新" not in str(error)  # 公開站正是這個編號，說沒更新會看不懂
     assert _pointed(site) == other.content
 
 
