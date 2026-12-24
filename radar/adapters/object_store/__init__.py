@@ -110,8 +110,9 @@ RETRYABLE_ERROR_CODES = frozenset(
 NOT_FOUND_ERROR_CODES = frozenset({"NoSuchKey", "404", "NotFound"})
 # 中止一個已經不在的分段上傳（另一邊已經完成或中止）時的錯誤碼：不算錯。
 NO_SUCH_UPLOAD_ERROR_CODES = frozenset({"NoSuchUpload", "404", "NotFound"})
-# 示範站的錯誤只寫錯誤碼：對方回的不像錯誤碼（可能是一段文字）時改寫例外的類別名稱。
-_ERROR_CODE = re.compile(r"[A-Za-z0-9]{1,64}")
+# 示範站的錯誤只寫錯誤碼：大寫開頭的純英文字母（`AccessDenied`）或三位數字（`403`）。其他的可能是
+# 一段文字、bucket 名稱或帳號編號，改寫例外的類別名稱。
+_ERROR_CODE = re.compile(r"[A-Z][A-Za-z]{0,63}|[0-9]{3}")
 _TRANSIENT_ERRORS = (
     ConnectionClosedError,
     ConnectTimeoutError,
@@ -266,6 +267,10 @@ class S3ObjectStore:
         Raises:
             ObjectNotFoundError: 沒有這個鍵。
         """
+        return self._read_object(key, NOT_FOUND_ERROR_CODES)
+
+    def _read_object(self, key: str, not_found_codes: frozenset[str]) -> bytes:
+        """`get`；錯誤碼在 `not_found_codes` 裡的才算「沒有這個鍵」。"""
 
         def read() -> bytes:
             response = self._client.get_object(Bucket=self._bucket, Key=key)
@@ -275,7 +280,7 @@ class S3ObjectStore:
         try:
             return self._with_retry(read)
         except ClientError as exc:
-            if str(exc.response.get("Error", {}).get("Code", "")) in NOT_FOUND_ERROR_CODES:
+            if str(exc.response.get("Error", {}).get("Code", "")) in not_found_codes:
                 raise ObjectNotFoundError(key) from None
             raise
 
@@ -556,12 +561,13 @@ class S3ObjectStore:
 
         Raises:
             ValueError: 鍵不是示範站的物件（不送請求）。
-            ObjectNotFoundError: 沒有這個物件。
+            ObjectNotFoundError: 沒有這個物件。只認 `NoSuchKey`：端點填成別的網站時，對方回的是一般
+                的 404，那是「讀不到」，不能當成公開站還沒有 manifest。
             DemoSiteStoreError: 其他存取錯誤（含 bucket 不存在）。
         """
         if not is_demo_site_key(key):
             raise ValueError("不是示範站的物件")
-        return self._for_site(lambda: self.get(key))
+        return self._for_site(lambda: self._read_object(key, frozenset({"NoSuchKey"})))
 
     def write_site_object(self, key: str, data: bytes) -> None:
         """寫一個示範站的物件（都是 JSON）。

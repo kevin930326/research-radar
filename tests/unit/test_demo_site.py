@@ -129,6 +129,39 @@ def test_a_malformed_endpoint_is_a_problem(endpoint: str) -> None:
     assert "RADAR_DEMO_OBJECT_STORE_ENDPOINT_URL 格式不對" in problems[0]
 
 
+@pytest.mark.parametrize(
+    "extra",
+    ["/test-public-bucket", "/test-public-bucket/", "//", "?x=1", "?", "#x", "#"],
+)
+def test_an_endpoint_with_more_than_the_host_is_a_problem(extra: str) -> None:
+    # 從後台複製網址時常會連 bucket 名稱一起貼上：檔會寫到別的位置，讀回來也都對，公開站卻不更新。
+    problems = demo_site_problems(
+        _settings(demo_object_store_endpoint_url=f"https://storage.example.org{extra}"), env_name
+    )
+
+    assert problems == [
+        "環境變數 RADAR_DEMO_OBJECT_STORE_ENDPOINT_URL 格式不對"
+        "（要是 https:// 或 http:// 開頭，只填到主機名稱，後面不要接 bucket）"
+    ]
+
+
+@pytest.mark.parametrize("user", ["someone@", "someone:test-secret@", "@"])
+def test_an_endpoint_with_a_user_name_is_a_problem(user: str) -> None:
+    endpoint = f"https://{user}storage.example.org"
+
+    [problem] = demo_site_problems(_settings(demo_object_store_endpoint_url=endpoint), env_name)
+
+    assert "格式不對" in problem
+    assert "test-secret" not in problem
+
+
+@pytest.mark.parametrize("extra", ["", "/", ":9000", ":9000/"])
+def test_an_endpoint_with_only_the_host_is_fine(extra: str) -> None:
+    endpoint = f"https://storage.example.org{extra}"
+
+    assert demo_site_problems(_settings(demo_object_store_endpoint_url=endpoint), env_name) == []
+
+
 def test_problems_never_contain_the_values() -> None:
     settings = _settings(
         demo_object_store_endpoint_url="ftp://hidden.example.org",

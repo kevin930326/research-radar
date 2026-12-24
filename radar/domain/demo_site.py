@@ -77,7 +77,7 @@ def demo_site_problems(settings: Settings, env_name: Callable[[str], str]) -> li
     if endpoint and not _is_endpoint(endpoint):
         problems.append(
             f"環境變數 {env_name('demo_object_store_endpoint_url')} 格式不對"
-            "（要是 https:// 或 http:// 開頭、有主機名稱的網址）"
+            "（要是 https:// 或 http:// 開頭，只填到主機名稱，後面不要接 bucket）"
         )
     bucket = _text(settings, "demo_object_store_bucket")
     if bucket and bucket.casefold() == _text(settings, "object_store_bucket").casefold():
@@ -95,12 +95,19 @@ def _text(settings: Settings, field: str) -> str:
 
 
 def _is_endpoint(value: str) -> bool:
+    """只收到主機名稱（可以有埠、結尾可以有一個 `/`）。後面多接了 bucket 名稱時，檔會整批寫到
+    `data/` 以外，讀回來也都相符，卻沒有人讀得到。"""
     try:
         parts = urlsplit(value)
         _ = parts.port
-        return parts.scheme in OBJECT_STORE_URL_SCHEMES and bool(parts.hostname)
     except ValueError:
         return False
+    return (
+        parts.scheme in OBJECT_STORE_URL_SCHEMES
+        and bool(parts.hostname)
+        and parts.path in ("", "/")
+        and not any(mark in value for mark in "@?#")
+    )
 
 
 def exports_to_remove(
@@ -115,7 +122,7 @@ def exports_to_remove(
     - `present`：那一邊真的有檔的編號。
     - `succeeded`：成功的匯出，照完成時間由新到舊。只算**那一邊真的有**的前 `keep` 個：只在本機成功
       過的版次，不會擠掉公開站上還能指回的那幾版。
-    - `protected`：兩邊的 `manifest.json` 正指著的，一定留。
+    - `protected`：一定留的：兩邊的 `manifest.json` 正指著的，與還沒做完的那幾次。
     - 沒有成功紀錄的（做到一半失敗留下的）會清掉，不佔 `keep` 的名額。
 
     Raises:

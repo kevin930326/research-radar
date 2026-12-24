@@ -165,11 +165,28 @@ OPERATIONS: dict[str, Callable[[ObjectStore], object]] = {
     [
         (_client_error("AccessDenied"), "AccessDenied"),
         (_client_error("NoSuchBucket"), "NoSuchBucket"),
+        (_client_error("503"), "503"),
         (_client_error(f"see {ENDPOINT}"), "ClientError"),
+        # 看起來像一個字，但可能是 bucket 名稱或帳號編號：只寫類別。
+        (_client_error("testpublicbucket"), "ClientError"),
+        (_client_error("Bucket1"), "ClientError"),
+        (_client_error("0123456789abcdef0123456789abcdef"), "ClientError"),
+        (_client_error("12345"), "ClientError"),
         (ReadTimeoutError(endpoint_url=ENDPOINT), "ReadTimeoutError"),
         (EndpointConnectionError(endpoint_url=ENDPOINT), "EndpointConnectionError"),
     ],
-    ids=["denied", "no-bucket", "odd-code", "timeout", "unreachable"],
+    ids=[
+        "denied",
+        "no-bucket",
+        "status",
+        "sentence",
+        "bucket-name",
+        "letters-and-digits",
+        "hex-id",
+        "long-number",
+        "timeout",
+        "unreachable",
+    ],
 )
 def test_s3_errors_carry_only_the_code_or_class(
     operation: str, error: Exception, error_type: str
@@ -194,6 +211,18 @@ def test_s3_missing_bucket_is_an_error_not_an_empty_site(client: Any) -> None:
         with pytest.raises(DemoSiteStoreError) as caught:
             OPERATIONS[operation](store)
         assert caught.value.error_type == "NoSuchBucket"
+
+
+@pytest.mark.parametrize("code", ["404", "NotFound"])
+def test_s3_a_plain_404_is_not_a_missing_object(code: str) -> None:
+    # 端點填成別的網站時回的就是一般的 404：當成「還沒有 manifest」會以為是第一次發佈。
+    store = _s3(_ScriptedClient(errors=[_client_error(code)]))
+
+    with pytest.raises(DemoSiteStoreError):
+        store.read_site_object(HOME)
+    # 其他地方讀檔照舊。
+    with pytest.raises(ObjectNotFoundError):
+        _s3(_ScriptedClient(errors=[_client_error(code)])).get(HOME)
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)

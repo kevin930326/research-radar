@@ -164,13 +164,15 @@ class Settings(BaseModel):
     # 公開站讀的儲存空間：端點、區域、bucket、金鑰，和原始資料、備份、PDF 的那一組分開。這裡**不驗證
     # 格式、也不檢查齊不齊**：示範站沒設好時，api 與 worker 的其他工作要照常。只有匯出的入口在開關
     # 開著時檢查（`domain/demo_site.demo_site_problems`）。逾時與重試沿用 `object_store_*`。
-    demo_object_store_endpoint_url: str | None = None
+    # 端點（含帳號編號）與 bucket 名稱不是金鑰，但印出整份設定時也不顯示。
+    demo_object_store_endpoint_url: str | None = Field(default=None, repr=False)
     demo_object_store_region: str | None = None
-    demo_object_store_bucket: str | None = None
+    demo_object_store_bucket: str | None = Field(default=None, repr=False)
     demo_object_store_access_key_id: SecretStr | None = None
     demo_object_store_secret_access_key: SecretStr | None = None
-    # 示範站保留最近幾次成功的匯出（本機與公開站各自算；ADR-0007「放置與更新」）。
-    demo_export_keep: int = Field(default=4, ge=1, le=100)
+    # 示範站保留最近幾次成功的匯出（本機與公開站各自算；ADR-0007「放置與更新」）。最少 2：只留 1 次
+    # 的話，每次換版都會馬上刪掉訪客開著的那一版。
+    demo_export_keep: int = Field(default=4, ge=2, le=100)
     # 示範站匯出寫到哪個資料夾（底下是 `preview/`）。`radar export-demo` 與 worker 的匯出工作都只看
     # 這一個值（中斷後由 worker 補做時寫到同一個地方，ADR-0061）；沒設時 CLI 不匯出、worker 那次記成
     # 失敗。

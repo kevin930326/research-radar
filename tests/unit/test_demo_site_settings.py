@@ -7,10 +7,11 @@ from pathlib import Path
 import pytest
 
 import radar.entrypoints.api.main as api_main
+import radar.entrypoints.worker.tasks as worker_tasks
 from radar.adapters.object_store import S3ObjectStore
 from radar.config import ConfigError, load_settings
 from radar.domain.demo_site import DEMO_SITE_FIELDS
-from radar.domain.jobs import RUN_DEMO_EXPORT
+from radar.domain.jobs import BACKUP_DATABASE, RUN_DEMO_EXPORT
 from radar.entrypoints.bootstrap import build_demo_site_store, build_object_store, build_worker
 from radar.entrypoints.worker.tasks import register_tasks
 from radar.services import query_translation
@@ -44,8 +45,9 @@ def test_defaults_are_off_and_empty(empty: bool) -> None:
     assert settings.demo_export_keep == 4
 
 
-@pytest.mark.parametrize("keep", ["0", "-1", "101", "x"])
+@pytest.mark.parametrize("keep", ["1", "0", "-1", "101", "x"])
 def test_an_unreasonable_keep_is_a_config_error(keep: str) -> None:
+    # 只留 1 次也不行：每次換版都會馬上刪掉訪客開著的那一版。
     with pytest.raises(ConfigError) as caught:
         load_settings(_env(RADAR_DEMO_EXPORT_KEEP=keep))
 
@@ -79,6 +81,9 @@ def test_secrets_are_hidden_when_settings_are_printed() -> None:
 
     assert "test-secret-key" not in text
     assert "test-access-key" not in text
+    # 這兩個不是金鑰，但端點裡有帳號編號，也不印。
+    assert "storage.example.org" not in text
+    assert "test-public-bucket" not in text
 
 
 @pytest.mark.parametrize("missing", COMPLETE)
@@ -154,7 +159,9 @@ def test_api_and_worker_start_with_the_switch_on_and_broken_site_settings(
 
 
 @pytest.mark.parametrize("changes", BROKEN, ids=["missing", "bad-endpoint", "same-bucket"])
-def test_other_uses_of_the_object_store_keep_working(changes: dict[str, str]) -> None:
+def test_the_nightly_backup_and_other_uses_of_the_object_store_keep_working(
+    monkeypatch: pytest.MonkeyPatch, changes: dict[str, str]
+) -> None:
     # 備份、原始資料、PDF 用的是另一組設定。
     private = {
         "RADAR_OBJECT_STORE_ENDPOINT_URL": "https://private.example.org",
@@ -164,8 +171,25 @@ def test_other_uses_of_the_object_store_keep_working(changes: dict[str, str]) ->
         "RADAR_OBJECT_STORE_SECRET_ACCESS_KEY": "test-secret-key",
     }
 
-    store = build_object_store(
-        load_settings(_env(RADAR_DEMO_PUBLISH="true", **{**private, **changes}))
+    recipient = "age1" + "q" * 58  # 只看格式的假公鑰
+    settings = load_settings(
+        _env(
+            RADAR_DEMO_PUBLISH="true",
+            RADAR_BACKUP_AGE_RECIPIENT=recipient,
+            **{**private, **changes},
+        )
     )
 
-    assert isinstance(store, S3ObjectStore)
+    assert isinstance(build_object_store(settings), S3ObjectStore)
+
+    # 每晚備份的工作自己的設定檢查全部過了，走到真的開始備份那一步。
+    started: list[object] = []
+
+    def backup(_database: object, _store: object, **kwargs: object) -> None:
+        started.append(kwargs["recipient"])
+
+    monkeypatch.setattr(worker_tasks, "run_backup", backup)
+    parts = build_worker(settings, queue_pool_size=1, app_pool_size=1, heartbeat_urls={})
+    register_tasks(parts.job_app.app, parts, settings)
+    parts.job_app.app.tasks[BACKUP_DATABASE.name].func()
+    assert started == [recipient]
