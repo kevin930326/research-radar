@@ -110,7 +110,8 @@ def domains_in(text: str) -> set[str]:
     """像網域的字：`https://` 後面的主機，與沒有 `https://`、但結尾像網域的字。"""
     text = text.replace("\\.", ".")  # 正規表示式裡的寫法
     found = set(re.findall(r"https?://([\w-][\w.-]*)", text))
-    for word in re.findall(r"[\w-]+(?:\.[\w-]+)+", text):
+    # 只看英數字：中文前後常常沒有空格，不能把後面的中文當成網域的一部分。
+    for word in re.findall(r"[\w-]+(?:\.[\w-]+)+", text, re.ASCII):
         ending = word.rpartition(".")[2].lower()
         two_letters = re.fullmatch(r"[a-z]{2}", ending) and ending not in _FILE_SUFFIXES
         if two_letters or ending in _COMMON_ENDINGS:
@@ -124,6 +125,7 @@ def domains_in(text: str) -> set[str]:
         "https://demo.somewhere.science/",
         "部署到 demo.somewhere.tw",
         "部署到demo.somewhere.com。",
+        "打開demo.somewhere.tw部署步驟在別的檔",
         "`Demo.Somewhere.DEV`",
         "someone@somewhere.org",
         r"^demo\.somewhere\.io$",
