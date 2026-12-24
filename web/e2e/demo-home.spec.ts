@@ -113,6 +113,23 @@ async function losesCanvas(page: Page, side: number | null): Promise<void> {
   }, side);
 }
 
+/** 數頁面上那一張畫布被畫了幾筆（準備用的小畫布不在頁面上，不算）；回傳「到現在幾筆」。 */
+async function countDrawing(page: Page): Promise<() => Promise<number>> {
+  await page.addInitScript(() => {
+    const counter = window as unknown as { __drawn: number };
+    counter.__drawn = 0;
+    const context = CanvasRenderingContext2D.prototype;
+    for (const name of ["fill", "stroke", "fillRect", "clearRect", "drawImage", "putImageData"] as const) {
+      const original = context[name] as (...args: unknown[]) => void;
+      context[name] = function (this: CanvasRenderingContext2D, ...args: unknown[]) {
+        if (this.canvas.isConnected) counter.__drawn += 1;
+        original.apply(this, args);
+      } as never;
+    }
+  });
+  return () => page.evaluate(() => (window as unknown as { __drawn: number }).__drawn);
+}
+
 const home = (page: Page) => page.locator("[data-demo-home]");
 const marker = (page: Page) => page.locator("[data-star-marker]");
 const info = (page: Page) => page.locator("[data-star-info]");
@@ -552,6 +569,31 @@ test("the star is let go when the mouse leaves it, reaches a link, or leaves the
   await pointAtStar(page);
   await home(page).dispatchEvent("pointerout", { pointerType: "mouse", relatedTarget: null });
   await expect(marker(page)).toHaveCount(0);
+});
+
+test("pointing at stars does not draw the big canvas again; changing the window size does", async ({ page }) => {
+  const drawn = await countDrawing(page);
+  await open(page, DESKTOP);
+  // 字型載入後頁面大小可能會變一次，先等它。
+  await page.evaluate(() => document.fonts.ready);
+  const stars = (await pickStars(page)).slice(0, 8);
+  expect(stars.length).toBeGreaterThan(5);
+  const pointAtAll = async () => {
+    for (const { row, x, y } of stars) {
+      await page.mouse.move(x, y);
+      await expect(marker(page)).toHaveText(starName(row));
+      await expect(title(page)).toHaveText(TITLES.titles[row]!);
+    }
+  };
+  // 第一輪之後星星與標題都到了、該畫的都畫了；再指一輪，一筆都不能多。
+  await pointAtAll();
+  const before = await drawn();
+  expect(before).toBeGreaterThan(300);
+  await pointAtAll();
+  expect(await drawn()).toBe(before);
+
+  await page.setViewportSize(TABLET);
+  await expect.poll(drawn).toBeGreaterThan(before);
 });
 
 test("stars can still be pointed at after the window changes size", async ({ page }) => {
