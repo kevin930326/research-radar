@@ -97,12 +97,58 @@ def test_wrangler_config_has_nothing_but_the_agreed_settings() -> None:
     assert compatibility_date.replace("-", "") <= runtime
 
 
-@pytest.mark.parametrize("name", ["wrangler.toml", "src/index.js", "src/rules.js", "package.json"])
-def test_the_worker_files_name_no_account_or_site(name: str) -> None:
-    text = (WORKER / name).read_text(encoding="utf-8")
+# 會被當成網域的結尾：兩個字母的（國家的，扣掉副檔名），與常見的幾個。其他有點的字是程式
+# （`response.headers`）。
+_FILE_SUFFIXES = {"js", "md", "py", "sh", "ts"}
+_COMMON_ENDINGS = {
+    *("com", "net", "org", "edu", "gov", "info", "biz", "dev", "app", "xyz", "site", "page"),
+    *("online", "cloud", "tech", "blog", "wiki", "link", "live"),
+}
 
+
+def domains_in(text: str) -> set[str]:
+    """像網域的字：`https://` 後面的主機，與沒有 `https://`、但結尾像網域的字。"""
+    text = text.replace("\\.", ".")  # 正規表示式裡的寫法
+    found = set(re.findall(r"https?://([\w-][\w.-]*)", text))
+    for word in re.findall(r"[\w-]+(?:\.[\w-]+)+", text):
+        ending = word.rpartition(".")[2].lower()
+        two_letters = re.fullmatch(r"[a-z]{2}", ending) and ending not in _FILE_SUFFIXES
+        if two_letters or ending in _COMMON_ENDINGS:
+            found.add(word)
+    return found
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://demo.somewhere.science/",
+        "部署到 demo.somewhere.tw",
+        "部署到demo.somewhere.com。",
+        "`Demo.Somewhere.DEV`",
+        "someone@somewhere.org",
+        r"^demo\.somewhere\.io$",
+    ],
+)
+def test_an_address_is_noticed_with_or_without_https(text: str) -> None:
+    assert any("somewhere" in found.lower() for found in domains_in(text))
+
+
+@pytest.mark.parametrize(
+    ("path", "allowed"),
+    [
+        ("deploy/demo-worker/wrangler.toml", set()),
+        ("deploy/demo-worker/src/index.js", set()),
+        ("deploy/demo-worker/src/rules.js", set()),
+        ("deploy/demo-worker/package.json", set()),
+        ("deploy/demo-worker/test/worker.test.js", {"demo.example", "assert.ok"}),
+        ("deploy/demo-smoke.sh", {"cloudflareaccess.com"}),
+    ],
+)
+def test_the_public_files_name_no_account_or_site(path: str, allowed: set[str]) -> None:
+    text = (ROOT / path).read_text(encoding="utf-8")
+
+    assert domains_in(text) <= allowed
     assert not re.search(r"\b[0-9a-f]{32}\b", text)  # 帳號編號的樣子
-    assert not re.search(r"https?://|[a-z0-9-]+\.(?:workers|pages)\.dev|\.r2\.", text)
 
 
 # --- 套件 -------------------------------------------------------------------------------------
