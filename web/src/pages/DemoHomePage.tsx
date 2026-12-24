@@ -1,5 +1,5 @@
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useMemo, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode } from "react";
+import { useCallback, useMemo, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import galaxyImage from "../assets/galaxy.webp";
@@ -65,7 +65,8 @@ export function DemoHomePage({ manifest, home, galaxy, titles, canPoint, aboutUr
   const navigate = useNavigate();
   const pageRef = useRef<HTMLDivElement>(null);
   const slotRef = useRef<HTMLDivElement>(null);
-  const [hasCanvas] = useState(canvasSupported);
+  const [hasCanvas, setHasCanvas] = useState(canvasSupported);
+  const canvasFailed = useCallback(() => setHasCanvas(false), []);
   const [pointed, setPointed] = useState<number | null>(null);
   const size = usePageSize(pageRef, slotRef);
   const tier = useTier();
@@ -138,7 +139,7 @@ export function DemoHomePage({ manifest, home, galaxy, titles, canPoint, aboutUr
       onPointerDown={point}
       onPointerLeave={() => setPointed(null)}
       onClick={open}
-      className={`@container relative flex min-h-screen flex-col overflow-clip leading-normal tracking-0 text-text-primary desktop:min-h-[max(960px,100vh)] ${row !== null && matched !== null ? "cursor-pointer" : ""}`}
+      className={`@container relative isolate flex min-h-screen flex-col overflow-clip leading-normal tracking-0 text-text-primary desktop:min-h-[max(960px,100vh)] ${row !== null && matched !== null ? "cursor-pointer" : ""}`}
       style={
         frame === null
           ? undefined
@@ -147,16 +148,7 @@ export function DemoHomePage({ manifest, home, galaxy, titles, canPoint, aboutUr
             }
       }
     >
-      {hasCanvas ? <GalaxyCanvas size={size} galaxy={drawn} /> : null}
-      {/* 沒有畫布時的靜態星系圖。放在 main 裡的話位置要換算，放這裡和畫布同一層；替代文字照樣讀得到。 */}
-      {hasCanvas || alt === null || frame === null ? null : (
-        <img
-          src={galaxyImage}
-          alt={alt}
-          className="pointer-events-none absolute aspect-square max-w-none"
-          style={{ left: frame.cx, top: frame.cy, width: frame.radius * STATIC_IMAGE_SIDE, transform: "translate(-50%, -50%)" }}
-        />
-      )}
+      {hasCanvas ? <GalaxyCanvas size={size} galaxy={drawn} onFailed={canvasFailed} /> : null}
       {/* 讀資料的時候只有背景小星；星系好了、或確定沒有載入，才放掃描線與時間軸。 */}
       {frame === null || sky === "loading" || manifest.state !== "ready" ? null : <GalaxyInstruments frame={frame} years={years} />}
       {drawn === null || at === null || row === null || size === null || ready === null ? null : (
@@ -231,7 +223,22 @@ export function DemoHomePage({ manifest, home, galaxy, titles, canPoint, aboutUr
 
           {/* 899 以下：星系自己一塊，在按鈕下面。高度＝半徑×1.12＋24，半徑是頁寬的 56%、最大 400。 */}
           <div ref={slotRef} data-galaxy-slot className="h-[calc(min(56cqw,400px)*1.12+24px)] split:hidden" />
+          {/* 星系的一句說明，放在標題與按鈕後面唸：有畫布時是畫面外的字，沒有畫布時是靜態星系圖的替代文字。 */}
           {alt === null || !hasCanvas ? null : <p className="sr-only">{alt}</p>}
+          {/* 圖墊在整頁最下面（-z-1，在外層的 isolate 裡）；位置從頁框的中線算起，和畫布畫的是同一個地方。 */}
+          {alt === null || hasCanvas || frame === null || size === null ? null : (
+            <img
+              src={galaxyImage}
+              alt={alt}
+              className="pointer-events-none absolute -z-1 aspect-square max-w-none"
+              style={{
+                left: `calc(50% + ${frame.cx - size.width / 2}px)`,
+                top: frame.cy,
+                width: frame.radius * STATIC_IMAGE_SIDE,
+                transform: "translate(-50%, -50%)",
+              }}
+            />
+          )}
 
           {manifest.state === "failed" ? null : (
             <div

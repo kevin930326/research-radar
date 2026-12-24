@@ -44,20 +44,27 @@ interface GalaxyCanvasProps {
   size: PageSize | null;
   /** 還沒有資料、或星系沒有載入時是 null：只畫背景小星。 */
   galaxy: { frame: GalaxyFrame; stars: readonly Star[]; positions: StarPositions } | null;
+  /** 畫到一半畫不下去（一開始問得到畫布、之後拿不到）：頁面改用不支援畫布的那條路。 */
+  onFailed: () => void;
 }
 
-export function GalaxyCanvas({ size, galaxy }: GalaxyCanvasProps) {
+export function GalaxyCanvas({ size, galaxy, onFailed }: GalaxyCanvasProps) {
   const ref = useRef<HTMLCanvasElement>(null);
   // 顏色與光霧一份資料準備一次；改視窗大小只重畫，不重算。
   const ink = useRef<{ stars: readonly Star[]; ink: GalaxyInk } | null>(null);
   useEffect(() => {
     const canvas = ref.current;
     if (canvas === null || size === null) return;
-    if (galaxy !== null && ink.current?.stars !== galaxy.stars) {
-      ink.current = { stars: galaxy.stars, ink: prepareInk(canvas, galaxy.stars) };
+    // 在這裡接住：讓例外出去的話，整頁會換成「載入失敗」，標題與按鈕也不見。
+    try {
+      if (galaxy !== null && ink.current?.stars !== galaxy.stars) {
+        ink.current = { stars: galaxy.stars, ink: prepareInk(canvas, galaxy.stars) };
+      }
+      paintPage(canvas, size.width, size.height, galaxy === null || ink.current === null ? null : { ...galaxy, ink: ink.current.ink });
+    } catch {
+      onFailed();
     }
-    paintPage(canvas, size.width, size.height, galaxy === null || ink.current === null ? null : { ...galaxy, ink: ink.current.ink });
-  }, [size, galaxy]);
+  }, [size, galaxy, onFailed]);
   return <canvas ref={ref} aria-hidden="true" data-galaxy-canvas className="pointer-events-none absolute top-[0px] left-[0px] size-full" />;
 }
 

@@ -30,13 +30,18 @@ function tokenColor(canvas: HTMLCanvasElement, context: CanvasRenderingContext2D
 
 const mix = (from: Rgb, to: Rgb, share: number): Rgb => from.map((part, at) => part + (to[at]! - part) * share) as unknown as Rgb;
 
+/** 畫布的畫筆；拿不到時（例如瀏覽器的畫布記憶體用完）丟例外，GalaxyCanvas 接住、改放靜態星系圖。 */
+function context2d(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
+  const context = canvas.getContext("2d");
+  if (context === null) throw new Error("2d canvas is not available");
+  return context;
+}
+
 function layer(size: number): { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D } {
   const canvas = document.createElement("canvas");
   canvas.width = size;
   canvas.height = size;
-  const context = canvas.getContext("2d");
-  if (context === null) throw new Error("2d canvas is not available");
-  return { canvas, context };
+  return { canvas, context: context2d(canvas) };
 }
 
 /** 一團柔光：中間亮、邊緣透明。 */
@@ -191,8 +196,7 @@ export function paintPage(
   height: number,
   galaxy: { frame: GalaxyFrame; stars: readonly Star[]; positions: StarPositions; ink: GalaxyInk } | null,
 ): void {
-  const context = canvas.getContext("2d");
-  if (context === null) return;
+  const context = context2d(canvas);
   sharedBackdrop ??= backdrop();
   const ratio = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
   canvas.width = Math.round(width * ratio);

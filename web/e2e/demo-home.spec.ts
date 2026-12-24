@@ -100,6 +100,19 @@ async function withoutCanvas(page: Page): Promise<void> {
   });
 }
 
+/**
+ * 一開始問得到畫布，之後有一張拿不到（畫布的記憶體用完時會這樣）：`side` 是準備星系用的那張小畫布的邊長，
+ * 沒給就是頁面上那一張。頁面有 CSP（不准 eval），所以條件寫成參數，不組字串。
+ */
+async function losesCanvas(page: Page, side: number | null): Promise<void> {
+  await page.addInitScript((lost) => {
+    const original = HTMLCanvasElement.prototype.getContext as (this: HTMLCanvasElement, kind: string, options?: unknown) => RenderingContext | null;
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, kind: string, options?: unknown) {
+      return (lost === null ? this.isConnected : this.width === lost) ? null : original.call(this, kind, options);
+    } as typeof HTMLCanvasElement.prototype.getContext;
+  }, side);
+}
+
 const home = (page: Page) => page.locator("[data-demo-home]");
 const marker = (page: Page) => page.locator("[data-star-marker]");
 const info = (page: Page) => page.locator("[data-star-info]");
@@ -280,6 +293,62 @@ test("the stars are drawn on the canvas once the data is there", async ({ page }
   await expect(home(page)).toHaveAttribute("data-sky", "ready");
   await expect.poll(faintest).toBeGreaterThan(30);
 });
+
+for (const { what, side } of [
+  { what: "the one on the page", side: null },
+  { what: "the one for the grain, before any data", side: 128 },
+  { what: "the one for the haze, once the stars are there", side: 420 },
+]) {
+  test(`a canvas that cannot be had later (${what}): the static image, and the rest of the page as usual`, async ({ page }) => {
+    await losesCanvas(page, side);
+    await open(page, DESKTOP, "image");
+    await expectHero(page);
+    await expectReadouts(page);
+    const image = page.getByRole("img", { name: ALT, exact: true });
+    await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBeGreaterThan(1000);
+    await expect(page.locator("[data-galaxy-canvas]")).toHaveCount(0);
+    await expect(info(page)).toBeHidden();
+  });
+}
+
+for (const viewport of [DESKTOP, { width: 1920, height: 1000 }, PHONE]) {
+  test(`without a canvas at ${viewport.width}px the image is read after the title, sits where the galaxy would be, and stays behind the text`, async ({ page }) => {
+    await withoutCanvas(page);
+    await open(page, viewport, "image");
+    await page.evaluate(() => document.fonts.ready);
+    const image = page.locator("main").getByRole("img", { name: ALT, exact: true });
+    await expect(image).toHaveCount(1);
+    expect(await image.evaluate((element) => document.querySelector("main h1")!.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING)).not.toBe(0);
+
+    const measured = await image.evaluate((element) => {
+      const center = (box: DOMRect) => ({ x: box.left + box.width / 2, y: box.top + box.height / 2 });
+      const page = document.querySelector("[data-demo-home]")!.getBoundingClientRect();
+      const slot = document.querySelector("[data-galaxy-slot]")!.getBoundingClientRect();
+      return {
+        image: { ...center(element.getBoundingClientRect()), width: element.getBoundingClientRect().width },
+        axis: center(document.querySelector("[data-galaxy-axis]")!.getBoundingClientRect()),
+        page: { width: page.width, height: page.height, slotCenter: slot.top - page.top + slot.height / 2 },
+      };
+    });
+    const { cx, cy, radius } = galaxyFrame(viewport.width >= 1200 ? "desktop" : "phone", measured.page);
+    // 差不到半個像素：WebKit 算出來的位置會多 0.1 左右的零頭。
+    expect(measured.image.x).toBeCloseTo(cx, 0);
+    expect(measured.image.y).toBeCloseTo(cy, 0);
+    expect(measured.image.width).toBeCloseTo(radius * 2.7, 0);
+    expect(measured.axis.x).toBeCloseTo(cx, 0);
+    expect(measured.axis.y).toBeCloseTo(cy, 0);
+    // 圖墊在最下面：時間軸與文字都疊在它上面。elementsFromPoint 只看得到收得到滑鼠的東西，先讓它們都收得到。
+    const above = await image.evaluate((element: HTMLElement, { x, y }) => {
+      const axis = document.querySelector<HTMLElement>("[data-galaxy-axis]")!;
+      const layers = [element, axis];
+      for (const layer of layers) layer.style.pointerEvents = "auto";
+      const stack = document.elementsFromPoint(x, y);
+      for (const layer of layers) layer.style.pointerEvents = "";
+      return { axis: stack.indexOf(axis) < stack.indexOf(element), last: stack[stack.indexOf(element) + 1]?.hasAttribute("data-demo-home") };
+    }, measured.axis);
+    expect(above).toEqual({ axis: true, last: true });
+  });
+}
 
 // ── 資料還沒來、讀不到 ──────────────────────────────────────────────────────────
 
