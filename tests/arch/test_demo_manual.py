@@ -74,6 +74,21 @@ def test_the_other_way_to_lock_is_told_that_binding_the_domain_publishes() -> No
     _assert_in_order(_step(11), "第 7 步用替代做法的", "\n檢查：\n", "demo-smoke.sh")
 
 
+def test_only_versions_kevin_has_seen_are_in_the_bucket_when_it_opens() -> None:
+    # 公開之後，bucket 裡每一版都讀得到，不只線上那一版。
+    _assert_in_order(
+        _step(9), "**有任何一項不對**", "那一版的檔還在 bucket 裡", "第 4 步刪掉有問題的"
+    )
+    _assert_in_order(_step(10), "先做第 11 步的「公開之前再看兩件事」", "Add Custom Domain")
+    _assert_in_order(
+        _step(11),
+        "公開之前再看兩件事",
+        "有沒有過了一個週二清晨",
+        "是不是只有你看過、沒問題的版次",
+        "**Previews only**",
+    )
+
+
 def test_the_emergency_order_locks_first_and_deletes_last() -> None:
     titles = re.findall(r"^### (\d)\. (.+?)(?:（|$)", EMERGENCY, re.M)
 
@@ -102,7 +117,13 @@ RUNNING_EXPORTS = "FROM demo_export WHERE status IN ('queued', 'running')"
 
 def test_the_emergency_looks_before_every_step_that_cannot_be_taken_back() -> None:
     # 還在跑的匯出做完會蓋掉指回；線上是哪一版要在開關關掉之後看，看過才知道哪些可以刪。
-    _assert_in_order(_emergency(2), RUNNING_EXPORTS, "才往下做", "用第 12 步的兩條指令指回它")
+    _assert_in_order(
+        _emergency(2),
+        RUNNING_EXPORTS,
+        "才往下做",
+        "停在一半：**不要指回**，直接做第 3 步",
+        "用第 12 步的兩條指令指回它",
+    )
     _assert_in_order(
         _emergency(3),
         "刪掉 `RADAR_DEMO_PUBLISH=true`",
@@ -144,6 +165,7 @@ def test_both_ways_of_locking_can_be_followed_to_the_end() -> None:
         "`workers.dev` 那一列啟用",
         "**馬上照第 7 步鎖好**",
         "從第 8 步開始重做",
+        "本來就還沒綁的",
     )
 
 
@@ -152,12 +174,13 @@ def test_the_worker_is_tested_before_every_deploy() -> None:
     deploys = 0
     for section in re.split(r"^## ", MANUAL, flags=re.M):
         tested = False
-        for block in re.findall(r"```bash\n(.*?)```", section, re.S):
-            tested = tested or "npm test" in block
-            if "wrangler deploy" in block:
+        commands = "\n".join(re.findall(r"```bash\n(.*?)```", section, re.S))
+        for step in re.findall(r"npm test|wrangler deploy", commands):
+            if step == "wrangler deploy":
                 deploys += 1
                 assert tested, section.splitlines()[0]
-        assert not tested or "`fail 0`" in section
+            tested = step == "npm test"
+        assert "npm test" not in commands or "`fail 0`" in section
     assert deploys == 2
 
 
@@ -183,8 +206,15 @@ def test_the_login_secret_does_not_stay_in_the_terminal() -> None:
     # 整條在括號裡跑：憑證只在那一次，跑完終端機裡就沒有了。
     lines = [line.strip() for line in MANUAL.splitlines() if "RADAR_DEMO_SMOKE_COOKIE" in line]
 
-    assert len(lines) == 1
-    assert re.fullmatch(r"\( .*read -rs .*demo-smoke\.sh '<預設網址>' \)", lines[0])
+    # 從剪貼簿讀，跑完清掉。不用 `read`：終端機一行只收大約 1,000 個字，憑證貼進去可能會卡住。
+    assert lines == [
+        '( RADAR_DEMO_SMOKE_COOKIE="$(pbpaste)" '
+        "./deploy/demo-smoke.sh '<預設網址>'; pbcopy < /dev/null )"
+    ]
+    # 指令要先貼好：後貼的話，剪貼簿裡是指令，不是憑證。
+    _assert_in_order(
+        _step(9), "先不要按 Enter", "RADAR_DEMO_SMOKE_COOKIE", "`CF_Authorization` 的值"
+    )
 
 
 BUILD_CHECKS = re.findall(r"^ *(if \[ -f web/dist-demo/index\.html \].*)$", MANUAL, re.M)

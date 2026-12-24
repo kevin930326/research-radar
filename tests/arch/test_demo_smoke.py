@@ -4,6 +4,7 @@
 正常的網站要過；每一種壞法各壞一樣，都要沒過，而且指得出是哪一項。排除清單讀的是 repo 真的設定檔。
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -31,7 +32,16 @@ HTML = {
 }
 JSON = {**SECURITY, "Content-Type": "application/json; charset=utf-8"}
 IMMUTABLE = "private, max-age=31536000, immutable"
-COOKIE = "test-cookie-value"
+
+
+def _cookie(issuer: str) -> str:
+    """登入憑證的樣子（JWT）：中間那一段寫著是哪個登入頁發的。"""
+    payload = base64.urlsafe_b64encode(json.dumps({"iss": issuer}).encode()).decode().rstrip("=")
+    return f"test-header.{payload}.test-signature"
+
+
+TEAM = "https://team.cloudflareaccess.com"
+COOKIE = _cookie(TEAM)
 
 # 照 FAKE_SITE 回答；把參數與標準輸入（`--config -`）記進 FAKE_LOG。
 # `*login`：有這一項的網站要登入，沒帶 cookie 的請求都拿到它。`*early`：正式的回應之前先送的標頭
@@ -59,7 +69,10 @@ with open(args[args.index("--dump-header") + 1], "w", encoding="utf-8") as out:
     for code, sent in [(103, early), (status, headers)]:
         if sent is not None:
             out.write(f"HTTP/2 {{code}}\\r\\n")
-            out.writelines(f"{{name.lower()}}: {{value}}\\r\\n" for name, value in sent.items())
+            # 名稱結尾有冒號的：冒號後面不加空格，和前面同名的一起送。
+            for name, value in sent.items():
+                between = "" if name.endswith(":") else ": "
+                out.write(f"{{name.lower()}}{{between}}{{value}}\\r\\n")
             out.write("\\r\\n")
 print(status, end="")
 """
@@ -70,7 +83,7 @@ type Change = Callable[[Site], None]
 
 LOGIN: Answer = (
     302,
-    {"Location": "https://team.cloudflareaccess.com/cdn-cgi/access/login/demo.example?kid=x"},
+    {"Location": f"{TEAM}/cdn-cgi/access/login/demo.example?kid=x"},
     "",
 )
 
@@ -133,7 +146,7 @@ def test_a_healthy_site_passes(tmp_path: Path) -> None:
     assert _failed(result) == []
     assert result.stdout.endswith("冒煙測試通過。\n")
     assert "論文 60 篇、有摘要 51 篇、本週新增 11 篇" in result.stdout
-    assert "1 篇都只有書目（看了這幾本期刊：tem），例如 /papers/" in result.stdout
+    assert "1 篇都只有書目（tem 1 篇），例如 /papers/" in result.stdout
     # 只發 GET，不跟著轉址走，不寫任何東西出去。
     for args, _ in calls:
         used = {"-X", "-L", "-d", "-T", "-F", "--request", "--location", "--data"} & set(args)
@@ -211,6 +224,29 @@ def test_the_cookie_is_never_sent_to_a_site_that_does_not_ask_for_login(
     assert len(calls) == 1
     assert COOKIE not in json.dumps(calls)
     assert COOKIE not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "cookie",
+    [
+        _cookie("https://other-team.cloudflareaccess.com"),
+        _cookie("https://team.cloudflareaccess.co"),
+        _cookie(""),
+        "test-cookie-value",
+        "test.cookie.value",
+    ],
+    ids=["another team", "only the start is the same", "no issuer", "not a token", "unreadable"],
+)
+def test_the_cookie_only_goes_to_the_site_it_was_issued_for(cookie: str, tmp_path: Path) -> None:
+    # 填到別人的網站、對方剛好也用 Cloudflare Access 登入：看起來一樣是登入頁。
+    result, calls = _run(tmp_path, {**_healthy(), "*login": LOGIN}, cookie=cookie)
+
+    assert result.returncode == 1
+    [failed] = _failed(result)
+    assert "這張憑證不是這個網址的登入頁發的，憑證沒有送出去" in failed
+    assert len(calls) == 1
+    assert cookie not in json.dumps(calls)
+    assert cookie not in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("address", ["http://127.0.0.1:8787", "http://localhost"])
@@ -415,6 +451,10 @@ FAULTS: dict[str, tuple[Change, str]] = {
         ),
         "/assets/other-b2.js 不是程式",
     ),
+    "the program is almost javascript": (
+        _answer(SCRIPT_PATH, headers={"Content-Type": "text/javascript-invalid"}),
+        f"{SCRIPT_PATH} 不是程式",
+    ),
     "the program cannot be read": (
         _answer(SCRIPT_PATH, status=503),
         "首頁載入的程式拿不到（503）",
@@ -469,6 +509,10 @@ FAULTS: dict[str, tuple[Change, str]] = {
         _answer(
             "/data/2-1/home.json", headers={"Cache-Control": IMMUTABLE.replace("private", "public")}
         ),
+        "2-1/home.json 沒有照規定標成長期快取",
+    ),
+    "a file has a second cache rule": (
+        _answer("/data/2-1/home.json", headers={"Cache-Control:": "no-store"}),
         "2-1/home.json 沒有照規定標成長期快取",
     ),
     "a file has no csp": (
@@ -607,6 +651,7 @@ def _repo_with(tmp_path: Path, publishers: str) -> Path:
 
 
 TEM = "  - issn_l: 0018-9391\n    name: x\n"
+NO_PAPERS, NO_PAPERS_ISSN = "database", "0095-0033"  # 範例資料裡沒有這一本的論文
 LIST = f"excluded:\n  - name: x\nexcluded_journals:\n{TEM}"
 
 
@@ -635,7 +680,16 @@ def test_the_list_ends_at_the_next_setting(tmp_path: Path) -> None:
     result, _ = _run(tmp_path, _healthy(), root=_repo_with(tmp_path, listed))
 
     assert result.returncode == 0, result.stdout
-    assert "（看了這幾本期刊：tem）" in result.stdout
+    assert "（tem 1 篇）" in result.stdout
+
+
+def test_a_journal_without_papers_is_shown_as_zero(tmp_path: Path) -> None:
+    # 清單有兩本、這一版只有一本有論文：不能看起來像兩本都看過了。
+    listed = f"{LIST}  - issn_l: {NO_PAPERS_ISSN}\n"
+    result, _ = _run(tmp_path, _healthy(), root=_repo_with(tmp_path, listed))
+
+    assert result.returncode == 0, result.stdout
+    assert f"（{NO_PAPERS} 0 篇、tem 1 篇）" in result.stdout
 
 
 def test_a_comment_does_not_end_the_list(tmp_path: Path) -> None:

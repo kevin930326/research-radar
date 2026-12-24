@@ -7,7 +7,8 @@
 #
 # 還要登入才看得到的時候（公開之前）：把瀏覽器裡的 CF_Authorization cookie 放進環境變數
 # RADAR_DEMO_SMOKE_COOKIE（docs/deploy/demo.md 有不留在終端機裡的做法）。它是登入憑證，所以：
-#  - 先不帶它問一次首頁，真的被轉去 Cloudflare Access 的登入頁才開始送；網址填錯時一次都不會送。
+#  - 先不帶它問一次首頁，真的被轉去 Cloudflare Access 的登入頁、而且這張憑證就是那個登入頁發的，才開始
+#    送；網址填錯時一次都不會送（填到別人的、也用 Access 登入的網站也一樣）。
 #  - 只送 https，不跟著轉址走。
 #  - 只經標準輸入交給 curl，不出現在指令列與程序清單，也不印出來。
 #
@@ -75,9 +76,11 @@ get() {
 header() {
   tr -d '\r' < "${work}/$1.headers" | awk -v want="$2" '
     /^HTTP\// { value = ""; next }
-    { at = index($0, ": ") }
+    { at = index($0, ":") }
     at && tolower(substr($0, 1, at - 1)) == tolower(want) {
-      value = value (value == "" ? "" : ", ") substr($0, at + 2)
+      one = substr($0, at + 1)
+      gsub(/^[ \t]+|[ \t]+$/, "", one)
+      value = value (value == "" ? "" : ", ") one
     }
     END { print value }'
 }
@@ -135,7 +138,20 @@ if [[ -n "${secret}" ]]; then
     fail "這個網址沒有要登入，憑證沒有送出去：檢查網址，或已經公開就不要帶憑證"
     exit 1
   fi
-  pass "不帶憑證會被轉去 Cloudflare Access 的登入頁"
+  # 憑證（JWT）中間那一段寫著是哪個登入頁發的（iss）。
+  issuer=$(printf '%s' "${secret}" | python3 -c '
+import base64
+import json
+import sys
+
+payload = sys.stdin.read().split(".")[1]
+print(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["iss"])' \
+    2> /dev/null) || issuer=""
+  if [[ -z "${issuer}" || "$(header login Location)" != "${issuer%/}/"* ]]; then
+    fail "這張憑證不是這個網址的登入頁發的，憑證沒有送出去：檢查網址，或重新複製一次"
+    exit 1
+  fi
+  pass "不帶憑證會被轉去 Cloudflare Access 的登入頁，憑證也是它發的"
   cookie=${secret}
 fi
 
@@ -153,12 +169,13 @@ fi
 check_security_headers home "首頁"
 check_revalidated home "首頁"
 : > "${work}/scripts"
+javascript='^(text|application)/javascript *(;|$)'
 scripts=$(grep -oE '/assets/[A-Za-z0-9._-]+\.js' "${work}/home.body" | sort -u) || scripts=""
 for script in ${scripts}; do
   get "${script}" script
   if [[ "${status}" != 200 ]]; then
     fail "首頁載入的程式拿不到（${status}）"
-  elif [[ ! "$(header script Content-Type)" =~ ^(text|application)/javascript ]]; then
+  elif [[ ! "$(header script Content-Type)" =~ ${javascript} ]]; then
     fail "${script} 不是程式：檔不見的時候，拿到的會是一頁 HTML"
   fi
   cat "${work}/script.body" >> "${work}/scripts"
@@ -419,10 +436,8 @@ for at in sorted(in_index):
         stop(f"/papers/{at} 有不該公開的完整內容：馬上照「緊急下架」做")
     if place := odd(biblio, {"$ref": "DemoPaperBiblio"}, "biblio"):
         stop(f"/papers/{at} 的書目多了不該有的東西（{place}）：馬上照「緊急下架」做")
-print(
-    f"{len(in_index)} 篇都只有書目（看了這幾本期刊：{'、'.join(sorted(keys))}），"
-    f"例如 /papers/{min(in_index)}"
-)
+looked = "、".join(f"{key} {index['journal'].count(key)} 篇" for key in sorted(keys))
+print(f"{len(in_index)} 篇都只有書目（{looked}），例如 /papers/{min(in_index)}")
 PYTHON
 then
   pass "$(< "${work}/result")"

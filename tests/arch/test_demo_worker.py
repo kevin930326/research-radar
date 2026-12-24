@@ -102,7 +102,8 @@ def test_wrangler_config_has_nothing_but_the_agreed_settings() -> None:
 _FILE_SUFFIXES = {"js", "md", "py", "sh", "ts"}
 _COMMON_ENDINGS = {
     *("com", "net", "org", "edu", "gov", "info", "biz", "dev", "app", "xyz", "site", "page"),
-    *("online", "cloud", "tech", "blog", "wiki", "link", "live"),
+    *("online", "cloud", "tech", "blog", "wiki", "link", "live", "science", "space", "website"),
+    *("academy", "education", "store", "world", "today", "digital", "network"),
 }
 
 
@@ -123,6 +124,7 @@ def domains_in(text: str) -> set[str]:
     "text",
     [
         "https://demo.somewhere.science/",
+        "部署到 demo.somewhere.science",
         "部署到 demo.somewhere.tw",
         "部署到demo.somewhere.com。",
         "打開demo.somewhere.tw部署步驟在別的檔",
@@ -150,6 +152,8 @@ def test_the_public_files_name_no_account_or_site(path: str, allowed: set[str]) 
     text = (ROOT / path).read_text(encoding="utf-8")
 
     assert domains_in(text) <= allowed
+    if not allowed:  # 上面只看得懂像網域的字；這幾個檔連 `https://<…>` 都不該有
+        assert not re.search(r"https?://", text)
     assert not re.search(r"\b[0-9a-f]{32}\b", text)  # 帳號編號的樣子
 
 

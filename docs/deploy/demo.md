@@ -203,19 +203,23 @@ cd /opt/research-radar && docker compose exec worker radar enqueue demo-export
 
 先跑冒煙測試（自動檢查網站是不是好的；大約 1 分鐘）。它要借用你瀏覽器裡的登入憑證：
 
-1. 用一般視窗打開預設網址，登入。
-2. 打開開發者工具 → Application（Safari 叫 Storage）→ Cookies → 這個網址 → 複製 `CF_Authorization` 的值。
-3. 把 `<預設網址>` 換掉，**在自己電腦的 repo 資料夾貼**。它會等你貼上剛才的值，貼好按 Enter（畫面不會顯示）：
+1. 先把這條指令**貼進終端機**（在自己電腦的 repo 資料夾），把 `<預設網址>` 換掉，**先不要按 Enter**：
 
    ```bash
-   ( printf '貼上登入憑證，按 Enter：' && read -rs RADAR_DEMO_SMOKE_COOKIE && echo && export RADAR_DEMO_SMOKE_COOKIE && ./deploy/demo-smoke.sh '<預設網址>' )
+   ( RADAR_DEMO_SMOKE_COOKIE="$(pbpaste)" ./deploy/demo-smoke.sh '<預設網址>'; pbcopy < /dev/null )
    ```
 
-憑證只在這一次用，跑完就沒了，也不會留在指令紀錄裡。腳本會先確認這個網址真的要登入，才把憑證送出去。
+2. 用一般視窗打開預設網址，登入。打開開發者工具 → Application（Safari 叫 Storage）→ Cookies → 這個網址 → 複製
+   `CF_Authorization` 的值。
+3. 回到終端機按 Enter。它會直接讀剛才複製的值，不用貼上。
 
-- **應該看到**：每一行都是 `[過]`，最後是 `冒煙測試通過。`最後一項會印它看了哪幾本期刊，要和 `config/demo_publishers.yaml` 排除的
-  一樣。
-- 說「這個網址沒有要登入，憑證沒有送出去」：先看網址有沒有打錯。沒有打錯的話，是網站沒有鎖好，馬上回第 7 步。
+憑證只在這一次用，不會留在終端機與指令紀錄裡，跑完也會清掉剛才複製的東西。腳本會先確認這個網址真的要登入，才把憑證送出去。
+
+- **應該看到**：每一行都是 `[過]`，最後是 `冒煙測試通過。`最後一項會印它看了哪幾本期刊、各幾篇，要和 `config/demo_publishers.yaml`
+  排除的一樣。`0 篇` 是這一版沒有那一本的論文，沒有東西可以看。
+- 說「這個網址沒有要登入，憑證沒有送出去」：先看網址有沒有打錯。沒有打錯的話，用無痕視窗打開它：
+  直接看到網站，是沒有鎖好，馬上回第 7 步；看到的是登入頁，是腳本認不得這個登入頁，停下來告訴顧問。
+- 說「這張憑證不是這個網址的登入頁發的」：網址打錯了，或複製到別的值，從第 1 點重來。
 - 說「被轉去 Cloudflare Access 的登入頁」：值貼錯或過期了，從第 1 點重來。
 - 說「瀏覽器會留著舊的頁面」：Cloudflare 改了頁面的快取時間。到那個網域的 Caching → Configuration → Browser Cache TTL，改成
   Respect Existing Headers，再跑一次。
@@ -234,9 +238,12 @@ cd /opt/research-radar && docker compose exec worker radar enqueue demo-export
 **有任何一項不對**：不要往下做。把 `.env.radar` 的 `RADAR_DEMO_PUBLISH=true` 那一行刪掉，用第 8 步那一條重建 worker（應該看到
 `開關： None`），把看到的告訴顧問。網站一直鎖著，所以沒有任何東西公開過。
 
+**但是那一版的檔還在 bucket 裡，等網站公開就跟著讀得到。** 修好、重做第 8 步之前，先照「緊急下架」第 3 步的後半段看線上是哪一版，
+再照它的第 4 步刪掉有問題的。
+
 ## 第 10 步：綁上 demo 子網域（5 分鐘）
 
-**第 7 步用替代做法的人先看這裡**：這一步做完就是公開的。綁好之後，無痕視窗不用登入就看得到網站，這是對的，不用移除。這一步
+**第 7 步用替代做法的人先看這裡**：這一步做完就是公開的，所以先做第 11 步的「公開之前再看兩件事」。綁好之後，無痕視窗不用登入就看得到網站，這是對的，不用移除。這一步
 剩下的都不用做，直接去**第 11 步的「檢查」，那幾項都要做**（包含冒煙測試）。
 
 - **在哪裡做**：Cloudflare 控制台 → Workers & Pages → `research-radar-demo` → Settings → Domains & Routes。
@@ -251,6 +258,14 @@ cd /opt/research-radar && docker compose exec worker radar enqueue demo-export
 ## 第 11 步：公開（5 分鐘）
 
 **這一步之後，任何人都看得到。** 第 9、10 步都沒問題才做。（第 7 步用替代做法的：已經公開了，從「檢查」開始。）
+
+公開之前再看兩件事：
+
+1. **看過之後，有沒有過了一個週二清晨？** 有的話，線上已經自動換成你沒看過的一版，先重做第 9 步。
+2. **bucket 裡是不是只有你看過、沒問題的版次？** 到 R2 控制台 → `research-radar-demo` → `data/`，每個資料夾的名稱就是匯出編號
+   （冒煙測試會印你看的是哪一個）。有沒看過或有問題的，現在就刪掉：公開之後，每一個資料夾都讀得到，不只線上那一版。線上那一版不要刪。
+
+再打開：
 
 - **在哪裡做**：Cloudflare 控制台 → Workers & Pages → `research-radar-demo` → Access 分頁。
 - **做什麼**：把 All traffic 改成 **Previews only** → 套用。找不到可以改的地方，就把這條規則停用（Disable）：這個 Worker 沒有開預覽
@@ -337,7 +352,8 @@ cd /opt/research-radar && docker compose exec -T db psql -U postgres -d radar -t
 ```
 
 - **應該看到** `0`，才往下做。
-- 不是 `0`：等幾分鐘再貼一次，直到變成 `0`。等了一小時還不是 `0`，是停在一半，可以往下做；記下來，第 6 步會用到。
+- 不是 `0`：等幾分鐘再貼一次，直到變成 `0`。等了一小時還不是 `0`，或一直出現錯誤，就當作停在一半：**不要指回**，直接做第 3 步。
+  記下來，第 6 步會用到。
 
 再想一下哪一版沒問題：
 
@@ -405,8 +421,8 @@ cd /opt/research-radar && nano .env.radar && docker compose up -d --no-build --n
    3. Settings → Domains & Routes → `workers.dev` 那一列啟用（Enable），**馬上照第 7 步鎖好**，無痕視窗看到登入頁才往下。
 4. 前端也改過的話，現在才部署：照「之後每次重新部署前端」，只有它最後的冒煙測試先不跑（這時還沒有新的資料）。部署完，用無痕
    視窗打開每一個還在的網址，都是登入頁才往下；不是的話，回第 1 步。
-5. 從第 8 步開始重做：打開開關、匯出、登入看過、最後才公開。第 10 步的 demo 子網域，「鎖的」還綁著，不用再綁，確認無痕視窗是登入頁
-   就好；「關的」要重新綁。
+5. 從第 8 步開始重做：打開開關、匯出、登入看過、最後才公開。第 10 步的 demo 子網域，到 Domains & Routes 看還在不在：還綁著的，
+   確認無痕視窗是登入頁就好；「關的」和本來就還沒綁的，照第 10 步綁。
 
 ### 為什麼是這個順序
 
