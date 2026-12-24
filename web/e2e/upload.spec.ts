@@ -123,6 +123,63 @@ async function releaseDrop(page: Page) {
   await syncPoint(page);
 }
 
+interface AfterDelete {
+  /** 「刪除」的按鈕解開的那一次畫完了（它的 effect 還沒跑）。 */
+  drawn: boolean;
+  /** 重讀到、還沒交給頁面的本文，照路徑分（同一個路徑可能讀不只一次）。 */
+  reread: Map<string, (() => void)[]>;
+  /** 重讀到的已經放行：後來的讀取不再扣住。 */
+  released: boolean;
+  /** React 排在後面、還沒跑的工作。 */
+  later: (() => void)[];
+}
+
+/**
+ * 做出慢的機器上才會碰到的順序（那時 CI 的 WebKit 會紅）：刪除送完、按鈕解開的那一次剛畫完、它的 effect 還沒跑，重讀的回應就全部到了。
+ * React 用 MessageChannel 叫醒自己跑 effect，重讀的本文用 `Response.text()` 讀：兩個都先收著，由測試照順序放行，不等固定秒數。
+ */
+async function holdAfterDelete(page: Page) {
+  await page.addInitScript(() => {
+    const state: AfterDelete = { drawn: false, reread: new Map(), released: false, later: [] };
+    Object.assign(window, { __afterDelete: state });
+    let deleting = false;
+    new MutationObserver((changes) => {
+      for (const { target } of changes) {
+        if (!(target instanceof HTMLButtonElement) || target.dataset.upload !== "delete") continue;
+        if (target.disabled) deleting = true;
+        else if (deleting) state.drawn = true;
+      }
+    }).observe(document, { subtree: true, attributeFilter: ["disabled"] });
+    const Native = window.MessageChannel;
+    window.MessageChannel = class extends Native {
+      constructor() {
+        super();
+        const port = this.port1;
+        Object.defineProperty(port, "onmessage", {
+          set: (handler: (event: MessageEvent) => void) => {
+            port.addEventListener("message", (event) => {
+              if (state.drawn) state.later.push(() => handler.call(port, event));
+              else handler.call(port, event);
+            });
+            port.start();
+          },
+        });
+      }
+    };
+    const read = Response.prototype.text;
+    Response.prototype.text = async function (this: Response) {
+      const body = await read.call(this);
+      const path = new URL(this.url).pathname;
+      if (deleting && !state.released && !path.endsWith("/decline")) {
+        await new Promise<void>((resolve) => state.reread.set(path, [...(state.reread.get(path) ?? []), resolve]));
+      }
+      return body;
+    };
+  });
+}
+
+const afterDelete = (page: Page) => page.evaluateHandle(() => (window as unknown as { __afterDelete: AfterDelete }).__afterDelete);
+
 /** 看得到的按鈕與連結（第一段、第二段、右欄）不到 44×44 的（ADR-0037）。 */
 async function smallTargets(page: Page): Promise<string[]> {
   await page.evaluate(() => document.fonts.ready);
@@ -838,6 +895,46 @@ test.describe("upload page: progress", () => {
     await only.locator("xpath=..").locator("[data-upload=delete]").press("Enter");
     await expect(only).toHaveCount(0);
     await expect(page.locator("#upload-progress")).toBeFocused();
+  });
+
+  test("focus after delete when the list is read again before the effects of the previous render have run: still the next row", async ({ page, apiMock }) => {
+    const items = uploadItems("done");
+    Object.assign(items[10]!, { status: "failed", prior_status: "identifying", paper: null });
+    apiMock.upload.items = items;
+    apiMock.upload.declineDrops = true;
+    await holdAfterDelete(page);
+    await open(page);
+    const file = (index: number) => page.locator(`[data-upload-file="${items[index]!.id}"]`);
+    await file(10).locator("xpath=..").locator("[data-upload=delete]").press("Enter");
+    const state = await afterDelete(page);
+    const paths = ["/api/v1/me/status", "/api/v1/me/storage", "/api/v1/upload-items"];
+    await expect.poll(() => state.evaluate(({ drawn, reread }, wanted) => [drawn, ...wanted.filter((path) => reread.has(path))], paths)).toEqual([true, ...paths]);
+    // 按鈕解開的那一次，effect 真的還扣著；沒有扣到的話，下面就不是要驗的順序。
+    await expect.poll(() => state.evaluate(({ later }) => later.length)).toBeGreaterThan(0);
+    await expect(file(10)).toHaveCount(1);
+    await state.evaluate((held) => {
+      held.released = true;
+      for (const waiting of held.reread.values()) for (const deliver of waiting) deliver();
+    });
+    await expect(file(10)).toHaveCount(0);
+    await state.evaluate((held) => {
+      held.drawn = false;
+      for (const run of held.later.splice(0)) run();
+    });
+    await expect(file(11)).toBeFocused();
+  });
+
+  test("focus moves once after an action: drawing again leaves it where the user put it", async ({ page, apiMock }) => {
+    apiMock.upload.items = uploadItems("done");
+    await open(page);
+    await page.locator("[data-upload=again]").press("Enter");
+    await expect(page.locator("[data-upload=pick]")).toBeFocused();
+    const declare = page.locator("[data-upload=declare]");
+    await declare.press("Space");
+    await expect(declare).toBeChecked();
+    // 讓瀏覽器跑過一輪，再畫的那一次的 effect 才一定跑完了。
+    await syncPoint(page);
+    await expect(declare).toBeFocused();
   });
 
   test("buttons and links are at least 44×44 while choosing, uploading and when done", async ({ page, apiMock }) => {

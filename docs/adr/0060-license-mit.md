@@ -32,6 +32,8 @@ MIT 只涵蓋這個專案自己寫的程式與文件。下面這些是別人的�
 | `.claude/skills/modern-python`、`property-based-testing` | trailofbits/skills | CC BY-SA 4.0：要標明出處，改作要用同一種授權 |
 | `.claude/skills/frontend-design` | anthropics/skills | Apache-2.0（資料夾裡的 `LICENSE.txt`） |
 | `.claude/skills/playwright-cli` | microsoft/playwright-cli | Apache-2.0（資料夾裡的 `LICENSE`） |
+| `.claude/skills/impeccable`（2026-12-24 補） | pbakaus/impeccable | Apache-2.0（資料夾裡的 `LICENSE` 與 `NOTICE.md`；其中的 iOS、Android 兩份準則改寫自 ehmo/platform-design-skills，MIT） |
+| `.claude/skills/differential-review`（2026-12-24 補） | trailofbits/skills | CC BY-SA 4.0：要標明出處，改作要用同一種授權。改過一處，見資料夾裡的 `SOURCE.md` |
 | 網站用的字體 | Fontsource 套件 | SIL Open Font License 1.1，見 `web/src/fonts/LICENSES.md` |
 | 設計稿裡的一篇英文摘要 | Schneider, Dykmann & Teubner (2025)，JMIS | CC BY 4.0，出處寫在 `docs/ux/reference/README.md` |
 | 書目資料（測試錄影檔、`docs/ux/reference/papers-data.js`） | OpenAlex | CC0 |

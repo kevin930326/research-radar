@@ -87,6 +87,7 @@
 | [0082](0082-doi-lookup-and-crossref.md) | 用 DOI 查單篇與 Crossref：OpenAlex 用同一個 `GET /works` 加 `doi:"…"` 篩選、挑 DOI 一樣的那篇；Crossref 只用 `GET /works/{DOI}`（整段編碼、不跟轉址、公開用量每秒 1 個、不帶聯絡方式），200 也驗形狀、大小、DOI，只拿書目不拿摘要；先存原始再解析，遷移 0031 讓 `raw_fetch`、`api_call` 收 `crossref`；Crossref 只新增、不更新論文，OpenAlex 之後可以補上；服務函式回找到／都沒有／暫時查不了／額度用完，OpenAlex 暫時查不了時不改問 Crossref | 提議（等 Kevin 看過） | AD-5、AD-6、AD-25 |
 | [0083](0083-journal-name-and-library-venue.md) | 存期刊名稱、文獻庫的列回出處：遷移 0035 加 `paper.journal_name`（OpenAlex `primary_location.source.display_name`，清洗過、最多 300 個字元，不合格當作沒有、不讓論文解析失敗；不算進 `source_hash`、不進示範站、不回填）；文獻庫項目加 `venue_name`：手填書目回成員填的出處、追蹤範圍外回期刊名稱、追蹤的期刊回空的；有值就拒絕降版，換版後第一次每週更新起實際上降不下去 | 提議（等 Kevin 看過） | AD-6、AD-18、AD-25 |
 | [0084](0084-mcp-readonly-local-api.md) | AI 助理接口（MCP）走既有 API、只讀、先接本機、只給追蹤的期刊：小程式跑在成員的電腦上，用標準輸入輸出和 AI 助理溝通，三個工具（搜尋論文、讀一篇論文、問答）都走既有的 HTTP API，不直接碰服務層與資料庫；用官方的 MCP Python 套件，放獨立的依賴群組、不裝進 api 與 worker 的映像；私人資料不經過 MCP（PRD 修訂 R13） | 提議（等 Kevin 看過） | AD-1、AD-2、AD-3、AD-4、AD-13、AD-23 |
+| [0085](0085-demo-homepage-first-phase.md) | 示範站首頁第一段的版面與取捨：靜止版、沒有發現卡，三種寬度與五種狀態照設計稿 `home-demo.html`；文字以設計稿為準、星系的畫法以首頁規格為準（圈數由資料決定）；導覽列只有品牌與「架構與評估」；內容寬 1248（全站 1088 的例外），寬於 1440 時文字停在 1440 的框、畫布鋪滿；讀不到資料時標題與按鈕照常 | 已接受（Kevin 2026-12-24）；寬於 1440、讀不到資料、藏起來的連結等 Kevin 看過畫面 | AD-20、AD-21 |
 
 「提議」表示還沒經過 Kevin 確認；PR 合併後改成「已接受」。
 

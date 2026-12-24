@@ -257,21 +257,19 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
     }
   }, [processingKey, quotaRows, memberId, queryClient]);
 
-  // 動作之後焦點移到哪裡（按的那一顆不見了時；ADR-0037）：依序的選擇器，下一次畫完移到第一個找得到的；都找不到也清掉（不留失效的目標）。
-  const focusNext = useRef<readonly string[] | null>(null);
-  const [, setFocusTick] = useState(0);
+  // 動作之後焦點移到哪裡（按的那一顆不見了時；ADR-0037）：依序的選擇器，畫完移到第一個找得到的；都找不到就不移，之後也不再找。
+  // 目標放 state、不放 ref：只有帶著這次目標的那一次畫完才移。放 ref 的話，前一次畫完、還沒跑的 effect 會先拿到新目標，在舊畫面上找
+  // （刪掉的那一列還在，焦點移過去之後跟著它不見；慢的機器上才會碰到）。
+  const [focusNext, setFocusNext] = useState<readonly string[]>([]);
   useEffect(() => {
-    const wanted = focusNext.current;
-    if (wanted === null) return;
-    focusNext.current = null;
-    for (const selector of wanted) {
+    for (const selector of focusNext) {
       const target = document.querySelector<HTMLElement>(selector);
       if (target !== null) {
         target.focus();
         return;
       }
     }
-  });
+  }, [focusNext]);
 
   // 第一段：選好的 PDF、兩個勾選框、展開與否（null：自己決定，沒有任何列時展開）。
   // 從首頁帶過來的 PDF（6.11）：第一次畫的時候只看（是這一位帶的才收），掛上之後在 effect 裡拿走一次（StrictMode 跑兩次也不會丟、
@@ -289,7 +287,7 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
   const choose = (files: readonly File[]) => {
     setChosen(files);
     setStartFailed(false);
-    if (files.length === 0) focusNext.current = ["[data-upload=pick]"];
+    if (files.length === 0) setFocusNext(["[data-upload=pick]"]);
   };
 
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
@@ -315,10 +313,7 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
           return next;
         });
         if (ok) {
-          void refreshItems().finally(() => {
-            focusNext.current = targets;
-            setFocusTick((count) => count + 1);
-          });
+          void refreshItems().finally(() => setFocusNext(targets));
           if (action === "delete") refreshStorage();
         }
       })
@@ -347,7 +342,7 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
         setDeclared(false);
         setShare(false);
         setExpanded(false);
-        focusNext.current = ["[data-upload=again]"];
+        setFocusNext(["[data-upload=again]"]);
         void refreshItems();
       } else if (result === "signedOut") onSignedOut();
       else if (result === "memberChanged") void onMemberChanged();
@@ -484,7 +479,7 @@ export function UploadPage({ memberId, paused = false, onSignedOut, onMemberChan
             <SmallButton
               onClick={() => {
                 setExpanded(true);
-                focusNext.current = ["[data-upload=pick]"];
+                setFocusNext(["[data-upload=pick]"]);
               }}
               data="again"
               tall
