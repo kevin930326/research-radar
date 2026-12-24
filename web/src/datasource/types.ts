@@ -317,7 +317,15 @@ export interface DemoManifest {
   /** manifest 列出的檔（相對於 `preview/` 的路徑）。 */
   files: readonly string[];
   /** manifest 的 `summary`：篇數、有摘要、有完整內容（資料涵蓋範圍，Story 3.15）、本週新增（首頁，Story 13.1）。 */
-  summary: { paperCount: number; withAbstractCount: number; fullContentCount: number; newThisWeekCount: number };
+  summary: {
+    paperCount: number;
+    withAbstractCount: number;
+    fullContentCount: number;
+    newThisWeekCount: number;
+    /** 最早與最晚的出版年（首頁的時間軸與「2016 年至今」）；沒有任何一篇有年份時兩個都是 null。 */
+    firstYear: number | null;
+    lastYear: number | null;
+  };
 }
 
 /** 示範站首頁的一本期刊＝星系的一條旋臂（`home.json`，Story 13.1）。 */
@@ -337,12 +345,22 @@ export interface DemoHome {
 
 /** 示範站首頁星系的 `galaxy.json`（檢查過）：一欄一個陣列，第 i 個值是同一篇，列順序和 `titles.json` 相同。 */
 export interface DemoGalaxy {
+  /** 是哪一次匯出的：標題要和它同一次匯出才可以配上去。 */
+  exportId: string;
   year: (number | null)[];
   hasAbstract: boolean[];
   /** 累計被引用次數；沒有資料是 null。 */
   citedByCount: (number | null)[];
   /** 這一篇的期刊在 `DemoHome.journals` 裡的位置；沒對到追蹤的期刊是 null。 */
   journal: (number | null)[];
+}
+
+/** 示範站首頁指到星星時要用的 `titles.json`（檢查過）：第 i 個值和 `DemoGalaxy` 的第 i 顆星是同一篇。 */
+export interface DemoTitles {
+  exportId: string;
+  id: string[];
+  /** 可能是空字串（來源沒有標題）。 */
+  title: string[];
 }
 
 /** 示範站資料涵蓋範圍要用的資料（Story 3.15）：`cube.json` 與 `taxonomy.json`（期刊的顯示名稱）。 */
@@ -395,6 +413,10 @@ export interface DemoPaperSource {
   paper(manifest: DemoManifest, index: DemoPaperIndex, paperId: string): Promise<DemoPaper | null>;
   /** 讀 manifest 指到的計數方塊與分類表（Story 3.15）；讀不到、形狀不對、和 manifest 不是同一次匯出就丟出例外。 */
   coverage(manifest: DemoManifest): Promise<DemoCoverage>;
+  /** 首頁（Story 13.4）的期刊清單、星系、標題：讀不到、形狀不對、和 manifest 不是同一次匯出就丟出例外。 */
+  home(manifest: DemoManifest): Promise<DemoHome>;
+  galaxy(manifest: DemoManifest, home: DemoHome): Promise<DemoGalaxy>;
+  titles(manifest: DemoManifest): Promise<DemoTitles>;
 }
 
 export interface DataSource {
