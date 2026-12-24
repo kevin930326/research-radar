@@ -140,6 +140,8 @@ async function open(page: Page, viewport: { width: number; height: number }, sky
   await page.setViewportSize(viewport);
   await page.goto(URL_);
   await expect(home(page)).toHaveAttribute("data-sky", sky);
+  // 資料到了不代表畫好了：頁面大小要等瀏覽器回報（晚一個畫格），量到了才有底色的光暈、時間軸與星星。資料走快取時會比它早到。
+  await expect(home(page)).toHaveAttribute("style", /radial-gradient/);
 }
 
 /** 每一篇論文的星星在頁面上的位置（照現在的頁面大小算）；換過星系檔的測試給它自己的那一份。 */
@@ -465,13 +467,13 @@ test("no new papers this week: the number is 0 and not a link", async ({ page })
 });
 
 test("the years on the axis and in the numbers follow the data", async ({ page }) => {
-  const years = () => page.locator("[data-galaxy-axis] span").allTextContents();
+  const years = page.locator("[data-galaxy-axis] span");
   await open(page, DESKTOP);
-  expect(await years()).toEqual(["2022", "2023", "2025"]);
+  await expect(years).toHaveText(["2022", "2023", "2025"]);
 
   await serve(page, "manifest.json", { ...MANIFEST, summary: { ...SUMMARY, first_year: 2016, last_year: 2026 } });
   await open(page, DESKTOP);
-  expect(await years()).toEqual(["2016", "2021", "2026"]);
+  await expect(years).toHaveText(["2016", "2021", "2026"]);
   await expect(readout(page, "total")).toContainText(demo("journalsSince", { journals: HOME.journals.length, year: 2016 }));
 });
 
