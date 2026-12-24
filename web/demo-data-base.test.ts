@@ -1,29 +1,26 @@
-// 示範站的資料檔放在哪個路徑（`VITE_DEMO_DATA_BASE`、ADR-0086）：判斷的規則，以及真的建置出來的程式讀哪裡。
+// 示範站的資料檔放在哪個路徑（`VITE_DEMO_DATA_BASE`、ADR-0086）：判斷的規則、vite.config.ts 把哪個值交給程式，
+// 以及程式真的照那個值去讀。不真的建置（慢）；建置出來的檔由冒煙測試看（deploy/demo-smoke.sh）。
 import { fileURLToPath } from "node:url";
 
-import { build, type Rolldown } from "vite";
+import { loadConfigFromFile } from "vite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { resolveDemoDataBase } from "./build-target.ts";
+import { type BuildTarget, resolveDemoDataBase } from "./build-target.ts";
+import { loadDemoManifest } from "./src/datasource/static/preview.ts";
 
-const here = (relative: string): string => fileURLToPath(new URL(relative, import.meta.url));
+const CONFIG = fileURLToPath(new URL("./vite.config.ts", import.meta.url));
 
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
 
-/** 用專案的 vite.config.ts 只建示範站的資料來源（不寫檔），回產出的程式。 */
-async function buildDataSource(dataBase: string | undefined): Promise<string> {
-  vi.stubEnv("VITE_BUILD_TARGET", "demo");
+/** 用專案的 vite.config.ts 建置時，`__DEMO_DATA_BASE__` 會被換成哪一段程式碼。 */
+async function definedDataBase(target: BuildTarget, dataBase: string | undefined): Promise<unknown> {
+  vi.stubEnv("VITE_BUILD_TARGET", target);
   vi.stubEnv("VITE_DEMO_DATA_BASE", dataBase);
-  const result = (await build({
-    root: here("."),
-    configFile: here("./vite.config.ts"),
-    logLevel: "silent",
-    build: {
-      write: false,
-      rolldownOptions: { input: here("./src/datasource/static/index.ts"), preserveEntrySignatures: "strict" },
-    },
-  })) as Rolldown.RolldownOutput;
-  return result.output.map((file) => (file.type === "chunk" ? file.code : "")).join("\n");
+  const loaded = await loadConfigFromFile({ command: "build", mode: "production" }, CONFIG, undefined, "silent");
+  return loaded?.config.define?.__DEMO_DATA_BASE__;
 }
 
 describe("resolveDemoDataBase", () => {
@@ -43,18 +40,29 @@ describe("resolveDemoDataBase", () => {
   );
 });
 
-describe("the demo build", () => {
+describe("the build config", () => {
   it.each([
-    { given: "/data/", reads: "/data/", never: "/preview/" },
-    { given: undefined, reads: "/preview/", never: "/data/" },
-  ])("reads $reads when the variable is $given", async ({ given, reads, never }) => {
-    const code = await buildDataSource(given);
-
-    expect(code).toContain(reads);
-    expect(code).not.toContain(never);
+    { given: "/data/", reads: "/data/" },
+    { given: undefined, reads: "/preview/" },
+  ])("makes the demo build read $reads when the variable is $given", async ({ given, reads }) => {
+    expect(await definedDataBase("demo", given)).toBe(JSON.stringify(reads));
   });
 
-  it("fails on any other path", async () => {
-    await expect(buildDataSource("/other/")).rejects.toThrow("VITE_DEMO_DATA_BASE");
+  it("fails the demo build on any other path", async () => {
+    await expect(definedDataBase("demo", "/other/")).rejects.toThrow("VITE_DEMO_DATA_BASE");
+  });
+
+  it.each(["/data/", "/other/", undefined])("ignores the variable in the member build: %j", async (given) => {
+    expect(await definedDataBase("member", given)).toBe('"/preview/"');
+  });
+});
+
+describe("the demo data source", () => {
+  it.each(["/data/", "/preview/"])("reads from %s and names that path when it fails", async (base) => {
+    vi.stubGlobal("__DEMO_DATA_BASE__", base);
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(null, { status: 503 }));
+
+    await expect(loadDemoManifest(fetchImpl)).rejects.toThrow(`GET ${base}manifest.json: HTTP 503`);
+    expect(fetchImpl).toHaveBeenCalledWith(`${base}manifest.json`, expect.anything());
   });
 });

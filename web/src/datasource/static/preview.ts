@@ -128,8 +128,9 @@ function keyList(value: unknown, file: string, field: string): string[] | null {
 }
 
 async function readJson(path: string, fetchImpl: typeof fetch, init?: RequestInit): Promise<unknown> {
-  const response = await fetchImpl(`${__DEMO_DATA_BASE__}${path}`, init);
-  if (!response.ok) throw new Error(`GET preview/${path}: HTTP ${response.status}`);
+  const url = `${__DEMO_DATA_BASE__}${path}`;
+  const response = await fetchImpl(url, init);
+  if (!response.ok) throw new Error(`GET ${url}: HTTP ${response.status}`);
   return (await response.json()) as unknown;
 }
 
