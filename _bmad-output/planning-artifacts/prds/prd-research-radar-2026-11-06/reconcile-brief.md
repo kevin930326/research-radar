@@ -10,7 +10,7 @@ created: 2026-11-08
 - **對照的輸入**：`briefs/brief-research-radar-2026-11-06/brief.md`（下稱 brief）、同資料夾 `addendum.md`（下稱 brief addendum）、`docs/input/brief-input.md`（下稱構想文件）。
 - **被檢查的文件**：`prd.md`、`addendum.md`（下稱 PRD addendum）。
 - **判斷標準**：`.memlog.md` 記錄過的後期決定一律視為刻意變更，不算缺口。只列出「PRD 沒寫、也沒有決定紀錄」或「PRD 和輸入矛盾、卻沒說明原因」的項目。
-- **已核對、屬於刻意變更而跳過的**：BYOK 移除（#12）、訪客改靜態快照、即時問答延到 Should（K1）、中大 OpenURL 不做、PDF 取消 lab 選項、「候選題目」改「證據簡報」、每日抓取改每週、開發期改 12/25 起、付費全文 v1 只存不擷取、GROBID 延到 Should（K5 縮小版）、Zotero 推送 Could、不寄信給圖書館。
+- **已核對、屬於刻意變更而跳過的**：BYOK 移除（#12）、訪客改靜態快照、即時問答延到 Should（K1）、學校的 OpenURL 不做、PDF 取消 lab 選項、「候選題目」改「證據簡報」、每日抓取改每週、開發期改 12/25 起、付費全文 v1 只存不擷取、GROBID 延到 Should（K5 縮小版）、Zotero 推送 Could、不寄信給圖書館。
 
 ## 發現（依重要程度排序）
 

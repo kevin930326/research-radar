@@ -56,9 +56,9 @@ JOURNALS = [
     ("DSS", "Decision Support Systems", ["0167-9236", "1873-5797"], "AIS（2023 加入）"),
     ("I&M", "Information & Management", ["0378-7206", "1872-7530"], "AIS（2023 加入）"),
     ("I&O", "Information and Organization", ["1471-7727", "1873-7919"], "AIS（2023 加入）"),
-    ("PMJ", "Project Management Journal", ["8756-9728", "1938-9507"], "王老師"),
-    ("TEM", "IEEE Transactions on Engineering Management", ["0018-9391", "1558-0040"], "王老師"),
-    ("DATABASE", "The DATA BASE for Advances in Information Systems", ["0095-0033", "1532-0936"], "王老師"),
+    ("PMJ", "Project Management Journal", ["8756-9728", "1938-9507"], "指導教授"),
+    ("TEM", "IEEE Transactions on Engineering Management", ["0018-9391", "1558-0040"], "指導教授"),
+    ("DATABASE", "The DATA BASE for Advances in Information Systems", ["0095-0033", "1532-0936"], "指導教授"),
 ]
 
 # 名稱比對沒過、但 Kevin 已確認是同一本的期刊（簡稱 → source ID）

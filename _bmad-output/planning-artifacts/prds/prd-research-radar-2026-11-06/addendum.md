@@ -214,7 +214,7 @@ Python SDK v2 的 `MCPServer`；本機 stdio＋個人存取 token，或公開唯
 | C06 | 單向推送到實驗室 Zotero 群組 |
 | C07 | 每週摘要（email／Discord）與 RSS |
 | C08 | 題目登記與撞題提醒；國科會計畫用圖表匯出 |
-| C09 | 學長姐論文脈絡（國圖開放資料、中大機構典藏） |
+| C09 | 學長姐論文脈絡（國圖開放資料、學校機構典藏） |
 | C10 | 複製研究候選；假設地圖 |
 | C11 | 訊號收件匣、IS Research Wrapped、時光縮影影片 |
 | C12 | MCP（phase 2） |

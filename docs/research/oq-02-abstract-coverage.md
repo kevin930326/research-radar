@@ -21,9 +21,9 @@
 | DSS | Decision Support Systems | AIS（2023 加入） | 0167-9236, 1873-5797 | Decision Support Systems | S11479521 | Elsevier BV | OK |
 | I&M | Information & Management | AIS（2023 加入） | 0378-7206, 1872-7530 | Information & Management | S38883057 | Elsevier BV | OK |
 | I&O | Information and Organization | AIS（2023 加入） | 1471-7727, 1873-7919 | Information and Organization | S35363033 | Elsevier BV | OK |
-| PMJ | Project Management Journal | 王老師 | 8756-9728, 1938-9507 | Project Management Journal | S196205230 | SAGE Publishing | OK |
-| TEM | IEEE Transactions on Engineering Management | 王老師 | 0018-9391, 1558-0040 | IEEE Transactions on Engineering Management | S154533451 | Institute of Electrical and Electronics Engineers | OK |
-| DATABASE | The DATA BASE for Advances in Information Systems | 王老師 | 0095-0033, 1532-0936 | ACM SIGMIS Database the DATABASE for Advances in Information Systems | S4210234096 | Association for Computing Machinery | OK（名稱不符，已人工確認） |
+| PMJ | Project Management Journal | 指導教授 | 8756-9728, 1938-9507 | Project Management Journal | S196205230 | SAGE Publishing | OK |
+| TEM | IEEE Transactions on Engineering Management | 指導教授 | 0018-9391, 1558-0040 | IEEE Transactions on Engineering Management | S154533451 | Institute of Electrical and Electronics Engineers | OK |
+| DATABASE | The DATA BASE for Advances in Information Systems | 指導教授 | 0095-0033, 1532-0936 | ACM SIGMIS Database the DATABASE for Advances in Information Systems | S4210234096 | Association for Computing Machinery | OK（名稱不符，已人工確認） |
 
 14 本都以 ISSN 找到唯一一筆 source，名稱相符或已人工確認，沒有待確認的期刊。
 
