@@ -1,4 +1,4 @@
-"""示範站匯出存下那一版的 manifest（ADR-0061 更新）。
+"""示範站匯出存下那一版的 manifest（ADR-0086）。
 
 `demo_export` 加一個可以是空的欄位 `manifest`（`bytea`）：記成功時存下那一版 `manifest.json` 的原始
 位元組。`preview/manifest.json` 與公開站的都只有一份、每次匯出都蓋掉；要用 `radar export-demo
