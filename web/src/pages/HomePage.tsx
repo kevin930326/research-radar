@@ -53,7 +53,7 @@ import { trendModel } from "./trend-model";
 //   （ADR-0055「讀取 409 期間清單是骨架」；審查 G-s1-H、D 補審 #1）。
 // - 文獻庫是空的時：一句「你的文獻庫還沒有論文。」＋上傳區（Story 6.11；EXPERIENCE.md 畫面 11 第 3 點、決定第 182～184 項）。
 //   按了到上傳頁；拖 PDF 上去也到上傳頁，帶著已選的 PDF（carryFiles，記下是哪一位帶的），停在「已選 N 個 PDF」。首頁不開始上傳、
-//   不做下載聲明；帶過去的 PDF 只在記憶體裡（upload-session.ts）。首頁是成員版才有的頁面（示範站還沒有首頁，Epic 13）。
+//   不做下載聲明；帶過去的 PDF 只在記憶體裡（upload-session.ts）。這一頁只有成員版有（示範站的首頁是另一頁，DemoHomePage.tsx）。
 // 關係排行表照 AR-67 不放；問答在導覽列（Story 5.5），設計稿的首頁沒有它的入口。
 
 /** 第三步最多幾篇（EXPERIENCE.md 畫面 11）。 */

@@ -312,6 +312,7 @@ cd /opt/research-radar && docker compose exec worker radar export-demo --point-t
 ## 第 13 步：點一次「架構與評估」（1 分鐘）
 
 在首頁點「架構與評估」，應該打開 GitHub 上的 README。程式不會自動檢查這個連結。
+要連到別的地方時，第 6 步建前端的那一條多設一個 `VITE_DEMO_ABOUT_URL`（要連到的完整網址），再部署一次。
 
 ## 第 14 步：之後的狀態
 

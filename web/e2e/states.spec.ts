@@ -22,7 +22,12 @@ test("member: an unknown address shows not found with a link home", async ({ pag
 });
 
 test("demo: no notice page, and not found has no link home", async ({ page }) => {
-  for (const path of ["/", "/notice", MISSING_PATH]) {
+  // 首頁（Story 13.4）不是「找不到這一頁」。
+  await page.goto(`${demo.baseURL}/`);
+  await expect(page.locator("h1")).toHaveText(TEXT["demo:demo.home.title"]);
+  await expect(page.getByText(NOT_FOUND, { exact: true })).toHaveCount(0);
+
+  for (const path of ["/notice", MISSING_PATH]) {
     await page.goto(`${demo.baseURL}${path}`);
     await expect(page.getByText(NOT_FOUND, { exact: true })).toBeVisible();
     await expect(page.locator("a")).toHaveCount(0);

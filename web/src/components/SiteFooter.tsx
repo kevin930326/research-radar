@@ -12,7 +12,7 @@ import type { SiteKind } from "../datasource/types";
 // Linux 上第二列只有 15px、手機版頁尾矮 1px。
 // 左右內距和 main 一樣（20／48／96），放在 PAGE_FRAME_CLASS 的外框裡（ADR-0054），寬螢幕跟著外框置中。
 // 和內容的距離在 main 的下內距（899px 以下 64px、900px 以上 96px）。
-// 示範站首頁的頁尾照首頁規格，不用這一個（Epic 13）。
+// 示範站首頁有自己的頁尾（pages/DemoHomePage.tsx），不用這一個。
 
 const LINK_CLASS =
   "inline-flex min-h-tap-target items-center text-text-secondary no-underline transition-[color] duration-200 hover:text-text-primary";

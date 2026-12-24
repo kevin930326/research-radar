@@ -1,5 +1,5 @@
 // 全站頁尾（Story 3.15；EXPERIENCE.md「導覽」的頁尾，樣子照設計稿 coverage.html 的頁尾）：成員版每一頁（登入頁除外：
-// 它自己排版、沒有導覽列）與示範站每一頁（示範站首頁除外，Epic 13 還沒做）都有；資料來源、資料涵蓋範圍的連結、
+// 它自己排版、沒有導覽列）與示範站每一頁（示範站首頁除外：它有自己的頁尾，另外一條測試）都有；資料來源、資料涵蓋範圍的連結、
 // 更新頻率，成員版多一個使用須知。頁尾在內容下面、整頁的最底下（內容很短時貼著視窗底部）。
 // 外框的寬度與位置（寫死的預期值）在 page-frame.spec.ts。
 import { TEXT } from "./expected.ts";
@@ -10,7 +10,8 @@ const PHONE = { width: 390, height: 844 };
 const DESKTOP = { width: 1280, height: 900 };
 
 for (const site of SITES) {
-  for (const path of site.pages.filter((entry) => entry !== "/login")) {
+  const withOwnLayout = site.name === "demo" ? "/" : "/login";
+  for (const path of site.pages.filter((entry) => entry !== withOwnLayout)) {
     for (const viewport of [DESKTOP, PHONE]) {
       test(`${site.name} ${path} at ${viewport.width}px has the site footer at the bottom of the page`, async ({ page }) => {
         await page.setViewportSize(viewport);
@@ -38,6 +39,24 @@ for (const site of SITES) {
       });
     }
   }
+}
+
+for (const viewport of [DESKTOP, PHONE]) {
+  test(`demo / at ${viewport.width}px has its own footer at the bottom of the page`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await page.goto(`${SITES[1]!.baseURL}/`);
+    await expect(page.locator("main h1")).toBeVisible();
+    const footer = page.locator("footer");
+    await expect(footer).toHaveCount(1);
+    await expect(footer).toHaveAttribute("data-home-footer");
+    await expect(footer.locator("span")).toHaveText([TEXT["common:footer.source.text"]!, TEXT["demo:demo.home.footer"]!]);
+    await expect(footer.getByRole("link")).toHaveCount(0);
+    const main = (await page.locator("main").boundingBox())!;
+    const box = (await footer.boundingBox())!;
+    expect(box.y).toBeGreaterThanOrEqual(main.y + main.height - 0.5);
+    const pageHeight = await page.evaluate(() => document.documentElement.scrollHeight);
+    expect(Math.abs(box.y + box.height - Math.max(pageHeight, viewport.height))).toBeLessThan(1);
+  });
 }
 
 test("member: the login page has no site footer", async ({ page, apiMock }) => {

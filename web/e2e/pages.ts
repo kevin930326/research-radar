@@ -69,10 +69,10 @@ export const SITES: Site[] = [
   // /library 是我的文獻庫（Story 3.17）。/coverage 是資料涵蓋範圍（Story 3.15，兩站都有）。/trend 是趨勢（Story 9.3，兩站都有：示範站是 Story 9.6）。
   // /qa 是問答（Story 5.4，只有成員版）。/pdf-not-found 是「找不到這份 PDF」（Story 6.10，只有成員版）。
   { name: "member", baseURL: MEMBER_URL, pages: ["/", "/search", "/library", "/upload", "/trend", "/qa", "/notice", "/coverage", "/login", ...PAPER_PAGES, "/pdf-not-found"] },
-  // 示範站：/papers 是論文清單（Story 3.14 示範站，讀 fixtures/demo-preview 的範例匯出）；/papers/<ID> 是論文頁
+  // 示範站：/ 是首頁（Story 13.4）。/papers 是論文清單（Story 3.14 示範站，讀 fixtures/demo-preview 的範例匯出）；/papers/<ID> 是論文頁
   // （Story 3.9，上面幾篇）；/coverage 是資料涵蓋範圍（Story 3.15）；/trend 是趨勢（Story 9.6，讀同一份範例匯出的 cube.json）。
-  // 首頁（Epic 13）還沒做，其他網址是「找不到這一頁」。
-  { name: "demo", baseURL: DEMO_URL, pages: ["/papers", "/coverage", "/trend", ...DEMO_PAPER_PAGES] },
+  // 其他網址是「找不到這一頁」。
+  { name: "demo", baseURL: DEMO_URL, pages: ["/", "/papers", "/coverage", "/trend", ...DEMO_PAPER_PAGES] },
 ];
 
 /**

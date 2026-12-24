@@ -30,6 +30,38 @@
       "failed": "沒有產生成功",
       "biblioOnly": "這篇的授權不允許轉載，只有書目與分類",
       "fullPapers": "看有完整內容的論文"
+    },
+    "home": {
+      "about": "架構與評估",
+      "title": "資管論文的研究雷達",
+      "promiseLead": "每個數字都能",
+      "promiseRest": "點回原論文",
+      "english": "Every number traces back to a paper.",
+      "storyLead": "研究生找不到題目，",
+      "storyRest": "所以做了一個找題目的雷達。",
+      "explore": "開始探索",
+      "list": "用清單瀏覽論文",
+      "legend": "每個點是一篇論文 · 一條旋臂是一本期刊",
+      "withAbstract": "有摘要",
+      "withoutAbstract": "沒有摘要",
+      "size": "越大，平均每年被引用越多",
+      "hint": "把滑鼠移到任一顆星上，看它是哪一篇",
+      "pointed": "你指到的這一篇",
+      "cited": "被引用 {{citations}} 次 · 年均 {{perYear}} 次",
+      "star": "{{journal}} · {{year}}",
+      "total": "01　收錄",
+      "abstracts": "02　有摘要",
+      "newThisWeek": "03　本週新增",
+      "papers": "{{count}} 篇",
+      "journalsSince": "{{journals}} 本期刊 · {{year}} 年至今",
+      "since": "{{year}} 年至今",
+      "share": "佔全部的 {{percent}}",
+      "footer": "示範站 · 每週更新",
+      "titleLoading": "標題載入中…",
+      "titlesFailed": "論文標題沒有載入，重新整理後再試",
+      "titleEmpty": "（這筆資料沒有標題）",
+      "galaxyFailed": "星系圖沒有載入，重新整理後再試",
+      "galaxyAlt": "星系圖：{{journals}} 本期刊的 {{papers}} 篇論文，每個點是一篇，其中 {{withAbstract}} 篇有摘要。資料截至 {{date}}。"
     }
   }
 }

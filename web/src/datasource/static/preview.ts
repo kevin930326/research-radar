@@ -4,7 +4,7 @@
 // 檔案是外來的資料：每個欄位都檢查型別，欄的長度要一樣、每個檔的快照與匯出編號要和 manifest 相同；
 // 不對就丟出例外，畫面顯示「沒有載入成功」。不在這裡做的：sha256 比對（manifest 有，前端沒有用）。
 // 論文頁（Story 3.9）另外讀這一篇所在的分片 `papers/NNN.json`（loadDemoPaper）。
-// 首頁（Story 13.1）另外讀 `home.json`（loadDemoHome）與 `galaxy.json`（loadDemoGalaxy）。
+// 首頁（Story 13.1、13.4）另外讀 `home.json`（loadDemoHome）、`galaxy.json`（loadDemoGalaxy），指星星時再讀 `titles.json`（loadDemoTitles）。
 import type {
   ClassificationBlock,
   ClassificationField,
@@ -31,6 +31,7 @@ import type {
   DemoPaperIndex,
   DemoPaperKind,
   DemoPaperRow,
+  DemoTitles,
 } from "../types";
 
 /** 匯出放在網站的哪個位置（manifest 的檔案路徑相對於它；ADR-0061 一 A）：平常是 `/preview/`，公開站是 `/data/`。
@@ -39,6 +40,9 @@ declare const __DEMO_DATA_BASE__: string;
 
 const EXPORT_ID = /^[1-9][0-9]{0,8}-[1-9][0-9]{0,8}$/;
 const JOURNAL_KEY = /^[a-z][a-z0-9_]*$/;
+/** 首頁的星系最早與最晚畫到哪一年（下限和趨勢參數的 `tracking_start_year` 相同）。 */
+const FIRST_YEAR = 1900;
+const LAST_YEAR = 2100;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const AI_BLOCK_STATES: readonly string[] = Object.values(AiBlockState);
 const INPUT_KINDS: readonly string[] = Object.values(InputKind);
@@ -161,12 +165,27 @@ export async function loadDemoManifest(fetchImpl: typeof fetch = fetch): Promise
     string(object(entry, "manifest.json", `files[${index}]`).path, "manifest.json", `files[${index}].path`),
   );
   const summaryRaw = object(manifest.summary, "manifest.json", "summary");
+  // 只有首頁的時間軸用這兩個：沒有這一欄當成沒有年份（不畫時間軸），別頁照常；有值但不是年份一樣丟例外。
+  const year = (field: "first_year" | "last_year") =>
+    nullable(summaryRaw[field] ?? null, (value) => integer(value, "manifest.json", `summary.${field}`, 1));
   const summary = {
     paperCount: integer(summaryRaw.paper_count, "manifest.json", "summary.paper_count", 0),
     withAbstractCount: integer(summaryRaw.with_abstract_count, "manifest.json", "summary.with_abstract_count", 0),
     fullContentCount: integer(summaryRaw.full_content_count, "manifest.json", "summary.full_content_count", 0),
     newThisWeekCount: integer(summaryRaw.new_this_week_count, "manifest.json", "summary.new_this_week_count", 0),
+    firstYear: year("first_year"),
+    lastYear: year("last_year"),
   };
+  // 兩個一起有、一起沒有，而且先後要對（首頁的時間軸照它畫）。
+  if ((summary.firstYear === null) !== (summary.lastYear === null) || (summary.firstYear ?? 0) > (summary.lastYear ?? 0)) {
+    throw new PreviewFileError("manifest.json", "summary.last_year");
+  }
+  // 首頁一年畫一圈，寫壞的年份（例如 99999）會要畫幾萬圈：當成沒有年份，首頁變成「星系沒有載入」。
+  // 不丟例外：示範站每一頁都要讀 manifest，一篇論文的年份寫壞不可以讓別頁也讀不到。
+  if ((summary.firstYear ?? FIRST_YEAR) < FIRST_YEAR || (summary.lastYear ?? LAST_YEAR) > LAST_YEAR) {
+    summary.firstYear = null;
+    summary.lastYear = null;
+  }
   return { snapshot: manifestSnapshot, exportId, pageSize, files, summary };
 }
 
@@ -346,14 +365,22 @@ export async function loadDemoHome(manifest: DemoManifest, fetchImpl: typeof fet
 
 /**
  * 讀 manifest 指到的 `galaxy.json`，檢查過才回傳：每一欄的長度都是 manifest 的論文篇數，期刊的位置都在 `home` 的
- * 期刊清單裡。`home` 不是同一次匯出的就丟例外。
+ * 期刊清單裡，出版年都在 manifest 的年份範圍裡（圈數與時間軸照那個範圍畫）。`home` 不是同一次匯出的就丟例外。
  */
 export async function loadDemoGalaxy(manifest: DemoManifest, home: DemoHome, fetchImpl: typeof fetch = fetch): Promise<DemoGalaxy> {
   if (home.exportId !== manifest.exportId) throw new PreviewFileError(`${home.exportId}/home.json`, "export_id");
   const { file, raw } = await listedJson(manifest, "galaxy.json", fetchImpl);
+  const { firstYear, lastYear } = manifest.summary;
   const col = (field: string) => column(raw, file, field, manifest.summary.paperCount);
   return {
-    year: col("year").map((value, at) => nullable(value, (year) => integer(year, file, `year[${at}]`, 1))),
+    exportId: manifest.exportId,
+    year: col("year").map((value, at) =>
+      nullable(value, (year) => {
+        const found = integer(year, file, `year[${at}]`, 1);
+        if (firstYear === null || lastYear === null || found < firstYear || found > lastYear) throw new PreviewFileError(file, `year[${at}]`);
+        return found;
+      }),
+    ),
     hasAbstract: col("has_abstract").map((value, at) => boolean(value, file, `has_abstract[${at}]`)),
     citedByCount: col("cited_by_count").map((value, at) => nullable(value, (count) => integer(count, file, `cited_by_count[${at}]`, 0))),
     journal: col("journal").map((value, at) =>
@@ -364,6 +391,19 @@ export async function loadDemoGalaxy(manifest: DemoManifest, home: DemoHome, fet
       }),
     ),
   };
+}
+
+/**
+ * 讀 manifest 指到的 `titles.json`（首頁指到星星時用），檢查過才回傳：和星系同一次匯出、列數都是 manifest 的論文篇數，
+ * 識別碼是 UUID 而且不重複。任何一個不對就丟例外，畫面當成「標題沒有載入」，不會把標題配到別顆星上。
+ * 標題可以是空的（來源沒有標題），畫面另外有一句話。
+ */
+export async function loadDemoTitles(manifest: DemoManifest, fetchImpl: typeof fetch = fetch): Promise<DemoTitles> {
+  const { file, raw } = await listedJson(manifest, "titles.json", fetchImpl);
+  const col = (field: string) => column(raw, file, field, manifest.summary.paperCount);
+  const id = col("id").map((value, at) => string(value, file, `id[${at}]`, UUID));
+  if (new Set(id.map((value) => value.toLowerCase())).size !== id.length) throw new PreviewFileError(file, "id");
+  return { exportId: manifest.exportId, id, title: col("titles").map((value, at) => text(value, file, `titles[${at}]`)) };
 }
 
 /**
