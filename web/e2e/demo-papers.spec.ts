@@ -312,17 +312,17 @@ test.describe("demo paper list", () => {
     await expect(page.locator("[role='dialog']")).toHaveCount(1);
   });
 
-  test("the brand and the nav link go to the paper list", async ({ page }) => {
+  test("the brand goes home and the nav link goes to the paper list", async ({ page }) => {
     await open(page, "?abstract=true");
     await expect(rows(page).first()).toBeVisible();
     const papers = page.locator("header nav a").filter({ hasText: text("demo:demo.header.papers") });
     await expect(papers).toHaveAttribute("href", "/papers");
     // 帶著篩選條件時也標成目前這一頁。
     await expect(papers).toHaveAttribute("data-status", "active");
-    await expect(page.locator("header [data-brand]")).toHaveAttribute("href", "/papers");
+    await expect(page.locator("header [data-brand]")).toHaveAttribute("href", "/");
     await page.locator("header [data-brand]").click();
-    await expect(page).toHaveURL(`${demo.baseURL}/papers`);
-    await expectCount(page, TOTAL);
+    await expect(page).toHaveURL(`${demo.baseURL}/`);
+    await expect(page.locator("main h1")).toHaveText(text("demo:demo.home.title"));
     await open(page, "?abstract=true");
     await papers.click();
     await expect(page).toHaveURL(`${demo.baseURL}/papers`);

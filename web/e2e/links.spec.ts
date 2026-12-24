@@ -125,6 +125,8 @@ for (const site of SITES) {
           continue;
         }
         const before = page.url();
+        // 示範站首頁的「用清單瀏覽論文」平常藏著，鍵盤聚焦才出現（ADR-0085）：先聚焦，才點得到。
+        if ((await link.getAttribute("data-list-link")) !== null) await link.focus();
         await link.click();
         // 站內轉址（例如 / 導到 /search）時落點和 href 不同，所以只等網址離開原本這一頁。
         if (target.href !== before) {
