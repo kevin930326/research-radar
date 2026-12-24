@@ -37,5 +37,5 @@
 0 18 * * * docker compose --project-directory /opt/research-radar exec -T worker radar enqueue backup 2>&1 | logger -t radar-cron
 # 發佈示範站（demo-export，ADR-0086）：主機時區是 UTC 時＝台北時間每週二 04:13（UTC 週一 20:13）。
 # 匯出最新已發佈的快照；RADAR_DEMO_PUBLISH 開著時會自動傳到公開站。用固定時間、不看這週的更新成功了沒有：離每週更新
-# 開始約 25 小時，那時 AI 的結果大多回來了；同一個快照再匯出一次沒有壞處，沒趕上的下一週補上。
+# 開始約 25 小時（AI 的 Batch 一批最久 24 小時）；同一個快照再匯出一次沒有壞處，沒趕上的下一週補上。
 13 20 * * 1 docker compose --project-directory /opt/research-radar exec -T worker radar enqueue demo-export 2>&1 | logger -t radar-cron

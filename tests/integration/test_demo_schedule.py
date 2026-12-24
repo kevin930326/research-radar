@@ -73,8 +73,12 @@ class Paths:
         self.sent: list[tuple[str, str, str]] = []
 
     def beat(self, check: str) -> None:
-        shown = site_export(self.site) if self.publish else local_export(self.output)
-        self.sent.append((check, _rows(self.db)[-1][1], shown))
+        try:
+            shown = site_export(self.site) if self.publish else local_export(self.output)
+        except KeyError:  # 還沒有任何一版：照樣記下來，由測試的斷言抓出多送的
+            shown = ""
+        rows = _rows(self.db)
+        self.sent.append((check, rows[-1][1] if rows else "", shown))
 
     def _run(self, spec: JobSpec, **ids: Any) -> None:
         settings = Settings.model_validate(
