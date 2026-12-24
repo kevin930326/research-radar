@@ -24,7 +24,8 @@ def _blocks() -> list[tuple[str, str, str]]:
 
 
 def _step(number: int) -> str:
-    [text] = re.findall(rf"^## 第 {number} 步：.*?(?=^## |^---$)", MANUAL, re.M | re.S)
+    steps: list[str] = re.findall(rf"^## 第 {number} 步：.*?(?=^## |^---$)", MANUAL, re.M | re.S)
+    [text] = steps
     return text
 
 
