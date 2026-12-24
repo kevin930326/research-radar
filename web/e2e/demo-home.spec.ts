@@ -571,6 +571,31 @@ test("the star is let go when the mouse leaves it, reaches a link, or leaves the
   await expect(marker(page)).toHaveCount(0);
 });
 
+test("selecting text and letting go next to a star stays on the page; a plain click there still opens the paper", async ({ page }) => {
+  await open(page, DESKTOP);
+  await page.evaluate(() => document.fonts.ready);
+  const star = await pointAtStar(page);
+  await expect(title(page)).toBeVisible();
+  const heading = (await page.locator("main h1").boundingBox())!;
+  await page.mouse.move(heading.x + 4, heading.y + heading.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(star.x, star.y, { steps: 5 });
+  await expect(marker(page)).toHaveText(starName(star.row));
+  expect(await page.evaluate(() => window.getSelection()!.toString())).toContain(demo("title"));
+  await page.mouse.up();
+  // 還在首頁：移開再回來，同一顆照樣指得到（換了頁就沒有星星了）。
+  await page.mouse.move(heading.x, heading.y);
+  await expect(marker(page)).toHaveCount(0);
+  await expect(page).toHaveURL(URL_);
+
+  // 剛才選的字還選著；在星星上點一下就開，不用點兩次（Safari 在點擊之後才清掉之前選的）。
+  await page.mouse.move(star.x, star.y);
+  await expect(marker(page)).toHaveText(starName(star.row));
+  await page.mouse.down();
+  await page.mouse.up();
+  await expect(page).toHaveURL(`${DEMO.baseURL}/papers/${TITLES.id[star.row]}`);
+});
+
 test("pointing at stars does not draw the big canvas again; changing the window size does", async ({ page }) => {
   const drawn = await countDrawing(page);
   await open(page, DESKTOP);
@@ -699,7 +724,9 @@ for (const { why, body } of [
   });
 }
 
-test("a paper without a title says so and still opens", async ({ page }) => {
+// 匯出時規定每個標題至少一個字，所以正式的資料不會有這種論文。這裡只看首頁：顯示那一句、連到那一篇的網址
+// （點過去的論文頁讀的是有標題的範例檔，看不出沒有標題時的樣子）。
+test("a paper without a title says so on the home page and leads to its own address", async ({ page }) => {
   await serve(page, "titles.json", { ...TITLES, titles: TITLES.titles.map(() => "") });
   await open(page, DESKTOP);
   const { row } = await pointAtStar(page);

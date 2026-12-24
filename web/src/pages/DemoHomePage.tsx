@@ -49,6 +49,8 @@ const GUTTER_CLASS = "px-gutter-mobile tablet:px-gutter-tablet desktop:px-gutter
 const HEADLINE_CLASS = "font-title-zh text-display-zh max-desktop:text-s44 max-tablet:text-s32";
 /** 滑鼠在這些東西上面時不找星星。 */
 const NOT_SKY = "a, button, header, [data-readouts]";
+/** 按下到放開移動超過幾個像素算是拖曳，不是點擊時手抖。 */
+const DRAG_DISTANCE = 4;
 
 interface DemoHomePageProps {
   manifest: Loaded<DemoManifest>;
@@ -68,6 +70,7 @@ export function DemoHomePage({ manifest, home, galaxy, titles, canPoint, aboutUr
   const [hasCanvas, setHasCanvas] = useState(canvasSupported);
   const canvasFailed = useCallback(() => setHasCanvas(false), []);
   const [pointed, setPointed] = useState<number | null>(null);
+  const pressedAt = useRef({ x: 0, y: 0 });
   const size = usePageSize(pageRef, slotRef);
   const tier = useTier();
   const frame = useMemo(() => (size === null ? null : galaxyFrame(tier, size)), [size, tier]);
@@ -114,9 +117,17 @@ export function DemoHomePage({ manifest, home, galaxy, titles, canPoint, aboutUr
     const box = event.currentTarget.getBoundingClientRect();
     setPointed(findStar(event.clientX - box.left, event.clientY - box.top));
   };
+  const press = (event: PointerEvent<HTMLDivElement>) => {
+    pressedAt.current = { x: event.clientX, y: event.clientY };
+    point(event);
+  };
   const open = (event: MouseEvent<HTMLDivElement>) => {
     const paperId = row === null ? undefined : matched?.id[row];
     if (paperId === undefined || (event.target as Element).closest(NOT_SKY) !== null) return;
+    // 拖著選文字、放開時剛好停在星星旁邊，瀏覽器也算一次點擊：這不是要開論文。
+    // 不能只看有沒有選著的字：Safari 在點擊之後才清掉之前選的，那樣要點兩次才打得開。
+    const { x, y } = pressedAt.current;
+    if (Math.hypot(event.clientX - x, event.clientY - y) > DRAG_DISTANCE && window.getSelection()?.isCollapsed === false) return;
     void navigate({ to: "/papers/$paperId", params: { paperId } });
   };
 
@@ -136,7 +147,7 @@ export function DemoHomePage({ manifest, home, galaxy, titles, canPoint, aboutUr
       data-demo-home
       data-sky={sky === "ready" && !hasCanvas ? "image" : sky}
       onPointerMove={point}
-      onPointerDown={point}
+      onPointerDown={press}
       onPointerLeave={() => setPointed(null)}
       onClick={open}
       className={`@container relative isolate flex min-h-screen flex-col overflow-clip leading-normal tracking-0 text-text-primary desktop:min-h-[max(960px,100vh)] ${row !== null && matched !== null ? "cursor-pointer" : ""}`}
