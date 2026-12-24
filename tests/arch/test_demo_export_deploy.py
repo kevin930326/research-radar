@@ -3,6 +3,7 @@
 """
 
 import re
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ import yaml
 
 from radar.domain.jobs import scheduled_jobs
 from radar.domain.settings import heartbeat_url_field
+from radar.domain.sweep import DEMO_EXPORT_RUNNING_STUCK
 
 ROOT = Path(__file__).resolve().parents[2]
 CRONTAB = ROOT / "deploy" / "crontab"
@@ -124,3 +126,24 @@ def test_the_manual_sets_up_every_heartbeat() -> None:
     assert sorted(asked.split()) == sorted(names.values())
     for check, name in names.items():
         assert re.search(rf"^   \| `{check}` \| .+ \| `{name}` \|$", manual, re.M), check
+
+
+def test_the_demo_heartbeat_waits_for_a_takeover() -> None:
+    # 停在一半的那一筆，6 小時後的下一次 sweep（每 15 分鐘）才接手，做完才報到：寬限剛好 6 小時的
+    # 話，接手其實會成功，信卻一定先寄出來。
+    manual = MANUAL.read_text(encoding="utf-8")
+    [grace] = re.findall(r"^   \| `demo-export` \| 7 天 \| (\d+) 小時 \|", manual, re.M)
+
+    assert timedelta(hours=int(grace)) > DEMO_EXPORT_RUNNING_STUCK + timedelta(minutes=30)
+    assert f"建 `demo-export` 檢查（週期 7 天、寬限 {grace} 小時）" in manual
+    assert f"重新算7天又{grace}小時" in re.sub(r"\s", "", manual)
+
+
+def test_the_manual_never_exports_in_a_second_process() -> None:
+    # 在 worker 的容器裡另外開行程匯出，兩個行程加起來貼近記憶體上限：手冊要用排入的。
+    manual = MANUAL.read_text(encoding="utf-8")
+
+    assert "`docker compose exec worker radar enqueue demo-export`，預期看到" in manual
+    for line in manual.splitlines():
+        if "exec worker radar export-demo" in line:
+            assert "不要用" in line or "--point-to" in line, line

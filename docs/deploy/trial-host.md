@@ -664,7 +664,7 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
    | `poll-batches` | 15 分鐘 | 15 分鐘 | `RADAR_HEARTBEAT_URL_POLL_BATCHES` |
    | `purge-tmp` | 15 分鐘 | 15 分鐘 | `RADAR_HEARTBEAT_URL_PURGE_TMP` |
    | `weekly-update` | 7 天 | 6 小時 | `RADAR_HEARTBEAT_URL_WEEKLY_UPDATE` |
-   | `demo-export` | 7 天 | 6 小時 | `RADAR_HEARTBEAT_URL_DEMO_EXPORT` |
+   | `demo-export` | 7 天 | 8 小時 | `RADAR_HEARTBEAT_URL_DEMO_EXPORT` |
 
    - `poll-batches` 遇到有批次卡在「需要處理」，或有論文的 AI 結果已付費、還沒寫進去時，每一輪都不報到
      （ADR-0004、ADR-0043）。收到通知後，在主機執行 `cd /opt/research-radar && docker compose exec -T worker radar batches poll`。
@@ -696,10 +696,13 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
      先不要自己處理，回報 Kevin。看原因：`docker compose logs --since 1h worker | grep purge-tmp`（日誌只有
      ID 與個數，不帶檔名）。
    - `demo-export`（發佈示範站，ADR-0086）每週二台北 04:13 跑一次，**真的完成**才報到：`RADAR_DEMO_PUBLISH` 開著時
-     公開站也傳完了，關著時主機上的匯出目錄寫好了。手動跑 `radar export-demo` 成功、上一次停住的那一筆由 worker
-     接手做完，也報到同一個。所以手動跑過的那一週，下一次通知會從那時候重新算 7 天又 6 小時。還沒有發佈過任何
-     快照、同一個快照已經有一筆在做、自我檢查沒過、公開站沒傳完、`--point-to` 都不報到。
-     看原因：`docker compose logs --since 24h worker | grep 示範站`（日誌只有匯出編號、篇數與錯誤代碼）。
+     公開站也傳完了，關著時主機上的匯出目錄寫好了。手動多排一次（換版那一節「加上 `demo-export` 的那一版」第 4 點）、
+     上一次停住的那一筆由 worker 接手做完，也報到同一個。所以手動排過的那一週，下一次通知會從那時候重新算 7 天又
+     8 小時。寬限是 8 小時、不是 6 小時：停在一半的那一筆，6 小時多一點之後才由 worker 接手，寬限太短的話每次都會先寄
+     一封不必要的信。還沒有發佈過任何快照、同一個快照已經有一筆在做、自我檢查沒過、公開站沒傳完、`--point-to`
+     都不報到。
+     看原因：`docker compose logs --since 24h worker | grep -E '示範站|RADAR_DEMO_'`（日誌只有匯出編號、篇數、
+     錯誤代碼與環境變數的名稱）。
    - 帳號記進 FR-46 的帳號與秘密清單：只記「有這個帳號、六個網址放在主機的 `.env.radar`」，不記網址。
 
 2. 把六個網址放進主機的 `.env.radar`（在主機上；用不顯示的提示輸入，和第 5 步同一種寫法）：
@@ -839,14 +842,18 @@ Healthchecks.io 建那個檢查、把網址加進主機的 `.env.radar`（少一
 
 **加上 `demo-export` 的那一版**（每週自動發佈示範站，ADR-0086），照順序：
 
-1. **換版之前**：在 Healthchecks.io 建 `demo-export` 檢查（週期 7 天、寬限 6 小時），把網址加進主機的 `.env.radar`
+1. **換版之前**：在 Healthchecks.io 建 `demo-export` 檢查（週期 7 天、寬限 8 小時），把網址加進主機的 `.env.radar`
    （名稱 `RADAR_HEARTBEAT_URL_DEMO_EXPORT`，用「設定心跳監看」第 2 點那一條，已經有的五個會跳過）。沒先做，
    `release.sh` 第 1 步就停下、什麼都不動。
 2. 換版：`compose.yaml` 多一個資料卷 `radar-trial_demo-export`（示範站的匯出目錄），起 worker 時自動建好，不用手動建。
    `RADAR_DEMO_PUBLISH` 不用填：預設關，每週只寫主機上的匯出目錄，不會動到公開站。
 3. 換版後照下一段重裝排程表，看到六行。
-4. 想馬上確認寫得進去，不等下週二：`docker compose exec worker radar export-demo`，預期看到 `示範站匯出完成：…`，
-   Healthchecks.io 的 `demo-export` 也收到一次。
+4. 想馬上確認寫得進去，不等下週二：`docker compose exec worker radar enqueue demo-export`，預期看到
+   `已排入 demo-export`，由 worker 去做。等一兩分鐘，`docker compose logs --since 10m worker | grep -E '示範站|RADAR_DEMO_'`
+   要看到 `示範站匯出完成`（`RADAR_DEMO_PUBLISH` 開著時前面還有 `示範站已經傳到公開站`），Healthchecks.io 的
+   `demo-export` 也收到一次。看到 `示範站匯出失敗` 或 `每週發佈示範站：…` 就照那一行的原因處理。
+   不要用 `docker compose exec worker radar export-demo`：那會在同一個容器裡另外開一個行程，加上常駐的 worker 最高約
+   435 MiB，很接近 450 的上限（ADR-0086）。只有指回舊版（`--point-to`）要用那個指令，沒有別的辦法。
 
 **排程表有變的版本**（例如 2026-12-10 把 sweep、poll-batches 錯開的那一版）：換版後一定要照上面那一條（或第 10 步）
 重裝一次排程表，不然主機還是照舊的時間跑。裝完確認（只印每一行的時間欄）：
