@@ -72,7 +72,8 @@ class DemoSiteSyncPendingError(Exception):
     """本機已經換成這一版，但沒有傳完公開站（連不上、逾時、中途被接手……）：那一筆留在 `running`，
     之後接手時重做，已經傳好的會跳過。
 
-    `unsure`：已經開始換公開站的 manifest，不知道換了沒有；False＝公開站一定還是原來那一版。
+    `unsure`：已經開始換公開站的 manifest，不知道換了沒有；False＝這一次沒有動到
+    公開站的 manifest（接手時，上一次可能已經換好了、只差補記）。
     `done`、`total`：確認好幾個資料檔。`error_type` 是錯誤類別（不串原例外）。
     """
 

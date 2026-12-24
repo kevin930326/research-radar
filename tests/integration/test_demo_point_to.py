@@ -492,12 +492,12 @@ def test_a_failed_local_switch_leaves_the_public_site_alone(
     error: type[BaseException],
 ) -> None:
     def broken(*_args: Any) -> None:
-        raise error
+        raise error("disk")
 
     monkeypatch.setattr(service, "_replace_file", broken)
     before = _state(db, tmp_path, site)
 
-    with pytest.raises(error):
+    with pytest.raises(error, match="disk"):
         point(database, tmp_path, site)
 
     assert _state(db, tmp_path, site) == before

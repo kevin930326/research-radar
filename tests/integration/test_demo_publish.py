@@ -372,7 +372,8 @@ def test_stopping_a_takeover_at_every_step_and_taking_over_again(
     site.steps = 0
     assert take_over(db, database, tmp_path, run_id, site) is not None
     total, old = site.steps, "2-2"
-    seen: set[str] = set()
+    # 換好 manifest、讀回來核對完才記成功：到那一步為止停下的一定還是執行中。
+    checked = site.site_calls[-total:].index(("write", DEMO_SITE_MANIFEST_KEY)) + 2
 
     for step in range(1, total + 1):
         new = f"2-{step + 2}"
@@ -385,21 +386,19 @@ def test_stopping_a_takeover_at_every_step_and_taking_over_again(
         ):
             run_export(database, tmp_path, run_id, site, publishing())
         (_, status, reason) = _last_row(db)
-        seen.add(status)
 
-        assert site.steps == step or status == "succeeded"
-        assert reason is None
+        assert site.steps >= step  # 真的在第 k 次操作停過
+        assert (status, reason) == ("running" if step <= checked else "succeeded", None)
         assert site_export(site) in (old, new)
         assert local_export(tmp_path) == new
-        if status != "succeeded":
-            assert status == "running"
+        if status == "running":
             assert take_over(db, database, tmp_path, run_id, site) is not None
         site.before = site.after = lambda *_args: None
         assert (site_export(site), local_export(tmp_path)) == (new, new)
         assert _last_row(db)[1:] == ("succeeded", None)
         old = new
 
-    assert seen == {"running", "succeeded"}
+    assert checked < total  # 後面還有清理，兩種都掃到了
 
 
 def test_a_lost_database_connection_stops_the_upload(
@@ -504,8 +503,10 @@ from tests.integration.test_demo_publish import publishing, run_export
 
 url, output, run_id, where = sys.argv[1:]
 setattr(service, where, lambda *_args: os._exit(9))
+# 這一刻之前不可以寫公開站：寫了就用別的代碼結束，外面看得出來。
+site = ScriptedSite(before=lambda _step, action, _key: action == "read" or os._exit(7))
 database = Database(url, connect_timeout=5, pool_size=2)
-run_export(database, Path(output), uuid.UUID(run_id), ScriptedSite(), publishing())
+run_export(database, Path(output), uuid.UUID(run_id), site, publishing())
 """
 
 
