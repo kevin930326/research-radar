@@ -40,7 +40,7 @@ declare const __DEMO_DATA_BASE__: string;
 
 const EXPORT_ID = /^[1-9][0-9]{0,8}-[1-9][0-9]{0,8}$/;
 const JOURNAL_KEY = /^[a-z][a-z0-9_]*$/;
-/** 出版年最早與最晚收到哪一年（下限和趨勢參數的 `tracking_start_year` 相同）。 */
+/** 首頁的星系最早與最晚畫到哪一年（下限和趨勢參數的 `tracking_start_year` 相同）。 */
 const FIRST_YEAR = 1900;
 const LAST_YEAR = 2100;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -166,13 +166,8 @@ export async function loadDemoManifest(fetchImpl: typeof fetch = fetch): Promise
   );
   const summaryRaw = object(manifest.summary, "manifest.json", "summary");
   // 只有首頁的時間軸用這兩個：沒有這一欄當成沒有年份（不畫時間軸），別頁照常；有值但不是年份一樣丟例外。
-  // 一年畫一圈，所以上下限都要有：寫壞的年份會讓首頁要畫幾萬圈。
   const year = (field: "first_year" | "last_year") =>
-    nullable(summaryRaw[field] ?? null, (value) => {
-      const found = integer(value, "manifest.json", `summary.${field}`, FIRST_YEAR);
-      if (found > LAST_YEAR) throw new PreviewFileError("manifest.json", `summary.${field}`);
-      return found;
-    });
+    nullable(summaryRaw[field] ?? null, (value) => integer(value, "manifest.json", `summary.${field}`, 1));
   const summary = {
     paperCount: integer(summaryRaw.paper_count, "manifest.json", "summary.paper_count", 0),
     withAbstractCount: integer(summaryRaw.with_abstract_count, "manifest.json", "summary.with_abstract_count", 0),
@@ -184,6 +179,12 @@ export async function loadDemoManifest(fetchImpl: typeof fetch = fetch): Promise
   // 兩個一起有、一起沒有，而且先後要對（首頁的時間軸照它畫）。
   if ((summary.firstYear === null) !== (summary.lastYear === null) || (summary.firstYear ?? 0) > (summary.lastYear ?? 0)) {
     throw new PreviewFileError("manifest.json", "summary.last_year");
+  }
+  // 首頁一年畫一圈，寫壞的年份（例如 99999）會要畫幾萬圈：當成沒有年份，首頁變成「星系沒有載入」。
+  // 不丟例外：示範站每一頁都要讀 manifest，一篇論文的年份寫壞不可以讓別頁也讀不到。
+  if ((summary.firstYear ?? FIRST_YEAR) < FIRST_YEAR || (summary.lastYear ?? LAST_YEAR) > LAST_YEAR) {
+    summary.firstYear = null;
+    summary.lastYear = null;
   }
   return { snapshot: manifestSnapshot, exportId, pageSize, files, summary };
 }

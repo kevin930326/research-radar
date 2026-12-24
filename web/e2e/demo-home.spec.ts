@@ -413,14 +413,19 @@ test("without the manifest the page keeps its title and links, says so, and relo
 });
 
 for (const years of [{ first_year: 1 }, { last_year: 99999 }]) {
-  test(`a manifest with ${JSON.stringify(years)} counts as one that did not load, not as thousands of rings`, async ({ page }) => {
+  test(`a manifest with ${JSON.stringify(years)}: no galaxy instead of thousands of rings, and the numbers and other pages stay`, async ({ page }) => {
     await serve(page, "manifest.json", { ...MANIFEST, summary: { ...SUMMARY, ...years } });
-    await page.setViewportSize(DESKTOP);
-    await page.goto(URL_);
-    await expect(page.getByText(common("states.loadFailed.message"), { exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: common("states.loadFailed.action"), exact: true })).toBeVisible();
+    await open(page, DESKTOP, "failed");
+    await expect(page.locator("[data-legend]")).toHaveText(demo("galaxyFailed"));
+    await expect(page.locator("[data-galaxy-axis]")).toHaveCount(0);
     await expectHero(page);
-    await expect(page.locator("[data-galaxy-scan]")).toHaveCount(0);
+    await expect(readout(page, "total")).toContainText(count(SUMMARY.paper_count));
+    // 別頁也讀同一份 manifest：從讀數點進論文清單，照樣讀得到。
+    await readout(page, "total").getByRole("link").click();
+    await expect(page).toHaveURL(`${DEMO.baseURL}/papers`);
+    await expect(page.getByText(common("states.loadFailed.message"), { exact: true })).toHaveCount(0);
+    await expect(page.locator("main h1")).toBeVisible();
+    await expect(page.locator(`main a[href^="/papers/"]`).first()).toBeVisible();
   });
 }
 

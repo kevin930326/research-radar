@@ -82,6 +82,18 @@ describe("year range in the manifest", () => {
     expect([firstYear, lastYear]).toEqual([null, null]);
   });
 
+  it.each([
+    ["starts in year 1", { first_year: 1 }],
+    ["starts just before 1900", { first_year: 1899 }],
+    ["ends just after 2100", { last_year: 2101 }],
+    ["ends in year 99999", { last_year: 99999 }],
+  ])("a range that %s counts as none: every page reads the manifest, only the galaxy needs the years", async (_name, values) => {
+    const manifest = await loadDemoManifest(summary(values));
+    expect([manifest.summary.firstYear, manifest.summary.lastYear]).toEqual([null, null]);
+    const home = await loadDemoHome(manifest, changed());
+    await expect(loadDemoGalaxy(manifest, home, changed())).rejects.toThrow(/galaxy\.json: year\[\d+\]/);
+  });
+
   it("takes every year from 1900 to 2100", async () => {
     const { firstYear, lastYear } = (await loadDemoManifest(summary({ first_year: 1900, last_year: 2100 }))).summary;
     expect([firstYear, lastYear]).toEqual([1900, 2100]);
@@ -91,10 +103,7 @@ describe("year range in the manifest", () => {
     ["a year that is text", { first_year: "2016" }, "summary.first_year"],
     ["only one of the two", { first_year: null }, "summary.last_year"],
     ["the last year before the first", { first_year: 2026, last_year: 2016 }, "summary.last_year"],
-    ["year 1", { first_year: 1 }, "summary.first_year"],
-    ["a year just before 1900", { first_year: 1899 }, "summary.first_year"],
-    ["a year just after 2100", { last_year: 2101 }, "summary.last_year"],
-    ["year 99999", { last_year: 99999 }, "summary.last_year"],
+    ["year 0", { first_year: 0 }, "summary.first_year"],
   ])("rejects %s", async (_name, values, message) => {
     await expect(loadDemoManifest(summary(values))).rejects.toThrow(message);
   });
