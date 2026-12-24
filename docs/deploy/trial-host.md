@@ -840,7 +840,8 @@ Healthchecks.io 建那個檢查、把網址加進主機的 `.env.radar`（少一
 `purge-tmp` 那一版另外先確認 R2 的兩條 lifecycle 規則（`tmp/` 1 天、沒完成的分段上傳 1 天，第 6 步第 4 點）
 已經設好。換版後照下一段重裝排程表。
 
-**加上 `demo-export` 的那一版**（每週自動發佈示範站，ADR-0086），照順序：
+**加上 `demo-export` 的那一版**（每週自動發佈示範站，ADR-0086），照順序（這裡只到「主機上會匯出」；要把示範站公開、
+或出事時緊急下架，照 `docs/deploy/demo.md`）：
 
 1. **換版之前**：在 Healthchecks.io 建 `demo-export` 檢查（週期 7 天、寬限 8 小時），把網址加進主機的 `.env.radar`
    （名稱 `RADAR_HEARTBEAT_URL_DEMO_EXPORT`，用「設定心跳監看」第 2 點那一條，已經有的五個會跳過）。沒先做，
