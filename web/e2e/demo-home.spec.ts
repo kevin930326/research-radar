@@ -326,6 +326,18 @@ test("without the manifest the page keeps its title and links, says so, and relo
   await expectReadouts(page);
 });
 
+for (const years of [{ first_year: 1 }, { last_year: 99999 }]) {
+  test(`a manifest with ${JSON.stringify(years)} counts as one that did not load, not as thousands of rings`, async ({ page }) => {
+    await serve(page, "manifest.json", { ...MANIFEST, summary: { ...SUMMARY, ...years } });
+    await page.setViewportSize(DESKTOP);
+    await page.goto(URL_);
+    await expect(page.getByText(common("states.loadFailed.message"), { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: common("states.loadFailed.action"), exact: true })).toBeVisible();
+    await expectHero(page);
+    await expect(page.locator("[data-galaxy-scan]")).toHaveCount(0);
+  });
+}
+
 test("without the journals the sky is the failed one and the numbers stay", async ({ page }) => {
   await page.route(file("home.json"), missing);
   await open(page, DESKTOP, "failed");

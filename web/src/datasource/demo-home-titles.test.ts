@@ -82,10 +82,19 @@ describe("year range in the manifest", () => {
     expect([firstYear, lastYear]).toEqual([null, null]);
   });
 
+  it("takes every year from 1900 to 2100", async () => {
+    const { firstYear, lastYear } = (await loadDemoManifest(summary({ first_year: 1900, last_year: 2100 }))).summary;
+    expect([firstYear, lastYear]).toEqual([1900, 2100]);
+  });
+
   it.each([
     ["a year that is text", { first_year: "2016" }, "summary.first_year"],
     ["only one of the two", { first_year: null }, "summary.last_year"],
     ["the last year before the first", { first_year: 2026, last_year: 2016 }, "summary.last_year"],
+    ["year 1", { first_year: 1 }, "summary.first_year"],
+    ["a year just before 1900", { first_year: 1899 }, "summary.first_year"],
+    ["a year just after 2100", { last_year: 2101 }, "summary.last_year"],
+    ["year 99999", { last_year: 99999 }, "summary.last_year"],
   ])("rejects %s", async (_name, values, message) => {
     await expect(loadDemoManifest(summary(values))).rejects.toThrow(message);
   });
