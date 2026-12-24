@@ -24,15 +24,17 @@ export function route(pathname) {
   return { kind: "page" };
 }
 
-/** 讀得到的資料檔（200 與 304）帶的標頭。 */
-export function dataHeaders(kind, etag) {
-  return withSecurity({
-    "Content-Type": "application/json; charset=utf-8",
-    ETag: etag,
-    // manifest 會被換掉，每次都要問有沒有新的；帶匯出編號的檔換了內容就是另一個網址，可以一直留著。
-    // `private`：只讓訪客自己的瀏覽器留，中間的快取不留，撤下內容時才不用另外去清。
-    "Cache-Control": kind === "file" ? "private, max-age=31536000, immutable" : "no-cache",
-  });
+/**
+ * 讀得到的資料檔（`status` 是 200 或 304）帶的標頭。
+ * manifest 會被換掉，每次都要問有沒有新的；帶匯出編號的檔換了內容就是另一個網址，可以一直留著。
+ * 長期快取只給 200：帶編號的檔回 304 時不送 `Cache-Control`，瀏覽器沿用它存著的那一份的標頭。
+ */
+export function dataHeaders(kind, status, etag) {
+  const headers = { "Content-Type": "application/json; charset=utf-8", ETag: etag };
+  if (kind === "manifest") headers["Cache-Control"] = "no-cache";
+  // `private`：只讓訪客自己的瀏覽器留，中間的快取不留，撤下內容時才不用另外去清。
+  else if (status === 200) headers["Cache-Control"] = "private, max-age=31536000, immutable";
+  return withSecurity(headers);
 }
 
 /** 固定的 JSON 錯誤，一律不快取。`code` 是寫死的代號，不放內部訊息。 */

@@ -25,11 +25,12 @@ async function dataResponse(request, bucket, kind, key) {
   const { method } = request;
   const object = method === "HEAD" ? await bucket.head(key) : await bucket.get(key);
   if (object === null) return failure(method, 404, "not_found");
-  const headers = dataHeaders(kind, object.httpEtag);
   // 自己比，不用 R2 的 `onlyIf`：HEAD 沒有那個參數，而且收到格式不對的 `If-None-Match` 要當成沒帶。
-  if (etagMatches(request.headers.get("If-None-Match"), object.httpEtag)) {
+  const status = etagMatches(request.headers.get("If-None-Match"), object.httpEtag) ? 304 : 200;
+  const headers = dataHeaders(kind, status, object.httpEtag);
+  if (status === 304) {
     await object.body?.cancel();
-    return new Response(null, { status: 304, headers });
+    return new Response(null, { status, headers });
   }
   return new Response(object.body ?? null, { headers });
 }

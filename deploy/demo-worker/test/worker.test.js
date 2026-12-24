@@ -114,7 +114,8 @@ for (const path of [
         assert.equal(response.status, 304, `${method} ${value}`);
         assert.equal(response.body, null);
         assert.equal(response.headers.get("ETag"), etag);
-        assert.equal(response.headers.get("Cache-Control"), path.includes("2-1") ? IMMUTABLE : "no-cache");
+        // 長期快取只有 200 能帶；瀏覽器沿用它存著的那一份的標頭。
+        assert.equal(response.headers.get("Cache-Control"), path.includes("2-1") ? null : "no-cache");
         assertSecured(response);
         assert.deepEqual(env.cancelled, method === "GET" ? [path.slice(1)] : []);
       }
@@ -170,9 +171,10 @@ for (const path of [
 ]) {
   test(`not a known data file, so nothing is read: ${path}`, async () => {
     const env = makeEnv();
-    await assertFailure(await send(path, undefined, env), 404, "not_found");
-    assert.deepEqual(env.asked, []);
+    const response = await send(path, undefined, env);
+    assert.deepEqual(env.asked, []); // 先看有沒有向儲存空間要東西：這是最要緊的一項
     assert.equal(env.assetRequests(), 0);
+    await assertFailure(response, 404, "not_found");
   });
 }
 
