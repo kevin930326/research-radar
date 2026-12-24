@@ -6,7 +6,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
-import { OUT_DIRS, resolveBuildTarget } from "./build-target.ts";
+import { OUT_DIRS, resolveBuildTarget, resolveDemoDataBase } from "./build-target.ts";
 import { demoPreviewFiles } from "./demo-preview-server.ts";
 import { tailwindGuard } from "./tailwind-guard.ts";
 
@@ -22,6 +22,13 @@ function securityHeaders(): Record<string, string> {
 export default defineConfig(({ command, isPreview }) => {
   const target = resolveBuildTarget(process.env.VITE_BUILD_TARGET, command === "build");
   return {
+    // 只有示範站的資料來源用到；公開站建置時設 VITE_DEMO_DATA_BASE=/data/。成員版不看這個變數，終端機裡留著
+    // 別的值也照常建置。
+    define: {
+      __DEMO_DATA_BASE__: JSON.stringify(
+        resolveDemoDataBase(target === "demo" ? process.env.VITE_DEMO_DATA_BASE : undefined),
+      ),
+    },
     // tailwindGuard：用到不產生 CSS 的類別（例如 bg-red-500）時建置與開發伺服器失敗（ADR-0037）。
     // demoPreviewFiles：示範站的開發伺服器與 vite preview 送出 preview/ 的範例檔（建置結果不含；Story 3.14）。
     plugins: [

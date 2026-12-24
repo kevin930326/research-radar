@@ -33,8 +33,9 @@ import type {
   DemoPaperRow,
 } from "../types";
 
-/** 匯出放在網站的哪個位置（manifest 的檔案路徑相對於它；ADR-0061 一 A）。 */
-export const PREVIEW_BASE = "/preview/";
+/** 匯出放在網站的哪個位置（manifest 的檔案路徑相對於它；ADR-0061 一 A）：平常是 `/preview/`，公開站是 `/data/`。
+ * 建置時由 vite.config.ts 換成固定的字串（`VITE_DEMO_DATA_BASE`、ADR-0086）。 */
+declare const __DEMO_DATA_BASE__: string;
 
 const EXPORT_ID = /^[1-9][0-9]{0,8}-[1-9][0-9]{0,8}$/;
 const JOURNAL_KEY = /^[a-z][a-z0-9_]*$/;
@@ -127,8 +128,9 @@ function keyList(value: unknown, file: string, field: string): string[] | null {
 }
 
 async function readJson(path: string, fetchImpl: typeof fetch, init?: RequestInit): Promise<unknown> {
-  const response = await fetchImpl(`${PREVIEW_BASE}${path}`, init);
-  if (!response.ok) throw new Error(`GET preview/${path}: HTTP ${response.status}`);
+  const url = `${__DEMO_DATA_BASE__}${path}`;
+  const response = await fetchImpl(url, init);
+  if (!response.ok) throw new Error(`GET ${url}: HTTP ${response.status}`);
   return (await response.json()) as unknown;
 }
 

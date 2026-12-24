@@ -1,0 +1,22 @@
+# 示範站的 Worker（ADR-0086）。部署步驟在 docs/deploy/demo.md。
+# 這個檔是公開的：不寫帳號編號、網域、路由（在 Cloudflare 控制台設）。tests/arch/test_demo_worker.py 守著。
+name = "research-radar-demo"
+main = "src/index.js"
+# 不晚於 package.json 那一版 Wrangler 帶的執行環境（workerd 1.20261207.1）。
+compatibility_date = "2026-12-01"
+# 開著 Cloudflare 給的預設網址：公開之前先在這裡看（要登入）。每次部署另給一個預覽網址的功能關掉。
+workers_dev = true
+preview_urls = false
+send_metrics = false
+
+[assets]
+# 先用 /data/ 建好示範站（VITE_DEMO_DATA_BASE=/data/ npm run build:demo）。
+directory = "../../web/dist-demo"
+binding = "ASSETS"
+# 每個請求都先進 Worker：安全標頭只有一份，頁面與資料都有。代價是每個請求都算一次 Worker 請求。
+run_worker_first = true
+not_found_handling = "single-page-application"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "research-radar-demo"

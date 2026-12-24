@@ -1,4 +1,4 @@
-// 建置目標（AD-21、ADR-0010 第 3 點）：成員版 member 或示範站 demo。
+// 建置目標（AD-21、ADR-0010 第 3 點）：成員版 member 或示範站 demo；以及示範站的資料檔放在哪個路徑。
 // vite.config.ts 與它的單元測試共用這一份判斷。
 
 export type BuildTarget = "member" | "demo";
@@ -26,4 +26,20 @@ export function resolveBuildTarget(raw: string | undefined, isBuild: boolean): B
     return raw as BuildTarget;
   }
   throw new Error(`VITE_BUILD_TARGET 只接受 member 或 demo，收到：${raw}`);
+}
+
+/** 示範站的資料檔放在網站的哪個位置：開發預覽與測試是 `/preview/`，公開站的 Worker 只送 `/data/`（ADR-0086）。 */
+const DEMO_DATA_BASES = ["/preview/", "/data/"] as const;
+
+export type DemoDataBase = (typeof DEMO_DATA_BASES)[number];
+
+/**
+ * 讀 `VITE_DEMO_DATA_BASE`。沒給時用 `/preview/`；部署公開站時一定要給 `/data/`。
+ * 只收這兩個，不收任意網址：資料只能從自己的網站讀。
+ */
+export function resolveDemoDataBase(raw: string | undefined): DemoDataBase {
+  if (raw === undefined || raw === "") return "/preview/";
+  const base = DEMO_DATA_BASES.find((candidate) => candidate === raw);
+  if (base === undefined) throw new Error(`VITE_DEMO_DATA_BASE 只接受 /preview/ 或 /data/，收到：${raw}`);
+  return base;
 }
