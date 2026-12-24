@@ -96,8 +96,9 @@ export function DemoHomePage({ manifest, home, galaxy, titles, canPoint, aboutUr
     [stars, frame],
   );
 
-  const pointing = canPoint && drawn !== null;
-  const findStar = useMemo(() => (pointing ? starFinder(drawn.positions) : null), [pointing, drawn]);
+  // 一顆星都沒有時（整批論文都沒有年份或期刊）也沒有東西可以指。
+  const pointing = canPoint && drawn !== null && drawn.stars.length > 0;
+  const findStar = useMemo(() => (pointing && size !== null ? starFinder(drawn.positions, size.width) : null), [pointing, drawn, size]);
   const at = pointing ? pointed : null;
   const row = at === null ? null : (drawn?.stars[at]?.row ?? null);
   const matched = ready !== null && titles.state === "ready" ? matchingTitles(ready.galaxy, titles.data) : null;

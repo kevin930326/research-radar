@@ -82,15 +82,24 @@ export function projectStars(stars: readonly Star[], frame: GalaxyFrame, dimGrou
   return { x, y, radius };
 }
 
+/** 中心超出頁面左右緣這麼多以內的星還是畫（露得出一點邊），再遠就不畫。 */
+const EDGE = 6;
+
+/** 這顆星畫不畫。畫圖與找星共用這一個判斷：沒有畫出來的星也指不到。 */
+export function isDrawn(x: number, pageWidth: number): boolean {
+  return x >= -EDGE && x <= pageWidth + EDGE;
+}
+
 /** 滑鼠離星星多近才算指到（首頁規格 §7.1）。 */
 export const POINT_RADIUS = 14;
 
-/** 找「離這一點最近、而且在 14px 以內的星」的函式；沒有就回 null。先照 14px 的格子分好，每次只看旁邊九格。 */
-export function starFinder({ x, y }: StarPositions): (px: number, py: number) => number | null {
+/** 找「離這一點最近、而且在 14px 以內的星」的函式；沒有就回 null，只找畫出來的星。先照 14px 的格子分好，每次只看旁邊九格。 */
+export function starFinder({ x, y }: StarPositions, pageWidth: number): (px: number, py: number) => number | null {
   const cell = (value: number) => Math.floor(value / POINT_RADIUS);
   const key = (column: number, row: number) => column * 100_003 + row;
   const cells = new Map<number, number[]>();
   x.forEach((value, at) => {
+    if (!isDrawn(value, pageWidth)) return;
     const where = key(cell(value), cell(y[at]!));
     const found = cells.get(where);
     if (found === undefined) cells.set(where, [at]);

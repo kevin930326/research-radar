@@ -439,6 +439,14 @@ test("papers without a year or a journal have no star, and the other stars keep 
   await expect(page.locator("main h1")).toHaveText(TITLES.titles[last.row]!);
 });
 
+test("no star at all: nothing asks to point at one, and the numbers stay", async ({ page }) => {
+  await serve(page, "galaxy.json", { ...GALAXY, year: GALAXY.year.map(() => null) });
+  await open(page, DESKTOP);
+  await expectReadouts(page);
+  await expect(page.locator("[data-galaxy-axis]")).toHaveCount(1);
+  await expect(info(page)).toBeHidden();
+});
+
 test("a paper without an abstract says so, and citations are shown only when they are known", async ({ page }) => {
   const cited = GALAXY.year.map((_, row) => (row % 2 === 0 ? 1234 : null));
   await serve(page, "galaxy.json", { ...GALAXY, cited_by_count: cited });

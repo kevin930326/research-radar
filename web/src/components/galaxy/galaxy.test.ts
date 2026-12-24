@@ -177,7 +177,7 @@ describe("starFinder", () => {
   const at = (...points: [number, number][]) => {
     const x = Float64Array.from(points.map(([value]) => value));
     const y = Float64Array.from(points.map(([, value]) => value));
-    return starFinder({ x, y, radius: new Float64Array(points.length) });
+    return starFinder({ x, y, radius: new Float64Array(points.length) }, 400);
   };
 
   it("finds the nearest star within 14px and nothing further away", () => {
@@ -190,13 +190,24 @@ describe("starFinder", () => {
     expect(at()(0, 0)).toBeNull();
   });
 
-  it("agrees with checking every star, also next to cell borders and left of the page", () => {
+  it("does not find a star that is not drawn because it is past the edge of the page", () => {
+    // 頁面寬 400：中心超出右緣 8px 的星沒有畫出來，滑鼠在右緣內 2px（離它 10px）也指不到；超出 5px 的有畫。左緣一樣。
+    expect(at([408, 100])(398, 100)).toBeNull();
+    expect(at([405, 100])(398, 100)).toBe(0);
+    expect(at([-8, 100])(2, 100)).toBeNull();
+    expect(at([-5, 100])(2, 100)).toBe(0);
+    // 旁邊有一顆畫得出來、比較遠的：指到的是那一顆。
+    expect(at([408, 100], [387, 100])(398, 100)).toBe(1);
+  });
+
+  it("agrees with checking every star, also next to cell borders and the edges of the page", () => {
     const stars = buildGalaxy(papers(...Array.from({ length: 600 }, (_, row): [number, number] => [2016 + (row % 10), row % 3])), 3, DESIGN_YEARS, 2026);
     const positions = projectStars(stars, { cx: 60, cy: 80, radius: 200, starScale: 1 }, DIM);
-    const find = starFinder(positions);
+    const pageWidth = 200;
+    const find = starFinder(positions, pageWidth);
     for (let px = -140; px < 260; px += 7) {
       for (let py = -40; py < 200; py += 7) {
-        const distances = [...positions.x].map((x, star) => Math.hypot(x - px, positions.y[star]! - py));
+        const distances = [...positions.x].map((x, star) => (x < -6 || x > pageWidth + 6 ? Infinity : Math.hypot(x - px, positions.y[star]! - py)));
         const nearest = Math.min(...distances);
         const found = find(px, py);
         expect(found === null ? null : distances[found], `${px},${py}`).toBe(nearest < POINT_RADIUS ? nearest : null);

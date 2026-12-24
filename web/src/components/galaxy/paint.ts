@@ -3,7 +3,7 @@
 // 顏色：暖白、中段、冷藍、暗點、空心圈是設計代幣（--color-data-*，畫的時候從 CSS 讀）；背景小星的藍灰與時間軸年份的灰金
 // 沒有代幣，首頁規格 §3.1 寫明星星的顏色不屬於介面代幣，所以照 §5.3、§6.4 的值放在這裡，只有這張圖用。
 import { DIM, GLOW_FROM, seededRandom, type Star } from "./galaxy";
-import { GALAXY_PLANE, type GalaxyFrame, type StarPositions } from "./frame";
+import { GALAXY_PLANE, isDrawn, type GalaxyFrame, type StarPositions } from "./frame";
 
 type Rgb = readonly [number, number, number];
 
@@ -144,7 +144,7 @@ function paintGalaxy(
   }
   context.restore();
 
-  const visible = (at: number) => x[at]! >= -6 && x[at]! <= width + 6;
+  const visible = (at: number) => isDrawn(x[at]!, width);
   const circle = (at: number, size: number) => {
     context.moveTo(x[at]! + size, y[at]!);
     context.arc(x[at]!, y[at]!, size, 0, 2 * Math.PI);
