@@ -1,4 +1,4 @@
-import { queryOptions, useQuery } from "@tanstack/react-query";
+import { queryOptions, useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { Link, Outlet, createRoute } from "@tanstack/react-router";
 import { useState, type ReactNode } from "react";
 
@@ -10,8 +10,9 @@ import { NotFound } from "../components/states/NotFound";
 import { Offline } from "../components/states/Offline";
 import { PageLoading } from "../components/states/PageLoading";
 import { datasource } from "../datasource";
-import type { DemoManifest, DemoPaperIndex } from "../datasource/types";
+import type { DemoHome, DemoManifest, DemoPaperIndex } from "../datasource/types";
 import { CoveragePage, NUMBER_LINK_CLASS } from "../pages/CoveragePage";
+import { DemoHomePage, useCanPoint, type Loaded } from "../pages/DemoHomePage";
 import { DEMO_PAPERS_QUERY_KEY, DemoPapersPage } from "../pages/DemoPapersPage";
 import { DemoPaperPage } from "../pages/DemoPaperPage";
 import { TrendPage } from "../pages/TrendPage";
@@ -21,6 +22,7 @@ import { validateTrendParams, type TrendSearch } from "../pages/trend-params";
 import { PAGE_FRAME_CLASS, rootRoute } from "./root";
 
 // 示範站的路由表：使用須知是成員版的頁面，不放。
+// - /：首頁（Story 13.4 第一段：靜止版、沒有發現卡，ADR-0085）。有自己的頁框，不套下面的 demoLayout。
 // - /papers：論文清單（Story 3.14 示範站）。篩選與目前顯示幾篇都寫進網址（AD-21），路由驗證網址參數。
 // - /papers/$paperId：論文頁（Story 3.9）。ID 不是 UUID、或這次匯出的索引裡沒有這一篇：導覽列下方顯示
 //   全站共用的「找不到這一頁」。manifest、索引、分片任一個讀不到或形狀不對：整頁「載入失敗」（導覽列照常）。
@@ -28,9 +30,9 @@ import { PAGE_FRAME_CLASS, rootRoute } from "./root";
 // - /coverage：資料涵蓋範圍（Story 3.15）。
 // - /trend：趨勢（Story 9.6 的示範站那一半，2026-12-12 epic-9e）。和成員版同一個頁面（TrendPage），資料是這次匯出的
 //   cube.json 與 taxonomy.json，和資料涵蓋範圍同一份快取。篇數連到論文清單。
-// - 其他網址（含 /）都是「找不到這一頁」：示範站首頁在 Epic 13（還沒做）。
+// - 其他網址都是「找不到這一頁」。
 // 外框和成員版登入後的頁面一樣（ADR-0054 的 PAGE_FRAME_CLASS）：導覽列＋這一頁的內容＋全站頁尾（Story 3.15）。
-// 每一頁共用外框（demoLayout）：載入中、載入失敗也畫在導覽列下面（和成員版的論文頁一樣）。
+// 首頁以外的每一頁共用外框（demoLayout）：載入中、載入失敗也畫在導覽列下面（和成員版的論文頁一樣）。
 // 899px 以下的滿版選單打開時，頁面本身藏起來（同成員版的外框 routes/member.tsx；選單畫在 Portal 裡，不受影響）。
 
 const demoLayout = createRoute({
@@ -49,7 +51,7 @@ const demoLayout = createRoute({
             <Outlet />
           </BackProvider>
         </main>
-        {/* 全站頁尾（Story 3.15）：示範站首頁（Epic 13）以外的每一頁都有，和導覽列、內容同一個外框（ADR-0054）。 */}
+        {/* 全站頁尾（Story 3.15）：示範站首頁以外的每一頁都有（首頁有自己的頁尾），和導覽列、內容同一個外框（ADR-0054）。 */}
         <SiteFooter site="demo" />
       </div>
     );
@@ -248,7 +250,61 @@ const trendRoute = createRoute({
   },
 });
 
-// 還沒讀到 manifest 時查詢鍵用的佔位（enabled 是 false，不會真的讀）。
+// 首頁（Story 13.4）：先 manifest（日期與三個讀數），再 home.json（期刊），再 galaxy.json（星系），標題最後在背景讀。
+// 後面三個檔的快取鍵都帶匯出編號，讀檔時各自和 manifest 比過批次與列數。標題只給指星星用：不能指星星的裝置不讀。
+const homeQuery = (manifest: DemoManifest) =>
+  queryOptions({
+    queryKey: [...DEMO_PAPERS_QUERY_KEY, "home", manifest.exportId],
+    queryFn: () => demoSource().home(manifest),
+    ...CACHED,
+  });
+const galaxyQuery = (manifest: DemoManifest, home: DemoHome) =>
+  queryOptions({
+    queryKey: [...DEMO_PAPERS_QUERY_KEY, "galaxy", manifest.exportId],
+    queryFn: () => demoSource().galaxy(manifest, home),
+    ...CACHED,
+  });
+const titlesQuery = (manifest: DemoManifest) =>
+  queryOptions({
+    queryKey: [...DEMO_PAPERS_QUERY_KEY, "titles", manifest.exportId],
+    queryFn: () => demoSource().titles(manifest),
+    ...CACHED,
+  });
+
+/** 首頁「架構與評估」連到的網址；建置時由 vite.config.ts 換成固定的字串（`VITE_DEMO_ABOUT_URL`）。 */
+declare const __DEMO_ABOUT_URL__: string;
+
+function loaded<T>(query: UseQueryResult<T>): Loaded<T> {
+  if (query.data !== undefined) return { state: "ready", data: query.data };
+  return { state: query.isError ? "failed" : "loading" };
+}
+
+const homeRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/",
+  component: function DemoHomeRoute() {
+    const canPoint = useCanPoint();
+    const manifest = useQuery(manifestQuery);
+    const known = manifest.data ?? EMPTY_MANIFEST;
+    const home = useQuery({ ...homeQuery(known), enabled: manifest.data !== undefined });
+    const galaxy = useQuery({ ...galaxyQuery(known, home.data ?? EMPTY_HOME), enabled: home.data !== undefined });
+    const titles = useQuery({ ...titlesQuery(known), enabled: galaxy.data !== undefined && canPoint });
+    return (
+      <DemoHomePage
+        manifest={loaded(manifest)}
+        home={loaded(home)}
+        galaxy={loaded(galaxy)}
+        titles={loaded(titles)}
+        canPoint={canPoint}
+        aboutUrl={__DEMO_ABOUT_URL__}
+        onRetry={() => void manifest.refetch({ cancelRefetch: false })}
+      />
+    );
+  },
+});
+
+// 還沒讀到 manifest（或期刊清單）時查詢用的佔位（enabled 是 false，不會真的讀）。
+const EMPTY_HOME: DemoHome = { exportId: "", journals: [] };
 const EMPTY_MANIFEST: DemoManifest = {
   snapshot: { number: 1, as_of: "1970-01-01T00:00:00Z" },
   exportId: "",
@@ -257,4 +313,4 @@ const EMPTY_MANIFEST: DemoManifest = {
   summary: { paperCount: 0, withAbstractCount: 0, fullContentCount: 0, newThisWeekCount: 0, firstYear: null, lastYear: null },
 };
 
-export const routeTree = rootRoute.addChildren([demoLayout.addChildren([papersRoute, paperRoute, coverageRoute, trendRoute])]);
+export const routeTree = rootRoute.addChildren([homeRoute, demoLayout.addChildren([papersRoute, paperRoute, coverageRoute, trendRoute])]);

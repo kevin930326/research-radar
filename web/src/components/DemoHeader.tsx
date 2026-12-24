@@ -12,11 +12,11 @@ import type { MenuNavLink } from "./MenuNavLinks";
 // 範圍標示在品牌下面（11px、和品牌名對齊、離品牌 2px）。品牌連結可點範圍 44px（ADR-0037），899px 以下用負外距
 // 抵掉多出來的高度，導覽列和設計稿一樣 60px 高。
 // 依 AR-67 只放目的地已經做好的：「趨勢」（Story 9.6，2026-12-12 epic-9e 接上）、「論文」（論文清單，Story 3.14），
-// 順序照設計稿（趨勢在論文前面）。關係排行表（Epic 10）、展示問答與架構與評估（Epic 13）不放；「成員登入」要連到成員版的網址，
+// 順序照設計稿（趨勢在論文前面）。關係排行表（Epic 10）、展示問答（Epic 13）不放；架構與評估第一段只放在首頁；「成員登入」要連到成員版的網址，
 // 示範站的建置還沒有這個設定，列給 Kevin，先不放。
 // 899px 以下連結收進右上的「選單」按鈕（44×44、右邊 -10，照 papers-demo.html 手機版），點開是和成員版同一個樣子的滿版選單，
 // 只有導覽連結那一塊（DemoMobileMenu.tsx；2026-12-12 Kevin 決定 3）。
-// 品牌連到哪裡：示範站首頁（Epic 13）還沒做，EXPERIENCE.md 與 AR-67 沒寫過渡期間連到哪裡，先連到論文清單（列給 Kevin）。
+// 品牌連到示範站首頁（Story 13.4）。首頁有自己的導覽列（pages/DemoHomePage.tsx），不用這一個。
 
 /**
  * 導覽連結（桌機導覽列與手機選單共用）。帶著篩選條件時也算在這一頁（網址參數不比）；論文頁（/papers/<ID>）不算
@@ -30,13 +30,13 @@ const ACTIVE_OPTIONS = { exact: true, includeSearch: false } as const;
 
 /**
  * 品牌與範圍標示（導覽列與手機選單上方共用，選單的「關閉選單」才會在「選單」按鈕原本的位置）。
- * 品牌連到論文清單，但「目前頁」由導覽連結標示，品牌不標，報讀器才不會念兩次。`Link` 在目前頁時一定會加上
- * aria-current、從外面蓋不掉，所以用 `useLinkProps` 拿出同一份屬性再清掉這一個。
+ * 「目前頁」由導覽連結標示，品牌不標。`Link` 預設用前綴比對，連到 `/` 的品牌會在每一頁都被標成目前頁，
+ * aria-current 從外面蓋不掉，所以用 `useLinkProps` 拿出同一份屬性再清掉這一個。
  */
 function DemoBrand({ onClick }: { onClick?: () => void }) {
   const { t } = useTranslation("demo");
   const brandProps = useLinkProps({
-    to: "/papers",
+    to: "/",
     onClick,
     className: "flex min-h-tap-target items-center gap-[10px] no-underline max-split:-my-[8px] split:gap-3",
   });

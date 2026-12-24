@@ -1,4 +1,5 @@
-// 建置目標（AD-21、ADR-0010 第 3 點）：成員版 member 或示範站 demo；以及示範站的資料檔放在哪個路徑。
+// 建置目標（AD-21、ADR-0010 第 3 點）：成員版 member 或示範站 demo；以及示範站的資料檔放在哪個路徑、
+// 首頁「架構與評估」連到哪裡。
 // vite.config.ts 與它的單元測試共用這一份判斷。
 
 export type BuildTarget = "member" | "demo";
@@ -26,6 +27,18 @@ export function resolveBuildTarget(raw: string | undefined, isBuild: boolean): B
     return raw as BuildTarget;
   }
   throw new Error(`VITE_BUILD_TARGET 只接受 member 或 demo，收到：${raw}`);
+}
+
+/** 示範站首頁「架構與評估」沒有另外設定時連到的地方：GitHub 上 README 的那一段。 */
+export const DEMO_ABOUT_URL = "https://github.com/kevin930326/research-radar#架構與評估";
+
+/** 讀 `VITE_DEMO_ABOUT_URL`。沒給時用 README 的那一段；只收 https 的網址，寫錯就不建置。 */
+export function resolveDemoAboutUrl(raw: string | undefined): string {
+  if (raw === undefined || raw === "") return DEMO_ABOUT_URL;
+  if (!URL.canParse(raw) || new URL(raw).protocol !== "https:") {
+    throw new Error(`VITE_DEMO_ABOUT_URL 只接受 https:// 開頭的網址，收到：${raw}`);
+  }
+  return raw;
 }
 
 /** 示範站的資料檔放在網站的哪個位置：開發預覽與測試是 `/preview/`，公開站的 Worker 只送 `/data/`（ADR-0086）。 */
