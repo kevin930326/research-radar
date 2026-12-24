@@ -32,7 +32,7 @@ async function viaDemo(scenario: TrendScenario, asOf: string): Promise<Cube> {
       snapshot,
       client_config: { paper_list_page_size: 50 },
       files: [{ path: `${EXPORT_ID}/cube.json` }, { path: `${EXPORT_ID}/taxonomy.json` }],
-      summary: { paper_count: 0, with_abstract_count: 0, full_content_count: 0 },
+      summary: { paper_count: 0, with_abstract_count: 0, full_content_count: 0, new_this_week_count: 0 },
     },
     [`${EXPORT_ID}/cube.json`]: { export_id: EXPORT_ID, snapshot, rows: scenario.rows, params: scenario.params },
     [`${EXPORT_ID}/taxonomy.json`]: { export_id: EXPORT_ID, snapshot, names: { journals: [], topics: [], methods: [] } },

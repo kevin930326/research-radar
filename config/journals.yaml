@@ -12,6 +12,10 @@
 #   來源：顧問 2026-11-28 依真實資料庫唯讀查詢的 DOI 前綴統計推的初稿，實作端無法確認真假。
 #   **上線前用 `radar rescope`（不加 --apply＝試跑，只讀）的報表核對**；改了這裡要再跑一次
 #   `radar rescope --apply` 重算既有論文（新抓到或 reparse 重寫的論文會自動照新設定判定）。
+# - short_name（選填）：示範站首頁星系上顯示的簡稱；不寫就用代號的大寫。
+# - arm_order（選填）：在示範站首頁的星系裡是第幾條旋臂（從 1 起，不可重複）；不寫就排在有寫的
+#   後面，照這個檔的順序。現在的順序刻意把摘要少的期刊（DSS、JSIS、I&M、I&O）和摘要多的交錯排，
+#   避免暗的旋臂全擠在一邊（首頁規格 §5.2）。
 #
 # 來源：spikes/oq-02/output/results.json（2026-11-11）各筆的 source.issn_l 與 expected；
 # 2016–2025 合計 9,643 篇，是 OQ-02 的基準。新增期刊只要在這裡加一筆。
@@ -21,55 +25,83 @@ journals:
     name: MIS Quarterly
     issn_l: 0276-7783
     doi_prefixes: ["10.25300"]
+    short_name: MISQ
+    arm_order: 1
   - key: isr
     name: Information Systems Research
     issn_l: 1047-7047
     doi_prefixes: ["10.1287"]
+    short_name: ISR
+    arm_order: 3
   - key: jmis
     name: Journal of Management Information Systems
     issn_l: 0742-1222
     doi_prefixes: ["10.1080"]
+    short_name: JMIS
+    arm_order: 5
   - key: jais
     name: Journal of the Association for Information Systems
     issn_l: 1536-9323
     doi_prefixes: ["10.17705/1jais"]
+    short_name: JAIS
+    arm_order: 8
   - key: ejis
     name: European Journal of Information Systems
     issn_l: 0960-085X
     doi_prefixes: ["10.1080", "10.1057"]
+    short_name: EJIS
+    arm_order: 9
   - key: isj
     name: Information Systems Journal
     issn_l: 1350-1917
     doi_prefixes: ["10.1111"]
+    short_name: ISJ
+    arm_order: 11
   - key: jit
     name: Journal of Information Technology
     issn_l: 0268-3962
     doi_prefixes: ["10.1177", "10.1057"]
+    short_name: JIT
+    arm_order: 13
   - key: jsis
     name: Journal of Strategic Information Systems
     issn_l: 0963-8687
     doi_prefixes: ["10.1016"]
+    short_name: JSIS
+    arm_order: 4
   - key: dss
     name: Decision Support Systems
     issn_l: 0167-9236
     doi_prefixes: ["10.1016"]
+    short_name: DSS
+    arm_order: 2
   - key: im
     name: Information & Management
     issn_l: 0378-7206
     doi_prefixes: ["10.1016"]
+    short_name: I&M
+    arm_order: 7
   - key: io
     name: Information and Organization
     issn_l: 1471-7727
     doi_prefixes: ["10.1016"]
+    short_name: I&O
+    arm_order: 10
   - key: pmj
     name: Project Management Journal
     issn_l: 1938-9507
     doi_prefixes: ["10.1177", "10.1002"]
+    short_name: PMJ
+    arm_order: 12
   - key: tem
     name: IEEE Transactions on Engineering Management
     issn_l: 0018-9391
     doi_prefixes: ["10.1109"]
+    short_name: TEM
+    arm_order: 6
   - key: database
     name: The DATA BASE for Advances in Information Systems
     issn_l: 0095-0033
     doi_prefixes: ["10.1145"]
+    short_name: DATABASE
+    arm_order: 14

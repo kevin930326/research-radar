@@ -7,16 +7,22 @@
 2. 先看 `preview/manifest.json` 是不是已經指向這一次（上一次換好 manifest、卻沒記上成功就中斷）：是
    而且檔案的雜湊都對，就再 fsync 一次 `preview/`、補記成功、結束（不重寫）。已經指向比這次新的匯出
    時直接記成 `superseded`（不讀資料、不寫檔；這一次就算之前發佈過，也已經被新的一批取代）。現有的
-   manifest 讀不懂（格式不合、別的版本寫的）時拒絕（`manifest_unreadable`），不當成沒有；上一版
-   （沒有 `cube.json`，`PreviousDemoManifest`）寫的照樣讀得懂（ADR-0062「升版」）。
+   manifest 讀不懂（格式不合、別的版本寫的）時拒絕（`manifest_unreadable`），不當成沒有；兩種舊格式
+   （`DemoManifestV2` 沒有 `home.json`、`galaxy.json`；`DemoManifestV1` 連 `cube.json` 也沒有）寫的
+   照樣讀得懂（ADR-0062「升版」）。
 3. **一個唯讀、REPEATABLE READ 的交易**（`Database.read_only_snapshot_transaction`）裡讀完全部的
    資料並做完自我檢查：匯出的資料只用 `PublicViewer` 經 repo 讀（最新已發佈的快照、每一篇
    `counted_paper` 的書目、出版社與分類、`demo_full_paper` 的摘要與兩個 AI 區塊），逐欄組成白名單
    模型、轉成 JSON；manifest 也先組好。出版社或期刊在排除清單裡的論文，就算舊的 `demo_eligible`
    還是 true，也不給完整內容（ADR-0007 第 6 項）。自我檢查另外讀 `demo_full_paper` 名單、出版社
    欄位與成員 email（**成員 email 是唯一用系統身分讀的東西**，只拿來比對、不寫進任何檔，ADR-0061），
-   `domain/demo_export.check_demo_files` 檢查全部的檔。沒過就丟 `DemoExportCheckError`，**什麼都
-   不寫**。
+   `domain/demo_export.check_demo_files` 檢查全部的檔。排除清單的論文的摘要與 AI 產出也在這個交易裡
+   分批讀（訪客身分，只記指紋、原文不留；在開始檢查之前讀完，讀取出錯時才不會蓋掉已經找到的問題）。
+   交易結束後，`check_demo_titles` 確認標題檔的每一列是那一篇的標題，
+   `domain/demo_text_check.check_withheld_text` 確認排除清單的論文的文字沒有出現在任何檔。任何一項
+   沒過就丟 `DemoExportCheckError`，**什麼都不寫**。排除清單沒有對到任何論文時只記警告、不擋（清單
+   沒錯時也可能剛好沒有）。
+   首頁的發現卡（`home.json` 的 `discovery`）現在固定是空的：記一筆警告，照常匯出（AR-60）。
 4. 交易結束後，在一個短交易裡拿資料庫的發佈鎖（CLI 與 worker 共用）、確認這一筆仍是自己接手的，再拿
    `preview/` 這個資料夾本身的**檔案鎖**（`fcntl.flock` 鎖打開的目錄 fd，不另外建鎖檔；資料庫斷線
    也不會放掉；等太久記成 `output_busy`）。拿到檔案鎖之後、寫目錄前與換 manifest 前，各再確認一次
@@ -49,7 +55,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Final, Literal
@@ -72,6 +78,8 @@ from radar.domain.cube import build_cube_rows
 from radar.domain.demo_export import (
     CUBE_FILE,
     DEMO_FILE_PATH_PATTERN,
+    GALAXY_FILE,
+    HOME_FILE,
     MANIFEST_FILE,
     PAPERS_DIR,
     PAPERS_INDEX_FILE,
@@ -85,7 +93,12 @@ from radar.domain.demo_export import (
     DemoExportFailure,
     DemoExportRun,
     DemoFileEntry,
+    DemoGalaxy,
+    DemoHome,
+    DemoHomeJournal,
     DemoManifest,
+    DemoManifestV1,
+    DemoManifestV2,
     DemoPaper,
     DemoPaperBiblio,
     DemoPaperFacts,
@@ -98,9 +111,9 @@ from radar.domain.demo_export import (
     DemoTitles,
     DemoZhSummaryBlock,
     ForbiddenText,
-    PreviousDemoManifest,
     build_demo_client_config,
     check_demo_files,
+    check_demo_titles,
     data_file_path,
     demo_eligible_for,
     demo_eligible_paper_ids,
@@ -109,6 +122,11 @@ from radar.domain.demo_export import (
     export_order,
     index_columns,
     shard_file_name,
+)
+from radar.domain.demo_text_check import (
+    WithheldCoverage,
+    WithheldTextIndex,
+    check_withheld_text,
 )
 from radar.domain.domain_config import JournalsConfig
 from radar.domain.fingerprints import demo_file_sha256
@@ -119,6 +137,7 @@ from radar.domain.sweep import DEMO_EXPORT_RUNNING_STUCK
 from radar.domain.taxonomy import Taxonomy
 from radar.domain.viewer import PublicViewer, SystemViewer
 from radar.repo.ai_blocks import find_ai_block
+from radar.repo.ai_outputs import list_demo_withheld_ai_texts
 from radar.repo.db import Database, DbConnection
 from radar.repo.demo_exports import (
     DEMO_PUBLISH_LOCK_KEY,
@@ -133,6 +152,7 @@ from radar.repo.papers import (
     list_demo_full_paper_ids,
     list_demo_paper_facts,
     list_demo_publisher_facts,
+    list_demo_withheld_abstracts,
 )
 from radar.repo.snapshots import find_latest_published_snapshot
 from radar.repo.stats import (
@@ -146,6 +166,9 @@ from radar.services.ai_blocks import demo_ai_block_settings
 log = structlog.get_logger(__name__)
 
 _DATA_FILE = re.compile(DEMO_FILE_PATH_PATTERN)
+
+# 全文比對一次讀幾篇排除論文的摘要與 AI 產出：讀完一批就只留指紋，原文不會全部同時在記憶體裡。
+_WITHHELD_BATCH_SIZE: Final = 200
 
 
 @dataclass(frozen=True)
@@ -168,12 +191,19 @@ class DemoExportSetup:
 
 @dataclass(frozen=True)
 class DemoExportResult:
-    """一次成功的匯出：匯出編號、論文篇數、有完整內容的篇數、manifest 的位置。"""
+    """一次成功的匯出：匯出編號、論文篇數、有完整內容的篇數、manifest 的位置。
+
+    `has_discovery_card`：首頁有沒有發現卡。`excluded_count`：排除清單對到幾篇論文；`withheld`：
+    全文比對讀到多少、比了多少。補記成功（上一次就匯出好的）時這一次沒有比對，兩個都是 None。
+    """
 
     export_id: str
     paper_count: int
     full_content_count: int
     manifest_path: Path
+    has_discovery_card: bool = False
+    excluded_count: int | None = None
+    withheld: WithheldCoverage | None = None
 
 
 class DemoExportError(Exception):
@@ -422,7 +452,8 @@ def _build_and_check(
         if stale:
             # 舊的 demo_eligible 還是 true、但出版社或期刊在排除清單裡（清單改了還沒 reparse）。
             log.warning("示範站可用的舊判定和排除清單不一致，這幾篇不給完整內容", count=stale)
-        files = _data_files(setup, ref, export_id, papers)
+        home = _home(setup, ref, export_id)
+        files = _data_files(setup, ref, export_id, papers, home)
         # 計數方塊（Story 3.15、9.2）：同一個交易、同一個訪客身分經 repo 數（AD-5、AD-19）。
         # `total`、`with_abstract` 和成員版同一個查詢；主題類四種列只算分類標籤公開的論文
         # （ADR-0074：標籤不公開的論文不算主題、也不算還沒分類）。自我檢查再用 papers-index.json
@@ -440,6 +471,10 @@ def _build_and_check(
             ),
         )
         files[data_file_path(export_id, CUBE_FILE)] = dump_demo_file(cube)
+        summary = _summary(papers)
+        # 後面只看 `files`：整份論文物件（每一篇的摘要與 AI 內容）先放掉，不和檢查用的東西疊在
+        # 記憶體裡。
+        del facts, papers
         manifest = DemoManifest(
             snapshot=ref,
             export_id=export_id,
@@ -448,7 +483,7 @@ def _build_and_check(
                 DemoFileEntry(path=path, sha256=demo_file_sha256(content), size=len(content))
                 for path, content in files.items()
             ),
-            summary=_summary(papers),
+            summary=summary,
             client_config=build_demo_client_config(),
         )
         files[MANIFEST_FILE] = dump_demo_file(manifest)
@@ -457,6 +492,7 @@ def _build_and_check(
         publisher_facts = list_demo_publisher_facts(viewer, connection)
         excluded = excluded_publisher_paper_ids(publisher_facts, setup.exclusions)
         eligible_ids = demo_eligible_paper_ids(publisher_facts, setup.exclusions)
+        withheld = _withheld_texts(viewer, connection, excluded)
         forbidden = [ForbiddenText("金絲雀字串", canary) for canary in setup.canaries]
         forbidden += _member_email_checks(actor, connection)
         problems = check_demo_files(
@@ -467,14 +503,47 @@ def _build_and_check(
             excluded_paper_ids=excluded,
             journal_keys=[journal.key for journal in setup.journals.journals],
         )
+    # 這兩項只看記憶體裡的檔與指紋，不用資料庫：交易結束之後才做，不多佔著它。
+    problems += check_demo_titles(files)
+    problems += check_withheld_text(files, withheld, excluded_paper_ids=excluded)
+    coverage = withheld.coverage
+    log.info(
+        "示範站匯出比對了排除清單的論文的摘要與 AI 產出",
+        export_id=export_id,
+        excluded=len(excluded),
+        papers=coverage.papers,
+        papers_not_compared=coverage.papers_not_compared,
+        ai_texts=coverage.ai_texts,
+        ai_texts_compared=coverage.ai_texts_compared,
+    )
+    if not excluded:
+        log.warning("示範站的排除清單沒有對到任何論文，請確認清單的內容", export_id=export_id)
     if problems:
         raise DemoExportCheckError(problems)
+    if home.discovery is None:
+        log.warning("這次示範站匯出沒有發現卡", export_id=export_id)
     return files, DemoExportResult(
         export_id=export_id,
-        paper_count=len(papers),
-        full_content_count=sum(1 for paper in papers if paper.full is not None),
+        paper_count=summary.paper_count,
+        full_content_count=summary.full_content_count,
         manifest_path=Path(PREVIEW_DIR) / MANIFEST_FILE,
+        has_discovery_card=home.discovery is not None,
+        excluded_count=len(excluded),
+        withheld=coverage,
     )
+
+
+def _withheld_texts(
+    viewer: PublicViewer, connection: DbConnection, excluded: frozenset[uuid.UUID]
+) -> WithheldTextIndex:
+    """排除清單的論文的摘要與 AI 產出的指紋（全文比對用）。一批一批讀，原文讀完就丟。"""
+    withheld = WithheldTextIndex()
+    paper_ids = sorted(excluded)
+    for start in range(0, len(paper_ids), _WITHHELD_BATCH_SIZE):
+        batch = paper_ids[start : start + _WITHHELD_BATCH_SIZE]
+        withheld.add_abstracts(list_demo_withheld_abstracts(viewer, connection, batch))
+        withheld.add_ai_texts(list_demo_withheld_ai_texts(viewer, connection, batch))
+    return withheld
 
 
 def _member_email_checks(actor: SystemViewer, connection: DbConnection) -> list[ForbiddenText]:
@@ -567,8 +636,46 @@ def _block(
     return block
 
 
+def _home(setup: DemoExportSetup, ref: SnapshotRef, export_id: str) -> DemoHome:
+    """`home.json`：設定檔裡全部的期刊，照旋臂順序；發現卡還沒做，是空的。"""
+    return DemoHome(
+        snapshot=ref,
+        export_id=export_id,
+        journals=tuple(
+            DemoHomeJournal(
+                key=journal.key,
+                short_name=journal.display_short_name,
+                name=journal.name,
+                arm_order=position,
+            )
+            for position, journal in enumerate(setup.journals.arm_journals())
+        ),
+        discovery=None,
+    )
+
+
+def _galaxy(
+    ref: SnapshotRef, export_id: str, papers: list[DemoPaperBiblio], home: DemoHome
+) -> DemoGalaxy:
+    """`galaxy.json`：和索引同一份清單、同一個順序；期刊存 `home.json` 清單裡的位置。"""
+    position = {journal.key: journal.arm_order for journal in home.journals}
+    journals = [paper.biblio.journal for paper in papers]
+    return DemoGalaxy(
+        snapshot=ref,
+        export_id=export_id,
+        year=tuple(paper.biblio.publication_year for paper in papers),
+        has_abstract=tuple(paper.has_abstract for paper in papers),
+        cited_by_count=tuple(paper.biblio.cited_by_count for paper in papers),
+        journal=tuple(None if key is None else position[key] for key in journals),
+    )
+
+
 def _data_files(
-    setup: DemoExportSetup, ref: SnapshotRef, export_id: str, papers: list[DemoPaper]
+    setup: DemoExportSetup,
+    ref: SnapshotRef,
+    export_id: str,
+    papers: list[DemoPaper],
+    home: DemoHome,
 ) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     biblios = [paper.biblio for paper in papers]
@@ -585,8 +692,15 @@ def _data_files(
     )
     files[data_file_path(export_id, TITLES_FILE)] = dump_demo_file(
         DemoTitles(
-            snapshot=ref, export_id=export_id, titles=tuple(item.biblio.title for item in biblios)
+            snapshot=ref,
+            export_id=export_id,
+            id=tuple(item.biblio.id for item in biblios),
+            titles=tuple(item.biblio.title for item in biblios),
         )
+    )
+    files[data_file_path(export_id, HOME_FILE)] = dump_demo_file(home)
+    files[data_file_path(export_id, GALAXY_FILE)] = dump_demo_file(
+        _galaxy(ref, export_id, biblios, home)
     )
     for shard, start in enumerate(range(0, len(papers), SHARD_SIZE)):
         name = f"{PAPERS_DIR}/{shard_file_name(shard)}"
@@ -792,8 +906,8 @@ def _read_manifest(out: _Output) -> DemoManifest | None:
 
     Raises:
         DemoExportError: manifest 是符號連結或不是一般檔案（`output_unsafe`）；讀不懂（JSON 壞掉、
-            新版與上一版的模型都不符合；`manifest_unreadable`）時拒絕，不當成沒有：不知道它指向的
-            是不是比這次新的匯出，不能蓋。上一版（`PreviousDemoManifest`）寫的照樣讀得懂。
+            新版與兩種舊格式的模型都不符合；`manifest_unreadable`）時拒絕，不當成沒有：不知道它指向
+            的是不是比這次新的匯出，不能蓋。
     """
     try:
         content = _read_at(out.preview_fd, MANIFEST_FILE)
@@ -803,20 +917,17 @@ def _read_manifest(out: _Output) -> DemoManifest | None:
         raise
     if content is None:
         return None
-    try:
-        return DemoManifest.model_validate_json(content)
-    except ValidationError:
-        pass
-    try:
-        # 升版後第一次匯出：現在的 manifest 是上一版寫的（沒有 cube.json），只為了讀懂它指向哪一次
-        # （ADR-0062「升版」）；鎖、接手、換 manifest 的流程不變，寫出的一律是新版。
-        return PreviousDemoManifest.model_validate_json(content)
-    except ValidationError:
-        raise DemoExportError(
-            DemoExportFailure.MANIFEST_UNREADABLE,
-            "現在的 manifest.json 讀不懂（格式不合或是別的版本寫的），不知道新舊、不蓋；"
-            "請人工確認後移走再匯出",
-        ) from None
+    # 升版後第一次匯出：現在的 manifest 是舊版寫的（沒有首頁的兩個檔，或連 cube.json 都沒有），
+    # 只為了讀懂它指向哪一次（ADR-0062「升版」）；鎖、接手、換 manifest 的流程不變，寫出的一律是
+    # 新版。
+    for model in (DemoManifest, DemoManifestV2, DemoManifestV1):
+        with contextlib.suppress(ValidationError):
+            return model.model_validate_json(content)
+    raise DemoExportError(
+        DemoExportFailure.MANIFEST_UNREADABLE,
+        "現在的 manifest.json 讀不懂（格式不合或是別的版本寫的），不知道新舊、不蓋；"
+        "請人工確認後移走再匯出",
+    )
 
 
 def _files_intact(out: _Output, manifest: DemoManifest) -> bool:
@@ -1001,12 +1112,7 @@ def _publish(
         if progress.switched:
             raise DemoExportPublishedUnrecordedError(run.export_id, type(exc).__name__) from None
         raise
-    return DemoExportResult(
-        export_id=result.export_id,
-        paper_count=result.paper_count,
-        full_content_count=result.full_content_count,
-        manifest_path=out.preview_path / MANIFEST_FILE,
-    )
+    return replace(result, manifest_path=out.preview_path / MANIFEST_FILE)
 
 
 def _write_file(directory_fd: int, name: str, content: bytes) -> None:

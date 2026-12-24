@@ -42,6 +42,16 @@ class Journal(BaseModel):
     # 正式版的 DOI 前綴（ADR-0065）：經 `normalize_doi_prefix`（去頭尾空白、ASCII 轉小寫、
     # 檢查形狀）；同一本裡重複算錯。空的或不寫＝這本不檢查 DOI。
     doi_prefixes: tuple[str, ...] = ()
+    # 示範站首頁星系用的兩個選填欄位（ADR-0007 `home.json`、ADR-0061）。
+    # - 簡稱：不寫就用代號的大寫（`display_short_name`）。
+    # - 第幾條旋臂（從 1 起）：不寫就排在有寫的後面，照檔案的順序（`JournalsConfig.arm_journals`）。
+    short_name: str | None = Field(default=None, min_length=1, max_length=20)
+    arm_order: int | None = Field(default=None, ge=1, strict=True)
+
+    @property
+    def display_short_name(self) -> str:
+        """畫面上的簡稱：有設定就用設定的，沒有就用代號的大寫。"""
+        return self.key.upper() if self.short_name is None else self.short_name
 
     @field_validator("doi_prefixes")
     @classmethod
@@ -62,10 +72,10 @@ class Journal(BaseModel):
             raise ValueError("；".join(problems))
         return tuple(normalized)
 
-    @field_validator("name")
+    @field_validator("name", "short_name")
     @classmethod
-    def _check_name(cls, value: str) -> str:
-        if not value.strip():
+    def _check_name(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
             raise ValueError("不能是空白")
         return value
 
@@ -88,10 +98,12 @@ class JournalsConfig(BaseModel):
     @classmethod
     def _no_duplicates(cls, journals: tuple[Journal, ...]) -> tuple[Journal, ...]:
         problems: list[str] = []
-        for field in ("key", "issn_l"):
-            first_index: dict[str, int] = {}
+        for field in ("key", "issn_l", "arm_order"):
+            first_index: dict[object, int] = {}
             for index, journal in enumerate(journals):
                 value = getattr(journal, field)
+                if value is None:  # 選填的欄位沒寫：不算重複
+                    continue
                 if value in first_index:
                     problems.append(
                         f"journals.{index}.{field} 和 journals.{first_index[value]}.{field}"
@@ -102,6 +114,13 @@ class JournalsConfig(BaseModel):
         if problems:
             raise ValueError("；".join(problems))
         return journals
+
+    def arm_journals(self) -> tuple[Journal, ...]:
+        """全部期刊，照示範站首頁星系的旋臂順序：有寫 `arm_order` 的依它由小到大，沒寫的排在後面、
+        照檔案裡的順序。"""
+        placed = [journal for journal in self.journals if journal.arm_order is not None]
+        rest = [journal for journal in self.journals if journal.arm_order is None]
+        return (*sorted(placed, key=lambda journal: journal.arm_order or 0), *rest)
 
     def scope_settings(self) -> ScopeSettings:
         """追蹤範圍的設定：這些期刊的 ISSN-L、起始年與 DOI 前綴（`domain/scope.py` 的

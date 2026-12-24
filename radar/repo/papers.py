@@ -45,6 +45,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from radar.domain.ai_outputs import CurrentAbstract, PaperLlmSource
 from radar.domain.annotations import AnnotationPaperFacts, AnnotationPaperText
 from radar.domain.demo_export import DemoPaperFacts, DemoPublisherFacts
+from radar.domain.demo_text_check import WITHHELD_ABSTRACT_SOURCES, WithheldText
 from radar.domain.identifiers import ExternalId, IdentifierScheme
 from radar.domain.library import LibraryPaperVenue
 from radar.domain.llm_batches import PaperAiSource
@@ -1796,6 +1797,34 @@ def list_demo_full_paper_ids(viewer: PublicViewer, connection: Connection) -> fr
     visible = visible_papers(viewer, alias="f")
     rows = connection.execute(text(f"SELECT f.id FROM demo_full_paper AS f WHERE {visible}"))
     return frozenset(uuid.UUID(str(value)) for value in rows.scalars())
+
+
+def list_demo_withheld_abstracts(
+    viewer: PublicViewer, connection: Connection, paper_ids: Sequence[uuid.UUID]
+) -> list[WithheldText]:
+    """`paper_ids` 裡 `viewer` 看得到的論文，存著的每一筆摘要（目前在用的與沒在用的都讀，來源只有
+    OpenAlex 與 Semantic Scholar），連同那一篇的標題。
+
+    **只給示範站匯出的自我檢查比對用**（Story 13.1、ADR-0061：排除清單的論文的摘要不可以出現在輸出
+    檔），呼叫端比完就丟，不寫進檔、日誌或例外。只讀，不寫。
+    """
+    if not paper_ids:
+        return []
+    visible = visible_papers(viewer, alias="paper")
+    rows = connection.execute(
+        text(
+            "SELECT paper.id, paper.title, a.content"
+            " FROM paper JOIN paper_abstract AS a ON a.paper_id = paper.id"
+            f" WHERE {visible} AND paper.id = ANY(CAST(:ids AS uuid[]))"
+            " AND a.source = ANY(:sources)"
+            " ORDER BY paper.id, a.id"
+        ),
+        {
+            "ids": list(paper_ids),
+            "sources": [source.value for source in WITHHELD_ABSTRACT_SOURCES],
+        },
+    )
+    return [WithheldText(paper_id, title, content) for paper_id, title, content in rows]
 
 
 def update_papers_not_demo_eligible(connection: Connection, paper_ids: Sequence[uuid.UUID]) -> int:

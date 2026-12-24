@@ -23,6 +23,8 @@
 - `trial_sample_sha256`：試跑抽樣的排序鍵（seed, 正規化後的 DOI）（`domain/trial_runs.py`）。
 - `annotation_sample_sha256`：標註試算表抽樣的排序鍵（seed, 用途, DOI 或分層）
   （`domain/annotations.py`、Story 2.13、ADR-0045）。
+- `demo_text_sha256`：示範站自我檢查「不公開的文字有沒有出現在輸出檔」比對用的雜湊
+  （`domain/demo_text_check.py`、ADR-0061），只在記憶體裡比。
 - `query_vector_seal`：查詢向量的封條（HMAC-SHA256，`services/retrieval.py` 用行程內的亂數蓋，
   `retrieve` 只收封條對得上的向量；Story 4.4 審查 H1）。
 - `query_translation_cache_key`、`query_translation_seal`：查詢翻譯的記憶體快取鍵與翻譯結果的封條
@@ -155,6 +157,15 @@ def demo_file_sha256(content: bytes) -> str:
     if not isinstance(content, bytes):
         raise TypeError("demo_file_sha256 只收 bytes（檔案原始內容）")
     return hashlib.sha256(content).hexdigest()
+
+
+def demo_text_sha256(text: str) -> bytes:
+    """示範站自我檢查比對不公開的文字用的 SHA-256（`domain/demo_text_check.py`；`text` 是正規化後的
+    整段）。只在記憶體裡比，不寫進任何檔；回傳 32 bytes（幾萬段時比十六進位省記憶體）。"""
+    if not isinstance(text, str):
+        raise TypeError("demo_text_sha256 只收 str（正規化後的文字）")
+    # surrogatepass：壞掉的 JSON 可能解出落單的代理字元，照樣要能比，不能丟例外。
+    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).digest()
 
 
 def schema_sha256(schema_json: str) -> str:

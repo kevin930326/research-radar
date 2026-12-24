@@ -254,7 +254,7 @@ const EMPTY_MANIFEST: DemoManifest = {
   exportId: "",
   pageSize: 1,
   files: [],
-  summary: { paperCount: 0, withAbstractCount: 0, fullContentCount: 0 },
+  summary: { paperCount: 0, withAbstractCount: 0, fullContentCount: 0, newThisWeekCount: 0 },
 };
 
 export const routeTree = rootRoute.addChildren([demoLayout.addChildren([papersRoute, paperRoute, coverageRoute, trendRoute])]);
