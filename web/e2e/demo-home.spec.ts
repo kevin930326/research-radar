@@ -28,10 +28,10 @@ interface Manifest {
 }
 interface Galaxy {
   export_id: string;
-  year: number[];
+  year: (number | null)[];
   has_abstract: boolean[];
   cited_by_count: (number | null)[];
-  journal: number[];
+  journal: (number | null)[];
 }
 interface Titles {
   export_id: string;
@@ -112,8 +112,8 @@ async function open(page: Page, viewport: { width: number; height: number }, sky
   await expect(home(page)).toHaveAttribute("data-sky", sky);
 }
 
-/** 每一篇論文的星星在頁面上的位置（照現在的頁面大小算）。 */
-async function starPositions(page: Page): Promise<{ row: number; x: number; y: number }[]> {
+/** 每一篇論文的星星在頁面上的位置（照現在的頁面大小算）；換過星系檔的測試給它自己的那一份。 */
+async function starPositions(page: Page, galaxy: Galaxy = GALAXY): Promise<{ row: number; x: number; y: number }[]> {
   const size = await page.evaluate(() => {
     const box = document.querySelector("[data-demo-home]")!.getBoundingClientRect();
     const slot = document.querySelector("[data-galaxy-slot]")!.getBoundingClientRect();
@@ -121,7 +121,7 @@ async function starPositions(page: Page): Promise<{ row: number; x: number; y: n
   });
   const tier: Tier = size.width >= 1200 ? "desktop" : size.width >= 900 ? "tablet" : size.width >= 768 ? "stacked" : "phone";
   const stars = buildGalaxy(
-    { year: GALAXY.year, hasAbstract: GALAXY.has_abstract, citedByCount: GALAXY.cited_by_count, journal: GALAXY.journal },
+    { year: galaxy.year, hasAbstract: galaxy.has_abstract, citedByCount: galaxy.cited_by_count, journal: galaxy.journal },
     HOME.journals.length,
     { first: SUMMARY.first_year, last: SUMMARY.last_year },
     Number(DATE.slice(0, 4)),
@@ -131,8 +131,8 @@ async function starPositions(page: Page): Promise<{ row: number; x: number; y: n
 }
 
 /** 挑幾顆可以指的星：在視窗裡、上面沒有連結或文字區、旁邊 6px 內沒有別的星。 */
-async function pickStars(page: Page, wanted: (row: number) => boolean = () => true): Promise<{ row: number; x: number; y: number }[]> {
-  const all = await starPositions(page);
+async function pickStars(page: Page, wanted: (row: number) => boolean = () => true, galaxy?: Galaxy): Promise<{ row: number; x: number; y: number }[]> {
+  const all = await starPositions(page, galaxy);
   const free = await page.evaluate(
     (points) =>
       points.map(({ x, y }) => {
@@ -156,9 +156,23 @@ async function pointAtStar(page: Page, wanted?: (row: number) => boolean): Promi
   return star;
 }
 
+/** 沒有橫向捲軸，而且字都在視窗裡（頁面外框會裁掉超出去的東西，只看捲軸看不出字被切掉）。 */
 async function expectNoSidewaysScroll(page: Page): Promise<void> {
-  const widths = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth]);
+  const { widths, cut } = await page.evaluate(() => {
+    const width = document.documentElement.clientWidth;
+    const texts = [...document.querySelectorAll<HTMLElement>("[data-home-frame] *")].filter((element) => {
+      const own = [...element.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && (node.textContent ?? "").trim() !== "");
+      const { clipPath, visibility } = getComputedStyle(element);
+      return own && visibility !== "hidden" && clipPath === "none" && element.getClientRects().length > 0;
+    });
+    const outside = texts.filter((element) => {
+      const { left, right } = element.getBoundingClientRect();
+      return left < 0 || right > width;
+    });
+    return { widths: [document.documentElement.scrollWidth, width], cut: outside.map((element) => element.textContent) };
+  });
   expect(widths[0]).toBeLessThanOrEqual(widths[1]!);
+  expect(cut).toEqual([]);
 }
 
 /** 不管資料有沒有來都在的東西：標題、金色那一行、英文、故事、兩個連結。 */
@@ -390,6 +404,29 @@ test("every star that can be pointed at shows the title of its own row", async (
   }
 });
 
+test("papers without a year or a journal have no star, and the other stars keep their own titles", async ({ page }) => {
+  const galaxy: Galaxy = {
+    ...GALAXY,
+    year: GALAXY.year.map((year, row) => (row % 5 === 0 ? null : year)),
+    journal: GALAXY.journal.map((journal, row) => (row % 7 === 1 ? null : journal)),
+  };
+  await serve(page, "galaxy.json", galaxy);
+  await open(page, DESKTOP);
+  const stars = await pickStars(page, undefined, galaxy);
+  expect(stars.length).toBeGreaterThan(10);
+  for (const { row, x, y } of stars) {
+    expect(row % 5 === 0 || row % 7 === 1).toBe(false);
+    await page.mouse.move(x, y);
+    await expect(title(page)).toHaveText(TITLES.titles[row]!);
+    await expect(marker(page)).toHaveText(starName(row));
+  }
+  const last = stars.at(-1)!;
+  await page.mouse.down();
+  await page.mouse.up();
+  await expect(page).toHaveURL(`${DEMO.baseURL}/papers/${TITLES.id[last.row]}`);
+  await expect(page.locator("main h1")).toHaveText(TITLES.titles[last.row]!);
+});
+
 test("a paper without an abstract says so, and citations are shown only when they are known", async ({ page }) => {
   const cited = GALAXY.year.map((_, row) => (row % 2 === 0 ? 1234 : null));
   await serve(page, "galaxy.json", { ...GALAXY, cited_by_count: cited });
@@ -399,9 +436,11 @@ test("a paper without an abstract says so, and citations are shown only when the
   const perYear = 1234 / Math.max(1, Number(DATE.slice(0, 4)) - GALAXY.year[known.row]!);
   await expect(info(page)).toContainText(demo("cited", { citations: "1,234", perYear: count(Math.round(perYear)) }));
 
-  await pointAtStar(page, (at) => at % 2 === 1);
-  await expect(title(page)).toBeVisible();
-  await expect(info(page).getByText("1,234")).toHaveCount(0);
+  // 不知道被引用幾次時整段不放，不是寫 0 次：「你指到的這一篇」後面直接是標題。
+  const unknown = await pointAtStar(page, (at) => at % 2 === 1 && GALAXY.has_abstract[at]!);
+  await expect(info(page)).toHaveText(
+    demo("pointed") + TITLES.titles[unknown.row] + HOME.journals[GALAXY.journal[unknown.row]!]!.name + GALAXY.year[unknown.row] + demo("withAbstract"),
+  );
 
   const without = await pointAtStar(page, (at) => !GALAXY.has_abstract[at]!);
   await expect(info(page)).toContainText(`${GALAXY.year[without.row]}${demo("withoutAbstract")}`);

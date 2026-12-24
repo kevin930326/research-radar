@@ -30,8 +30,8 @@ const ACTIVE_OPTIONS = { exact: true, includeSearch: false } as const;
 
 /**
  * 品牌與範圍標示（導覽列與手機選單上方共用，選單的「關閉選單」才會在「選單」按鈕原本的位置）。
- * 「目前頁」由導覽連結標示，品牌不標。`Link` 預設用前綴比對，連到 `/` 的品牌會在每一頁都被標成目前頁，
- * aria-current 從外面蓋不掉，所以用 `useLinkProps` 拿出同一份屬性再清掉這一個。
+ * 「目前頁」由導覽連結標示，品牌不標，報讀器才不會念兩次。`Link` 在目前頁時一定會加上 aria-current、從外面蓋不掉，
+ * 所以用 `useLinkProps` 拿出同一份屬性再清掉這一個（品牌現在連到首頁、首頁不用這個導覽列，不會遇到；換了落點也不會標錯）。
  */
 function DemoBrand({ onClick }: { onClick?: () => void }) {
   const { t } = useTranslation("demo");
