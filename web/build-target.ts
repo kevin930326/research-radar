@@ -35,7 +35,8 @@ export const DEMO_ABOUT_URL = "https://github.com/kevin930326/research-radar#架
 /** 讀 `VITE_DEMO_ABOUT_URL`。沒給時用 README 的那一段；只收 https 的網址，寫錯就不建置。 */
 export function resolveDemoAboutUrl(raw: string | undefined): string {
   if (raw === undefined || raw === "") return DEMO_ABOUT_URL;
-  if (!URL.canParse(raw) || new URL(raw).protocol !== "https:") {
+  // 看原字串的開頭，不只看解析出來的協定：`https:example.com` 解析得過，放進連結卻會變成站內的路徑。
+  if (!raw.startsWith("https://") || !URL.canParse(raw)) {
     throw new Error(`VITE_DEMO_ABOUT_URL 只接受 https:// 開頭的網址，收到：${raw}`);
   }
   return raw;

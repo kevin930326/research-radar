@@ -30,7 +30,7 @@ describe("resolveDemoAboutUrl", () => {
     expect(resolveDemoAboutUrl("https://example.com/about")).toBe("https://example.com/about");
   });
 
-  it.each(["http://example.com/", "javascript:alert(1)", "/about", "example.com", " "])("rejects %j", (raw) => {
+  it.each(["http://example.com/", "javascript:alert(1)", "/about", "example.com", " ", "https:example.com", "https:/example.com", "https://"])("rejects %j", (raw) => {
     expect(() => resolveDemoAboutUrl(raw)).toThrow("VITE_DEMO_ABOUT_URL");
   });
 });
