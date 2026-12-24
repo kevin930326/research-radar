@@ -1,0 +1,68 @@
+// 示範站首頁的「架構與評估」連到 GitHub 上 README 的那一段（ADR-0085）：README 真的要有同名的標題，
+// 不然訪客點了只會停在頁面最上面，連結本身不會報錯。
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+import { describe, expect, it } from "vitest";
+
+import { DEMO_ABOUT_URL } from "../build-target.ts";
+
+const README = readFileSync(fileURLToPath(new URL("../../README.md", import.meta.url)), "utf-8");
+
+/** GitHub 替一個標題取的錨點：小寫、拿掉標點、空白變連字號；中文保留。 */
+function anchorOf(heading: string): string {
+  return heading
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\p{Pc}\- ]/gu, "")
+    .replaceAll(" ", "-");
+}
+
+/** 一份 Markdown 裡每個標題的錨點。程式碼區塊裡 `#` 開頭的是註解，不算；同名的第二個起加 -1、-2。 */
+function anchorsIn(markdown: string): string[] {
+  const anchors: string[] = [];
+  const seen = new Map<string, number>();
+  let fence = "";
+  for (const line of markdown.split(/\r?\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1] ?? "";
+    if (fence !== "") {
+      if (marker.startsWith(fence) && line.trim() === marker) fence = "";
+      continue;
+    }
+    if (marker !== "") {
+      fence = marker;
+      continue;
+    }
+    const heading = /^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/.exec(line)?.[1];
+    if (heading === undefined) continue;
+    const anchor = anchorOf(heading);
+    const count = seen.get(anchor) ?? 0;
+    seen.set(anchor, count + 1);
+    anchors.push(count === 0 ? anchor : `${anchor}-${count}`);
+  }
+  return anchors;
+}
+
+describe("anchorsIn", () => {
+  it("follows the GitHub rules for heading anchors", () => {
+    const markdown = [
+      "# Research Radar",
+      "## Setup & Tests (v2)",
+      "## Setup & Tests (v2) ##",
+      "```bash",
+      "# only a comment",
+      "```",
+      "#no space, not a heading",
+      "### after_the-fence",
+    ].join("\n");
+    expect(anchorsIn(markdown)).toEqual(["research-radar", "setup--tests-v2", "setup--tests-v2-1", "after_the-fence"]);
+  });
+});
+
+describe("DEMO_ABOUT_URL", () => {
+  it("points at a heading that exists in the README", () => {
+    const anchor = decodeURIComponent(new URL(DEMO_ABOUT_URL).hash.slice(1));
+    expect(anchor).not.toBe("");
+    expect(anchorsIn(README)).toContain(anchor);
+  });
+});
