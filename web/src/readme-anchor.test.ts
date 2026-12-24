@@ -19,12 +19,15 @@ function anchorOf(heading: string): string {
     .replaceAll(" ", "-");
 }
 
-/** 一份 Markdown 裡每個標題的錨點。程式碼區塊與 HTML 註解裡的不算；同名的第二個起加 -1、-2。 */
+/**
+ * 一份 Markdown 裡每個標題的錨點。程式碼區塊與 HTML 註解裡的不算；同名的第二個起加 -1、-2。
+ * 註解換成一個字而不是拿掉：同一行註解後面的 `##` 在 GitHub 上也不是標題。沒有收尾的註解算到檔尾。
+ */
 function anchorsIn(markdown: string): string[] {
   const anchors: string[] = [];
   const seen = new Map<string, number>();
   let fence = "";
-  for (const line of markdown.replace(/<!--[\s\S]*?-->/g, "").split(/\r?\n/)) {
+  for (const line of markdown.replace(/<!--[\s\S]*?(?:-->|$)/g, "-").split(/\r?\n/)) {
     const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1] ?? "";
     if (fence !== "") {
       if (marker.startsWith(fence) && line.trim() === marker) fence = "";
@@ -57,7 +60,10 @@ describe("anchorsIn", () => {
       "<!--",
       "## Hidden",
       "-->",
+      "<!-- note --> ## Same line",
       "### after_the-fence",
+      "<!-- never closed",
+      "## Hidden to the end",
     ].join("\n");
     expect(anchorsIn(markdown)).toEqual(["research-radar", "setup--tests-v2", "setup--tests-v2-1", "after_the-fence"]);
   });
