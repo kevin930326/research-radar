@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import { loadDemoManifest, loadDemoPaperIndex, loadDemoTitles } from "./static/preview";
+import { loadDemoGalaxy, loadDemoHome, loadDemoManifest, loadDemoPaperIndex, loadDemoTitles } from "./static/preview";
 
 const FIXTURE = fileURLToPath(new URL("../../e2e/fixtures/demo-preview/", import.meta.url));
 
@@ -88,5 +88,15 @@ describe("year range in the manifest", () => {
     ["the last year before the first", { first_year: 2026, last_year: 2016 }, "summary.last_year"],
   ])("rejects %s", async (_name, values, message) => {
     await expect(loadDemoManifest(summary(values))).rejects.toThrow(message);
+  });
+
+  it.each([
+    ["before the first year", { first_year: 2023 }],
+    ["after the last year", { last_year: 2024 }],
+    ["when the manifest has no years", { first_year: null, last_year: null }],
+  ])("rejects a star %s: rings and the time axis are drawn from this range", async (_name, values) => {
+    const manifest = await loadDemoManifest(summary(values));
+    const home = await loadDemoHome(manifest, changed());
+    await expect(loadDemoGalaxy(manifest, home, changed())).rejects.toThrow(/galaxy\.json: year\[\d+\]/);
   });
 });

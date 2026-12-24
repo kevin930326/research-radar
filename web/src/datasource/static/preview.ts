@@ -356,15 +356,22 @@ export async function loadDemoHome(manifest: DemoManifest, fetchImpl: typeof fet
 
 /**
  * 讀 manifest 指到的 `galaxy.json`，檢查過才回傳：每一欄的長度都是 manifest 的論文篇數，期刊的位置都在 `home` 的
- * 期刊清單裡。`home` 不是同一次匯出的就丟例外。
+ * 期刊清單裡，出版年都在 manifest 的年份範圍裡（圈數與時間軸照那個範圍畫）。`home` 不是同一次匯出的就丟例外。
  */
 export async function loadDemoGalaxy(manifest: DemoManifest, home: DemoHome, fetchImpl: typeof fetch = fetch): Promise<DemoGalaxy> {
   if (home.exportId !== manifest.exportId) throw new PreviewFileError(`${home.exportId}/home.json`, "export_id");
   const { file, raw } = await listedJson(manifest, "galaxy.json", fetchImpl);
+  const { firstYear, lastYear } = manifest.summary;
   const col = (field: string) => column(raw, file, field, manifest.summary.paperCount);
   return {
     exportId: manifest.exportId,
-    year: col("year").map((value, at) => nullable(value, (year) => integer(year, file, `year[${at}]`, 1))),
+    year: col("year").map((value, at) =>
+      nullable(value, (year) => {
+        const found = integer(year, file, `year[${at}]`, 1);
+        if (firstYear === null || lastYear === null || found < firstYear || found > lastYear) throw new PreviewFileError(file, `year[${at}]`);
+        return found;
+      }),
+    ),
     hasAbstract: col("has_abstract").map((value, at) => boolean(value, file, `has_abstract[${at}]`)),
     citedByCount: col("cited_by_count").map((value, at) => nullable(value, (count) => integer(count, file, `cited_by_count[${at}]`, 0))),
     journal: col("journal").map((value, at) =>
