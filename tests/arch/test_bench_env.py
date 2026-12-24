@@ -887,11 +887,14 @@ OTHER_SECRET_FIELDS = {
     "openalex_api_key": "論文資料來源，不是模型或向量服務（6.12 的量測要查 OpenAlex）",
     "object_store_access_key_id": "物件儲存（量測環境是自己的 RustFS）",
     "object_store_secret_access_key": "物件儲存（量測環境是自己的 RustFS）",
+    "demo_object_store_access_key_id": "公開站的儲存空間（示範站發佈預設關，量測環境不開）",
+    "demo_object_store_secret_access_key": "公開站的儲存空間（示範站發佈預設關，量測環境不開）",
     "heartbeat_url_sweep": "監看服務的心跳網址，不是模型或向量服務",
     "heartbeat_url_weekly_update": "監看服務的心跳網址",
     "heartbeat_url_poll_batches": "監看服務的心跳網址",
     "heartbeat_url_backup": "監看服務的心跳網址",
     "heartbeat_url_purge_tmp": "監看服務的心跳網址",
+    "heartbeat_url_demo_export": "監看服務的心跳網址",
 }
 # 名字看起來像金鑰、但不是秘密的欄位（逐欄寫理由；不准用前綴整批放過）。
 NOT_SECRET_KEYISH_FIELDS = {
@@ -912,6 +915,9 @@ NOT_SECRET_KEYISH_FIELDS = {
     "object_store_retry_wait_jitter": "重試等待秒數",
     "object_store_retry_after_max": "重試等待秒數",
     "object_store_prefix": "物件儲存的前綴（量測環境要是 bench/）",
+    "demo_object_store_endpoint_url": "公開站的儲存空間的端點（示範站發佈預設關）",
+    "demo_object_store_region": "公開站的儲存空間的區域",
+    "demo_object_store_bucket": "公開站的 bucket",
     "backup_age_recipient": "備份加密的公鑰（公開的，不是秘密）",
 }
 # 名字看得出是金鑰或供應商的（例如之後有人忘了用 SecretStr）。

@@ -77,6 +77,8 @@ COPY config ./config
 COPY prompts ./prompts
 # 成員版前端的建置結果：api 以工作目錄下的 web/dist 送出頁面殼與靜態檔（ADR-0036）。
 COPY --from=web /web/dist ./web/dist
+# 示範站的匯出目錄（ADR-0086）：先建好並交給 radar，掛上空的具名資料卷時才會沿用這個擁有者；不建的話掛載點是 root 的、寫不進去。
+RUN install -d -o radar -g radar /var/lib/radar/demo-export
 USER radar
 EXPOSE 8000
 CMD ["python", "-m", "radar.entrypoints.api"]

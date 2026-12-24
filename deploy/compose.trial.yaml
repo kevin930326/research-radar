@@ -108,6 +108,10 @@ services:
         format: raw
     environment:
       RADAR_WORKER_SHUTDOWN_GRACEFUL_TIMEOUT: "30"
+      # 示範站的匯出目錄＝下面資料卷的掛載點＝Dockerfile 建好的目錄（ADR-0086；架構測試守著三處一致）。
+      RADAR_DEMO_EXPORT_DIR: /var/lib/radar/demo-export
+    volumes:
+      - demo-export:/var/lib/radar/demo-export
     depends_on:
       db:
         condition: service_healthy
@@ -150,3 +154,5 @@ networks:
 
 volumes:
   db-data:
+  # 示範站匯出的檔案（不在備份裡：丟了，下一次匯出會重做）。
+  demo-export:

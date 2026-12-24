@@ -611,6 +611,7 @@ SECRET_CONTENT = {
         "RADAR_HEARTBEAT_URL_SWEEP=x\nRADAR_HEARTBEAT_URL_WEEKLY_UPDATE=x\n"
         "RADAR_HEARTBEAT_URL_POLL_BATCHES=x\nRADAR_HEARTBEAT_URL_BACKUP=x\n"
         "RADAR_HEARTBEAT_URL_PURGE_TMP=x\n"
+        "RADAR_HEARTBEAT_URL_DEMO_EXPORT=x\n"
     ),
     ".env.cloudflared": "TUNNEL_TOKEN=x\n",
     ".env.migrate": "RADAR_MIGRATION_DATABASE_URL='postgresql://radar_owner:pw@db:5432/radar'\n",

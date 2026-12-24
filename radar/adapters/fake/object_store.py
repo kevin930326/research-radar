@@ -7,6 +7,8 @@ tmp_exists。
 `discard_tmp_leftover`（暫存區不合格式的物件）和 `discard_tmp` 一樣記在 `discards`。
 
 開啟 PDF（Story 6.7）：`open_stream` 記在 `opens`、關掉記在 `closes`，內容一段一段（64 KiB）給。
+
+示範站的公開檔案：每一次操作依序記在 `site_calls`。
 """
 
 import itertools
@@ -15,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from io import Reader, Writer
 
+from radar.domain.demo_site import DEMO_SITE_PREFIX, demo_site_export_id, is_demo_site_key
 from radar.domain.storage_keys import (
     ListedObject,
     ObjectNotFoundError,
@@ -53,6 +56,8 @@ class FakeObjectStore:
     aborts: list[tuple[str, str]] = field(default_factory=list)
     opens: list[str] = field(default_factory=list)
     closes: list[str] = field(default_factory=list)
+    # 示範站的公開檔案（`*_site_object*`）的每一次操作：（動作, 鍵）；列出的鍵是前綴。
+    site_calls: list[tuple[str, str]] = field(default_factory=list)
     clock: Callable[[], datetime] = _now
     _upload_ids: itertools.count[int] = field(default_factory=itertools.count, repr=False)
 
@@ -163,6 +168,31 @@ class FakeObjectStore:
             raise ValueError("只能中止暫存區的分段上傳")
         self.aborts.append((key, upload_id))
         self.pending_uploads.pop((key, upload_id), None)
+
+    def list_site_objects(self) -> list[str]:
+        self.site_calls.append(("list", DEMO_SITE_PREFIX))
+        return [key for key in sorted(self.objects) if key.startswith(DEMO_SITE_PREFIX)]
+
+    def read_site_object(self, key: str) -> bytes:
+        """只收示範站的鍵（和真的物件儲存一樣丟 `ValueError`、什麼都不記）；寫入、移除也是。"""
+        if not is_demo_site_key(key):
+            raise ValueError("不是示範站的物件")
+        self.site_calls.append(("read", key))
+        return self.get(key)
+
+    def write_site_object(self, key: str, data: bytes) -> None:
+        if not is_demo_site_key(key):
+            raise ValueError("不是示範站的物件")
+        self.site_calls.append(("write", key))
+        self.put(key, data, content_type="application/json")
+
+    def remove_site_object(self, key: str) -> None:
+        if demo_site_export_id(key) is None:
+            raise ValueError("只能移除示範站某一次匯出的資料檔")
+        self.site_calls.append(("remove", key))
+        self.objects.pop(key, None)
+        self.content_types.pop(key, None)
+        self.modified.pop(key, None)
 
     @staticmethod
     def is_store_error(error: BaseException) -> bool:

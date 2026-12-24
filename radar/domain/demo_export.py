@@ -6,8 +6,9 @@
   書目、分類、中文重點、研究模型照 ADR-0007 第 4 點逐欄列（`DemoBiblio` 等），不整個套成員版的
   共用模型；本身整個在清單裡的形狀（快照、來歷、顯示名稱、原文摘要、全文連結、構面與假設）才共用
   `domain/contracts.py` 的模型（ADR-0010 第 12 項、ADR-0061）。
-- **目錄**：`preview/manifest.json` 與 `preview/<匯出編號>/…`（`RADAR_DEMO_PUBLISH` 開的時候是
-  `data/`，結構相同；這個 epic 不開）。資料檔的路徑由 `data_file_path`、`shard_file_name` 決定。
+- **目錄**：本機是 `preview/manifest.json` 與 `preview/<匯出編號>/…`；`RADAR_DEMO_PUBLISH` 開著時
+  同一批檔再原樣傳到公開站的 `data/`（結構相同，鍵的規則在 `domain/demo_site.py`）。資料檔的路徑
+  由 `data_file_path`、`shard_file_name` 決定。
 - **自我檢查**（`check_demo_files`，寫 manifest 之前）：ADR-0007 第 1、2、3 項，與第 6 項的分片
   與索引部分（排除清單裡的出版社或期刊的論文沒有完整內容）；第 4 項的計數方塊部分（`cube.json`
   每一格用 `papers-index.json` 重算，Story 3.15）；第 4 項的首頁讀數、第 5 項與第 6 項的首頁部分，
@@ -71,7 +72,8 @@ from radar.domain.taxonomy import UNCLASSIFIED
 
 # --- 目錄與檔名 ---------------------------------------------------------------------------------
 
-# `RADAR_DEMO_PUBLISH` 關的時候（預設，這個 epic 不開）寫到這個目錄；正式是 `data/`，結構相同。
+# 匯出一律先寫到這個目錄；`RADAR_DEMO_PUBLISH` 開著時再傳到公開站的 `data/`，結構相同
+# （`domain/demo_site.py`）。
 PREVIEW_DIR: Final = "preview"
 MANIFEST_FILE: Final = "manifest.json"
 TAXONOMY_FILE: Final = "taxonomy.json"
@@ -167,14 +169,19 @@ class DemoExportFailure(StrEnum):
 
     NO_OUTPUT_DIR = "no_output_dir"  # 沒有設定匯出資料夾（RADAR_DEMO_EXPORT_DIR）
     CONFIG_ERROR = "config_error"  # worker 讀設定檔失敗（還沒開始匯出）
-    PUBLISH_NOT_READY = "publish_not_ready"  # 開了 RADAR_DEMO_PUBLISH，但正式發佈還沒做
     SNAPSHOT_CHANGED = "snapshot_changed"  # 排入之後發佈了新的快照（照新的快照再排一次）
     SELF_CHECK_FAILED = "self_check_failed"  # 寫 manifest 之前的自我檢查沒過
     OUTPUT_EXISTS = "output_exists"  # 這個匯出編號的目錄已經存在（不覆寫）
     OUTPUT_UNSAFE = "output_unsafe"  # 輸出位置是符號連結或跑出輸出資料夾（不寫）
     SUPERSEDED = "superseded"  # manifest 已經指向比這次新的匯出（不蓋回舊的）
     MANIFEST_UNREADABLE = "manifest_unreadable"  # 現有的 manifest 讀不懂（不知道新舊，不蓋）
-    OUTPUT_BUSY = "output_busy"  # 等發佈的檔案鎖超過時限（拿著的一方卡住了）
+    OUTPUT_BUSY = "output_busy"  # 等發佈的鎖超過時限（拿著的一方卡住了）
+    # 下面四個只在 RADAR_DEMO_PUBLISH 開著、同步到公開站時會有；再試一次也不會好，要重新匯出或由人
+    # 處理。這時本機的 manifest 已經換好，公開站維持原來那一版。
+    PUBLISH_CONFLICT = "publish_conflict"  # 公開站已經有同名、內容卻不同的檔（不覆寫）
+    SITE_MANIFEST_UNREADABLE = "site_manifest_unreadable"  # 公開站的 manifest 讀不懂（不蓋）
+    PUBLISH_OLD_FORMAT = "publish_old_format"  # 這一批是舊格式（少了幾項檢查，不上傳）
+    PUBLISH_SOURCE_MISMATCH = "publish_source_mismatch"  # 本機的檔和它的 manifest 對不上
     # 行程被中斷（Ctrl-C 這類變成例外的中斷）。SIGTERM 不會變成例外：被系統結束的那一筆停在
     # running，6 小時後由 sweep 補排。
     INTERRUPTED = "interrupted"
@@ -183,6 +190,14 @@ class DemoExportFailure(StrEnum):
 
 class DemoExportBusyError(Exception):
     """最新的快照已經有一筆排隊中或執行中的匯出。"""
+
+
+class DemoExportError(Exception):
+    """匯出失敗（`failure` 是記進 `demo_export` 的原因代碼）。"""
+
+    def __init__(self, failure: DemoExportFailure, message: str) -> None:
+        self.failure = failure
+        super().__init__(message)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1009,6 +1024,22 @@ class DemoManifestV1(DemoManifest):
     def _check(self) -> Self:
         _check_manifest_files(self, _FORMAT_1_FILES)
         return self
+
+
+def parse_demo_manifest(content: bytes) -> DemoManifest | None:
+    """讀懂一份 `manifest.json`：現在的格式，或兩種舊格式（回各自的類別）；都不符合回 None。
+
+    升版後第一次匯出時，現有的 manifest 是舊版寫的；讀得懂才知道它指向哪一次、能不能蓋（ADR-0062
+    「升版」）。寫出的一律是現在的格式。"""
+    for model in (DemoManifest, DemoManifestV2, DemoManifestV1):
+        with contextlib.suppress(ValidationError):
+            return model.model_validate_json(content)
+    return None
+
+
+def is_current_format(manifest: DemoManifest) -> bool:
+    """是不是現在的格式。舊格式的兩個類別是 `DemoManifest` 的子類別，`isinstance` 分不出來。"""
+    return type(manifest) is DemoManifest
 
 
 def _check_manifest_files(manifest: DemoManifest, names: tuple[str, ...]) -> None:

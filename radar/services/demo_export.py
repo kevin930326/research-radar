@@ -35,13 +35,26 @@
    檢查、fsync、記成功、commit）失敗時丟 `DemoExportPublishedUnrecordedError`（已發佈、狀態待
    補記），中斷原樣往上丟，那一筆都留在 `running`、不記失敗。寫好匯出目錄之後、換 manifest 之前
    停下（被接手、檢查失敗、中斷）時，刪掉這次寫好的匯出目錄（manifest 沒指向它，沒有讀者讀得到）。
+   記成功的同一個 UPDATE 存下這一版 `manifest.json` 的原始位元組（`--point-to` 指回時用）。
 5. 其他任何一步失敗把那一筆改成 `failed`（記原因代碼）再往上丟；被別的行程接手了就不改狀態。
+6. 記成功之後，另開一個短交易清掉舊的版次（`_clean_up_old_exports`）；清不掉只記日誌。還沒做完的那
+   幾次的檔不清。
+
+**`RADAR_DEMO_PUBLISH` 開著時**（`setup.publish`，另外要給 `site`）多做四件事，關著時不碰 `site`：
+
+- 接手之前先讀一次公開站的 manifest（`demo_publish.check_site_readable`）：讀不到就什麼都不做。
+- 第 2 步的補記要先用現在的設定重新檢查那一版（`services/demo_recheck.py`）：排除清單可能在停下之後
+  改了。沒過就記失敗、公開站不動。
+- 第 2 步的補記與第 4 步換好本機的 manifest 之後，都先把那一版傳到公開站（`_sync_site`），傳完才記
+  成功；期間握著同樣兩把鎖。所以**本機換好不等於公開站換好**：傳到一半停下時丟
+  `DemoSiteSyncPendingError`、那一筆留在 `running`，接手時接著傳；再試也不會好的丟
+  `DemoSiteRejectedError`、記成 `failed`。
+- 清舊的版次時兩邊都清。
 
 輸出位置的讀寫一律相對於打開的目錄 fd（`O_DIRECTORY`、`O_NOFOLLOW`、`dir_fd`）：檢查之後有人把
 `preview` 換成符號連結，也寫不到別處。
-`RADAR_DEMO_PUBLISH` 預設關；這個 epic 不開：開了的話不讀資料、直接記成失敗（正式發佈還沒做）。
-這個模組只寫 `<輸出資料夾>/preview/`（輸出資料夾本身沒有就建），沒有寫 `data/` 的路徑；`preview`
-是符號連結時拒絕。
+這個模組只寫 `<輸出資料夾>/preview/`（輸出資料夾本身沒有就建）；公開站的 `data/` 由
+`services/demo_publish.py` 寫。`preview` 是符號連結時拒絕。
 """
 
 import contextlib
@@ -61,7 +74,6 @@ from pathlib import Path
 from typing import Final, Literal
 
 import structlog
-from pydantic import ValidationError
 
 from radar.domain.ai_blocks import AiBlock, AiBlockSettings, AiProduct
 from radar.domain.context_values import ContextValues
@@ -97,8 +109,6 @@ from radar.domain.demo_export import (
     DemoHome,
     DemoHomeJournal,
     DemoManifest,
-    DemoManifestV1,
-    DemoManifestV2,
     DemoPaper,
     DemoPaperBiblio,
     DemoPaperFacts,
@@ -121,8 +131,11 @@ from radar.domain.demo_export import (
     excluded_publisher_paper_ids,
     export_order,
     index_columns,
+    is_current_format,
+    parse_demo_manifest,
     shard_file_name,
 )
+from radar.domain.demo_export import DemoExportError as DemoExportError  # 明確轉出：入口從這裡拿
 from radar.domain.demo_text_check import (
     WithheldCoverage,
     WithheldTextIndex,
@@ -136,12 +149,15 @@ from radar.domain.pricing import ModelsConfig
 from radar.domain.sweep import DEMO_EXPORT_RUNNING_STUCK
 from radar.domain.taxonomy import Taxonomy
 from radar.domain.viewer import PublicViewer, SystemViewer
+from radar.ports import ObjectStore
 from radar.repo.ai_blocks import find_ai_block
 from radar.repo.ai_outputs import list_demo_withheld_ai_texts
 from radar.repo.db import Database, DbConnection
 from radar.repo.demo_exports import (
     DEMO_PUBLISH_LOCK_KEY,
     create_demo_export,
+    list_demo_exports_in_progress,
+    list_succeeded_demo_export_ids,
     update_demo_export_claimed,
     update_demo_export_finished,
     update_demo_export_if_owned,
@@ -162,6 +178,18 @@ from radar.repo.stats import (
     list_demo_cube_topic_pair_counts,
 )
 from radar.services.ai_blocks import demo_ai_block_settings
+from radar.services.demo_publish import (
+    DemoSiteRejectedError,
+    DemoSiteSyncPendingError,
+    DemoSiteUnavailableError,
+    check_site_readable,
+    clean_up_local,
+    clean_up_site,
+    matches_entry,
+    read_site_manifest,
+    sync_demo_site,
+)
+from radar.services.demo_recheck import recheck_demo_version
 
 log = structlog.get_logger(__name__)
 
@@ -176,7 +204,7 @@ class DemoExportSetup:
     """匯出要的設定（入口讀好設定檔組成；services 不讀設定）：模型（判定 AI 區塊「目前這組鍵」）、
     分類表、情境值清單、追蹤的期刊（ISSN-L → 期刊代號、顯示名稱）、示範站不放完整內容的出版社與
     期刊（`config/demo_publishers.yaml`）、自我檢查要找的金絲雀字串（測試環境放；正式環境是空的）、
-    `RADAR_DEMO_PUBLISH`（預設關）。`params` 是 `cube.json` 的規則設定值
+    `RADAR_DEMO_PUBLISH`（預設關）、本機與公開站各保留最近幾次。`params` 是 `cube.json` 的規則設定值
     （`contracts.build_trend_params` 組好，Story 3.15）。"""
 
     models: ModelsConfig
@@ -187,6 +215,7 @@ class DemoExportSetup:
     params: TrendParams
     canaries: tuple[str, ...] = ()
     publish: bool = False
+    keep: int = 4
 
 
 @dataclass(frozen=True)
@@ -206,14 +235,6 @@ class DemoExportResult:
     withheld: WithheldCoverage | None = None
 
 
-class DemoExportError(Exception):
-    """匯出失敗（`failure` 是記進 `demo_export` 的原因代碼）。"""
-
-    def __init__(self, failure: DemoExportFailure, message: str) -> None:
-        self.failure = failure
-        super().__init__(message)
-
-
 class DemoExportCheckError(DemoExportError):
     """寫 manifest 之前的自我檢查沒過；`problems` 是每一條原因（只有檔名、已知欄位名、論文 ID、
     問題種類）。"""
@@ -228,7 +249,10 @@ class DemoExportPublishedUnrecordedError(Exception):
     （fsync `preview/`、記成功、commit）失敗：那一筆留在 `running`，之後接手（sweep 補排）時
     補記成功、不重寫。換 manifest 的名那一下停下、又讀不出 manifest（不知道換了沒有）時也丟這個
     （當成已發佈，ADR-0061）：補排時確認，其實沒換就照一般流程重做。`error_type` 是原本的錯誤
-    類別（不串原例外：訊息可能帶主機或帳號）。"""
+    類別（不串原例外：訊息可能帶主機或帳號）。
+
+    `RADAR_DEMO_PUBLISH` 開著時，只有**公開站也傳完了**、差在記成功那一步才丟這個；公開站還沒傳完的
+    是 `DemoSiteSyncPendingError`。"""
 
     def __init__(self, export_id: str, error_type: str) -> None:
         self.export_id = export_id
@@ -286,14 +310,22 @@ def run_demo_export(
     output_root: Path | None,
     *,
     clock: Callable[[], datetime],
+    site: ObjectStore | None = None,
 ) -> DemoExportResult | None:
     """做 `demo_export_id` 那一次匯出，寫到 `output_root/preview/`（見模組說明）。那一筆已經結束、
-    不存在或正由別的行程在做時什麼都不做、回 None。
+    不存在或正由別的行程在做時什麼都不做、回 None。回結果＝這一次成功了（`setup.publish` 時公開站也
+    傳完了）。
 
-    `actor`（系統身分）只用在自我檢查讀成員 email（不寫進任何檔）；匯出的資料一律用
-    `PublicViewer` 讀。
+    `actor`（系統身分）只用在自我檢查讀成員 email、接手重新檢查時讀出版社（都不寫進任何檔）與清舊的
+    版次時讀匯出紀錄；匯出的資料一律用 `PublicViewer` 讀。`site` 是公開站讀的儲存空間，
+    `setup.publish` 時一定要給，沒開時不碰。
 
     Raises:
+        ValueError: `setup.publish` 卻沒有給 `site`（什麼都沒做）。
+        DemoSiteUnavailableError: 開始之前讀不到公開站的儲存空間（什麼都沒做，那一筆的狀態不變）。
+        DemoSiteRejectedError: 這一版傳不上公開站、再試也不會好，或接手時用現在的設定重新檢查沒過
+            （公開站不動，記成失敗）。
+        DemoSiteSyncPendingError: 本機換好了，公開站沒有傳完（那一筆留在 `running`，接手時重做）。
         DemoExportCheckError: 自我檢查沒過（什麼都沒寫，manifest 不換）。
         DemoExportError: 其他已知的失敗（原因代碼見 `failure`）。
         DemoExportTakenOverError: 做到一半被別的行程接手（狀態不改、manifest 不換；這次寫好的匯出
@@ -306,6 +338,20 @@ def run_demo_export(
         BaseException: 讀資料庫或寫檔的錯誤、中斷原樣往上丟（換 manifest 之前的已記成 `failed`；
             換好之後或不確定換了沒有的不記，留在 `running`）。
     """
+    if not setup.publish:
+        site = None
+    elif site is None:
+        raise ValueError("RADAR_DEMO_PUBLISH 開著，但沒有示範站的儲存空間")
+    else:
+        try:
+            check_site_readable(site)
+        except DemoSiteUnavailableError as exc:
+            log.error(
+                "讀不到示範站的儲存空間，這一次匯出還沒開始，之後再接手",
+                demo_export_id=str(demo_export_id),
+                error_type=exc.error_type,
+            )
+            raise
     with database.transaction() as connection:
         run = update_demo_export_claimed(
             connection, demo_export_id, running_stale_after=DEMO_EXPORT_RUNNING_STUCK
@@ -321,20 +367,16 @@ def run_demo_export(
     progress = _Progress()
     with ExitStack() as stack:
         try:
-            if setup.publish:
-                raise DemoExportError(
-                    DemoExportFailure.PUBLISH_NOT_READY,
-                    "RADAR_DEMO_PUBLISH 開著，但正式發佈還沒做；這個 epic 只寫 preview/",
-                )
             if output_root is None:
                 raise DemoExportError(DemoExportFailure.NO_OUTPUT_DIR, "沒有設定匯出的資料夾")
             out = stack.enter_context(_open_output(output_root))
-            recovered = _recover(database, out, run, token)
-            if recovered is not None:
-                log.info("示範站匯出已經換好 manifest，補記成功", export_id=run.export_id)
-                return recovered
-            files, result = _build_and_check(actor, database, setup, run, clock=clock)
-            result = _publish(database, out, run, token, files, result, progress)
+            result = _recover(actor, database, setup, out, run, token, site)
+            recovered = result is not None
+            if result is None:
+                files, result = _build_and_check(actor, database, setup, run, clock=clock)
+                result = _publish(
+                    actor, database, setup, out, run, token, files, result, progress, site
+                )
         except DemoExportTakenOverError:
             log.warning(
                 "示範站匯出被別的行程接手：manifest 沒換、狀態不改；"
@@ -352,8 +394,15 @@ def run_demo_export(
                 token,
                 exc,
                 published=progress.switched or progress.replacing,
+                publishing=site is not None,
             )
             raise
+        # 已經記成功：清舊的失敗只記日誌，不影響這一次。清到一半被中斷（worker 停下）時，這一次一樣
+        # 是成功的，但中斷會往上丟，入口不會送心跳。
+        _clean_up_old_exports(actor, database, out, site, keep=setup.keep)
+    if recovered:
+        log.info("示範站匯出已經換好 manifest，補記成功", export_id=run.export_id)
+        return result
     log.info(
         "示範站匯出完成",
         export_id=result.export_id,
@@ -370,29 +419,38 @@ def _record_failure(
     token: uuid.UUID,
     exc: BaseException,
     *,
-    published: bool = False,
+    published: bool,
+    publishing: bool,
 ) -> None:
     """把那一筆記成 `failed`。`published`（這個行程已經換好 manifest，或換名那一下停下、讀不出
     manifest 而當成已換，或開始換名後清理還沒確認沒換就又被中斷）時一律不記：manifest 一換好就算
     已發佈，之後的檢查失敗或中斷都留在 `running`，sweep 補排時 `_recover` 補記（ADR-0061）。
     沒換過但 manifest 已經指向這一次、檔案都完整時也不記（被接手前的同一筆換好的）；manifest 指向
     這一次、檔案卻不完整時照樣記失敗（補記不了，不要每 6 小時重排一次）。記不上（資料庫斷線等）
-    只記日誌，原本的例外照樣往上丟。"""
+    只記日誌，原本的例外照樣往上丟。
+
+    `RADAR_DEMO_PUBLISH` 開著時另外兩種，不看本機換了沒有：`DemoSiteRejectedError`（再試也傳不上
+    公開站，或重新檢查沒過）一定記失敗，`DemoSiteSyncPendingError`（沒傳完）一定不記。"""
     if isinstance(exc, DemoExportError):
         failure = exc.failure
     elif isinstance(exc, Exception):
         failure = DemoExportFailure.ERROR
     else:
         failure = DemoExportFailure.INTERRUPTED
-    problems = exc.problems if isinstance(exc, DemoExportCheckError) else None
-    if (
+    problems = (
+        exc.problems if isinstance(exc, DemoExportCheckError | DemoSiteRejectedError) else None
+    )
+    if not isinstance(exc, DemoSiteRejectedError) and (
         published
-        or isinstance(exc, DemoExportPublishedUnrecordedError)
+        or isinstance(exc, DemoExportPublishedUnrecordedError | DemoSiteSyncPendingError)
         or (out is not None and _published_here(out, run))
     ):
         log.error(
-            "示範站匯出算已發佈（manifest 已經換好，或換名那一下停下、不確定換了沒有），但沒有記上"
-            "成功；sweep 補排時會確認並補記",
+            "本機的 manifest 已經換好（或不確定換了沒有），但沒有記上成功；公開站可能還沒傳完，"
+            "sweep 補排時會確認、接著傳並補記"
+            if publishing
+            else "示範站匯出算已發佈（manifest 已經換好，或換名那一下停下、不確定換了沒有），但沒有"
+            "記上成功；sweep 補排時會確認並補記",
             export_id=run.export_id,
             error_type=type(exc).__name__,
         )
@@ -493,12 +551,10 @@ def _build_and_check(
         excluded = excluded_publisher_paper_ids(publisher_facts, setup.exclusions)
         eligible_ids = demo_eligible_paper_ids(publisher_facts, setup.exclusions)
         withheld = _withheld_texts(viewer, connection, excluded)
-        forbidden = [ForbiddenText("金絲雀字串", canary) for canary in setup.canaries]
-        forbidden += _member_email_checks(actor, connection)
         problems = check_demo_files(
             files,
             full_paper_ids=full_ids,
-            forbidden=forbidden,
+            forbidden=_forbidden_texts(actor, connection, setup),
             eligible_paper_ids=eligible_ids,
             excluded_paper_ids=excluded,
             journal_keys=[journal.key for journal in setup.journals.journals],
@@ -544,6 +600,16 @@ def _withheld_texts(
         withheld.add_abstracts(list_demo_withheld_abstracts(viewer, connection, batch))
         withheld.add_ai_texts(list_demo_withheld_ai_texts(viewer, connection, batch))
     return withheld
+
+
+def _forbidden_texts(
+    actor: SystemViewer, connection: DbConnection, setup: DemoExportSetup
+) -> list[ForbiddenText]:
+    """任何檔都不能出現的字串：金絲雀與成員的 email。"""
+    return [
+        *(ForbiddenText("金絲雀字串", canary) for canary in setup.canaries),
+        *_member_email_checks(actor, connection),
+    ]
 
 
 def _member_email_checks(actor: SystemViewer, connection: DbConnection) -> list[ForbiddenText]:
@@ -734,11 +800,11 @@ def _summary(papers: list[DemoPaper]) -> DemoSummary:
 # --- 輸出位置、檔案鎖、補記成功、寫檔（自我檢查通過之後）---------------------------------------
 
 # 發佈用的檔案鎖：鎖 `preview/` 這個資料夾本身（`fcntl.flock` 鎖打開的目錄 fd，不另外建
-# 鎖檔）。寫匯出目錄到換 manifest 這一段，同一台主機、同一個資料夾的 CLI 與 worker 都拿這一
-# 把。資料庫的發佈鎖在連線斷掉時會被放掉，這把只有放鎖或行程結束才放。範例產生器鎖的是
-# `web/e2e/fixtures/`，是另一把。
-# 等超過這個秒數就放棄（`output_busy`）：拿著的一方只在寫目錄到換 manifest 那幾秒拿著，等
-# 這麼久代表它卡住了；等的期間拿著資料庫交易與發佈鎖，不要無限等。
+# 鎖檔）。寫匯出目錄到換 manifest（開關開著時到傳完公開站）這一段，同一台主機、同一個資料夾的 CLI
+# 與 worker 都拿這一把。資料庫的發佈鎖在連線斷掉時會被放掉，這把只有放鎖或行程結束才放。範例產生器
+# 鎖的是 `web/e2e/fixtures/`，是另一把。
+# 等超過這個秒數就放棄（`output_busy`）：拿著的一方只拿幾秒，傳公開站時大約幾十秒，等這麼久代表它
+# 卡住了；等的期間拿著資料庫交易與發佈鎖，不要無限等。資料庫的發佈鎖也用同一個時限。
 DEMO_OUTPUT_LOCK_TIMEOUT_SECONDS: Final = 300.0
 _DEMO_OUTPUT_LOCK_POLL_SECONDS: Final = 0.05
 
@@ -762,6 +828,7 @@ class _Progress:
       補設，當成已發佈（ADR-0061）。
     - `replacing`：已經開始換 manifest 的名（`_swap_manifest` 換名前設）；清理只在這之後才需要重讀
       manifest 看換了沒有，確認沒換才清掉。還沒清掉就記失敗時（清理途中又被中斷）當成已發佈。
+    - `synced`：開關開著時，公開站也已經是這一次。只在 `switched` 之後設。
     - `written`：這次寫的匯出目錄的 (`st_dev`, `st_ino`)（取自改名前的暫存目錄，改名不變）。改名前
       就設、改名確定失敗才清掉；清理只刪身分相同的目錄。
     - `renamed`：暫存目錄已經改名成 `preview/<匯出編號>/`（`_rename_dir` 回來後設）。清理時找不到
@@ -773,6 +840,7 @@ class _Progress:
 
     switched: bool = False
     replacing: bool = False
+    synced: bool = False
     written: tuple[int, int] | None = None
     renamed: bool = False
     dir: Literal["none", "removed", "kept", "moved"] = "none"
@@ -835,17 +903,17 @@ def _try_lock(directory_fd: int) -> bool:
 
 
 @contextmanager
-def _locked(directory_fd: int) -> Iterator[None]:
+def _locked(directory_fd: int, *, wait: bool = True) -> Iterator[None]:
     """拿 `directory_fd` 這個資料夾本身的發佈檔案鎖（排他；別人拿著就每 0.05 秒再試，最多等
-    `DEMO_OUTPUT_LOCK_TIMEOUT_SECONDS`）；離開時放掉。不建任何檔。`flock` 以「打開的檔案」為單位，
-    所以要另外打開一個 fd 來鎖（同一個行程的兩次匯出也會互斥）。
+    `DEMO_OUTPUT_LOCK_TIMEOUT_SECONDS`；`wait` 是 False 時只試一次）；離開時放掉。不建任何檔。
+    `flock` 以「打開的檔案」為單位，所以要另外打開一個 fd 來鎖（同一個行程的兩次匯出也會互斥）。
 
     Raises:
         DemoExportError: 等超過時限（`output_busy`）。
     """
     descriptor = os.open(".", _DIR_FLAGS, dir_fd=directory_fd)
     try:
-        deadline = time.monotonic() + DEMO_OUTPUT_LOCK_TIMEOUT_SECONDS
+        deadline = time.monotonic() + (DEMO_OUTPUT_LOCK_TIMEOUT_SECONDS if wait else 0)
         while not _try_lock(descriptor):
             if time.monotonic() >= deadline:
                 raise DemoExportError(
@@ -917,12 +985,9 @@ def _read_manifest(out: _Output) -> DemoManifest | None:
         raise
     if content is None:
         return None
-    # 升版後第一次匯出：現在的 manifest 是舊版寫的（沒有首頁的兩個檔，或連 cube.json 都沒有），
-    # 只為了讀懂它指向哪一次（ADR-0062「升版」）；鎖、接手、換 manifest 的流程不變，寫出的一律是
-    # 新版。
-    for model in (DemoManifest, DemoManifestV2, DemoManifestV1):
-        with contextlib.suppress(ValidationError):
-            return model.model_validate_json(content)
+    manifest = parse_demo_manifest(content)
+    if manifest is not None:
+        return manifest
     raise DemoExportError(
         DemoExportFailure.MANIFEST_UNREADABLE,
         "現在的 manifest.json 讀不懂（格式不合或是別的版本寫的），不知道新舊、不蓋；"
@@ -938,9 +1003,7 @@ def _files_intact(out: _Output, manifest: DemoManifest) -> bool:
             content = _read_at(out.preview_fd, entry.path)
         except OSError:
             return False
-        if content is None or len(content) != entry.size:
-            return False
-        if demo_file_sha256(content) != entry.sha256:
+        if content is None or not matches_entry(content, entry):
             return False
     return True
 
@@ -984,10 +1047,29 @@ def _hold_publish(connection: DbConnection, run: DemoExportRun, token: uuid.UUID
     """拿資料庫的發佈鎖（CLI 與 worker 共用）、確認這一筆還是自己接手的。
 
     Raises:
+        DemoExportError: 等太久（`output_busy`）。
         DemoExportTakenOverError: 已經被別的行程接手或已經結束。
     """
-    Database.transaction_lock(connection, DEMO_PUBLISH_LOCK_KEY)
+    _wait_for_publish_lock(connection)
     _check_owned(connection, run, token)
+
+
+def _wait_for_publish_lock(connection: DbConnection) -> None:
+    """一次一次試著拿資料庫的發佈鎖，最多等 `DEMO_OUTPUT_LOCK_TIMEOUT_SECONDS`。傳公開站、或指回舊版
+    時重新檢查的那一方會拿著幾十秒，比連線的 `statement_timeout`（預設 3 秒）久：用會等的那一種會被
+    取消、變成失敗。
+
+    Raises:
+        DemoExportError: 等超過時限（`output_busy`）。
+    """
+    deadline = time.monotonic() + DEMO_OUTPUT_LOCK_TIMEOUT_SECONDS
+    while not Database.try_transaction_lock(connection, DEMO_PUBLISH_LOCK_KEY):
+        if time.monotonic() >= deadline:
+            raise DemoExportError(
+                DemoExportFailure.OUTPUT_BUSY,
+                f"等發佈的資料庫鎖超過 {DEMO_OUTPUT_LOCK_TIMEOUT_SECONDS:.0f} 秒，沒有寫",
+            )
+        time.sleep(_DEMO_OUTPUT_LOCK_POLL_SECONDS)
 
 
 def _check_owned(connection: DbConnection, run: DemoExportRun, token: uuid.UUID) -> None:
@@ -1001,18 +1083,95 @@ def _check_owned(connection: DbConnection, run: DemoExportRun, token: uuid.UUID)
         raise DemoExportTakenOverError(run.export_id)
 
 
-def _record_recovered(
+def _own_manifest(out: _Output, run: DemoExportRun) -> bytes:
+    """本機 `preview/manifest.json` 的原始位元組，確認還是指向這一次。
+
+    Raises:
+        DemoExportError: 不見了，或已經不是這一次的（`output_unsafe`：拿著檔案鎖時不該發生）。
+    """
+    content = _read_at(out.preview_fd, MANIFEST_FILE)
+    manifest = None if content is None else parse_demo_manifest(content)
+    if content is None or manifest is None or manifest.export_id != run.export_id:
+        raise _unsafe("manifest.json 在匯出途中被換掉或移走了")
+    return content
+
+
+def _sync_site(
     connection: DbConnection,
     out: _Output,
     run: DemoExportRun,
     token: uuid.UUID,
+    site: ObjectStore,
+    content: bytes,
+) -> None:
+    """把本機的這一版傳到公開站。要拿著兩把發佈鎖、在記成功的同一個資料庫交易裡（沒有開著讀資料的
+    唯讀交易）；每一個檔之前確認還是自己接手的，資料庫斷線（鎖也掉了）時那一句會丟錯，就不再寫。"""
+    sync_demo_site(
+        site,
+        content,
+        read_local=lambda path: _read_at(out.preview_fd, path),
+        still_mine=lambda: _check_owned(connection, run, token),
+    )
+
+
+def _recheck_local(
+    actor: SystemViewer,
+    connection: DbConnection,
+    setup: DemoExportSetup,
+    out: _Output,
     manifest: DemoManifest,
+    content: bytes,
+) -> None:
+    """接手繼續傳公開站之前，用現在的設定重新檢查本機的這一版：停下到接手隔了幾個小時，排除清單可能
+    已經改了（和 `--point-to` 同一個檢查）。舊格式的不在這裡檢查，傳的那一步會擋。
+
+    Raises:
+        DemoSiteRejectedError: 沒過（`self_check_failed`；公開站一個字都還沒動）。
+    """
+    if not is_current_format(manifest):
+        return
+    files = {MANIFEST_FILE: content}
+    for entry in manifest.files:
+        local = _read_at(out.preview_fd, entry.path)
+        if local is not None:  # 不見的由檢查回報
+            files[entry.path] = local
+    problems = recheck_demo_version(
+        actor,
+        connection,
+        files,
+        exclusions=setup.exclusions,
+        forbidden=_forbidden_texts(actor, connection, setup),
+        journal_keys=[journal.key for journal in setup.journals.journals],
+    )
+    if problems:
+        raise DemoSiteRejectedError(
+            DemoExportFailure.SELF_CHECK_FAILED,
+            f"{manifest.export_id} 用現在的規則重新檢查沒過（{len(problems)} 項），沒有再傳。"
+            "請重新匯出一次",
+            problems,
+        )
+
+
+def _record_recovered(
+    actor: SystemViewer,
+    connection: DbConnection,
+    setup: DemoExportSetup,
+    out: _Output,
+    run: DemoExportRun,
+    token: uuid.UUID,
+    manifest: DemoManifest,
+    site: ObjectStore | None,
 ) -> DemoExportResult:
     """manifest 已經指向這一次、檔案都完整：先再 fsync 一次 `preview/`（上一次可能換好 manifest、
-    還沒 fsync 就中斷），才補記成功。`preview/` 不在原位時不補記。"""
+    還沒 fsync 就中斷），開關開著時再重新檢查一次、把公開站傳完，才補記成功。`preview/` 不在原位時
+    不補記。"""
     _check_in_place(out)
     _fsync_dir(out.preview_fd)
-    update_demo_export_finished(connection, run.id, run_token=token, failure=None)
+    content = _own_manifest(out, run)
+    if site is not None:
+        _recheck_local(actor, connection, setup, out, manifest, content)
+        _sync_site(connection, out, run, token, site, content)
+    update_demo_export_finished(connection, run.id, run_token=token, failure=None, manifest=content)
     return DemoExportResult(
         export_id=run.export_id,
         paper_count=manifest.summary.paper_count,
@@ -1022,10 +1181,17 @@ def _record_recovered(
 
 
 def _recover(
-    database: Database, out: _Output, run: DemoExportRun, token: uuid.UUID
+    actor: SystemViewer,
+    database: Database,
+    setup: DemoExportSetup,
+    out: _Output,
+    run: DemoExportRun,
+    token: uuid.UUID,
+    site: ObjectStore | None,
 ) -> DemoExportResult | None:
     """manifest 已經指向這一次、檔案都完整（上一次換好 manifest、卻沒記上成功就中斷）：補記成功、回
     這一次的結果；不是就回 None（照常匯出）。拿著兩把發佈鎖看，免得和正在寫的行程互相看到一半。
+    開關開著時先重新檢查、把公開站傳完才補記。
 
     manifest 已經指向比這一次新的匯出時直接丟 `superseded`、不讀資料：這一次之前就算換好過
     manifest（已發佈、沒記上成功），讀者現在看到的也是新的一批；沒有這一次的 manifest，檔案也
@@ -1034,7 +1200,9 @@ def _recover(
     Raises:
         DemoExportTakenOverError: 這一筆已經被別的行程接手。
         DemoExportError: manifest 讀不懂或不安全（`manifest_unreadable`、`output_unsafe`）、已經指向
-            比這次新的匯出（`superseded`）、等檔案鎖太久（`output_busy`）。
+            比這次新的匯出（`superseded`）、等鎖太久（`output_busy`）、重新檢查沒過或傳不上公開站
+            （`DemoSiteRejectedError`）。
+        DemoSiteSyncPendingError: 公開站沒有傳完。
     """
     with database.transaction() as connection:
         _hold_publish(connection, run, token)
@@ -1044,7 +1212,7 @@ def _recover(
             _check_not_superseded(current, run)
             if current is None or not _is_complete_here(out, current, run):
                 return None
-            return _record_recovered(connection, out, run, token, current)
+            return _record_recovered(actor, connection, setup, out, run, token, current, site)
 
 
 def _check_not_superseded(current: DemoManifest | None, run: DemoExportRun) -> None:
@@ -1056,13 +1224,16 @@ def _check_not_superseded(current: DemoManifest | None, run: DemoExportRun) -> N
 
 
 def _publish(
+    actor: SystemViewer,
     database: Database,
+    setup: DemoExportSetup,
     out: _Output,
     run: DemoExportRun,
     token: uuid.UUID,
     files: dict[str, bytes],
     result: DemoExportResult,
     progress: _Progress,
+    site: ObjectStore | None,
 ) -> DemoExportResult:
     """拿資料庫的發佈鎖、確認還是自己接手的，再拿檔案鎖：manifest 沒有指向比這次新的匯出才寫匯出
     目錄，換 manifest 前在檔案鎖裡再比一次；換好後 fsync `preview/`，同一個資料庫交易記成功。
@@ -1071,6 +1242,7 @@ def _publish(
     已經指向這一次就算已發佈、不刪；換 manifest 的名那一下停下又讀不出 manifest（不知道換了沒有）也
     當成已發佈、不刪；確定沒換才刪這次寫的目錄（比對身分，不是這次寫的不刪）。manifest 換名一成功
     就記 `progress.switched`（已發佈）：之後的位置檢查、fsync、記成功、commit 失敗都算已發佈待補記。
+    開關開著時，fsync 之後把這一版傳到公開站，傳完才記成功；傳完之前的失敗都是「公開站沒傳完」。
 
     Raises:
         DemoExportTakenOverError: 這一筆已經被別的行程接手（manifest 不換；這次寫好的匯出目錄刪掉，
@@ -1081,6 +1253,8 @@ def _publish(
         DemoExportPublishedUnrecordedError: manifest 已經換成這一次（或換名那一下停下、讀不出
             manifest，當成已換），之後的位置檢查、fsync、記成功或 commit 失敗（那一筆留在
             `running`，之後接手時補記）。
+        DemoSiteRejectedError、DemoSiteSyncPendingError: 傳不上公開站、沒有傳完（見
+            `run_demo_export`）。
     """
     try:
         with database.transaction() as connection:
@@ -1089,7 +1263,9 @@ def _publish(
                 current = _read_manifest(out)
                 if current is not None and _is_complete_here(out, current, run):
                     # 別的行程（被接手前的同一筆）已經發佈好這一次：補記成功，不重寫。
-                    return _record_recovered(connection, out, run, token, current)
+                    return _record_recovered(
+                        actor, connection, setup, out, run, token, current, site
+                    )
                 _check_not_superseded(current, run)
                 _check_owned(connection, run, token)
                 _check_in_place(out)
@@ -1107,10 +1283,20 @@ def _publish(
                 # 被搬走時日誌另外寫。
                 _check_in_place_after_switch(out, run)
                 _fsync_dir(out.preview_fd)
-            update_demo_export_finished(connection, run.id, run_token=token, failure=None)
+                if site is not None:
+                    _sync_site(connection, out, run, token, site, _own_manifest(out, run))
+                    progress.synced = True
+            update_demo_export_finished(
+                connection, run.id, run_token=token, failure=None, manifest=files[MANIFEST_FILE]
+            )
+    except DemoSiteRejectedError, DemoSiteSyncPendingError:
+        raise
     except Exception as exc:
+        error_type = type(exc).__name__
+        if progress.switched and site is not None and not progress.synced:
+            raise DemoSiteSyncPendingError(run.export_id, error_type) from None
         if progress.switched:
-            raise DemoExportPublishedUnrecordedError(run.export_id, type(exc).__name__) from None
+            raise DemoExportPublishedUnrecordedError(run.export_id, error_type) from None
         raise
     return replace(result, manifest_path=out.preview_path / MANIFEST_FILE)
 
@@ -1353,3 +1539,65 @@ def _swap_manifest(out: _Output, content: bytes, progress: _Progress) -> None:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(pending, dir_fd=out.preview_fd)
         raise
+
+
+# --- 保留最近幾次（記成功之後）-----------------------------------------------------------------
+
+
+def _clean_up_old_exports(
+    actor: SystemViewer,
+    database: Database,
+    out: _Output,
+    site: ObjectStore | None,
+    *,
+    keep: int,
+) -> None:
+    """清掉舊的版次，本機與公開站各自留最近 `keep` 次成功的，加上兩邊的 manifest 正指著的，和還沒
+    做完的那幾次。只在這一次已經記成功之後做：任何錯誤都只記日誌，下次成功時再清；一邊清不掉，另一邊
+    照清。
+
+    留著還沒做完的：換公開站的 manifest 時逾時的那一次，寫入可能晚一點才生效，這樣公開站就算被它
+    換回去，指到的也是檔案齊全的一版。
+
+    兩把發佈鎖都只試一次：拿不到代表有人正在寫，這次就不清。同步中的那一方握著同樣兩把鎖，所以不會
+    清到正在傳的檔；傳到一半停下、等接手的那一版，本機的 manifest 還指著它，也不會被清。公開站的
+    manifest 讀不到、讀不懂或不見了，就不知道訪客現在讀哪一版：兩邊都不清。"""
+    try:
+        with database.transaction() as connection:
+            if not Database.try_transaction_lock(connection, DEMO_PUBLISH_LOCK_KEY):
+                log.info("別的行程正在發佈示範站，這次不清舊的版次")
+                return
+            with _locked(out.preview_fd, wait=False):
+                _check_in_place(out)
+                pointed = [_read_manifest(out)]
+                if site is not None:
+                    pointed.append(read_site_manifest(site).manifest)
+                protected = {manifest.export_id for manifest in pointed if manifest is not None}
+                if None in pointed:
+                    log.warning("讀不出現在的 manifest 指向哪一版，這次不清舊的版次")
+                    return
+                protected.update(list_demo_exports_in_progress(actor, connection))
+                succeeded = list_succeeded_demo_export_ids(actor, connection)
+                local = _clean_up_side(
+                    "本機",
+                    lambda: clean_up_local(out.preview_fd, succeeded, protected, keep=keep),
+                )
+                remote: list[str] = []
+                if site is not None:
+                    remote = _clean_up_side(
+                        "公開站", lambda: clean_up_site(site, succeeded, protected, keep=keep)
+                    )
+    except Exception as exc:
+        log.error("示範站舊的版次沒有清完，下次再清", error_type=type(exc).__name__)
+        return
+    if local or remote:
+        log.info("清掉示範站舊的版次", local=local, site=remote)
+
+
+def _clean_up_side(side: str, clean_up: Callable[[], list[str]]) -> list[str]:
+    """清一邊，回清了哪幾個；清不完只記日誌、回空的，不擋另一邊。"""
+    try:
+        return clean_up()
+    except Exception as exc:
+        log.error("示範站舊的版次沒有清完，下次再清", side=side, error_type=type(exc).__name__)
+        return []

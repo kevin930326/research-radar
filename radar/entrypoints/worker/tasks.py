@@ -46,6 +46,7 @@ from radar.domain.jobs import (
     RUN_WEEKLY_UPDATE,
     SUBMIT_LLM_BATCH,
     SWEEP,
+    WEEKLY_DEMO_EXPORT,
     WEEKLY_UPDATE,
 )
 from radar.domain.scope import ScopeSettings
@@ -57,6 +58,7 @@ from radar.entrypoints.bootstrap import (
     WorkerParts,
     build_backup_tools,
     build_crossref_source,
+    build_demo_site_store,
     build_embedding_provider,
     build_gateway_config,
     build_llm_provider,
@@ -68,6 +70,7 @@ from radar.entrypoints.bootstrap import (
 from radar.ports import LlmProvider
 from radar.services.backup import run_backup
 from radar.services.demo_export import DemoExportSetup, fail_demo_export, run_demo_export
+from radar.services.demo_schedule import report_demo_export, weekly_demo_export
 from radar.services.doi_lookup import lookup_paper_by_doi
 from radar.services.embeddings import embed_papers
 from radar.services.imported_paper_ai import (
@@ -395,24 +398,57 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
         if error_type is not None:
             raise BackupJobError(error_type)
 
+    def load_demo_export_setup() -> DemoExportSetup:
+        # 執行時才讀設定檔：改排除清單或期刊不用重開 worker。
+        domain_config = load_domain_config()
+        return DemoExportSetup(
+            models=load_models_config(),
+            taxonomy=load_taxonomy(),
+            context_values=load_context_values(),
+            journals=domain_config.journals,
+            exclusions=domain_config.demo_publishers.exclusions(),
+            params=build_trend_params(load_trend_config(), domain_config.journals),
+            publish=settings.demo_publish,
+            keep=settings.demo_export_keep,
+        )
+
+    def weekly_demo_export_job() -> None:
+        # 每週自動發佈示範站（ADR-0086）。設定不齊（沒設資料夾、開關開著卻沒設好儲存空間、設定檔讀
+        # 不了）在連資料庫之前就丟 ConfigError：沒有新增匯出紀錄、不送心跳。其他例外只記類別名稱，
+        # 理由同下面的 run_demo_export_job。
+        if settings.demo_export_dir is None:
+            raise ConfigError([f"缺少環境變數 {env_name('demo_export_dir')}"])
+        site = build_demo_site_store(settings) if settings.demo_publish else None
+        setup = load_demo_export_setup()
+        error_type: str | None = None
+        try:
+            weekly_demo_export(
+                SystemViewer(),
+                parts.database,
+                setup,
+                Path(settings.demo_export_dir),
+                clock=lambda: datetime.now(UTC),
+                send_heartbeat=parts.send_heartbeat,
+                site=site,
+            )
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if error_type is not None:
+            # 在 except 外面丟：Procrastinate 記失敗時會印 __context__。
+            raise DemoExportJobError(error_type)
+
     def run_demo_export_job(demo_export_id: uuid.UUID) -> None:
-        # 示範站匯出（Story 3.7、ADR-0061）：只寫 RADAR_DEMO_EXPORT_DIR/preview/。現在只有 sweep
-        # 補排停在 queued／running 的那一筆。沒設資料夾、或開了 RADAR_DEMO_PUBLISH（正式發佈還沒
-        # 做）時 service 把那一筆記成 failed（移出起始狀態，sweep 不再補排）。執行時才讀設定檔；
-        # 讀失敗時也把那一筆記成 failed（config_error），不然 sweep 會一直補排；ConfigError 原樣
+        # 示範站匯出（Story 3.7、ADR-0061）：寫 RADAR_DEMO_EXPORT_DIR/preview/，RADAR_DEMO_PUBLISH
+        # 開著時再傳到公開站。只有 sweep 補排停在 queued／running 的那一筆；這次做完也送心跳。
+        # 開關開著、示範站的儲存空間卻沒設好時丟 ConfigError，**那一筆的狀態不改**：它可能本機已經
+        # 換好、只差傳完，記成失敗就沒有人接著傳了；設定補好後下一次 sweep 接手。
+        # 沒設資料夾時 service 把那一筆記成 failed（移出起始狀態，sweep 不再補排）。執行時才讀設定
+        # 檔；讀失敗時也把那一筆記成 failed（config_error），不然 sweep 會一直補排；ConfigError 原樣
         # 往上丟（和其他工作一樣；訊息照設計只有環境變數或設定檔的名稱與原因，不含設定值）。進了
         # 匯出服務之後的例外只記類別名稱，不串原例外：訊息可能帶主機、帳號或被擋的內容。
+        site = build_demo_site_store(settings) if settings.demo_publish else None
         try:
-            domain_config = load_domain_config()
-            setup = DemoExportSetup(
-                models=load_models_config(),
-                taxonomy=load_taxonomy(),
-                context_values=load_context_values(),
-                journals=domain_config.journals,
-                exclusions=domain_config.demo_publishers.exclusions(),
-                params=build_trend_params(load_trend_config(), domain_config.journals),
-                publish=settings.demo_publish,
-            )
+            setup = load_demo_export_setup()
         except ConfigError:
             fail_demo_export(
                 SystemViewer(), parts.database, demo_export_id, DemoExportFailure.CONFIG_ERROR
@@ -420,13 +456,18 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
             raise
         error_type: str | None = None
         try:
-            run_demo_export(
-                SystemViewer(),
-                parts.database,
-                setup,
-                demo_export_id,
-                None if settings.demo_export_dir is None else Path(settings.demo_export_dir),
-                clock=lambda: datetime.now(UTC),
+            report_demo_export(
+                partial(
+                    run_demo_export,
+                    SystemViewer(),
+                    parts.database,
+                    setup,
+                    demo_export_id,
+                    None if settings.demo_export_dir is None else Path(settings.demo_export_dir),
+                    clock=lambda: datetime.now(UTC),
+                    site=site,
+                ),
+                parts.send_heartbeat,
             )
         except Exception as exc:
             error_type = type(exc).__name__
@@ -692,7 +733,15 @@ def register_tasks(app: procrastinate.App, parts: WorkerParts, settings: Setting
         retry_wait=settings.job_retry_wait,
     )
     # 示範站匯出不做工作層的重試：失敗時那一筆已經記成 failed，再跑一次要重新排一筆（自我檢查沒過
-    # 重跑也一樣）。
+    # 重跑也一樣）。每週的也不重試：等下一週，或由 Kevin 手動排一次
+    # （`radar enqueue demo-export`）。
+    register_job(
+        app,
+        WEEKLY_DEMO_EXPORT,
+        weekly_demo_export_job,
+        max_retries=0,
+        retry_wait=settings.job_retry_wait,
+    )
     register_job(
         app,
         RUN_DEMO_EXPORT,

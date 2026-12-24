@@ -351,6 +351,20 @@ class Database:
         connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
 
     @staticmethod
+    def try_transaction_lock(connection: Connection, key: int) -> bool:
+        """在呼叫端開好的交易裡試拿 `key` 的獨佔交易級 advisory lock（`pg_try_advisory_xact_lock`，
+        不等）；回有沒有拿到。同一個交易重複拿都會成功。
+
+        交易結束時 PostgreSQL 自動放掉。持有的一方要很久（超過 `statement_timeout`）時，用它一次一次
+        試，不用 `transaction_lock` 等。不開新交易、不 commit。
+        """
+        return bool(
+            connection.execute(
+                text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": key}
+            ).scalar_one()
+        )
+
+    @staticmethod
     def clock_timestamp(connection: Connection) -> datetime:
         """資料庫現在的時間（`clock_timestamp()`：這一刻，不是交易開始的時間 `now()`）。拿到鎖之後
         取一次當這次寫入的時間，排隊的寫入新舊才會和實際寫入的順序一樣（Story 3.11 修正分類）。"""

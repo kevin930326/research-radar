@@ -344,7 +344,7 @@ cd /opt/research-radar && ( umask 077; for name in RADAR_ADMIN_EMAIL RADAR_OPENA
 
   - 預期看到：每個名稱後面的數字都不是 0；`.env.db` 三個都是 64；`RADAR_BACKUP_AGE_RECIPIENT` 是 62（長很多、
     `age1pq` 開頭的是後量子版的公鑰，程式不收，api 起不來；照 `migrate-mac-to-trial.md` 事前準備第 1 點重產一般版）。
-    不用的選填名稱整行刪掉。五個心跳網址（`RADAR_HEARTBEAT_URL_…`）是**必填**，少一個 `release.sh` 就不換版：
+    不用的選填名稱整行刪掉。六個心跳網址（`RADAR_HEARTBEAT_URL_…`）是**必填**，少一個 `release.sh` 就不換版：
     照下面「設定心跳監看」拿到網址再補。
   - 出現「格式不對」：那一行貼錯了（可能是單獨貼了一個值），用 `nano` 修掉。這個檢查不會印出那一行的內容。
 - 寫錯了：重開 `nano` 改就好，這一步還沒有任何程式讀這些檔。
@@ -526,9 +526,9 @@ crontab -l
 crontab /opt/research-radar/crontab && crontab -l | grep --invert-match -e '^#' -e '^[[:space:]]*$' | grep -c 'radar enqueue'
 ```
 
-- 預期看到：`5`（sweep、weekly-update、poll-batches、purge-tmp、backup；先去掉註解與空行再數，和 `smoke.sh`
-  第 5 段的比法一樣；直接數會把註解裡的 `radar enqueue` 也算進去，印 `6`）。
-- 要退回：`crontab -r`（只有這五行，刪掉就回到沒有排程）。
+- 預期看到：`6`（sweep、weekly-update、poll-batches、purge-tmp、backup、demo-export；先去掉註解與空行再數，和 `smoke.sh`
+  第 5 段的比法一樣；直接數會把註解裡的 `radar enqueue` 也算進去，印 `8`）。
+- 要退回：`crontab -r`（只有這六行，刪掉就回到沒有排程）。
 - 每一行的輸出都接到系統日誌（`logger -t radar-cron`），看法見下面「設定心跳監看」的「排程的紀錄」。
 
 等到**下一次 sweep 跑過之後**（sweep 在每小時的 5、20、35、50 分啟動；例如 10:20 過了一兩分鐘），在瀏覽器打開 `https://<公開的主機名稱>`，登入
@@ -560,7 +560,7 @@ Access，然後在開發者工具 → Application（或「儲存空間」）→ 
 | 4 | 收到 SIGTERM 時工作做完或放回佇列 | 照表格下面「第 4 項：worker 正常關機」做；工作「做完或放回佇列」的行為由既有的整合測試守著（ADR-0004） |
 | 5 | 日誌只寫 stdout | `docker compose logs --tail 5 api` 看得到日誌；容器裡沒有日誌檔 |
 | 6 | 遷移與排程是獨立的 `radar` 指令，服務啟動時不自動跑 | `release.sh` 第 4 步另外跑 `radar migrate`；排程在 crontab |
-| 7 | 排程只經外部的 `radar enqueue` | `crontab -l` 去掉註解與空行後五行，都是 `radar enqueue`（輸出接 `logger -t radar-cron`） |
+| 7 | 排程只經外部的 `radar enqueue` | `crontab -l` 去掉註解與空行後六行，都是 `radar enqueue`（輸出接 `logger -t radar-cron`） |
 | 8 | CI 每個 commit 建出 amd64 與 arm64 的映像 | `docker buildx imagetools inspect "ghcr.io/kevin930326/research-radar:$SHA"` 列出 `linux/amd64` 與 `linux/arm64` |
 | 9 | 資料庫在叢集外，只靠連線字串 | `DATABASE_URL` 指向 compose 的 `db`，不是 k3s 裡那一個；k3s 沒有動 |
 
@@ -651,11 +651,11 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
 
 ## 設定心跳監看（Kevin 手動；Healthchecks.io）
 
-每個排程跑成功才向監看服務報到一次（心跳）；該報到卻沒報到，監看服務寄信通知 Kevin。試用主機上五個心跳網址
+每個排程跑成功才向監看服務報到一次（心跳）；該報到卻沒報到，監看服務寄信通知 Kevin。試用主機上六個心跳網址
 都是必填（ADR-0073）：少一個 `release.sh` 第 1 步就停下、什麼都不動。程式不建也不改監看服務的設定，這一段
 全部由 Kevin 在瀏覽器裡做。網址本身就是通行證：只放進主機的 `.env.radar`，不貼到任何地方（包括對話）。
 
-1. 在 Healthchecks.io 建五個檢查（Kevin 自己的帳號），週期與寬限時間：
+1. 在 Healthchecks.io 建六個檢查（Kevin 自己的帳號），週期與寬限時間：
 
    | 檢查名稱 | 週期（Period） | 寬限（Grace） | 對應的設定名稱 |
    |---|---|---|---|
@@ -664,6 +664,7 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
    | `poll-batches` | 15 分鐘 | 15 分鐘 | `RADAR_HEARTBEAT_URL_POLL_BATCHES` |
    | `purge-tmp` | 15 分鐘 | 15 分鐘 | `RADAR_HEARTBEAT_URL_PURGE_TMP` |
    | `weekly-update` | 7 天 | 6 小時 | `RADAR_HEARTBEAT_URL_WEEKLY_UPDATE` |
+   | `demo-export` | 7 天 | 8 小時 | `RADAR_HEARTBEAT_URL_DEMO_EXPORT` |
 
    - `poll-batches` 遇到有批次卡在「需要處理」，或有論文的 AI 結果已付費、還沒寫進去時，每一輪都不報到
      （ADR-0004、ADR-0043）。收到通知後，在主機執行 `cd /opt/research-radar && docker compose exec -T worker radar batches poll`。
@@ -694,17 +695,25 @@ for port in 22 111 6443 10250 8000 5432; do nc -vz -w 5 "$TRIAL_IP" "$port"; don
      整輪不清時不報到（ADR-0013「2026-12-19 補」）。後者比較可能是資料庫被還原到舊的時間點或接錯了資料庫：
      先不要自己處理，回報 Kevin。看原因：`docker compose logs --since 1h worker | grep purge-tmp`（日誌只有
      ID 與個數，不帶檔名）。
-   - 帳號記進 FR-46 的帳號與秘密清單：只記「有這個帳號、五個網址放在主機的 `.env.radar`」，不記網址。
+   - `demo-export`（發佈示範站，ADR-0086）每週二台北 04:13 跑一次，**真的完成**才報到：`RADAR_DEMO_PUBLISH` 開著時
+     公開站也傳完了，關著時主機上的匯出目錄寫好了。手動多排一次（換版那一節「加上 `demo-export` 的那一版」第 4 點）、
+     上一次停住的那一筆由 worker 接手做完，也報到同一個。所以手動排過的那一週，下一次通知會從那時候重新算 7 天又
+     8 小時。寬限是 8 小時、不是 6 小時：停在一半的那一筆，6 小時多一點之後才由 worker 接手，寬限太短的話每次都會先寄
+     一封不必要的信。還沒有發佈過任何快照、同一個快照已經有一筆在做、自我檢查沒過、公開站沒傳完、`--point-to`
+     都不報到。
+     看原因：`docker compose logs --since 24h worker | grep -E '示範站|RADAR_DEMO_'`（日誌只有匯出編號、篇數、
+     錯誤代碼與環境變數的名稱）。
+   - 帳號記進 FR-46 的帳號與秘密清單：只記「有這個帳號、六個網址放在主機的 `.env.radar`」，不記網址。
 
-2. 把五個網址放進主機的 `.env.radar`（在主機上；用不顯示的提示輸入，和第 5 步同一種寫法）：
+2. 把六個網址放進主機的 `.env.radar`（在主機上；用不顯示的提示輸入，和第 5 步同一種寫法）：
 
    ```sh
-   cd /opt/research-radar && ( umask 077; for name in RADAR_HEARTBEAT_URL_BACKUP RADAR_HEARTBEAT_URL_SWEEP RADAR_HEARTBEAT_URL_POLL_BATCHES RADAR_HEARTBEAT_URL_WEEKLY_UPDATE RADAR_HEARTBEAT_URL_PURGE_TMP; do if grep -q "^$name=." .env.radar; then echo "$name 已經有了，跳過"; elif grep -q "^$name=" .env.radar; then echo "$name 那一行的值是空的，用 nano .env.radar 補"; else read -r -s -p "$name（不會顯示）：" value; echo; [ -z "$value" ] || { { [ ! -s .env.radar ] || [ -z "$(tail -c 1 .env.radar)" ] || echo >> .env.radar; } && printf '%s=%s\n' "$name" "$value" >> .env.radar; }; fi; done ) && chmod 600 .env.radar && ls -l .env.radar
+   cd /opt/research-radar && ( umask 077; for name in RADAR_HEARTBEAT_URL_BACKUP RADAR_HEARTBEAT_URL_SWEEP RADAR_HEARTBEAT_URL_POLL_BATCHES RADAR_HEARTBEAT_URL_WEEKLY_UPDATE RADAR_HEARTBEAT_URL_PURGE_TMP RADAR_HEARTBEAT_URL_DEMO_EXPORT; do if grep -q "^$name=." .env.radar; then echo "$name 已經有了，跳過"; elif grep -q "^$name=" .env.radar; then echo "$name 那一行的值是空的，用 nano .env.radar 補"; else read -r -s -p "$name（不會顯示）：" value; echo; [ -z "$value" ] || { { [ ! -s .env.radar ] || [ -z "$(tail -c 1 .env.radar)" ] || echo >> .env.radar; } && printf '%s=%s\n' "$name" "$value" >> .env.radar; }; fi; done ) && chmod 600 .env.radar && ls -l .env.radar
    ```
 
    - 預期看到：每個名稱問一次，貼上網址按 Enter（畫面不顯示）；最後 `.env.radar` 是 `-rw-------`。
    - 檢查（只印名稱與長度）：`awk -F= '/^RADAR_HEARTBEAT_URL_/ {print $1, length($0) - length($1) - 1}' .env.radar`，
-     五個名稱都在、長度都不是 0。
+     六個名稱都在、長度都不是 0。
    - 網址要到下一次換版（`release.sh` 會重建 api、worker）才會被讀到；不換版時用
      `docker compose up -d --no-build --no-deps --force-recreate api worker` 讓它們重讀設定（`--no-deps`：只處理 api、worker，不動資料庫；見第 11 步第 2 項）。
 
@@ -831,6 +840,21 @@ Healthchecks.io 建那個檢查、把網址加進主機的 `.env.radar`（少一
 `purge-tmp` 那一版另外先確認 R2 的兩條 lifecycle 規則（`tmp/` 1 天、沒完成的分段上傳 1 天，第 6 步第 4 點）
 已經設好。換版後照下一段重裝排程表。
 
+**加上 `demo-export` 的那一版**（每週自動發佈示範站，ADR-0086），照順序：
+
+1. **換版之前**：在 Healthchecks.io 建 `demo-export` 檢查（週期 7 天、寬限 8 小時），把網址加進主機的 `.env.radar`
+   （名稱 `RADAR_HEARTBEAT_URL_DEMO_EXPORT`，用「設定心跳監看」第 2 點那一條，已經有的五個會跳過）。沒先做，
+   `release.sh` 第 1 步就停下、什麼都不動。
+2. 換版：`compose.yaml` 多一個資料卷 `radar-trial_demo-export`（示範站的匯出目錄），起 worker 時自動建好，不用手動建。
+   `RADAR_DEMO_PUBLISH` 不用填：預設關，每週只寫主機上的匯出目錄，不會動到公開站。
+3. 換版後照下一段重裝排程表，看到六行。
+4. 想馬上確認寫得進去，不等下週二：`docker compose exec worker radar enqueue demo-export`，預期看到
+   `已排入 demo-export`，由 worker 去做。等一兩分鐘，`docker compose logs --since 10m worker | grep -E '示範站|RADAR_DEMO_'`
+   要看到 `示範站匯出完成`（`RADAR_DEMO_PUBLISH` 開著時前面還有 `示範站已經傳到公開站`），Healthchecks.io 的
+   `demo-export` 也收到一次。看到 `示範站匯出失敗` 或 `每週發佈示範站：…` 就照那一行的原因處理。
+   不要用 `docker compose exec worker radar export-demo`：那會在同一個容器裡另外開一個行程，加上常駐的 worker 最高約
+   435 MiB，很接近 450 的上限（ADR-0086）。只有指回舊版（`--point-to`）要用那個指令，它用得比較少（加上常駐的約 378 MiB）。
+
 **排程表有變的版本**（例如 2026-12-10 把 sweep、poll-batches 錯開的那一版）：換版後一定要照上面那一條（或第 10 步）
 重裝一次排程表，不然主機還是照舊的時間跑。裝完確認（只印每一行的時間欄）：
 
@@ -838,8 +862,8 @@ Healthchecks.io 建那個檢查、把網址加進主機的 `.env.radar`（少一
 crontab -l | grep --invert-match -e '^#' -e '^[[:space:]]*$' | cut -d ' ' -f 1-5
 ```
 
-預期看到五行（順序照檔案）：`5-59/15 * * * *`（sweep）、`0 19 * * 0`（weekly-update）、`10-59/15 * * * *`
-（poll-batches）、`2-59/15 * * * *`（purge-tmp）、`0 18 * * *`（backup）。看到 `*/15` 時先確認部署目錄裡的檔
+預期看到六行（順序照檔案）：`5-59/15 * * * *`（sweep）、`0 19 * * 0`（weekly-update）、`10-59/15 * * * *`
+（poll-batches）、`2-59/15 * * * *`（purge-tmp）、`0 18 * * *`（backup）、`13 20 * * 1`（demo-export）。看到 `*/15` 時先確認部署目錄裡的檔
 是新版：`grep -c -e '^5-59/15 ' -e '^10-59/15 ' -e '^2-59/15 ' /opt/research-radar/crontab` 應該印 `3`；是 `3`
 就再貼一次上面那一條；是 `0`、`1` 或 `2` 表示換進來的 `crontab` 不是這一版（下載的 SHA 不對或檔被改過），不要重裝，先找顧問。
 

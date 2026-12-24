@@ -113,10 +113,15 @@ SUBMIT_LLM_BATCH = JobSpec("submit_llm_batch", Queue.AI, lock="llm_batches")
 # `poll-batches` 心跳。
 POLL_BATCHES = JobSpec("poll_batches", Queue.AI, schedule="poll-batches", lock="poll_batches")
 
-# 示範站匯出（Story 3.7、AD-14、AD-20、ADR-0061）：`run_demo_export(demo_export_id)` 做一次匯出
-# （只寫 `preview/`）。現在只有 sweep 會排入它（停在 `queued`／`running` 太久的那一筆）；
-# `radar export-demo` 直接在 CLI 裡做、不經佇列；每週更新後自動排入是之後的 Story。帶
-# `demo_export` 這把鎖，同時只跑一個。
+# 示範站匯出（Story 3.7、AD-14、AD-20、ADR-0061、ADR-0086）：cron 每週台北週二 04:13 排入
+# `weekly_demo_export`，為最新已發佈的快照新增一筆匯出、在同一個工作裡做完（寫 `preview/`，
+# `RADAR_DEMO_PUBLISH` 開著時再傳到公開站）。`run_demo_export(demo_export_id)` 接手停在
+# `queued`／`running` 太久的那一筆，只有 sweep 會排入它；`radar export-demo` 直接在 CLI 裡做、
+# 不經佇列。兩個工作帶同一把 `demo_export` 鎖，同時只跑一個。三條路都用 `demo-export` 心跳，
+# 這一次真的完成發佈才送（`services/demo_schedule.py`）。
+WEEKLY_DEMO_EXPORT = JobSpec(
+    "weekly_demo_export", Queue.MAINTENANCE, schedule="demo-export", lock="demo_export"
+)
 RUN_DEMO_EXPORT = JobSpec("run_demo_export", Queue.MAINTENANCE, lock="demo_export")
 
 # 每晚備份（Story 7.5 拆出的那一段、ADR-0051、ADR-0073）：cron 每天台北 02:00 排入
@@ -171,6 +176,7 @@ JOBS: tuple[JobSpec, ...] = (
     PLAN_LLM_BATCHES,
     SUBMIT_LLM_BATCH,
     POLL_BATCHES,
+    WEEKLY_DEMO_EXPORT,
     RUN_DEMO_EXPORT,
     BACKUP_DATABASE,
     IDENTIFY_UPLOAD,
