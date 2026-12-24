@@ -117,6 +117,9 @@ class Settings(BaseModel):
     heartbeat_url_backup: SecretStr | None = None
     # 定時清理上傳的 PDF（Story 6.6）：有物件刪不掉、或 pdf/ 沒人要的太多而整輪不清時不送。
     heartbeat_url_purge_tmp: SecretStr | None = None
+    # 發佈示範站（ADR-0086）：每週自動的、手動 `radar export-demo`、sweep 接手的都送這一個，
+    # 這一次真的完成發佈才送。
+    heartbeat_url_demo_export: SecretStr | None = None
     # 送一次心跳的 HTTP 逾時（秒）與最多嘗試幾次（含第一次；失敗只記錯誤，不讓工作失敗）。
     heartbeat_timeout: int = Field(default=5, ge=1, le=60)
     heartbeat_attempts: int = Field(default=3, ge=1, le=10)

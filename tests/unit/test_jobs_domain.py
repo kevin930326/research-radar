@@ -48,6 +48,7 @@ def test_sweep_is_scheduled_on_maintenance() -> None:
     assert SWEEP.lock is None
     assert scheduled_jobs() == [
         find_job("backup_database"),
+        find_job("weekly_demo_export"),
         POLL_BATCHES,
         find_job("purge_tmp"),
         SWEEP,
@@ -92,6 +93,7 @@ def test_unknown_schedule_lists_available() -> None:
     assert caught.value.name == "nope"
     assert caught.value.available == [
         "backup",
+        "demo-export",
         "poll-batches",
         "purge-tmp",
         "sweep",

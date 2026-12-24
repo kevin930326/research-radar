@@ -16,6 +16,9 @@ bucket 都拒絕，只寫環境變數名稱），再讀它一次：讀不到就�
 manifest 已經換好、狀態卻沒記上時（`DemoExportPublishedUnrecordedError`）印「已發佈、狀態待補記」，
 退出碼 1（不用重跑，之後由 worker 接手補記）。
 
+成功時送 `demo-export` 心跳（和每週自動的同一個，ADR-0086）；沒設網址只記警告、送不出去只記錯誤，都
+不影響退出碼。`--point-to` 不送。
+
 成功時另外印：排除清單對到幾篇論文（0 篇時多印一行提醒）、全文比對讀到多少與比了多少（太短、和標題
 一樣的不比），以及這次沒有發現卡（現在固定沒有，匯出照常）。
 
@@ -25,6 +28,7 @@ manifest 已經換好、狀態卻沒記上時（`DemoExportPublishedUnrecordedEr
 
 import uuid
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Annotated, NoReturn
 
@@ -35,6 +39,7 @@ from radar.config import (
     ConfigError,
     database_pool_size,
     env_name,
+    heartbeat_urls,
     load_context_values,
     load_domain_config,
     load_models_config,
@@ -47,7 +52,7 @@ from radar.domain.demo_export import DemoExportBusyError
 from radar.domain.demo_site import demo_site_problems
 from radar.domain.settings import Settings
 from radar.domain.viewer import SystemViewer
-from radar.entrypoints.bootstrap import build_database, build_demo_site_store
+from radar.entrypoints.bootstrap import build_database, build_demo_site_store, build_heartbeat
 from radar.entrypoints.logging_config import configure_logging
 from radar.services.demo_export import (
     DemoExportCheckError,
@@ -69,6 +74,7 @@ from radar.services.demo_publish import (
     DemoSiteUnavailableError,
     check_site_readable,
 )
+from radar.services.demo_schedule import report_demo_export
 
 log = structlog.get_logger(__name__)
 
@@ -130,14 +136,18 @@ def export_demo(
         database = build_database(settings, pool_size=database_pool_size(settings, "cli"))
         run = queue_demo_export(SystemViewer(), database)
         demo_export_id = run.id
-        result = run_demo_export(
-            SystemViewer(),
-            database,
-            setup,
-            run.id,
-            output_dir,
-            clock=lambda: datetime.now(UTC),
-            site=site,
+        result = report_demo_export(
+            partial(
+                run_demo_export,
+                SystemViewer(),
+                database,
+                setup,
+                run.id,
+                output_dir,
+                clock=lambda: datetime.now(UTC),
+                site=site,
+            ),
+            build_heartbeat(settings, heartbeat_urls(settings)),
         )
     except ConfigError as exc:
         _fail("RADAR_DEMO_PUBLISH 開著，但示範站的儲存空間沒設好，沒有匯出：", exc.problems)

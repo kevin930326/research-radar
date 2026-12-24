@@ -174,14 +174,20 @@ def build_worker(
             seconds_since_heartbeat=settings.worker_stalled_seconds,
             max_retries=settings.job_max_retries,
         ),
-        send_heartbeat=HttpHeartbeat(
-            heartbeat_urls,
-            timeout=settings.heartbeat_timeout,
-            attempts=settings.heartbeat_attempts,
-            wait_initial=settings.heartbeat_retry_wait_initial,
-            wait_max=settings.heartbeat_retry_wait_max,
-            retry_after_max=settings.heartbeat_retry_after_max,
-        ),
+        send_heartbeat=build_heartbeat(settings, heartbeat_urls),
+    )
+
+
+def build_heartbeat(settings: Settings, urls: Mapping[str, str]) -> Callable[[str], None]:
+    """送心跳的函式（worker 與 `radar export-demo` 用）。`urls` 是 `heartbeat_urls(settings)`。
+    沒設網址只記警告、送不出去只記錯誤，都不丟例外。"""
+    return HttpHeartbeat(
+        urls,
+        timeout=settings.heartbeat_timeout,
+        attempts=settings.heartbeat_attempts,
+        wait_initial=settings.heartbeat_retry_wait_initial,
+        wait_max=settings.heartbeat_retry_wait_max,
+        retry_after_max=settings.heartbeat_retry_after_max,
     )
 
 
