@@ -114,8 +114,8 @@ cd /opt/research-radar && docker inspect --format 'worker 重開過 {{.RestartCo
 - **這一步沒過就停**：看到 `示範站匯出失敗`、一直沒有完成、或 worker 重開過，都不要往下做，把那幾行貼給顧問（日誌裡只有
   編號、篇數與原因，沒有論文內容）。
 - **`failure=self_check_failed`，而且原因是「論文 … 的不公開文字（摘要，在論文 … 裡找到）」、兩個論文編號相同時**：先確認主機
-  跑的版本有 2026-12-27 的修正（摘要欄放的是自己的 DOI 時不擋）；不確定是哪一版，就把主機 `.env` 裡 `RADAR_IMAGE_TAG` 那一行
-  貼給顧問。沒有的話，先換版再重做這一步；已經有了還是這樣，就停下來告訴顧問。
+  跑的版本有 2026-12-27 的修正（摘要欄放的是自己的 DOI 時不擋）；不確定是哪一版，就在主機的 SSH 視窗跑
+  `grep '^RADAR_IMAGE_TAG=' /opt/research-radar/.env`，把印出來的那一行貼給顧問。沒有的話，先換版再重做這一步；已經有了還是這樣，就停下來告訴顧問。
 
 ## 第 6 步：放上空的網站（15 分鐘）
 
@@ -144,8 +144,7 @@ if [ -f web/dist-demo/index.html ]; then grep -rl '/preview/' web/dist-demo; cas
 最後幾行應該有 `fail 0`。**不是 0，或沒有這一行，就不要部署**，把畫面貼給顧問。`npm ci` 提醒 install scripts 是正常的。
 
 登入 Cloudflare（會打開瀏覽器，按允許）。Safari 按了允許之後會連不上 `localhost:8976`：改用 Chrome 打開終端機印的那個網址，
-或把下面這條指令的 `login` 改成 `login --device`（不經過 localhost，照終端機的說明輸入代碼）。
-說 `Timed out` 是超過兩分鐘沒按允許，重跑就好：
+或把下面這條指令的 `login` 改成 `login --device`（不經過 localhost，照終端機的說明輸入代碼）：
 
 ```bash
 ( cd deploy/demo-worker && WRANGLER_SEND_METRICS=false ./node_modules/.bin/wrangler login )
