@@ -12,8 +12,9 @@
   （`WithheldTextIndex`），原文用完就丟；掃輸出檔時每個位置取同樣長的開頭去查，對到了再比同長度的
   雜湊。這樣幾千篇摘要不用留在記憶體，也不用一篇一篇掃過全部的檔。很多段的開頭一樣時（摘要常用
   同一句開場），同一個位置每一種長度只算一次雜湊，不隨段數變慢。
-- **不比的兩種**（會誤擋）：正規化後不到 `MIN_COMPARED_CHARS` 個字；和這一篇自己的標題一樣、或整段
-  被標題包含（標題本來就公開）。讀到多少、真的比了多少，由 `WithheldTextIndex.coverage` 回報。
+- **不比的三種**（會誤擋）：正規化後不到 `MIN_COMPARED_CHARS` 個字；和這一篇自己的標題一樣、或整段
+  被標題包含（標題本來就公開）；摘要整段就是這一篇自己的 DOI（`_own_doi_texts` 列的寫法，只有摘要
+  套用）。讀到多少、真的比了多少，由 `WithheldTextIndex.coverage` 回報。
 - **不能空轉**：索引說有摘要的排除論文，每一篇的摘要都要真的讀到；少一篇就算失敗。
 
 找到時，失敗原因寫是哪一篇的哪一種文字（`WithheldKind`）；在分片檔裡找到的，再寫是在哪一篇論文裡
@@ -29,6 +30,7 @@ from typing import Final
 from urllib.parse import unquote
 
 from radar.domain.ai_outputs import InputKind
+from radar.domain.contracts import doi_url
 from radar.domain.demo_export import (
     PAPERS_INDEX_FILE,
     DemoPaperShard,
@@ -65,17 +67,19 @@ type WithheldFinding = tuple[uuid.UUID, WithheldKind]
 
 @dataclass(frozen=True, slots=True)
 class WithheldText:
-    """一段不公開的文字：哪一篇論文的、那一篇的標題、文字本身。`repr` 不帶標題與文字（例外與日誌
-    可能印出物件）。"""
+    """一段不公開的文字：哪一篇論文的、那一篇的標題、文字本身、那一篇自己的 DOI（正規化後的寫法，
+    可以好幾個；只有摘要會帶）。`repr` 只帶論文 ID（例外與日誌可能印出物件）。"""
 
     paper_id: uuid.UUID
     title: str = field(repr=False)
     text: str = field(repr=False)
+    dois: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
 class WithheldCoverage:
-    """全文比對涵蓋了多少（只有數字）。太短、和標題一樣（或被標題包含）的文字讀到了但不比。
+    """全文比對涵蓋了多少（只有數字）。太短、和標題一樣（或被標題包含）的文字，與整段是自己的 DOI
+    的摘要，讀到了但不比。
 
     - `papers`：讀到摘要的排除論文幾篇；`papers_not_compared`：其中一筆摘要都沒比到的幾篇。
     - `ai_texts`：讀到的 AI 產出的文字幾段（一欄算一段）；`ai_texts_compared`：其中比了幾段。
@@ -90,6 +94,24 @@ class WithheldCoverage:
 def comparable_text(text: str) -> str:
     """比對用的寫法：`fold_text` 之後，連續的空白與換行收成一個空白、去掉頭尾的空白。"""
     return " ".join(fold_text(text).split())
+
+
+def _own_doi_texts(dois: Iterable[str]) -> frozenset[str]:
+    """這一篇自己的 DOI 的每一種寫法（`comparable_text` 之後）：DOI 本身、`doi:` 加 DOI、
+    `http(s)://` 的 `doi.org`／`dx.doi.org` 連結（沒有編碼的，與 `doi_url` 編碼後的）。
+
+    摘要**整段等於**其中一種才不比。這樣是安全的：允許的寫法全部從 DOI 這一邊產生，被跳過的文字
+    每一個字都推得出來，而 DOI 是公開的書目資料。別篇的 DOI、前後多任何一個字，都不會等於。**不要
+    改成「包含」，也不要改成拿摘要去做 `normalize_doi`**：它會丟掉網址裡 `?`、`#` 之後的字，夾帶在
+    那裡的文字就不比了。
+    """
+    texts: set[str] = set()
+    for doi in dois:
+        texts |= {doi, f"doi:{doi}"}
+        for path in (doi, doi_url(doi).removeprefix("https://doi.org/")):
+            for host in ("doi.org", "dx.doi.org"):
+                texts |= {f"https://{host}/{path}", f"http://{host}/{path}"}
+    return frozenset(comparable_text(text) for text in texts)
 
 
 class WithheldTextIndex:
@@ -118,9 +140,13 @@ class WithheldTextIndex:
                 self._ai_texts_compared += 1
 
     def _add(self, item: WithheldText, kind: WithheldKind) -> bool:
-        """記下一段文字的指紋；太短、和標題一樣（或整段被標題包含）的不記。回傳有沒有記。"""
+        """記下一段文字的指紋；太短、和標題一樣（或整段被標題包含）的，與整段是自己的 DOI 的摘要
+        不記。回傳有沒有記。"""
         text = comparable_text(item.text)
         if len(text) < MIN_COMPARED_CHARS or text in comparable_text(item.title):
+            return False
+        # 列允許的種類，不列排除的：AI 產出的文字就算帶著 DOI 也照比。
+        if kind is WithheldKind.ABSTRACT and text in _own_doi_texts(item.dois):
             return False
         by_length = self._by_prefix.setdefault(text[:MIN_COMPARED_CHARS], {})
         by_digest = by_length.setdefault(len(text), {})
