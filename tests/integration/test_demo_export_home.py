@@ -799,6 +799,9 @@ def test_only_withheld_abstracts_come_with_the_paper_s_own_dois(
     assert _dois(database, list_demo_withheld_abstracts, ids["ieee"]) == [both] * 2
     # AI 產出的文字不帶 DOI：「整段是自己的 DOI 就不比」只給摘要。
     assert _dois(database, list_demo_withheld_ai_texts, ids["ieee"]) == [()] * len(AI_TEXTS)
+    # 一個 DOI 都沒有的論文，摘要照樣讀得到。
+    execute(db, "DELETE FROM external_id WHERE paper_id = %s AND scheme = 'doi'", ids["ieee"])
+    assert _dois(database, list_demo_withheld_abstracts, ids["ieee"]) == [()] * 2
 
 
 def _read(

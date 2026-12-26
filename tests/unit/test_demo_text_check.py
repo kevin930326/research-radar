@@ -329,9 +329,11 @@ def test_a_doi_with_url_characters_in_it() -> None:
     for text in _doi_texts(odd):
         assert not _is_compared(text, odd)
         assert _is_compared(f"{text}x", odd)
-    # 只有一種重疊：沒編碼的寫法後面接「25」，剛好就是編碼後的寫法，每個字還是從 DOI 來的。
+    # 只有一種重疊：沒編碼的寫法後面接「25」，剛好就是編碼後的寫法，每個字還是從 DOI 來的。「㉕」
+    # 整理後就是「25」，和全文比對的其他地方一樣，當成同一種寫法。
     percent = "10.5555/made-up-and-long-enough-to-compare%"
-    assert f"https://doi.org/{percent}25" in _doi_texts(percent)
+    assert not _is_compared(f"https://doi.org/{percent}25", percent)
+    assert not _is_compared(f"https://doi.org/{percent}㉕", percent)
     assert _is_compared(f"https://doi.org/{percent}26", percent)
 
 
