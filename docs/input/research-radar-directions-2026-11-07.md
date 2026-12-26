@@ -35,7 +35,7 @@ Research Radar 下一步最該投資的不是更多功能，而是在**第一次
 
 ### 指導教授：要的是可監督、可重用，而不是更多 AI
 
-IS 期刊的規範方向一致：AI 可以輔助，責任在人，文獻探討用了 AI 就要揭露。MISQE 對「未檢查 LLM 輸出」（例如幻覺文獻）的情形，會對整個作者團隊祭出一年投稿禁令 ([MISQE](https://aisel.aisnet.org/misqe/publication_ethics.html))。中央大學目前只找到 2023 年「不禁止學生使用」並規劃揭露規範的立場，沒找到學位論文專屬規定 ([NCU HESP](https://hesp.ncu.edu.tw/farmer/index.php/en/2018-05-14-05-44-10/2023-06-08-06-48-42/2023-06-07-00-53-00/585-112-chatgpt))；同儕學校卻在 2025–2026 年快速收緊，所以應以最嚴的同儕規則來設計。對老師最有價值的有四項：
+IS 期刊的規範方向一致：AI 可以輔助，責任在人，文獻探討用了 AI 就要揭露。MISQE 對「未檢查 LLM 輸出」（例如幻覺文獻）的情形，會對整個作者團隊祭出一年投稿禁令 ([MISQE](https://aisel.aisnet.org/misqe/publication_ethics.html))。學校目前只找到 2023 年「不禁止學生使用」並規劃揭露規範的立場，沒找到學位論文專屬規定 ([學校的公告](https://hesp.ncu.edu.tw/farmer/index.php/en/2018-05-14-05-44-10/2023-06-08-06-48-42/2023-06-07-00-53-00/585-112-chatgpt))；同儕學校卻在 2025–2026 年快速收緊，所以應以最嚴的同儕規則來設計。對老師最有價值的有四項：
 
 - AI 標章與「證據簡報」框架（Must）。
 - 一鍵產生的「方法＋AI 揭露」匯出（Should）。台大指引提到應保留關鍵 prompt、輸入、輸出、人工修正與採納理由，這正是資料來歷表記錄的內容。
@@ -126,7 +126,7 @@ Thoughtworks 技術雷達每年出兩版，沒有移動的點位會從雷達上�
 | AISeL OAI-PMH 與 CORE | AISeL 在 COAR 登錄了線上的 OAI-PMH（機構典藏常用的開放收割協定）端點 ([COAR](https://ird.coar-repositories.org/systems/8fa69709-76b1-4cc4-9589-0160456e0503?lang=en))；CORE 已收錄 64,441 篇 AISeL 全文 ([CORE](https://core.ac.uk/data-providers/10830/?offset=10)) | 研討會序列當作「新興」訊號，和期刊序列分開呈現；也可以用集合來清理 JAIS 的誤歸 | Should／Could |
 | 引用分析與標準工具匯出 | 書目耦合（研究前沿）、共被引（知識基礎）、引用速度；VOSviewer 可直接匯入 OpenAlex 查詢，上限 5 萬筆 ([OpenAlex 說明](https://help.openalex.org/hc/en-us/articles/27218772811543-How-do-I-import-OpenAlex-data-into-VOSviewer)) | 從原始 JSON 解析出引用邊之後離線計算；先做匯出按鈕，不重造視覺化 | Could |
 | 離線 2D 地圖與主題模型 | datamapplot 可輸出單一自含的 HTML ([datamapplot](https://datamapplot.readthedocs.io/en/latest/interactive_intro.html))；BERTopic 支援零樣本主題與隨時間的變化 ([BERTopic](https://pypi.org/project/bertopic)) | 取代 3D 當作分析總覽；用「固定分類 vs 新興主題」產生題目候選 | Could |
-| NDLTD RIS、國圖開放資料、中大機構典藏 | 國圖論文書目開放資料含指導教授欄位（102–107 學年）([NCHC](https://scidm.nchc.org.tw/en/dataset/best_wish14024))；中大機構典藏列有 OAI-PMH 端點 ([PhilPapers](https://api.philpapers.org/archives/view.pl?id=1649)) | RIS 匯入（Should）；學長姐論文脈絡（Could）；不爬 NDLTD | Should／Could |
+| NDLTD RIS、國圖開放資料、學校機構典藏 | 國圖論文書目開放資料含指導教授欄位（102–107 學年）([NCHC](https://scidm.nchc.org.tw/en/dataset/best_wish14024))；學校機構典藏列有 OAI-PMH 端點 ([PhilPapers](https://api.philpapers.org/archives/view.pl?id=1649)) | RIS 匯入（Should）；學長姐論文脈絡（Could）；不爬 NDLTD | Should／Could |
 | MCP（2026-07-28 規格） | 核心改為無狀態；遠端授權必須是完整的 OAuth 2.1 資源伺服器 ([WorkOS](https://workos.com/blog/mcp-2026-spec-agent-authentication))；Python SDK v2 把 FastMCP 改名為 MCPServer ([SDK v2](https://github.com/modelcontextprotocol/python-sdk/releases/tag/v2.0.0)) | phase 2 再做：本機 stdio＋個人 token，或公開唯讀的遠端伺服器；只放 3–6 個精選工具 | Could |
 | Scopus API | 學術用途條款禁止在網站上公開顯示 ([Elsevier](https://dev.elsevier.com/academic_research_scopus.html)) | 不用它補 Elsevier 摘要；維持覆蓋率標示 | 不做 |
 
@@ -201,7 +201,7 @@ Thoughtworks 技術雷達每年出兩版，沒有移動的點位會從雷達上�
 | **M05** 人工修正與合併決策事件表（5a R4） | 同學、接手、學界 | Must | 淨 +1.5 h | 被覆蓋的人工判斷無法復原 | [Wulff & Mata](https://pmc.ncbi.nlm.nih.gov/articles/PMC12106064)、[DSPy](https://dspy-docs.vercel.app/building-blocks/6-optimizers) |
 | **M06** 向量表以（項目, 模型）為鍵＋選定多語模型（5a R5） | 同學 | Must | 淨 +1 h | 換模型不用停機；中文查詢品質 | [Qwen3 論文](https://arxiv.org/pdf/2506.05176)、[pgvector FAQ](https://docs.pgedge.com/pgvector/v0-8-5/frequently-asked-questions/) |
 | **M07** DOI 與外部 ID 正規化（5a R6） | 全部 | Must | 淨 +1 h | 重複資料會灌水計數 | 工程判斷（演進性筆記） |
-| **M08** 擁有權邊界＋PDF 授權閘門（5a R7） | 老師、同學 | Must | 淨 +2.5 h | 隱私外洩與授權違規都無法撤回 | [UWaterloo](https://uwaterloo.ca/lib/research-supports/copyright-and-licensing/use-library-resources-ai)、[中大圖書館](https://lib.ncu.edu.tw/ebook)、[OpenAlex 全文](https://help.openalex.org/access/fulltext.md) |
+| **M08** 擁有權邊界＋PDF 授權閘門（5a R7） | 老師、同學 | Must | 淨 +2.5 h | 隱私外洩與授權違規都無法撤回 | [UWaterloo](https://uwaterloo.ca/lib/research-supports/copyright-and-licensing/use-library-resources-ai)、[學校圖書館](https://lib.ncu.edu.tw/ebook)、[OpenAlex 全文](https://help.openalex.org/access/fulltext.md) |
 | **M09** 誠信與誠實呈現：AI 標章、證據簡報（不產生研究問題）、不提供可貼上的段落、固定警語、數字附截至日期與快照編號 | 老師、同學、大眾 | Must | 淨 +3 h | 防止誤導與學術誠信問題 | [中山管院](https://rpb73.nsysu.edu.tw/static/file/234/1234/img/777/127846497.pdf)、[台大](https://ori.ntu.edu.tw/ethics/download/fileSn/25)、[3ie](https://www.3ieimpact.org/sites/default/files/2024-03/how-to-read-egm-document-Feb2024.pdf) |
 | **M10** LLM 安全與預算：淨化輸出＋CSP（內容安全政策）、專用 Anthropic workspace 與上限、預算熔斷後切換為只檢索、prompt 不含秘密 | Kevin、面試 | Must | 淨 +3 h | 斷開注入攻擊的外洩管道；防「刷爆錢包」攻擊 | [OWASP LLM10](https://genai.owasp.org/llmrisk/llm102025-unbounded-consumption/)、[致命三要素](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/)、[隱藏指令事件](https://the-decoder.com/researchers-hide-prompts-in-scientific-papers-to-sway-ai-powered-peer-review/) |
 | **M11** 計數與趨勢題不走 RAG，導向 SQL 或趨勢頁 | 同學、老師 | Must | 淨 +1 h | 純 RAG 在資料庫問答基準上的完全正確率是 0% | [TAG](https://arxiv.org/pdf/2408.14717) |
@@ -219,7 +219,7 @@ Thoughtworks 技術雷達每年出兩版，沒有移動的點位會從雷達上�
 | **S10** 交接包：admin UI 管理 allowlist（已決定為 Should）、LLM-off 模式、每週自動還原演練、中文 runbook、完整匯出、外部 uptime 檢查 | 接手、老師 | Should | M（8–12 h） | 學術工具常在作者離開後失效 | [NAR 2020](https://pesquisa.bvsalud.org/portal/resource/pt/mdl-33270886)、[Fehr et al.](https://refworks.reference-global.com/article/10.5334/jors.307)、[Healthchecks](https://healthchecks.io/docs/healthchecks_cronitor_comparison/) |
 | **S11** 「我的點子落在哪？」 | 同學、面試 | Should | S–M | 重用語意搜尋，也是好 demo | [PatSnap](https://help.patsnap.com/hc/en-us/articles/115000409785) |
 | **S12** 即時訪客問答（從 Must 延後）＋Turnstile、每 IP 限流、token 與長度上限 | 面試、大眾 | Should | M | 求職季前再開 | [OWASP LLM10](https://genai.owasp.org/llmrisk/llm102025-unbounded-consumption/)、[Turnstile](https://developers.cloudflare.com/turnstile/plans/) |
-| **S13** 取得連結（OA PDF、DOI、中大 OpenURL）＋「台灣做過了嗎？」NDLTD 連結搜尋 | 同學、老師 | Should | S（各 2–4 h） | 不爬蟲也能省下找全文的時間 | [Aaron Tay](https://aarontay.substack.com/p/a-2025-deep-dive-of-consensus-promises) |
+| **S13** 取得連結（OA PDF、DOI、學校的 OpenURL）＋「台灣做過了嗎？」NDLTD 連結搜尋 | 同學、老師 | Should | S（各 2–4 h） | 不爬蟲也能省下找全文的時間 | [Aaron Tay](https://aarontay.substack.com/p/a-2025-deep-dive-of-consensus-promises) |
 | **S14** 方法＋AI 揭露一鍵匯出（PRISMA-S 欄位＋AI 使用紀錄） | 同學、老師 | Should（系上若有規定則提前） | M | 學位論文的 AI 揭露要求正在擴散 | [PRISMA-S](https://pmc.ncbi.nlm.nih.gov/articles/PMC7839230)、[聯合聲明](https://pmc.ncbi.nlm.nih.gov/articles/PMC12594113/) |
 | **S15** 研究雷達期刊版（每學期一版、描述性四環、透明規則＋人工理由）；首頁掃描動畫改用真資料 | 大眾、面試、同學 | Should | M | 雷達有實際內容，維護量小 | [Thoughtworks](https://www.thoughtworks.com/de/radar/faq)、[Backstage](https://github.com/backstage/community-plugins/blob/main/workspaces/tech-radar/plugins/tech-radar/README.md) |
 | **S16** 受 GRADE 啟發的證據理由標籤 | 老師、同學 | Should | M | 說清楚「為什麼證據弱」 | [GRADE](https://pmc.ncbi.nlm.nih.gov/articles/PMC6350753) |
@@ -236,7 +236,7 @@ Thoughtworks 技術雷達每年出兩版，沒有移動的點位會從雷達上�
 | **C06** 單向推送到實驗室的 Zotero 群組（群組由老師擁有） | 同學、接手 | Could | M（8–12 h） | RIS 匯出已能手動匯入；群組儲存空間算在擁有者的額度上 | [Zotero 寫入 API](https://www.zotero.org/support/dev/web_api/v3/write_requests)、[UNC](https://guides.lib.unc.edu/zotero/groups) |
 | **C07** 每週摘要（email／Discord）與 RSS | 同學、老師 | Could | S–M | LINE Notify 已在 2025-03-31 停止服務 | [數位時代](https://www.bnext.com.tw/article/88845/)、[Apprise](https://pypi.org/project/apprise) |
 | **C08** 題目登記與撞題提醒；國科會計畫用的圖表匯出（附資料版本） | 老師 | Could（老師常用則升為 Should） | M | 方便監督與重用 | [台大](https://ori.ntu.edu.tw/ethics/download/fileSn/25) |
-| **C09** 學長姐論文脈絡（國圖開放資料、中大機構典藏 OAI-PMH） | 接手、老師 | Could | M | 實驗室在地傳承 | [NCHC](https://scidm.nchc.org.tw/en/dataset/best_wish14024)、[PhilPapers](https://api.philpapers.org/archives/view.pl?id=1649) |
+| **C09** 學長姐論文脈絡（國圖開放資料、學校機構典藏 OAI-PMH） | 接手、老師 | Could | M | 實驗室在地傳承 | [NCHC](https://scidm.nchc.org.tw/en/dataset/best_wish14024)、[PhilPapers](https://api.philpapers.org/archives/view.pl?id=1649) |
 | **C10** 複製研究候選；假設地圖（用來挑戰既有假設） | 同學 | Could | M | 補 gap-spotting 的盲點 | [TRR](https://aisel.aisnet.org/trr/authorinfo.html)、[Sandberg & Alvesson](https://lup.lub.lu.se/record/1925769) |
 | **C11** 訊號收件匣、IS Research Wrapped、預先渲染的時光縮影影片 | 大眾、同學 | Could | 各 S–M | 推廣與例行節奏 | [GOV.UK](https://www.gov.uk/government/publications/weak-signals-and-trend-analysis-horizon-scanning/weak-signals-and-trend-analysis-horizon-scanning)、[ADMA](https://adma.com.au/resources/personal-shareable-no-strings-attached-the-winning-formula-behind-spotify-wrapped) |
 | **C12** MCP（已決定為 phase 2）：本機 stdio＋個人 token，或公開唯讀遠端，3–6 個精選工具 | 同學、面試 | Could | M | 遠端存取私有資料需要 OAuth 2.1 | [WorkOS](https://workos.com/blog/mcp-2026-spec-agent-authentication)、[FastMCP](https://gofastmcp.com/v3/integrations/fastapi) |
@@ -382,7 +382,7 @@ Thoughtworks 技術雷達每年出兩版，沒有移動的點位會從雷達上�
 
 ## 8. 要確認的事
 
-### 8.1 中央大學圖書館（建議寒假前寄出，併入 pending notes 已規劃的那封信）
+### 8.1 學校圖書館（建議寒假前寄出，併入 pending notes 已規劃的那封信）
 
 1. 本校（含 CONCERT 聯盟）的電子資源授權，是否允許把訂閱論文的全文送到第三方生成式 AI 服務處理？這裡指的是透過 API 使用，而且資料不會被拿去訓練。如果不行，送短摘錄可以嗎？授權裡有沒有 TDM 條款？
 2. 以下模式是否符合規定：每位使用者用自己的權限逐篇下載，只在個人帳號內處理，實驗室只共享構念、假設等衍生事實？
@@ -393,7 +393,7 @@ Thoughtworks 技術雷達每年出兩版，沒有移動的點位會從雷達上�
 ### 8.2 系辦／教務處
 
 1. 資管所是否已有、或即將推出學位論文的 AI 使用聲明書（類似中山管院 2026、台大 2026 的規定）？是否禁止用 AI 生成研究問題？口試時需要附上 AI 使用紀錄嗎？
-2. 中央大學 2023 年表明「不禁止使用」之後，是否有更新的學位論文規定？
+2. 學校 2023 年表明「不禁止使用」之後，是否有更新的學位論文規定？
 3. Azure for Students 到期後，系上或電算中心能否提供實驗室使用的 VM？
 
 ### 8.3 指導教授
@@ -448,7 +448,7 @@ Thoughtworks 技術雷達每年出兩版，沒有移動的點位會從雷達上�
 | 超出 ego network 的引用圖探索 | ResearchRabbit、Litmaps、Connected Papers 免費或低價就有 ([Aaron Tay](https://aarontay.substack.com/p/researchrabbits-2025-revamp-iterative)) | 用 DOI 深連結過去 |
 | 「共識計」式的結論；把「支持比例」當成效果強度；單一的合成動能分數 | 本質上是計票，忽略樣本數、效果量與異質性 ([Aaron Tay](https://aarontay.substack.com/p/a-2025-deep-dive-of-consensus-promises))；不透明的分數無法驗證 ([CB Insights](https://cbinsights.com/mosaic-score)) | 證據地圖＋可拆解的指標（S09、S16） |
 | AI 代寫文獻探討；改寫或「去 AI 化」；一鍵複製段落 | 與台灣同儕學校的校規衝突 ([中山管院](https://rpb73.nsysu.edu.tw/static/file/234/1234/img/777/127846497.pdf)) | 文獻整理表、引用、AI 揭露匯出 |
-| 爬 NDLTD、華藝、Google Scholar 或出版社網站；透過 VPN 大量下載；放影子圖書館連結 | 違反圖書館規定 ([中大圖書館](https://lib.ncu.edu.tw/ebook)) 與各網站的服務條款 | RIS 匯入、國圖開放資料、OAI-PMH |
+| 爬 NDLTD、華藝、Google Scholar 或出版社網站；透過 VPN 大量下載；放影子圖書館連結 | 違反圖書館規定 ([學校圖書館](https://lib.ncu.edu.tw/ebook)) 與各網站的服務條款 | RIS 匯入、國圖開放資料、OAI-PMH |
 | 實驗室共享付費 PDF 資料夾；把整個 PDF 庫放在 VM 上 | 著作權法的個人使用重製規定，不一定涵蓋實驗室共享，只能靠不確定的合理使用判斷 ([智慧局函釋摘要](https://www.rootlaw.com.tw/LetterContent.aspx?LCode=13&Soid=233275))；授權條款也可能另有限制 | 每人自行下載；只共享衍生事實 |
 | 用 Scopus API 補 Elsevier 摘要並公開顯示 | 學術條款禁止在網站上公開顯示 ([Elsevier](https://dev.elsevier.com/academic_research_scopus.html)) | 覆蓋率標示（已決定）；用綠色 OA 補（C13） |
 | Hype cycle；Adopt／Hold 這類建議性的環名；「空白＝研究缺口」；「預測下一個熱門題目」 | 實證薄弱 ([The Economist](https://www.economist.com/finance-and-economics/2024/08/19/artificial-intelligence-is-losing-hype))；地圖上的空白區域「很少真的是空的」([PatSnap](https://help.patsnap.com/hc/en-us/articles/115000409785)) | 描述性四環；寫「在這 14 本期刊中稀疏」 |
@@ -473,7 +473,7 @@ Thoughtworks 技術雷達每年出兩版，沒有移動的點位會從雷達上�
 - [國立臺灣大學〈生成式AI使用與研究誠信指引〉（2026 年 6 月）](https://ori.ntu.edu.tw/ethics/download/fileSn/25)
 - [國際事務系碩士論文生成式 AI 使用規範與自我檢核要點（文藻外語大學網域，2026）](https://c030.wzu.edu.tw/datas/upload/files/國際事務系碩士論文生成式_AI_使用規範與自我檢核要點_中文版%20-%20Copy%201.pdf)
 - [MIS Quarterly Executive — Publication Ethics](https://aisel.aisnet.org/misqe/publication_ethics.html)
-- [國立中央大學高教深耕計畫：112 學年 ChatGPT 使用原則](https://hesp.ncu.edu.tw/farmer/index.php/en/2018-05-14-05-44-10/2023-06-08-06-48-42/2023-06-07-00-53-00/585-112-chatgpt)
+- [學校高教深耕計畫：112 學年 ChatGPT 使用原則](https://hesp.ncu.edu.tw/farmer/index.php/en/2018-05-14-05-44-10/2023-06-08-06-48-42/2023-06-07-00-53-00/585-112-chatgpt)
 - [聯合報／中央社：教育部尚未訂定大學生成式 AI 指引（2024-09-07）](https://udn.com/news/story/6885/8212676)
 - [Flemyng et al. (2025) Position statement on AI use in evidence synthesis, JBI Evidence Synthesis](https://pmc.ncbi.nlm.nih.gov/articles/PMC12594113/)
 - [Rethlefsen et al. (2021) PRISMA-S, Systematic Reviews](https://pmc.ncbi.nlm.nih.gov/articles/PMC7839230)
@@ -482,7 +482,7 @@ Thoughtworks 技術雷達每年出兩版，沒有移動的點位會從雷達上�
 
 - [工商時報：智慧局〈生成式人工智慧著作權指引〉（2026-08-05）](https://www.ctee.com.tw/news/20260805701974-430503)
 - [University of Waterloo Library: Use library resources with AI (2026)](https://uwaterloo.ca/lib/research-supports/copyright-and-licensing/use-library-resources-ai)
-- [國立中央大學圖書館：電子資源使用規範](https://lib.ncu.edu.tw/ebook)
+- [學校圖書館：電子資源使用規範](https://lib.ncu.edu.tw/ebook)
 - [法源：智慧局 2021-03-09 函釋摘要（著作權法第 50、51、65 條）](https://www.rootlaw.com.tw/LetterContent.aspx?LCode=13&Soid=233275)
 - [Elsevier Developer Portal: Scopus API for academic research](https://dev.elsevier.com/academic_research_scopus.html)
 - [OpenAlex help: Full text (PDF and GROBID TEI)](https://help.openalex.org/access/fulltext.md)
@@ -504,7 +504,7 @@ Thoughtworks 技術雷達每年出兩版，沒有移動的點位會從雷達上�
 - [Digital Commons help: Digital Commons and OAI-PMH](https://digitalcommons.elsevier.com/digital-commons-and-oai-pmh)
 - [OpenCitations Index REST API v2.2.0](https://api.opencitations.net/index)
 - [NCHC SciDM：國家圖書館臺灣博碩士論文系統書目開放資料](https://scidm.nchc.org.tw/en/dataset/best_wish14024)
-- [PhilPapers OAI archive listing: NCU Institutional Repository](https://api.philpapers.org/archives/view.pl?id=1649)
+- [PhilPapers OAI archive listing: 學校機構典藏](https://api.philpapers.org/archives/view.pl?id=1649)
 - [臺大圖書館部落格：NDLTD 書目以 RIS 匯入 Zotero（2026）](https://tul.blog.ntu.edu.tw/archives/tag/ndltd)
 
 **檢索、嵌入與 LLM 技術**
