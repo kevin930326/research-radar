@@ -773,11 +773,11 @@ def test_a_real_abstract_after_the_own_doi_still_fails_the_check(
 
 def _dois(
     database: Database, reader: Callable[..., list[WithheldText]], paper_id: uuid.UUID
-) -> set[tuple[str, ...]]:
+) -> list[tuple[str, ...]]:
+    """每一筆文字帶著的 DOI。"""
     with database.read_only_snapshot_transaction() as connection:
         items = reader(PublicViewer(), connection, [paper_id])
-    assert items
-    return {item.dois for item in items}
+    return [item.dois for item in items]
 
 
 def test_only_withheld_abstracts_come_with_the_paper_s_own_dois(
@@ -785,7 +785,8 @@ def test_only_withheld_abstracts_come_with_the_paper_s_own_dois(
 ) -> None:
     ids = _ieee_and_open(db, database)
     first = demo_doi(real_scope(), IO, 1).removeprefix("https://doi.org/")
-    assert _dois(database, list_demo_withheld_abstracts, ids["ieee"]) == {(first,)}
+    # 兩筆摘要（目前的、沒在用的）都帶。
+    assert _dois(database, list_demo_withheld_abstracts, ids["ieee"]) == [(first,)] * 2
 
     # 一篇有好幾個 DOI 就全部帶上；別種識別碼與別篇的 DOI 不帶。
     execute(
@@ -795,9 +796,9 @@ def test_only_withheld_abstracts_come_with_the_paper_s_own_dois(
         "10.5555/a-second-made-up-doi",
     )
     both = tuple(sorted([first, "10.5555/a-second-made-up-doi"]))
-    assert _dois(database, list_demo_withheld_abstracts, ids["ieee"]) == {both}
+    assert _dois(database, list_demo_withheld_abstracts, ids["ieee"]) == [both] * 2
     # AI 產出的文字不帶 DOI：「整段是自己的 DOI 就不比」只給摘要。
-    assert _dois(database, list_demo_withheld_ai_texts, ids["ieee"]) == {()}
+    assert _dois(database, list_demo_withheld_ai_texts, ids["ieee"]) == [()] * len(AI_TEXTS)
 
 
 def _read(

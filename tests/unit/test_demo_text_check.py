@@ -266,6 +266,11 @@ def test_the_own_doi_is_recognised_however_it_is_typed(text: str) -> None:
         f"https://doi.org/{DOI} https://doi.org/{DOI}",
         f"https://doi.org/{DOI[:-1]}",
         f"https://example.org/{DOI}",
+        f"https://www.doi.org/{DOI}",
+        f"doi.org/{DOI}",
+        f"doi: {DOI}",
+        f"https://doi.org/{quote(DOI, safe='/(')}",
+        f"https://doi.org/{quote(quote(DOI, safe='/'), safe='/')}",
     ],
     ids=[
         "別篇的 DOI",
@@ -280,6 +285,11 @@ def test_the_own_doi_is_recognised_however_it_is_typed(text: str) -> None:
         "寫了兩次",
         "少一個字",
         "別的網站",
+        "沒列的寫法：www.",
+        "沒列的寫法：沒有 https://",
+        "沒列的寫法：doi: 後面有空格",
+        "沒列的寫法：只編碼一部分",
+        "沒列的寫法：編碼兩次",
     ],
 )
 def test_anything_more_than_the_own_doi_is_still_compared(text: str) -> None:
@@ -294,6 +304,35 @@ def test_an_ai_text_that_is_the_own_doi_is_still_compared(text: str) -> None:
 
     assert (withheld.coverage.ai_texts, withheld.coverage.ai_texts_compared) == (1, 1)
     assert withheld.found_in(text) == {(PAPER, WithheldKind.AI_TEXT)}
+
+
+@pytest.mark.parametrize("backwards", [False, True])
+def test_each_paper_is_only_excused_for_its_own_doi(backwards: bool) -> None:
+    # 同一份指紋裡有好幾篇：甲的一筆摘要是自己的 DOI（不比）、另一筆是真的摘要；乙的摘要是甲的 DOI。
+    # 後面兩筆都照比，不能因為甲的 DOI 記過就跟著放過，加進來的順序也沒有影響。
+    url = f"https://doi.org/{DOI}"
+    items = [
+        WithheldText(PAPER, "t", url, (DOI,)),
+        WithheldText(PAPER, "t", SECRET, (DOI,)),
+        WithheldText(OTHER, "t", url, (OTHER_DOI,)),
+    ]
+    withheld = _index(*(reversed(items) if backwards else items))
+
+    assert _papers_in(withheld, SECRET) == {PAPER}
+    assert _papers_in(withheld, url) == {OTHER}
+    assert (withheld.coverage.papers, withheld.coverage.papers_not_compared) == (2, 0)
+
+
+def test_a_doi_with_url_characters_in_it() -> None:
+    # DOI 自己就有 ?、#、%：自己的 DOI 照樣不比，後面多了別的字照樣比。
+    odd = "10.5555/made-up-and-long-enough?draft#2-of-100%"
+    for text in _doi_texts(odd):
+        assert not _is_compared(text, odd)
+        assert _is_compared(f"{text}x", odd)
+    # 只有一種重疊：沒編碼的寫法後面接「25」，剛好就是編碼後的寫法，每個字還是從 DOI 來的。
+    percent = "10.5555/made-up-and-long-enough-to-compare%"
+    assert f"https://doi.org/{percent}25" in _doi_texts(percent)
+    assert _is_compared(f"https://doi.org/{percent}26", percent)
 
 
 def test_a_short_own_doi_is_skipped_for_being_short() -> None:
