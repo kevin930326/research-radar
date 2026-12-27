@@ -23,6 +23,7 @@ import pytest
 from structlog.testing import capture_logs
 from typer.testing import CliRunner, Result
 
+from radar.domain.contracts import doi_url
 from radar.domain.demo_export import (
     CUBE_FILE,
     GALAXY_FILE,
@@ -51,9 +52,11 @@ from tests.demo_export_support import (
     IO,
     TEM,
     PaperSpec,
+    demo_doi,
     demo_setup,
     preview_specs,
     publish_snapshots,
+    real_scope,
     seed_papers,
 )
 from tests.integration.test_demo_export import (
@@ -676,7 +679,129 @@ def test_texts_that_are_too_short_or_the_title_are_skipped_and_counted(
     assert "排除清單沒有對到任何論文" not in result.output
 
 
+# --- 摘要整段就是自己的 DOI ------------------------------
+
+
+def _ieee_with_doi_abstract(
+    db: TestDatabase, database: Database, written: Callable[[str], str]
+) -> tuple[dict[str, uuid.UUID], str, str]:
+    """一篇 IEEE，目前的摘要由 `written` 從它自己的 DOI 寫成；另外一篇可以公開。回（識別碼, DOI,
+    摘要）。DOI 是編的，有連結裡會被編碼的括號。"""
+    url = demo_doi(real_scope(), IO, 1) + ".made-up(long-enough)"
+    ieee = PaperSpec(
+        "ieee",
+        1,
+        issn_l=IO,
+        publisher_id=IEEE_ID,
+        publisher_name=IEEE_NAME,
+        extra={"doi": url},
+    )
+    ids = seed_papers(db, database, [ieee, PaperSpec("open", 2)], snapshots=publish_snapshots(db))
+    doi = url.removeprefix("https://doi.org/")
+    abstract = written(doi)
+    assert len(abstract) >= MIN_COMPARED_CHARS
+    _set_abstract(db, ids["ieee"], abstract)
+    return ids, doi, abstract
+
+
+def _plain_url(doi: str) -> str:
+    return f"https://doi.org/{doi}"
+
+
+@pytest.mark.parametrize("written", [_plain_url, doi_url], ids=["沒有編碼", "編碼後"])
+def test_an_abstract_that_is_the_paper_s_own_doi_does_not_block_the_export(
+    db: TestDatabase, database: Database, tmp_path: Path, written: Callable[[str], str]
+) -> None:
+    # OpenAlex 有時候把 DOI 連結放在摘要欄。書目裡本來就有同一個連結，不能當成摘要外洩。
+    ids, doi, _ = _ieee_with_doi_abstract(db, database, written)
+
+    result = _export(database, tmp_path)
+
+    papers = {paper["biblio"]["biblio"]["id"]: paper for paper in _papers(tmp_path).values()}
+    ieee = papers[str(ids["ieee"])]
+    assert ieee["full"] is None
+    assert ieee["biblio"]["has_abstract"] is True
+    assert ieee["biblio"]["biblio"]["doi"] == doi
+    assert ieee["biblio"]["biblio"]["doi_url"] == doi_url(doi)
+    # 讀到了那一篇的摘要，沒有比。
+    assert result.withheld is not None
+    assert dataclasses.astuple(result.withheld) == (1, 1, 0, 0)
+
+
+@pytest.mark.parametrize("written", [_plain_url, doi_url], ids=["沒有編碼", "編碼後"])
+def test_without_the_paper_s_doi_the_same_abstract_blocks_the_export(
+    db: TestDatabase,
+    database: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    written: Callable[[str], str],
+) -> None:
+    # 反過來證明上面那一條會過，是因為讀取時帶著那一篇的 DOI：拿掉 DOI，同一份資料就會被第 13 項
+    # 擋下，說是那一篇的摘要在它自己那一筆裡。
+    ids, _, _ = _ieee_with_doi_abstract(db, database, written)
+
+    def without_dois(*args: Any) -> list[WithheldText]:
+        return [dataclasses.replace(item, dois=()) for item in list_demo_withheld_abstracts(*args)]
+
+    monkeypatch.setattr(service, "list_demo_withheld_abstracts", without_dois)
+
+    assert _problems(database, tmp_path) == [
+        f"2-1/papers/000.json：出現排除清單裡的出版社或期刊的論文 {ids['ieee']} 的不公開文字"
+        f"（摘要，在論文 {ids['ieee']} 裡找到）"
+    ]
+    assert _files(tmp_path) == {}
+
+
+def test_a_real_abstract_after_the_own_doi_still_fails_the_check(
+    db: TestDatabase, database: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids, _, abstract = _ieee_with_doi_abstract(
+        db, database, lambda doi: f"{_plain_url(doi)} A made up sentence about imaginary widgets."
+    )
+    result = _export(database, tmp_path)  # 沒有跑到別的地方：照常匯出，而且有比
+    assert result.withheld is not None
+    assert dataclasses.astuple(result.withheld) == (1, 0, 0, 0)
+    before = _files(tmp_path)
+    _leak(monkeypatch, ids["open"], abstract)
+
+    assert _problems(database, tmp_path) == [_withheld_reason(ids)]
+    _assert_unchanged(db, tmp_path, before)
+
+
 # --- 給全文比對用的兩個讀取函式 ------------------------------
+
+
+def _dois(
+    database: Database, reader: Callable[..., list[WithheldText]], paper_id: uuid.UUID
+) -> list[tuple[str, ...]]:
+    """每一筆文字帶著的 DOI。"""
+    with database.read_only_snapshot_transaction() as connection:
+        items = reader(PublicViewer(), connection, [paper_id])
+    return [item.dois for item in items]
+
+
+def test_only_withheld_abstracts_come_with_the_paper_s_own_dois(
+    db: TestDatabase, database: Database
+) -> None:
+    ids = _ieee_and_open(db, database)
+    first = demo_doi(real_scope(), IO, 1).removeprefix("https://doi.org/")
+    # 兩筆摘要（目前的、沒在用的）都帶。
+    assert _dois(database, list_demo_withheld_abstracts, ids["ieee"]) == [(first,)] * 2
+
+    # 一篇有好幾個 DOI 就全部帶上；別種識別碼與別篇的 DOI 不帶。
+    execute(
+        db,
+        "INSERT INTO external_id (paper_id, scheme, value_norm) VALUES (%s, 'doi', %s)",
+        ids["ieee"],
+        "10.5555/a-second-made-up-doi",
+    )
+    both = tuple(sorted([first, "10.5555/a-second-made-up-doi"]))
+    assert _dois(database, list_demo_withheld_abstracts, ids["ieee"]) == [both] * 2
+    # AI 產出的文字不帶 DOI：「整段是自己的 DOI 就不比」只給摘要。
+    assert _dois(database, list_demo_withheld_ai_texts, ids["ieee"]) == [()] * len(AI_TEXTS)
+    # 一個 DOI 都沒有的論文，摘要照樣讀得到。
+    execute(db, "DELETE FROM external_id WHERE paper_id = %s AND scheme = 'doi'", ids["ieee"])
+    assert _dois(database, list_demo_withheld_abstracts, ids["ieee"]) == [()] * 2
 
 
 def _read(

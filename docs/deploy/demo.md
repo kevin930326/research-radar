@@ -7,7 +7,7 @@ Story 13.6、ADR-0086。這份帶你把示範站第一次公開，以及之後�
 最重要的一件事：**你看過之前，沒有任何「不用登入就打得開、而且有資料」的網址。** 所以順序是先放一個空的網站、鎖起來、
 再放資料、你看過、最後才打開。每一步都照順序做，沒看到「應該看到」的就先停下來，把畫面貼給顧問。
 
-- 整份大約 2～3 小時，可以分幾次做。第 11 步之前，隨時可以停，網站都還沒公開。只有一個例外：第 7 步找不到 Access 分頁、
+- 整份大約 2～3 小時，可以分幾次做。第 11 步之前，隨時可以停，網站都還沒公開。只有一個例外：第 7 步找不到 Enable access、
   用了替代做法的話，第 10 步一做就公開了。
 - 有三個地方：**Cloudflare 控制台**（瀏覽器）、**自己的電腦**（終端機，在 repo 的資料夾裡）、**主機**（SSH 視窗）。
 - 主機上的指令寫在標「在主機的 SSH 視窗貼」的區塊，不要在自己的電腦上跑。
@@ -113,6 +113,9 @@ cd /opt/research-radar && docker inspect --format 'worker 重開過 {{.RestartCo
   `echo $?` 印 137。
 - **這一步沒過就停**：看到 `示範站匯出失敗`、一直沒有完成、或 worker 重開過，都不要往下做，把那幾行貼給顧問（日誌裡只有
   編號、篇數與原因，沒有論文內容）。
+- **`failure=self_check_failed`，而且原因是「論文 … 的不公開文字（摘要，在論文 … 裡找到）」、兩個論文編號相同時**：先確認主機
+  跑的版本有 2026-12-27 的修正（摘要欄放的是自己的 DOI 時不擋）；不確定是哪一版，就在主機的 SSH 視窗跑
+  `grep '^RADAR_IMAGE_TAG=' /opt/research-radar/.env`，把印出來的那一行貼給顧問。沒有的話，先換版再重做這一步；已經有了還是這樣，就停下來告訴顧問。
 
 ## 第 6 步：放上空的網站（15 分鐘）
 
@@ -140,7 +143,8 @@ if [ -f web/dist-demo/index.html ]; then grep -rl '/preview/' web/dist-demo; cas
 
 最後幾行應該有 `fail 0`。**不是 0，或沒有這一行，就不要部署**，把畫面貼給顧問。`npm ci` 提醒 install scripts 是正常的。
 
-登入 Cloudflare（會打開瀏覽器，按允許）：
+登入 Cloudflare（會打開瀏覽器，按允許）。Safari 按了允許之後會連不上 `localhost:8976`：改用 Chrome 打開終端機印的那個網址，
+或把下面這條指令的 `login` 改成 `login --device`（不經過 localhost，照終端機的說明輸入代碼）：
 
 ```bash
 ( cd deploy/demo-worker && WRANGLER_SEND_METRICS=false ./node_modules/.bin/wrangler login )
@@ -155,19 +159,20 @@ if [ -f web/dist-demo/index.html ]; then grep -rl '/preview/' web/dist-demo; cas
 - **應該看到**：最後印出一個 `workers.dev` 結尾的網址。下面叫它「預設網址」，先記在自己的地方，不要寫進任何檔。
 - 第一次用 Workers 的話，它會先請你取一個帳號的子網域名稱：不要用真名或學校的名字。
 - 輸出裡有 `Creating new R2 Bucket`：第 1 步的名稱不一樣，或登入錯帳號。它找不到 bucket，就自己建了一個新的。停下來回第 1 步看。
+- 說 `missing` … `scopes`、裡面有 `billing:write` 的警告：可以不理（`whoami` 也會印）。
 
 **馬上做第 7 步，中間不要停。**
 
 ## 第 7 步：鎖起來，只有你能登入（5 分鐘）
 
-- **在哪裡做**：Cloudflare 控制台 → Workers & Pages → `research-radar-demo` → **Access** 分頁。
-- **做什麼**：Protect this Worker behind Access → 選 **All traffic** → Authentication policy 選只有你自己的那一條 → Apply Access。
+- **在哪裡做**：Cloudflare 控制台 → Workers & Pages → `research-radar-demo` → **Security** 分頁（以前叫 Access 分頁）。
+- **做什麼**：**Enable access**（以前叫 Protect this Worker behind Access）→ 選 **All traffic** → Authentication policy 選只有你自己的那一條 → Apply Access。
   - 可以選 `Cloudflare account`（帳號裡只有你一個人時），或之前替主機建的、只寫你自己信箱的那一條。
   - **不要選 `Email domain`**：填 `gmail.com` 的話，每個有 Gmail 的人都能登入。
 - 這條規則管這個 Worker 的**每一個網址**，包括之後才綁的網域，所以第 10 步綁了網域也還不會公開。
 - **應該看到**：開一個**無痕視窗**打開預設網址，看到的是 Cloudflare 的登入頁。再打開 `<預設網址>/data/manifest.json`，也要是
   登入頁。
-- **找不到 Access 分頁時**：同一個 Worker → Settings → Domains & Routes → `workers.dev` 那一列，打開 Cloudflare Access。這種做法
+- **找不到 Enable access 時**：同一個 Worker → Settings → Domains & Routes → `workers.dev` 那一列，打開 Cloudflare Access。這種做法
   **只保護預設網址**，第 10 步一綁網域就是公開的：第 9 步一定要全部看完才綁。先記下你用的是替代做法，後面會問。
 - 無痕視窗不用登入就看得到網站：停下來，不要做第 8 步。
 
@@ -267,7 +272,7 @@ cd /opt/research-radar && docker compose exec worker radar enqueue demo-export
 
 再打開：
 
-- **在哪裡做**：Cloudflare 控制台 → Workers & Pages → `research-radar-demo` → Access 分頁。
+- **在哪裡做**：Cloudflare 控制台 → Workers & Pages → `research-radar-demo` → Security 分頁。
 - **做什麼**：把 All traffic 改成 **Previews only** → 套用。找不到可以改的地方，就把這條規則停用（Disable）：這個 Worker 沒有開預覽
   網址，效果一樣。
 - **應該看到**：無痕視窗打開 `<示範站網址>`，不用登入就看得到首頁。預設網址這時也打得開，內容一樣。
@@ -331,11 +336,11 @@ cd /opt/research-radar && docker compose exec worker radar export-demo --point-t
 
 ### 1. 整站鎖起來（1 分鐘，最快，也最好復原）
 
-1. Cloudflare 控制台 → Workers & Pages → `research-radar-demo` → Access 分頁 → 改回 **All traffic**（停用過的話，重新 Protect this
-   Worker behind Access）→ 套用。
+1. Cloudflare 控制台 → Workers & Pages → `research-radar-demo` → Security 分頁 → 改回 **All traffic**（停用過的話，重新按
+   Enable access）→ 套用。
 2. 開一個**新的無痕視窗**，打開示範站網址**和**預設網址（還沒綁 demo 子網域的話，只有預設網址）。**應該看到**：兩個都是登入頁。
 
-**找不到 Access 分頁，或任何一個網址還看得到網站：馬上用備援，不要再試。** 備援是把兩個網址都關掉：
+**找不到 Security 分頁裡的 Access 設定，或任何一個網址還看得到網站：馬上用備援，不要再試。** 備援是把兩個網址都關掉：
 
 1. 同一個 Worker → Settings → Domains & Routes。**兩個都要關**：移除 demo 子網域，再把 `workers.dev` 那一列停用（Disable）。只關一個，
    另一個還打得開。
@@ -475,7 +480,7 @@ cd /opt/research-radar && nano .env.radar && docker compose up -d --no-build --n
 2. 到控制台看三個地方，都要和部署前一樣：
    - Settings → Domains & Routes：demo 子網域還在。
    - 同一頁的 `workers.dev`：部署一定會把它打開。你之前關掉它的話，要再關一次；它的 Cloudflare Access 開著的話，要還是開著。
-   - Access 分頁：公開之後是 Previews only 或停用；還沒公開是 All traffic。
+   - Security 分頁裡的 Access（以前是 Access 分頁：設定一樣）：公開之後是 Previews only 或停用；還沒公開是 All traffic。
 3. 跑一次冒煙測試：公開之後用第 11 步的指令，還要登入的話用第 9 步的。
 
 部署會動到什麼（查過 Wrangler 4.172.1 的原始碼）：`workers.dev` 一定會打開，預覽網址一定會關掉，控制台綁的 demo 子網域不會動。

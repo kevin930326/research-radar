@@ -1840,7 +1840,8 @@ def list_demo_withheld_abstracts(
     viewer: PublicViewer, connection: Connection, paper_ids: Sequence[uuid.UUID]
 ) -> list[WithheldText]:
     """`paper_ids` 裡 `viewer` 看得到的論文，存著的每一筆摘要（目前在用的與沒在用的都讀，來源只有
-    OpenAlex 與 Semantic Scholar），連同那一篇的標題。
+    OpenAlex 與 Semantic Scholar），連同那一篇的標題與記著的每一個 DOI（摘要整段就是自己的 DOI 時
+    不比）。
 
     **只給示範站匯出的自我檢查比對用**（Story 13.1、ADR-0061：排除清單的論文的摘要不可以出現在輸出
     檔），呼叫端比完就丟，不寫進檔、日誌或例外。只讀，不寫。
@@ -1850,7 +1851,9 @@ def list_demo_withheld_abstracts(
     visible = visible_papers(viewer, alias="paper")
     rows = connection.execute(
         text(
-            "SELECT paper.id, paper.title, a.content"
+            "SELECT paper.id, paper.title, a.content,"
+            " ARRAY(SELECT d.value_norm FROM external_id AS d"
+            " WHERE d.paper_id = paper.id AND d.scheme = :doi ORDER BY d.value_norm)"
             " FROM paper JOIN paper_abstract AS a ON a.paper_id = paper.id"
             f" WHERE {visible} AND paper.id = ANY(CAST(:ids AS uuid[]))"
             " AND a.source = ANY(:sources)"
@@ -1858,10 +1861,14 @@ def list_demo_withheld_abstracts(
         ),
         {
             "ids": list(paper_ids),
+            "doi": IdentifierScheme.DOI.value,
             "sources": [source.value for source in WITHHELD_ABSTRACT_SOURCES],
         },
     )
-    return [WithheldText(paper_id, title, content) for paper_id, title, content in rows]
+    return [
+        WithheldText(paper_id, title, content, tuple(dois))
+        for paper_id, title, content, dois in rows
+    ]
 
 
 def update_papers_not_demo_eligible(connection: Connection, paper_ids: Sequence[uuid.UUID]) -> int:

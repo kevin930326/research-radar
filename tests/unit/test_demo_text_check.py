@@ -6,9 +6,10 @@
 import json
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
-from hypothesis import given
+from hypothesis import assume, given
 from hypothesis import strategies as st
 
 from radar.domain import demo_text_check
@@ -21,6 +22,7 @@ from radar.domain.demo_text_check import (
     comparable_text,
 )
 from radar.domain.fingerprints import demo_text_sha256
+from radar.domain.identifiers import normalize_doi
 
 ROOT = Path(__file__).resolve().parents[2]
 PREVIEW = ROOT / "web" / "e2e" / "fixtures" / "demo-preview"
@@ -191,6 +193,197 @@ def test_any_long_text_between_spaces_is_found(text: str, before: str, after: st
     assert _papers_in(withheld, {"x": f"{before} {text} {after}"}) == {PAPER}
 
 
+# --- 摘要整段就是自己的 DOI ------------------------------------------------------------------
+
+# 編的 DOI：光是 DOI 本身就超過 40 個字；括號與分號在連結裡會被編碼，兩種寫法才不一樣。
+DOI = "10.5555/made-up.widgets.2026(01)0001;long-enough-to-compare"
+OTHER_DOI = "10.5555/made-up.widgets.2026(01)0002;long-enough-to-compare"
+SHORT_DOI = "10.5555/w.1"
+
+
+def _doi_texts(doi: str) -> list[str]:
+    """規則允許的每一種寫法。測試自己列一次，不拿程式的那一份來檢查它自己。"""
+    encoded = quote(doi, safe="/")
+    return [
+        doi,
+        f"doi:{doi}",
+        f"https://doi.org/{doi}",
+        f"http://doi.org/{doi}",
+        f"https://dx.doi.org/{doi}",
+        f"http://dx.doi.org/{doi}",
+        f"https://doi.org/{encoded}",
+        f"http://doi.org/{encoded}",
+        f"https://dx.doi.org/{encoded}",
+        f"http://dx.doi.org/{encoded}",
+    ]
+
+
+def _is_compared(text: str, *dois: str) -> bool:
+    """這一篇的摘要是 `text`、記著 `dois`：有沒有比。有比的要真的找得到，沒比的要真的找不到。"""
+    withheld = _index(WithheldText(PAPER, "Some title", text, dois))
+    coverage = withheld.coverage
+    assert coverage.papers == 1  # 不管有沒有比，都算讀到了
+    compared = coverage.papers_not_compared == 0
+    assert _papers_in(withheld, {"x": f"before {text} after"}) == ({PAPER} if compared else set())
+    return compared
+
+
+@pytest.mark.parametrize("text", _doi_texts(DOI))
+def test_an_abstract_that_is_only_the_paper_s_own_doi_is_skipped(text: str) -> None:
+    assert len(text) >= MIN_COMPARED_CHARS
+
+    assert not _is_compared(text, DOI)
+    assert not _is_compared(text, OTHER_DOI, DOI)  # 一篇有好幾個 DOI：任何一個都算
+    assert _is_compared(text)  # 這一篇沒有記任何 DOI：照比
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"HTTPS://DOI.ORG/{DOI.upper()}",
+        "".join(chr(ord(char) + 0xFEE0) for char in f"https://doi.org/{DOI}"),
+        f"\n  https://doi.org/{DOI} \t\n",
+        f"DOI:{DOI}",
+    ],
+    ids=["大寫", "全形", "頭尾的空白", "大寫的 DOI:"],
+)
+def test_the_own_doi_is_recognised_however_it_is_typed(text: str) -> None:
+    assert not _is_compared(text, DOI)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"https://doi.org/{OTHER_DOI}",
+        f"xhttps://doi.org/{DOI}",
+        f"See https://doi.org/{DOI}",
+        f"https://doi.org/{DOI}x",
+        f"https://doi.org/{DOI}.",
+        f"https://doi.org/{DOI} A made up sentence.",
+        f"https://doi.org/{DOI}?a-made-up-sentence",
+        f"https://doi.org/{DOI}#a-made-up-sentence",
+        f"https://doi.org/{quote(DOI, safe='/')}?a-made-up-sentence",
+        f"https://doi.org/{DOI} https://doi.org/{DOI}",
+        f"https://doi.org/{DOI[:-1]}",
+        f"https://example.org/{DOI}",
+        f"https://www.doi.org/{DOI}",
+        f"doi.org/{DOI}",
+        f"doi: {DOI}",
+        f"https://doi.org/{quote(DOI, safe='/(')}",
+        f"https://doi.org/{quote(quote(DOI, safe='/'), safe='/')}",
+    ],
+    ids=[
+        "別篇的 DOI",
+        "前面多一個字",
+        "前面多一個詞",
+        "後面多一個字",
+        "後面多一個句點",
+        "後面多一句",
+        "後面接 ?",
+        "後面接 #",
+        "編碼後的寫法後面接 ?",
+        "寫了兩次",
+        "少一個字",
+        "別的網站",
+        "沒列的寫法：www.",
+        "沒列的寫法：沒有 https://",
+        "沒列的寫法：doi: 後面有空格",
+        "沒列的寫法：只編碼一部分",
+        "沒列的寫法：編碼兩次",
+    ],
+)
+def test_anything_more_than_the_own_doi_is_still_compared(text: str) -> None:
+    assert _is_compared(text, DOI)
+
+
+@pytest.mark.parametrize("text", _doi_texts(DOI))
+def test_an_ai_text_that_is_the_own_doi_is_still_compared(text: str) -> None:
+    # 這條規則只給摘要：AI 產出的文字就算帶著 DOI 也照比。
+    withheld = WithheldTextIndex()
+    withheld.add_ai_texts([WithheldText(PAPER, "Some title", text, (DOI,))])
+
+    assert (withheld.coverage.ai_texts, withheld.coverage.ai_texts_compared) == (1, 1)
+    assert withheld.found_in(text) == {(PAPER, WithheldKind.AI_TEXT)}
+
+
+@pytest.mark.parametrize("backwards", [False, True])
+def test_each_paper_is_only_excused_for_its_own_doi(backwards: bool) -> None:
+    # 同一份指紋裡有好幾篇：甲的一筆摘要是自己的 DOI（不比）、另一筆是真的摘要；乙的摘要是甲的 DOI。
+    # 後面兩筆都照比，不能因為甲的 DOI 記過就跟著放過，加進來的順序也沒有影響。
+    url = f"https://doi.org/{DOI}"
+    items = [
+        WithheldText(PAPER, "t", url, (DOI,)),
+        WithheldText(PAPER, "t", SECRET, (DOI,)),
+        WithheldText(OTHER, "t", url, (OTHER_DOI,)),
+    ]
+    withheld = _index(*(reversed(items) if backwards else items))
+
+    assert _papers_in(withheld, SECRET) == {PAPER}
+    assert _papers_in(withheld, url) == {OTHER}
+    assert (withheld.coverage.papers, withheld.coverage.papers_not_compared) == (2, 0)
+
+
+def test_a_doi_with_url_characters_in_it() -> None:
+    # DOI 自己就有 ?、#、%：自己的 DOI 照樣不比，後面多了別的字照樣比。
+    odd = "10.5555/made-up-and-long-enough?draft#2-of-100%"
+    for text in _doi_texts(odd):
+        assert not _is_compared(text, odd)
+        assert _is_compared(f"{text}x", odd)
+    # 只有一種重疊：沒編碼的寫法後面接「25」，剛好就是編碼後的寫法，每個字還是從 DOI 來的。「㉕」
+    # 整理後就是「25」，和全文比對的其他地方一樣，當成同一種寫法。
+    percent = "10.5555/made-up-and-long-enough-to-compare%"
+    assert not _is_compared(f"https://doi.org/{percent}25", percent)
+    assert not _is_compared(f"https://doi.org/{percent}㉕", percent)
+    assert _is_compared(f"https://doi.org/{percent}26", percent)
+
+
+def test_a_short_own_doi_is_skipped_for_being_short() -> None:
+    text = f"https://doi.org/{SHORT_DOI}"
+    assert len(text) < MIN_COMPARED_CHARS
+
+    assert not _is_compared(text, SHORT_DOI)
+    assert not _is_compared(text)  # 沒有記 DOI 也一樣：是「太短」那一條跳過的
+
+
+def test_objects_never_print_the_doi() -> None:
+    assert "10.5555" not in repr(WithheldText(PAPER, "t", SECRET, (DOI,)))
+
+
+def _valid_doi(suffix: str) -> str:
+    """隨機的合法 DOI；`normalize_doi` 看不懂的不用。"""
+    try:
+        return normalize_doi(f"10.5555/made-up-and-long-enough-to-be-compared.{suffix}")
+    except ValueError:
+        assume(False)
+        raise
+
+
+_NOT_BLANK = st.characters(codec="utf-8", exclude_categories=("Z", "C"))
+_DOIS = st.text(alphabet=_NOT_BLANK, max_size=30).map(_valid_doi)
+
+
+@given(doi=_DOIS)
+def test_every_way_to_write_any_own_doi_is_skipped(doi: str) -> None:
+    for text in _doi_texts(doi):
+        assert not _is_compared(text, doi)
+
+
+@given(doi=_DOIS, form=st.integers(0, 9), extra=st.text(_ANY_CHARACTER, min_size=1, max_size=20))
+def test_any_own_doi_with_something_after_it_is_compared(doi: str, form: int, extra: str) -> None:
+    assume(comparable_text(extra))  # 全是空白的不算多了字
+    # DOI 自己有百分比符號時，後面接「25」剛好會是編碼後的寫法，那是允許的。
+    assume("%" not in comparable_text(doi))
+
+    assert _is_compared(_doi_texts(doi)[form] + extra, doi)
+
+
+@given(doi=_DOIS, form=st.integers(0, 9), extra=_NOT_BLANK)
+def test_any_own_doi_with_a_character_before_it_is_compared(
+    doi: str, form: int, extra: str
+) -> None:
+    assert _is_compared(extra + _doi_texts(doi)[form], doi)
+
+
 # --- check_withheld_text --------------------------------------------------------------------
 
 
@@ -286,6 +479,18 @@ def test_an_abstract_that_was_not_read_fails() -> None:
         f"{INDEX}：排除清單裡的出版社或期刊有 2 篇有摘要，其中 1 篇的摘要沒有讀到，全文比對不完整"
     ]
     assert check_withheld_text(_files(), withheld, excluded_paper_ids=[first]) == []
+
+
+def test_an_own_doi_abstract_counts_as_read() -> None:
+    # 唯一的摘要就是自己的 DOI：沒有比，但讀到了，不會被當成「摘要沒有讀到」；檔裡有同一個連結
+    # 也通過。
+    first = _with_abstract()[0]
+    url = f"https://doi.org/{DOI}"
+    withheld = _index(WithheldText(first, "t", url, (DOI,)))
+    files = _files()
+    files[SHARD] = _file({**json.loads(files[SHARD]), "planted": url})
+
+    assert check_withheld_text(files, withheld, excluded_paper_ids=[first]) == []
 
 
 def test_only_excluded_papers_with_an_abstract_must_be_read() -> None:
