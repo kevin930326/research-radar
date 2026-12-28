@@ -251,7 +251,7 @@ cd /opt/research-radar && docker compose exec worker radar enqueue demo-export
 **第 7 步用替代做法的人先看這裡**：這一步做完就是公開的，所以先做第 11 步的「公開之前再看兩件事」。綁好之後，無痕視窗不用登入就看得到網站，這是對的，不用移除。這一步
 剩下的都不用做，直接去**第 11 步的「檢查」，那幾項都要做**（包含冒煙測試）。
 
-- **在哪裡做**：Cloudflare 控制台 → Workers & Pages → `research-radar-demo` → Settings → Domains & Routes。
+- **在哪裡做**：Cloudflare 控制台 → Workers & Pages → `research-radar-demo` → Domains 分頁（舊版畫面在 Settings → Domains & Routes）。
 - **做什麼**：Add → Custom Domain → 填 demo 子網域 → Add Custom Domain。
 - **應該看到**：清單多一列。等幾分鐘憑證好了，用**無痕視窗**打開 `<示範站網址>`，**還是登入頁**。
 - 無痕視窗直接看到網站：代表鎖沒有管到這個網域。先回同一頁把這個網域移除，再告訴顧問。
@@ -295,7 +295,9 @@ cd /opt/research-radar && docker compose exec worker radar enqueue demo-export
 出事時才第一次用會慌，所以現在先練一次。先看有哪幾版。**在主機的 SSH 視窗貼**：
 
 ```text
-cd /opt/research-radar && docker compose exec -T db psql -U postgres -d radar -tAc "SELECT s.number || '-' || e.sequence, e.finished_at FROM demo_export e JOIN snapshot s ON s.id = e.snapshot_id WHERE e.status = 'succeeded' ORDER BY e.finished_at DESC LIMIT 5"
+cd /opt/research-radar && docker compose exec -T db sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -U postgres -d radar -tA' <<'SQL'
+SELECT s.number || '-' || e.sequence, e.finished_at FROM demo_export e JOIN snapshot s ON s.id = e.snapshot_id WHERE e.status = 'succeeded' ORDER BY e.finished_at DESC LIMIT 5;
+SQL
 ```
 
 最上面的是現在這一版。第 5 步那一版只在主機上、沒有傳到公開站，**不能用**。所以公開站上只有一版時，先照第 8 步再排一次、等它
@@ -354,7 +356,9 @@ cd /opt/research-radar && docker compose exec worker radar export-demo --point-t
 **先看有沒有匯出正在跑**，不管後面要不要指回都要看。它做完會換成新的一版，把你指回的蓋掉。**在主機的 SSH 視窗貼**：
 
 ```text
-cd /opt/research-radar && docker compose exec -T db psql -U postgres -d radar -tAc "SELECT count(*) FROM demo_export WHERE status IN ('queued', 'running')"
+cd /opt/research-radar && docker compose exec -T db sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -U postgres -d radar -tA' <<'SQL'
+SELECT count(*) FROM demo_export WHERE status IN ('queued', 'running');
+SQL
 ```
 
 - **應該看到** `0`，才往下做。
