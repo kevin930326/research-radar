@@ -178,6 +178,11 @@
 # epic-6c-1217 那一筆：時數是 Kevin 2026-12-18 給的（整段約 4.5 小時、自己約 10 分鐘）。
 # epic-6d-1218＋epic-6e-1218 那一筆：兩輪合起來記（PR 253～257，含合併與換版到 3366d3f7）；時數照 epic-6f-1219 任務檔
 #   記的 Kevin 的數字（整段約 13.5 小時、自己約 10 分鐘），粗估。
+# epic-6f-1219 到 demo-doi-1227 的那五筆：Kevin 動手的時間是他在各輪合併後給的（1 小時、15 分鐘、20 分鐘、30 分鐘、20 分鐘）。
+#   elapsed_h 是到全部合併為止；執行端自己在跑的時間另計：6f 約 25.5 小時、6g 約 8 小時、mcp 約 5.5 小時、13a 約 12 小時、
+#   demo-doi 約 2 小時（Kevin 2026-12-24 指出兩個數字不一樣，之後兩個都記）。epic-13a-1226 那一筆含 PR 281（README 改口語、舊文件
+#   不指名），那一個是合併後另外做的。
+# 「6.12、13.6：2026-12-26～28 換版與示範站上線」那一筆：Kevin 動手的時間還沒回報，先寫 null。
 # 重估的倍率只用 kevin_h_low、kevin_h_high（見上面「怎麼重估」第 1 點），elapsed_h 只留著對照。
 # 這個區塊要留在 generated 上面，重跑 skill 才不會洗掉註解（2026-11-14 測過）。
 actual_hours:
@@ -233,9 +238,15 @@ actual_hours:
   - {round: "qa-url-cube-1216", stories: "計數方塊加快、Epic 5／9 收尾文件（PR 247、248，不是 Story；問答網址那一個停下、留到 epic-6c-1217）", estimate_h: null, elapsed_h: 5, kevin_h_low: 0.25, kevin_h_high: 0.25, rough: true}
   - {round: "epic-6c-1217", stories: "問答網址、出處編號連號、文件雜事與 CI 逾時、6.4a 用 DOI 查單篇（PR 249～252；6.4b 停下、留到 epic-6d-1218）", estimate_h: null, elapsed_h: 4.5, kevin_h_low: 0.17, kevin_h_high: 0.17, rough: true}
   - {round: "epic-6d-1218＋epic-6e-1218", stories: "文件雜事、6.4b 對到論文收尾、6.4c 上傳的新論文馬上做 AI、6.5a 成員的決定、6.5b 換 PDF 與論文頁上傳（PR 253～257，含合併與換版）", estimate_h: null, elapsed_h: 13.5, kevin_h_low: 0.17, kevin_h_high: 0.17, rough: true}
+  - {round: "epic-6f-1219", stories: "6.6～6.11 與雜事（PR 258～265）", estimate_h: null, elapsed_h: 26, kevin_h_low: 1, kevin_h_high: 1, rough: true}
+  - {round: "epic-6g-1223", stories: "Epic 6 收尾修正：記憶體上限改 300／450、上傳頁與論文頁等各題（PR 266～271，不是 Story）", estimate_h: null, elapsed_h: 11, kevin_h_low: 0.25, kevin_h_high: 0.25, rough: true}
+  - {round: "mcp-1225", stories: "雜事、15.1 三個唯讀工具（PR 272～274）", estimate_h: null, elapsed_h: 6.5, kevin_h_low: 0.33, kevin_h_high: 0.33, rough: true}
+  - {round: "epic-13a-1226", stories: "Epic 13 第一段：13.0、13.1、13.4、13.6 的第一段與雜事（PR 275～281）", estimate_h: null, elapsed_h: 16, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
+  - {round: "demo-doi-1227", stories: "示範站自我檢查不比「摘要整段是自己的 DOI」（PR 282，不是 Story）", estimate_h: null, elapsed_h: 10, kevin_h_low: 0.33, kevin_h_high: 0.33, rough: true}
+  - {round: "6.12、13.6：2026-12-26～28 換版與示範站上線", stories: "6.12 的換版（主機 dbe0f37e、a80d0307）、13.6 第一段的部署與公開（不開 PR）", estimate_h: null, elapsed_h: null, kevin_h_low: null, kevin_h_high: null, rough: true}
 
 generated: 11-14-2026 03:46
-last_updated: 12-24-2026 04:34
+last_updated: 12-28-2026 15:10
 project: research-radar
 project_key: NOKEY
 tracking_system: file-system
@@ -325,7 +336,7 @@ development_status:
   6-9-上傳頁的-要你確認的: done  # PR 263 已合併（2026-12-20）
   6-10-論文頁的-我的-pdf-與開啟-pdf: done  # PR 264 已合併（2026-12-20）
   6-11-我的文獻庫的上傳部分-使用須知第-2-段-接上-上傳或匯入: done  # PR 265 已合併（2026-12-20）；Epic 6 的收尾修正 PR 266～271（2026-12-23）
-  6-12-部署到試用主機-在量測環境量-100-個-pdf: backlog
+  6-12-部署到試用主機-在量測環境量-100-個-pdf: in-progress  # 2026-12-26 主機換版到 dbe0f37e、12-27 換到 a80d0307，`smoke.sh` 都通過；還沒做：三種瀏覽器各開一次自己的 PDF、開一次 50 MiB 的 PDF、100 份 PDF 的量測
   epic-6-retrospective: optional
 
   epic-7: backlog
@@ -388,13 +399,13 @@ development_status:
   epic-12-retrospective: optional
 
   epic-13: in-progress  # 分兩段，見 epics.md（Kevin 2026-12-24 決定）
-  13-0-readme-與-架構與評估-段落: in-progress  # 2026-12-24 新增；估計 2 h
-  13-1-示範站匯出補齊與-ieee-檢查: backlog
+  13-0-readme-與-架構與評估-段落: in-progress  # 2026-12-24 新增；估計 2 h；第一段做完（PR 280、281 已合併）；第二段等 Epic 8、11 的數字
+  13-1-示範站匯出補齊與-ieee-檢查: in-progress  # 第一段做完（PR 276、277、278 已合併；PR 282 補一條不比的規則）；2026-12-27 主機用真實資料匯出並發佈；第二段併進 10.8
   13-2-展示問答的資料: backlog
   13-3-展示問答與-架構與評估-的畫面: backlog
-  13-4-示範站首頁-靜止版: backlog
+  13-4-示範站首頁-靜止版: in-progress  # 第一段做完（PR 279 已合併）；第二段是發現卡，等 Epic 10
   13-5-60-秒示範: backlog
-  13-6-公開示範站-以及-repo-公開前的檢查: backlog
+  13-6-公開示範站-以及-repo-公開前的檢查: in-progress  # 第一段做完：2026-12-28 示範站公開，公開網址的 `demo-smoke.sh` 通過，練過一次指回上一版（4-2→3-3→4-2）；歷史檢查在 PR 275；第二段是登入頁的兩個入口，等 Epic 7
   13-7-首頁的星系動畫-最後做: backlog
   epic-13-retrospective: optional
 
@@ -407,6 +418,6 @@ development_status:
   14-6-k8s-部署的-adr-與-readme: backlog
   epic-14-retrospective: optional
 
-  epic-15: in-progress
+  epic-15: done  # 15.1 做完；Kevin 2026-12-26 在自己電腦接上試過
   15-1-三個唯讀工具: done  # 2026-12-23 新增（Kevin 2026-12-22 決定前拉，PRD FR-51）；估計 8 h；PR 273（本機 API 的用戶端）、274（MCP 小程式）已合併（2026-12-24）
   epic-15-retrospective: optional
