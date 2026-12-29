@@ -5,14 +5,16 @@
 
 import json
 import uuid
+from dataclasses import astuple
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import pytest
 from hypothesis import assume, given
 from hypothesis import strategies as st
 
 from radar.domain import demo_text_check
+from radar.domain.contracts import doi_url
 from radar.domain.demo_text_check import (
     MIN_COMPARED_CHARS,
     WithheldKind,
@@ -382,6 +384,169 @@ def test_any_own_doi_with_a_character_before_it_is_compared(
     doi: str, form: int, extra: str
 ) -> None:
     assert _is_compared(extra + _doi_texts(doi)[form], doi)
+
+
+# --- 不公開的文字有百分比編碼 ----------------------------------------------------------------
+
+PLAIN = "A made up abstract (about imaginary widgets) that is long enough"
+ENCODED = "A%20made up abstract %28about imaginary widgets%29 that is long enough"
+KINDS = [WithheldKind.ABSTRACT, WithheldKind.AI_TEXT]
+
+
+def _index_of(kind: WithheldKind, *items: WithheldText) -> WithheldTextIndex:
+    withheld = WithheldTextIndex()
+    add = withheld.add_abstracts if kind is WithheldKind.ABSTRACT else withheld.add_ai_texts
+    add(items)
+    return withheld
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("written", [PLAIN, ENCODED], ids=["還原後", "原樣"])
+def test_an_encoded_text_is_found_in_both_ways_of_writing(kind: WithheldKind, written: str) -> None:
+    withheld = _index_of(kind, WithheldText(PAPER, "Some title", ENCODED))
+
+    assert withheld.found_in({"x": f"before {written} after"}) == {(PAPER, kind)}
+    assert withheld.found_in({"x": f"before {written[:-1]} after"}) == set()
+
+
+@pytest.mark.parametrize(
+    ("text", "times"),
+    [
+        (PLAIN, 1),
+        (f"{PLAIN}, 25% of them", 1),
+        (f"{PLAIN}, 100%zz", 1),
+        (ENCODED, 2),
+        (quote("(a) (b) (c) (d) (e) (f) (g)"), 1),
+    ],
+    ids=["沒有百分比符號", "25%", "不是編碼", "有編碼", "還原後太短"],
+)
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_second_way_of_writing_is_recorded_only_when_it_counts(
+    monkeypatch: pytest.MonkeyPatch, kind: WithheldKind, text: str, times: int
+) -> None:
+    hashed: list[str] = []
+
+    def spy(value: str) -> bytes:
+        hashed.append(value)
+        return demo_text_sha256(value)
+
+    monkeypatch.setattr(demo_text_check, "demo_text_sha256", spy)
+    _index_of(kind, WithheldText(PAPER, "Some title", text))
+
+    assert len(hashed) == times
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_decoded_text_that_is_too_short_is_not_compared(kind: WithheldKind) -> None:
+    plain = "(a) (b) (c) (d) (e) (f) (g)"
+    encoded = quote(plain)
+    assert len(plain) < MIN_COMPARED_CHARS <= len(encoded)
+    withheld = _index_of(kind, WithheldText(PAPER, "Some title", encoded))
+
+    assert withheld.found_in(f"before {encoded} after") == {(PAPER, kind)}
+    assert withheld.found_in(f"before {plain} after") == set()
+    # 剛好 40 個字就比。
+    exactly = "(" + "x" * (MIN_COMPARED_CHARS - 1)
+    longer = _index_of(kind, WithheldText(PAPER, "Some title", quote(exactly)))
+    assert longer.found_in(exactly) == {(PAPER, kind)}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_decoded_text_that_is_the_title_is_not_compared(kind: WithheldKind) -> None:
+    title = "A made up title (that is clearly) longer than the forty character limit"
+    for part in (title, title.upper(), title.removeprefix("A made up ")):
+        withheld = _index_of(kind, WithheldText(PAPER, title, quote(part)))
+        assert withheld.found_in(quote(part)) == {(PAPER, kind)}
+        assert withheld.found_in(title) == set()
+    # 比標題多了字：還原後的照比。
+    longer = f"{title}. More text."
+    withheld = _index_of(kind, WithheldText(PAPER, title, quote(longer)))
+    assert withheld.found_in(longer) == {(PAPER, kind)}
+
+
+# 摘要欄是自己的 DOI 連結，但寫法不在允許的清單裡；還原一次剛好就是公開的連結。
+_ENCODED_OWN_DOI = [
+    f"https://doi.org/{quote(quote(DOI, safe='/'), safe='/')}",
+    f"https://doi.org/{quote(DOI, safe='/(')}",
+]
+
+
+@pytest.mark.parametrize("text", _ENCODED_OWN_DOI, ids=["編碼兩次", "只編碼一部分"])
+def test_an_encoded_own_doi_does_not_match_the_public_link(text: str) -> None:
+    public = {"doi": DOI, "doi_url": doi_url(DOI), "plain": f"https://doi.org/{DOI}"}
+
+    abstract = _index_of(WithheldKind.ABSTRACT, WithheldText(PAPER, "t", text, (DOI,)))
+    assert abstract.found_in(text) == {(PAPER, WithheldKind.ABSTRACT)}
+    assert abstract.found_in(public) == set()
+    # 別篇的 DOI 沒有這條豁免：還原後的照比。
+    other = _index_of(WithheldKind.ABSTRACT, WithheldText(PAPER, "t", text, (OTHER_DOI,)))
+    assert other.found_in(public) == {(PAPER, WithheldKind.ABSTRACT)}
+    # AI 產出的文字沒有這條豁免，帶著 DOI 也照比。
+    ai_text = _index_of(WithheldKind.AI_TEXT, WithheldText(PAPER, "t", text, (DOI,)))
+    assert ai_text.found_in(public) == {(PAPER, WithheldKind.AI_TEXT)}
+
+
+def test_two_ways_of_writing_count_as_one_text() -> None:
+    both = {"a": PLAIN, "b": ENCODED, "c": f"{PLAIN} {ENCODED}"}
+
+    abstract = _index_of(WithheldKind.ABSTRACT, WithheldText(PAPER, "t", ENCODED))
+    assert astuple(abstract.coverage) == (1, 0, 0, 0)
+    assert abstract.found_in(both) == {(PAPER, WithheldKind.ABSTRACT)}
+    ai_text = _index_of(WithheldKind.AI_TEXT, WithheldText(PAPER, "t", ENCODED))
+    assert astuple(ai_text.coverage) == (0, 0, 1, 1)
+    assert ai_text.found_in(both) == {(PAPER, WithheldKind.AI_TEXT)}
+
+
+def test_a_text_skipped_as_written_is_not_recorded_decoded() -> None:
+    # 原樣那一份不比的（自己的 DOI、標題、太短），還原後的也不記，數字也不算比過。
+    title = "A made up title about 100%25 of the imaginary widgets in the world"
+    for item in (
+        WithheldText(PAPER, "t", doi_url(DOI), (DOI,)),
+        WithheldText(PAPER, title, title),
+        # 原樣 38 個字，太短；最後一個字還原、整理後會變成 18 個字，還原後反而超過 40。
+        WithheldText(PAPER, "t", "a" * 29 + quote("\ufdfa")),
+    ):
+        withheld = _index(item)
+        assert astuple(withheld.coverage) == (1, 1, 0, 0)
+        assert withheld.found_in([item.text, unquote(item.text)]) == set()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_text_is_decoded_only_once(kind: WithheldKind) -> None:
+    # 已知限制：編碼兩次的文字，輸出檔裡放完全還原的寫法就找不到。
+    withheld = _index_of(kind, WithheldText(PAPER, "Some title", quote(quote(PLAIN))))
+
+    assert withheld.found_in(quote(quote(PLAIN))) == {(PAPER, kind)}
+    assert withheld.found_in(quote(PLAIN)) == {(PAPER, kind)}
+    assert withheld.found_in(PLAIN) == set()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_broken_encodings_are_decoded_the_same_on_both_sides(kind: WithheldKind) -> None:
+    # `%FF` 不是合法的 UTF-8：兩邊用同一種還原，都變成「\ufffd」，照樣找得到。
+    text = "A made up abstract %28about%FF imaginary widgets%29 that is long enough"
+    withheld = _index_of(kind, WithheldText(PAPER, "Some title", text))
+
+    assert withheld.found_in(text.replace("%28", "(").replace("%29", ")")) == {(PAPER, kind)}
+    assert withheld.found_in(unquote(text)) == {(PAPER, kind)}
+
+
+@given(
+    text=st.text(alphabet=_ANY_CHARACTER, min_size=30, max_size=120),
+    before=_PADDING,
+    after=_PADDING,
+    kind=st.sampled_from(KINDS),
+)
+def test_any_encoded_text_is_found_when_written_plainly(
+    text: str, before: str, after: str, kind: WithheldKind
+) -> None:
+    # 兩種寫法都要夠長：有的字編碼後比較長，有的字（像 U+FDFA）整理後反而比編碼後長。
+    if min(len(comparable_text(way)) for way in (text, quote(text))) < MIN_COMPARED_CHARS:
+        text += " made up padding so that it is long enough"
+    assume(quote(text) != text)
+    withheld = _index_of(kind, WithheldText(PAPER, "", quote(text)))
+
+    assert withheld.found_in({"x": f"{before} {text} {after}"}) == {(PAPER, kind)}
 
 
 # --- check_withheld_text --------------------------------------------------------------------

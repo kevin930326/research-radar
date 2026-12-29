@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from hypothesis import given
+from hypothesis import assume, given
 from hypothesis import strategies as st
 
 from radar.domain.papers import AbstractSource, ParsedKeyword
@@ -379,11 +379,98 @@ _WORD = st.text(
 )
 
 
+# 會當成沒有摘要的四種開頭。測試自己列一次，不拿程式的那一份來檢查它自己。
+LINK_PREFIXES = ("http://", "https://", "doi.org/", "dx.doi.org/")
+
+
 @given(st.lists(_WORD, min_size=1, max_size=40))
 def test_inverted_index_round_trip(words: list[str]) -> None:
+    assume(len(words) > 1 or not words[0].lower().startswith(LINK_PREFIXES))
     index: dict[str, list[int]] = {}
     for position, word in enumerate(words):
         index.setdefault(word, []).append(position)
     work = {"id": "https://openalex.org/W1", "title": "t", "abstract_inverted_index": index}
 
     assert _parse(work).abstract == " ".join(words)
+
+
+# --- 摘要整段是一個網址 -----------------------------------------------------------------------
+
+
+def _with_abstract(text: str) -> Any:
+    """摘要是 `text`（照空白拆成倒排索引）的一篇，解析後的結果。"""
+    index: dict[str, list[int]] = {}
+    for position, word in enumerate(text.split(" ")):
+        index.setdefault(word, []).append(position)
+    return _parse({"id": "https://openalex.org/W1", "title": "t", "abstract_inverted_index": index})
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://doi.org/10.5555/made-up.1",
+        "http://doi.org/10.5555/made-up.1",
+        "https://example.org/made-up",
+        "doi.org/10.5555/made-up.1",
+        "dx.doi.org/10.5555/made-up.1",
+        "HTTPS://DOI.ORG/10.5555/MADE-UP.1",
+        "DOI.ORG/10.5555/MADE-UP.1",
+        "https://example.org/made-up?page=1#top",
+        "  https://doi.org/10.5555/made-up.1  ",
+    ],
+)
+def test_an_abstract_that_is_only_a_link_is_no_abstract(text: str) -> None:
+    paper = _with_abstract(text)
+
+    assert paper.abstract is None
+    assert paper.abstract_source is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://doi.org/10.5555/made-up.1 x",
+        "x https://doi.org/10.5555/made-up.1",
+        "We put the data at https://example.org/made-up for everyone.",
+        "https://example.org/one https://example.org/two",
+        "doi:10.5555/made-up.1",
+        "10.5555/made-up.1",
+        "www.example.org/made-up",
+        "www.doi.org/10.5555/made-up.1",
+        # 倒排索引的一個「字」裡面就有空白：不斷行空白、換行、全形空白都算空白。
+        "https://example.org/x\u00a0made-up\u00a0abstract",
+        "https://example.org/x\nmade-up",
+        "https://example.org/x\u3000made-up",
+        "ftp://example.org/made-up",
+        "httpx://example.org/made-up",
+        "https:example.org",
+        "doi.org",
+        "(https://doi.org/10.5555/made-up.1)",
+    ],
+)
+def test_anything_else_is_still_the_abstract(text: str) -> None:
+    paper = _with_abstract(text)
+
+    assert paper.abstract == text
+    assert paper.abstract_source is AbstractSource.OPENALEX
+
+
+@pytest.mark.parametrize("bad", ["\x00", "\ud800"])
+def test_a_link_that_cannot_be_stored_is_still_a_parse_error(bad: str) -> None:
+    # 資料壞了和「沒有摘要」是兩件事：當成沒有摘要會刪掉舊的那一筆。
+    with pytest.raises(ParseError) as caught:
+        _with_abstract(f"https://example.org/{bad}")
+
+    assert caught.value.path == "abstract"
+
+
+@given(st.sampled_from(LINK_PREFIXES), st.lists(_WORD, max_size=5).map("".join))
+def test_any_single_word_that_starts_like_a_link_is_no_abstract(prefix: str, rest: str) -> None:
+    assert _with_abstract(prefix + rest).abstract is None
+
+
+@given(st.sampled_from(["", *LINK_PREFIXES]), st.lists(_WORD, min_size=2, max_size=20))
+def test_any_abstract_of_two_or_more_words_is_kept(prefix: str, words: list[str]) -> None:
+    text = prefix + " ".join(words)
+
+    assert _with_abstract(text).abstract == text

@@ -123,11 +123,12 @@ def bench_database_target(url: str) -> DatabaseTarget | None:
 
 def is_bench_database_name(name: str | None) -> bool:
     """名稱過白名單：小寫英數與底線、英數開頭、`_bench` 結尾，而且不超過 63 bytes
-    （PostgreSQL 會把更長的名稱截短）。"""
+    （PostgreSQL 會把更長的名稱截短）。先比白名單：過了就只有 ASCII，量長度時不會遇到不能編碼的字
+    （例如落單的代理字元）。"""
     return (
         name is not None
-        and len(name.encode("utf-8")) <= MAX_DATABASE_NAME_BYTES
         and _BENCH_DATABASE_NAME.fullmatch(name) is not None
+        and len(name.encode("utf-8")) <= MAX_DATABASE_NAME_BYTES
     )
 
 

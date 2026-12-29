@@ -15,6 +15,8 @@
 - **不比的三種**（會誤擋）：正規化後不到 `MIN_COMPARED_CHARS` 個字；和這一篇自己的標題一樣、或整段
   被標題包含（標題本來就公開）；摘要整段就是這一篇自己的 DOI（`_own_doi_texts` 列的寫法，只有摘要
   套用）。讀到多少、真的比了多少，由 `WithheldTextIndex.coverage` 回報。
+- **百分比編碼**：兩邊都各看原樣與還原一次的寫法（`%28` → `(`）。要找的文字原樣那一份有記，才再記
+  還原後的那一份，而且它自己也要過上面三條；兩份算同一段文字，`coverage` 不多算。
 - **不能空轉**：索引說有摘要的排除論文，每一篇的摘要都要真的讀到；少一篇就算失敗。
 
 找到時，失敗原因寫是哪一篇的哪一種文字（`WithheldKind`）；在分片檔裡找到的，再寫是在哪一篇論文裡
@@ -141,8 +143,22 @@ class WithheldTextIndex:
 
     def _add(self, item: WithheldText, kind: WithheldKind) -> bool:
         """記下一段文字的指紋；太短、和標題一樣（或整段被標題包含）的，與整段是自己的 DOI 的摘要
-        不記。回傳有沒有記。"""
-        text = comparable_text(item.text)
+        不記。回傳有沒有記。
+
+        有記、而且有百分比編碼的，再記一份還原後的寫法（先還原原文再整理，和 `_comparable_strings`
+        同一個順序；只還原一次）。還原後的寫法也要過同樣三條：編碼過的標題、編碼兩次的 DOI，還原後
+        就是公開的書目資料。回傳值只看原樣那一份。
+        """
+        if not self._add_written(item, kind, item.text):
+            return False
+        decoded = unquote(item.text)
+        if decoded != item.text:
+            self._add_written(item, kind, decoded)
+        return True
+
+    def _add_written(self, item: WithheldText, kind: WithheldKind, written: str) -> bool:
+        """記下 `item` 的一種寫法（原樣或還原後的）。回傳有沒有記。"""
+        text = comparable_text(written)
         if len(text) < MIN_COMPARED_CHARS or text in comparable_text(item.title):
             return False
         # 列允許的種類，不列排除的：AI 產出的文字就算帶著 DOI 也照比。

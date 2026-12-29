@@ -172,7 +172,7 @@ if [ -f web/dist-demo/index.html ]; then grep -rl '/preview/' web/dist-demo; cas
 - 這條規則管這個 Worker 的**每一個網址**，包括之後才綁的網域，所以第 10 步綁了網域也還不會公開。
 - **應該看到**：開一個**無痕視窗**打開預設網址，看到的是 Cloudflare 的登入頁。再打開 `<預設網址>/data/manifest.json`，也要是
   登入頁。
-- **找不到 Enable access 時**：同一個 Worker → Settings → Domains & Routes → `workers.dev` 那一列，打開 Cloudflare Access。這種做法
+- **找不到 Enable access 時**：同一個 Worker → Domains 分頁（舊版畫面在 Settings → Domains & Routes）→ `workers.dev` 那一列，打開 Cloudflare Access。這種做法
   **只保護預設網址**，第 10 步一綁網域就是公開的：第 9 步一定要全部看完才綁。先記下你用的是替代做法，後面會問。
 - 無痕視窗不用登入就看得到網站：停下來，不要做第 8 步。
 
@@ -344,8 +344,8 @@ cd /opt/research-radar && docker compose exec worker radar export-demo --point-t
 
 **找不到 Security 分頁裡的 Access 設定，或任何一個網址還看得到網站：馬上用備援，不要再試。** 備援是把兩個網址都關掉：
 
-1. 同一個 Worker → Settings → Domains & Routes。**兩個都要關**：移除 demo 子網域，再把 `workers.dev` 那一列停用（Disable）。只關一個，
-   另一個還打得開。
+1. 同一個 Worker → Domains 分頁（舊版畫面在 Settings → Domains & Routes）。**兩個都要關**：移除 demo 子網域，再把 `workers.dev` 那一列停用（Disable）。只關一個，
+   另一個還打得開。新版畫面裡，`workers.dev` 那一列是不是也在 Domains 分頁，還沒有人親眼確認過；Domains 分頁找不到就看 Settings。
 2. 開一個新的無痕視窗，兩個網址都打開看。**應該看到**：錯誤頁或打不開，沒有網站的畫面。還看得到就等一分鐘再重新整理。
 3. **之後不要跑 `wrangler deploy`**：它一定會把 `workers.dev` 重新打開，網站又看得到。
 
@@ -428,10 +428,10 @@ cd /opt/research-radar && nano .env.radar && docker compose up -d --no-build --n
       ```
 
       應該看到 `開關： None`。
-   3. Settings → Domains & Routes → `workers.dev` 那一列啟用（Enable），**馬上照第 7 步鎖好**，無痕視窗看到登入頁才往下。
+   3. Domains 分頁（舊版畫面在 Settings → Domains & Routes）→ `workers.dev` 那一列啟用（Enable），**馬上照第 7 步鎖好**，無痕視窗看到登入頁才往下。
 4. 前端也改過的話，現在才部署：照「之後每次重新部署前端」，只有它最後的冒煙測試先不跑（這時還沒有新的資料）。部署完，用無痕
    視窗打開每一個還在的網址，都是登入頁才往下；不是的話，回第 1 步。
-5. 從第 8 步開始重做：打開開關、匯出、登入看過、最後才公開。第 10 步的 demo 子網域，到 Domains & Routes 看還在不在：還綁著的，
+5. 從第 8 步開始重做：打開開關、匯出、登入看過、最後才公開。第 10 步的 demo 子網域，到 Domains 分頁（舊版畫面在 Settings → Domains & Routes）看還在不在：還綁著的，
    確認無痕視窗是登入頁就好；「關的」和本來就還沒綁的，照第 10 步綁。
 
 ### 為什麼是這個順序
@@ -482,7 +482,7 @@ cd /opt/research-radar && nano .env.radar && docker compose up -d --no-build --n
    說沒有登入的話，用第 6 步的登入指令。
 
 2. 到控制台看三個地方，都要和部署前一樣：
-   - Settings → Domains & Routes：demo 子網域還在。
+   - Domains 分頁（舊版畫面在 Settings → Domains & Routes）：demo 子網域還在。
    - 同一頁的 `workers.dev`：部署一定會把它打開。你之前關掉它的話，要再關一次；它的 Cloudflare Access 開著的話，要還是開著。
    - Security 分頁裡的 Access（以前是 Access 分頁：設定一樣）：公開之後是 Previews only 或停用；還沒公開是 All traffic。
 3. 跑一次冒煙測試：公開之後用第 11 步的指令，還要登入的話用第 9 步的。

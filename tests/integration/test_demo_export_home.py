@@ -768,6 +768,34 @@ def test_a_real_abstract_after_the_own_doi_still_fails_the_check(
     _assert_unchanged(db, tmp_path, before)
 
 
+# --- 不公開的摘要有百分比編碼 ------------------------------
+
+ENCODED_ABSTRACT = (
+    "Made up abstract %28about widget portfolios%29: we surveyed%20212 imaginary managers and found"
+    " nothing at all."
+)
+DECODED_ABSTRACT = (
+    "Made up abstract (about widget portfolios): we surveyed 212 imaginary managers and found"
+    " nothing at all."
+)
+
+
+def test_an_encoded_abstract_written_plainly_in_another_paper_fails_the_check(
+    db: TestDatabase, database: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = _ieee_and_open(db, database)
+    _set_abstract(db, ids["ieee"], ENCODED_ABSTRACT)
+    result = _export(database, tmp_path)  # 沒有跑到別的地方：照常匯出
+    # 摘要一篇、有比；AI 產出七段、都有比。還原後的那一份不多算。
+    assert result.withheld is not None
+    assert dataclasses.astuple(result.withheld) == (1, 0, 7, 7)
+    before = _files(tmp_path)
+    _leak(monkeypatch, ids["open"], DECODED_ABSTRACT)
+
+    assert _problems(database, tmp_path) == [_withheld_reason(ids)]
+    _assert_unchanged(db, tmp_path, before)
+
+
 # --- 給全文比對用的兩個讀取函式 ------------------------------
 
 
