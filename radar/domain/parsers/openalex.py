@@ -55,8 +55,8 @@ def parse_openalex_work(content: bytes, *, fetched_at: datetime) -> ParsedPaper:
     - `volume`／`issue`／`first_page`／`last_page`←`biblio`（去空白，空字串當沒有）。
     - `work_type`←`type`；`is_retracted`←`is_retracted`（沒有時 False）。
     - `abstract`←`abstract_inverted_index` 依位置排序後以單一空白接起來、去頭尾空白（位置可以有
-      缺號）；沒有、還原後是空的、或整段就是一個網址（`_is_only_a_link`）就是 None。有摘要時
-      `abstract_source`＝`openalex`。
+      缺號）；沒有、還原後是空的、或整段沒有空白而且以 `http://`、`https://`、`doi.org/`、
+      `dx.doi.org/` 之一開頭（`_is_only_a_link`）就是 None。有摘要時 `abstract_source`＝`openalex`。
     - `referenced_works`←正規化的 W 開頭 ID，去重複、保持順序；`cited_by_count`。
     - `keywords`←（`id` 的最後一段, `display_name`），同一個 key 只留第一個。
     - `primary_license`←`primary_location.license`（去頭尾空白，看不懂的字串也照存）；
@@ -302,8 +302,8 @@ def _biblio_text(biblio: Mapping[str, Any], key: str) -> str | None:
 
 
 def _abstract(work: Mapping[str, Any]) -> str | None:
-    """倒排索引（字 → 出現的位置）還原成原文：依位置排序、以單一空白接起來、去頭尾空白。整段就是
-    一個網址時當作沒有摘要。"""
+    """倒排索引（字 → 出現的位置）還原成原文：依位置排序、以單一空白接起來、去頭尾空白。
+    `_is_only_a_link` 的當作沒有摘要。"""
     path = "abstract_inverted_index"
     index = _optional(work, "abstract_inverted_index", dict, path)
     if not index:
@@ -322,8 +322,13 @@ def _abstract(work: Mapping[str, Any]) -> str | None:
 
 def _is_only_a_link(text: str) -> bool:
     """整段沒有任何空白，而且以 `_LINK_PREFIXES` 之一開頭（不分大小寫）。後面用空白隔開還有別的字
-    的，照樣是摘要。"""
-    return len(text.split()) == 1 and text.lower().startswith(_LINK_PREFIXES)
+    的，照樣是摘要。存不進資料庫的（含 NUL、落單的代理字元）不算：那是資料壞了，照舊由
+    `ParsedPaper` 擋下、丟 `ParseError`，不當成沒有摘要。"""
+    return (
+        len(text.split()) == 1
+        and text.lower().startswith(_LINK_PREFIXES)
+        and _storable(text) is not None
+    )
 
 
 def _referenced_works(work: Mapping[str, Any]) -> tuple[str, ...]:

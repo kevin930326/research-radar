@@ -436,6 +436,11 @@ def test_an_abstract_that_is_only_a_link_is_no_abstract(text: str) -> None:
         "doi:10.5555/made-up.1",
         "10.5555/made-up.1",
         "www.example.org/made-up",
+        "www.doi.org/10.5555/made-up.1",
+        # 倒排索引的一個「字」裡面就有空白：不斷行空白、換行、全形空白都算空白。
+        "https://example.org/x\u00a0made-up\u00a0abstract",
+        "https://example.org/x\nmade-up",
+        "https://example.org/x\u3000made-up",
         "ftp://example.org/made-up",
         "httpx://example.org/made-up",
         "https:example.org",
@@ -448,6 +453,15 @@ def test_anything_else_is_still_the_abstract(text: str) -> None:
 
     assert paper.abstract == text
     assert paper.abstract_source is AbstractSource.OPENALEX
+
+
+@pytest.mark.parametrize("bad", ["\x00", "\ud800"])
+def test_a_link_that_cannot_be_stored_is_still_a_parse_error(bad: str) -> None:
+    # 資料壞了和「沒有摘要」是兩件事：當成沒有摘要會刪掉舊的那一筆。
+    with pytest.raises(ParseError) as caught:
+        _with_abstract(f"https://example.org/{bad}")
+
+    assert caught.value.path == "abstract"
 
 
 @given(st.sampled_from(LINK_PREFIXES), st.lists(_WORD, max_size=5).map("".join))
