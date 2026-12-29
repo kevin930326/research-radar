@@ -56,7 +56,8 @@ def parse_openalex_work(content: bytes, *, fetched_at: datetime) -> ParsedPaper:
     - `work_type`←`type`；`is_retracted`←`is_retracted`（沒有時 False）。
     - `abstract`←`abstract_inverted_index` 依位置排序後以單一空白接起來、去頭尾空白（位置可以有
       缺號）；沒有、還原後是空的、或整段沒有空白而且以 `http://`、`https://`、`doi.org/`、
-      `dx.doi.org/` 之一開頭（`_is_only_a_link`）就是 None。有摘要時 `abstract_source`＝`openalex`。
+      `dx.doi.org/` 之一開頭（不分大小寫，`_is_only_a_link`）就是 None；存不進資料庫的照舊是
+      `ParseError`。有摘要時 `abstract_source`＝`openalex`。
     - `referenced_works`←正規化的 W 開頭 ID，去重複、保持順序；`cited_by_count`。
     - `keywords`←（`id` 的最後一段, `display_name`），同一個 key 只留第一個。
     - `primary_license`←`primary_location.license`（去頭尾空白，看不懂的字串也照存）；
