@@ -498,11 +498,13 @@ def test_two_ways_of_writing_count_as_one_text() -> None:
 
 
 def test_a_text_skipped_as_written_is_not_recorded_decoded() -> None:
-    # 原樣那一份不比的（自己的 DOI、標題），還原後的也不記，數字也不算比過。
+    # 原樣那一份不比的（自己的 DOI、標題、太短），還原後的也不記，數字也不算比過。
     title = "A made up title about 100%25 of the imaginary widgets in the world"
     for item in (
         WithheldText(PAPER, "t", doi_url(DOI), (DOI,)),
         WithheldText(PAPER, title, title),
+        # 原樣 38 個字，太短；最後一個字還原、整理後會變成 18 個字，還原後反而超過 40。
+        WithheldText(PAPER, "t", "a" * 29 + quote("\ufdfa")),
     ):
         withheld = _index(item)
         assert astuple(withheld.coverage) == (1, 1, 0, 0)
@@ -519,6 +521,16 @@ def test_a_text_is_decoded_only_once(kind: WithheldKind) -> None:
     assert withheld.found_in(PLAIN) == set()
 
 
+@pytest.mark.parametrize("kind", KINDS)
+def test_broken_encodings_are_decoded_the_same_on_both_sides(kind: WithheldKind) -> None:
+    # `%FF` 不是合法的 UTF-8：兩邊用同一種還原，都變成「\ufffd」，照樣找得到。
+    text = "A made up abstract %28about%FF imaginary widgets%29 that is long enough"
+    withheld = _index_of(kind, WithheldText(PAPER, "Some title", text))
+
+    assert withheld.found_in(text.replace("%28", "(").replace("%29", ")")) == {(PAPER, kind)}
+    assert withheld.found_in(unquote(text)) == {(PAPER, kind)}
+
+
 @given(
     text=st.text(alphabet=_ANY_CHARACTER, min_size=30, max_size=120),
     before=_PADDING,
@@ -528,7 +540,8 @@ def test_a_text_is_decoded_only_once(kind: WithheldKind) -> None:
 def test_any_encoded_text_is_found_when_written_plainly(
     text: str, before: str, after: str, kind: WithheldKind
 ) -> None:
-    if len(comparable_text(text)) < MIN_COMPARED_CHARS:
+    # 兩種寫法都要夠長：有的字編碼後比較長，有的字（像 U+FDFA）整理後反而比編碼後長。
+    if min(len(comparable_text(way)) for way in (text, quote(text))) < MIN_COMPARED_CHARS:
         text += " made up padding so that it is long enough"
     assume(quote(text) != text)
     withheld = _index_of(kind, WithheldText(PAPER, "", quote(text)))
