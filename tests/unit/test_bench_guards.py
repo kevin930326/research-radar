@@ -200,6 +200,14 @@ def test_not_bench_database_names(name: str | None) -> None:
     assert not is_bench_database_name(name)
 
 
+@pytest.mark.parametrize("name", ["a\ud800_bench", "\udfff", "radar_bench\ud800"])
+def test_names_that_cannot_be_encoded_are_refused(name: str) -> None:
+    # 落單的代理字元不能編成 UTF-8：要回「不行」，不是丟例外。
+    assert is_bench_database_name(name) is False
+    assert bench_database_target(f"postgresql://u@h/{name}") is None
+    assert bench_database_target(f"postgresql://u@h/%61{name}") is None
+
+
 @pytest.mark.parametrize("name", ["radar_bench", "x_bench", "0_bench", "a" * 57 + "_bench"])
 def test_bench_database_names(name: str) -> None:
     assert is_bench_database_name(name)
