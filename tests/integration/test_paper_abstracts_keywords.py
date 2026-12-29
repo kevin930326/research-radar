@@ -5,6 +5,7 @@
 `paper_keyword` 只在這裡直接下 SQL 檢查（程式裡只有之後的 `repo/keyword_stats.py` 可以讀）。
 """
 
+import json
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -23,6 +24,7 @@ from radar.domain.papers import (
     UpsertOutcome,
     UpsertResult,
 )
+from radar.domain.parsers.openalex import parse_openalex_work
 from radar.domain.scope import ScopeSettings
 from radar.domain.viewer import MemberViewer, PublicViewer, SystemViewer
 from radar.repo.db import Database
@@ -187,6 +189,24 @@ def test_abstract_then_no_abstract(papers_db: TestDatabase, database: Database) 
     )
     assert _abstracts(papers_db, created.paper_id) == []
     assert _rows(papers_db, "SELECT count(*) FROM paper_abstract WHERE is_current") == [(0,)]
+
+
+def test_an_abstract_that_becomes_a_link_is_removed(
+    papers_db: TestDatabase, database: Database
+) -> None:
+    # 同一篇先收到正常的摘要，下一次 OpenAlex 的摘要欄變成一個連結：當成沒有摘要，舊的也拿掉。
+    def fetched(words: list[str], fetched_at: datetime) -> ParsedPaper:
+        index = {word: [position] for position, word in enumerate(words)}
+        work = {"id": "https://openalex.org/W1", "title": "t", "abstract_inverted_index": index}
+        return parse_openalex_work(json.dumps(work).encode(), fetched_at=fetched_at)
+
+    created = _upsert(database, fetched(["A", "made-up", "abstract."], T1))
+    assert _abstracts(papers_db, created.paper_id) == [("openalex", "A made-up abstract.", True)]
+
+    updated = _upsert(database, fetched(["https://doi.org/10.5555/made-up.1"], T2))
+
+    assert (updated.paper_id, updated.outcome) == (created.paper_id, UpsertOutcome.UPDATED)
+    assert _abstracts(papers_db, created.paper_id) == []
 
 
 def test_paper_without_abstract_has_no_row(papers_db: TestDatabase, database: Database) -> None:
