@@ -182,7 +182,7 @@
 #   elapsed_h 是到全部合併為止；執行端自己在跑的時間另計：6f 約 25.5 小時、6g 約 8 小時、mcp 約 5.5 小時、13a 約 12 小時、
 #   demo-doi 約 2 小時（Kevin 2026-12-24 指出兩個數字不一樣，之後兩個都記）。epic-13a-1226 那一筆含 PR 281（README 改口語、舊文件
 #   不指名），那一個是合併後另外做的。
-# 「6.12、13.6：2026-12-26～28 換版與示範站上線」那一筆：Kevin 動手的時間還沒回報，先寫 null。
+# 「6.12、13.6：2026-12-26～28 換版與示範站上線」那一筆：Kevin 動手的時間是他 2026-12-28 回報的（1.5 小時）；沒有執行端，elapsed_h 寫 null。
 # 重估的倍率只用 kevin_h_low、kevin_h_high（見上面「怎麼重估」第 1 點），elapsed_h 只留著對照。
 # 這個區塊要留在 generated 上面，重跑 skill 才不會洗掉註解（2026-11-14 測過）。
 actual_hours:
@@ -243,7 +243,7 @@ actual_hours:
   - {round: "mcp-1225", stories: "雜事、15.1 三個唯讀工具（PR 272～274）", estimate_h: null, elapsed_h: 6.5, kevin_h_low: 0.33, kevin_h_high: 0.33, rough: true}
   - {round: "epic-13a-1226", stories: "Epic 13 第一段：13.0、13.1、13.4、13.6 的第一段與雜事（PR 275～281）", estimate_h: null, elapsed_h: 16, kevin_h_low: 0.5, kevin_h_high: 0.5, rough: true}
   - {round: "demo-doi-1227", stories: "示範站自我檢查不比「摘要整段是自己的 DOI」（PR 282，不是 Story）", estimate_h: null, elapsed_h: 10, kevin_h_low: 0.33, kevin_h_high: 0.33, rough: true}
-  - {round: "6.12、13.6：2026-12-26～28 換版與示範站上線", stories: "6.12 的換版（主機 dbe0f37e、a80d0307）、13.6 第一段的部署與公開（不開 PR）", estimate_h: null, elapsed_h: null, kevin_h_low: null, kevin_h_high: null, rough: true}
+  - {round: "6.12、13.6：2026-12-26～28 換版與示範站上線", stories: "6.12 的換版（主機 dbe0f37e、a80d0307）、13.6 第一段的部署與公開（不開 PR）", estimate_h: null, elapsed_h: null, kevin_h_low: 1.5, kevin_h_high: 1.5, rough: true}
 
 generated: 11-14-2026 03:46
 last_updated: 12-28-2026 15:10
